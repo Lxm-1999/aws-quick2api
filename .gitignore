@@ -2,20 +2,31 @@
 node_modules/
 dist/
 release-assets/
+updates/
 
 # Local secrets & runtime state (NEVER commit!)
 .env
 .env.*
 !.env.example
 gateway-keys.json
+gateway-keys.json.*
 usage-ledger.json
+usage-ledger.json.*
 request-traces.json
+request-traces.json.*
 pool-state.json
+# LOCAL PATCH: backups of the pool state carry every account's OAuth credentials. The bare
+# `pool-state.json` rule below is an exact match, so `pool-state.json.bak-*` slipped through and
+# was one `git add -A` away from being committed.
+pool-state.json.*
 model-access.json
+model-access.json.*
 admin-password.json
 account-identities.json
 admin-session.key
 *.key
+*.bak
+*.bak-*
 data/
 
 # Logs & OS files
@@ -24,3 +35,6 @@ data/
 .DS_Store
 Thumbs.db
 *-star
+
+# local hotfix backups (not upstream)
+.local-fixes/

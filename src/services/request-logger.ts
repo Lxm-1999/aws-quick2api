@@ -57,6 +57,8 @@ export interface RequestTraceSummary {
   hasThinking: boolean;
   upstreamSentChars: number;
   transcriptTotalChars: number;
+  /** Whole stale turns dropped by deterministic context compaction (absent = no compaction). */
+  compactedBlocks?: number;
   outputChars: number;
   metrics?: TurnTokenMetrics;
 }
@@ -189,6 +191,10 @@ export class RequestTraceLogger {
       agentMode?: string;
       thinkingEffort?: string;
       effectiveSystemPromptChars?: number;
+      /** Post-compaction transcript length (`executeTurnWithPool` folds stale turns away). */
+      transcriptChars?: number;
+      /** How many whole turns compaction dropped, for the dashboard's "compacted" badge. */
+      compactedBlocks?: number;
     }
   ): void {
     if (!traceId) return;
@@ -218,6 +224,17 @@ export class RequestTraceLogger {
     }
     if (typeof meta.effectiveSystemPromptChars === "number" && Number.isFinite(meta.effectiveSystemPromptChars) && meta.effectiveSystemPromptChars >= 0) {
       rec.fullPromptChars = rec.transcriptTotalChars + meta.effectiveSystemPromptChars;
+    }
+    if (typeof meta.transcriptChars === "number" && Number.isFinite(meta.transcriptChars) && meta.transcriptChars >= 0) {
+      // Compaction runs after `startTrace`, so the recorded length must be refreshed here or the
+      // dashboard keeps reporting the pre-compaction size forever.
+      rec.transcriptTotalChars = meta.transcriptChars;
+      if (typeof meta.effectiveSystemPromptChars === "number" && Number.isFinite(meta.effectiveSystemPromptChars)) {
+        rec.fullPromptChars = meta.transcriptChars + meta.effectiveSystemPromptChars;
+      }
+    }
+    if (typeof meta.compactedBlocks === "number" && meta.compactedBlocks > 0) {
+      rec.compactedBlocks = meta.compactedBlocks;
     }
     if (meta.execMode === "parked_tool_resume") {
       rec.upstreamSentChars = Math.max(4, rec.toolResumeDeltaChars);
