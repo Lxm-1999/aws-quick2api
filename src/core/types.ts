@@ -128,6 +128,8 @@ export interface ParsedProtocolTurn {
   signal?: AbortSignal;
   /** Client identity (sub-key id or "master"); isolates warm/parked sessions between clients. */
   scope?: string;
+  /** Whole turns folded away by deterministic context compaction before this attempt. */
+  compactedBlocks?: number;
 }
 
 export interface TurnTokenMetrics {
@@ -231,6 +233,17 @@ export interface GatewayConfig {
   parkedWsIdleTtlMs?: number;
   maxWarmSessions: number;
   keyCooldownMs: number;
+  /**
+   * NOTE: max concurrent in-flight turns per upstream account (`MAX_INFLIGHT_PER_KEY`).
+   *
+   * AWS Quick enforces roughly one live turn per account, so multiplexing turns onto a single
+   * account is what turns a transient 429 into a cascading account-level cooldown. Upstream defaults
+   * this to 4 to absorb bursts when a pool is small; with 3+ healthy accounts 1 is both faster (no
+   * queueing behind another turn on the same WS) and materially safer for the account.
+   */
+  maxInflightPerSlot: number;
+  /** Ceiling for a single 429 backoff (`RATE_LIMIT_COOLDOWN_MAX_MS`, default 15 min). */
+  rateLimitCooldownMaxMs?: number;
   /** Default max in-flight requests per managed client key when the key has no own limit (0 = unlimited). */
   clientKeyMaxConcurrent: number;
   maxBodyBytes: number;

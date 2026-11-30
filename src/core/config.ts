@@ -253,6 +253,8 @@ export function loadConfigFromEnv(
     parkedWsIdleTtlMs: parseIntEnv(env.PARKED_WS_IDLE_TTL_MS, 60 * 60 * 1000) || 3_600_000,
     maxWarmSessions: Math.max(1, parseIntEnv(env.MAX_WARM_SESSIONS, 256)),
     keyCooldownMs: parseIntEnv(env.KEY_COOLDOWN_MS, 30 * 1000) || 30_000,
+    maxInflightPerSlot: Math.max(1, parseIntEnv(env.MAX_INFLIGHT_PER_KEY, 4)),
+    rateLimitCooldownMaxMs: Math.max(1_000, parseIntEnv(env.RATE_LIMIT_COOLDOWN_MAX_MS, 15 * 60 * 1000)),
     clientKeyMaxConcurrent: Math.max(0, parseIntEnv(env.CLIENT_KEY_MAX_CONCURRENT, 0)),
     maxBodyBytes: parseIntEnv(env.MAX_BODY_BYTES, 16 * 1024 * 1024) || 16_777_216
   };

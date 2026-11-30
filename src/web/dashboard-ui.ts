@@ -1929,7 +1929,7 @@ export function renderDashboardHtml(dashboardPath = "/dashboard", nonce = ""): s
       <div class="modal-body" id="addMoreOptionsWrap" style="padding-top:12px;border-top:1px solid var(--border);gap:10px;">
         <div>
           <label class="field-lbl" for="modalLabelInput">备注名称（可选，建议填邮箱或昵称方便区分）</label>
-          <input id="modalLabelInput" type="text" style="width:100%;" placeholder="例如：user@gmail.com 或 主力 1号（留空自动编号）" />
+          <input id="modalLabelInput" type="text" style="width:100%;" placeholder="例如：user@example.com 或 主力 1号（留空自动编号）" />
         </div>
         <details id="addMoreOptions" class="more-opt-details">
           <summary id="addMoreOptionsSummary">更多选项（分组 / 独立代理 / 初始状态 / 企业工作区）</summary>
@@ -2558,7 +2558,7 @@ export function renderDashboardHtml(dashboardPath = "/dashboard", nonce = ""): s
       "支持「导出 JSON」生成的备份，自动还原备注、独立代理与启停状态": "Supports files from Export JSON; restores labels, proxies, groups, and enabled states",
       "选择文件": "Choose File",
       "备注名称（可选，建议填邮箱或昵称方便区分）": "Label (optional, e.g. email or nickname)",
-      "例如：user@gmail.com 或 主力 1号（留空自动编号）": "e.g. user@example.com or Primary #1 (auto-numbered if blank)",
+      "例如：user@example.com 或 主力 1号（留空自动编号）": "e.g. user@example.com or Primary #1 (auto-numbered if blank)",
       "更多选项（分组 / 独立代理 / 初始状态 / 企业工作区）": "More options (Group / Proxy / Status / Enterprise)",
       "账号类型": "Account Type",
       "个人版账号（默认，支持各类个人登录方式）": "Personal Account (Default)",

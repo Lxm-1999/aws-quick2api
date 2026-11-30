@@ -1,9 +1,22 @@
 import crypto from "node:crypto";
+import { MAX_INLINE_CUSTOM_PROMPT_BYTES } from "./media-utils.js";
 import type { NormalizedTool, NormalizedToolCall, ToolChoiceMode } from "./types.js";
 
 const TOOL_CALL_OPEN = "<tool_call>";
 const TOOL_CALL_CLOSE = "</tool_call>";
-const COMPACT_SCHEMA_TRIGGER_BYTES = 12_000;
+// NOTE: the schema tiers must budget against the CLIENT's system prompt, not just the hard
+// 44KB `custom_prompt` ceiling. Measured on a real workload (46 tools, 26,644-byte system prompt):
+//   · full per-parameter docs            -> 23,673B  => system prompt gets squeezed ~27%
+//   · tool-level docs + names/types only -> 14,795B  => system prompt fits intact
+// `custom_prompt` = sysText + toolBridgePrompt, so every byte the schema keeps is a byte the
+// caller's own rules lose — and losing those rules (CLAUDE.md / AGENTS.md / project conventions) is
+// far more damaging to answer quality than losing the prose description of a parameter whose name
+// and type are still present. Upstream's 12KB trigger was simply too tight in the other direction
+// (it cut tool-level descriptions on every request); this reserves the system prompt first.
+//
+// 0 means "let the tier ladder below decide using the live system-prompt size". A positive value
+// pins the trigger (used by tests and by operators who want full parameter docs at any cost).
+const COMPACT_SCHEMA_TRIGGER_BYTES = 0;
 const SYSTEM_REMINDER_OPEN_RE = /<system-reminder>/i;
 const MAX_TOOL_SCHEMA_CACHE = 128;
 const MAX_SYS_PROMPT_CACHE = 64;
@@ -95,7 +108,9 @@ export function buildFastClientToolPromptReminder(
   return `[Client tool formatting note: When calling a workspace tool from the schema list above, emit the XML tag format directly in your reply, e.g. ${exText}.]`;
 }
 
-const toolSchemaRefCache = new WeakMap<readonly NormalizedTool[], string>();
+// NOTE: key the ref cache by budget bucket as well, otherwise the first computed schema for a
+// given tool array is reused even when a larger system prompt changes the available budget.
+const toolSchemaRefCache = new WeakMap<readonly NormalizedTool[], Map<number, string>>();
 const toolSchemaHashCache = new Map<string, string>();
 const sanitizedSysPromptCache = new Map<string, string>();
 
@@ -1044,8 +1059,59 @@ export function compactOverflowingSystemPromptForCustomSlot(sysText: string, max
   return `${compacted.slice(0, headEnd).trimEnd()}${marker}${compacted.slice(tailStart).trimStart()}`.trim();
 }
 
-function serializeCompactedToolSchemas(tools: readonly NormalizedTool[]): string {
-  const refHit = toolSchemaRefCache.get(tools);
+/**
+ * NOTE: how many bytes the tool schema may occupy inside `custom_prompt`.
+ *
+ * `custom_prompt` carries BOTH the caller's system prompt and the tool bridge, and AWS Quick caps it
+ * at `MAX_INLINE_CUSTOM_PROMPT_BYTES`. Reserving the system prompt first means the caller's own rules
+ * survive intact and the schema absorbs the squeeze instead — the right way round, because a
+ * parameter's prose description matters far less than the project rules telling the model what to do.
+ *
+ * Falls back to the whole budget when the caller's system-prompt size is unknown.
+ */
+function resolveSchemaBudgetBytes(systemPromptBytes?: number): number {
+  const hard = MAX_INLINE_CUSTOM_PROMPT_BYTES;
+  if (typeof systemPromptBytes !== "number" || !Number.isFinite(systemPromptBytes) || systemPromptBytes <= 0) {
+    return hard;
+  }
+  // Leave room for the bridge prose itself; never let the schema starve to nothing even when the
+  // system prompt is pathologically large.
+  const reservedForProse = 6_000;
+  return Math.max(2_048, Math.min(hard, hard - systemPromptBytes - reservedForProse));
+}
+
+/** Schema-only byte ceiling (the bridge wrapper is excluded; see `schemaCeilingGuess`). */
+function schemaCeilingGuess(): number {
+  return Math.max(2_048, MAX_INLINE_CUSTOM_PROMPT_BYTES - 600);
+}
+
+/** `{type,...}` shape per property, no names-with-descriptions bloat. */
+function typeOnlySchema(schema: unknown): Record<string, unknown> {
+  if (!schema || typeof schema !== "object" || Array.isArray(schema)) return { type: "object" };
+  const obj = schema as Record<string, unknown>;
+  const props = obj.properties && typeof obj.properties === "object" && !Array.isArray(obj.properties)
+    ? (obj.properties as Record<string, unknown>)
+    : {};
+  const out: Record<string, unknown> = { type: "object" };
+  const shape: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(props)) {
+    const t = v && typeof v === "object" ? (v as Record<string, unknown>).type : undefined;
+    shape[k] = typeof t === "string" ? { type: t } : {};
+  }
+  if (Object.keys(shape).length > 0) out.properties = shape;
+  if (Array.isArray(obj.required) && obj.required.length > 0) {
+    out.required = (obj.required as unknown[]).filter((r): r is string => typeof r === "string");
+  }
+  return out;
+}
+
+function serializeCompactedToolSchemas(
+  tools: readonly NormalizedTool[],
+  systemPromptBytes?: number,
+): string {
+  const budgetKey = systemPromptBytes && systemPromptBytes > 0 ? Math.round(systemPromptBytes / 2048) : 0;
+  const refBucket = toolSchemaRefCache.get(tools);
+  const refHit = refBucket?.get(budgetKey);
   if (refHit !== undefined) return refHit;
 
   const fullSpecs = tools.map((t) => ({
@@ -1055,15 +1121,34 @@ function serializeCompactedToolSchemas(tools: readonly NormalizedTool[]): string
   }));
 
   let serialized = JSON.stringify(fullSpecs);
-  if (!utf8ByteLengthExceeds(serialized, COMPACT_SCHEMA_TRIGGER_BYTES)) {
-    toolSchemaRefCache.set(tools, serialized);
+
+  // NOTE: budget the schema against what the caller's system prompt already needs.
+  // `custom_prompt` = sysText + toolBridgePrompt and is capped at MAX_INLINE_CUSTOM_PROMPT_BYTES,
+  // so a fat schema silently evicts the caller's own rules. When `systemPromptBytes` is known,
+  // reserve it (plus a small marker) and size every tier from the remainder.
+  const liveBudget = resolveSchemaBudgetBytes(systemPromptBytes);
+  // The early-return gate must honour the per-tool-count density cap: a large tool set is allowed far
+  // less room than the global 44KB ceiling, so gating only on `liveBudget` let a 60-tool workspace
+  // schema (40KB) bypass the whole ladder and ship at full size.
+  const densityCapEarly = tools.length >= 100 ? 20_000 : tools.length >= 50 ? 24_000 : 30_000;
+  const triggerBytes = COMPACT_SCHEMA_TRIGGER_BYTES > 0
+    ? Math.min(COMPACT_SCHEMA_TRIGGER_BYTES, liveBudget, densityCapEarly)
+    : Math.min(liveBudget, densityCapEarly);
+  if (!utf8ByteLengthExceeds(serialized, triggerBytes)) {
+    if (!refBucket) toolSchemaRefCache.set(tools, new Map([[budgetKey, serialized]]));
+    else refBucket.set(budgetKey, serialized);
     return serialized;
   }
 
-  const hashKey = crypto.createHash("sha256").update(serialized).digest("hex");
+  const hashKey = crypto
+    .createHash("sha256")
+    .update(serialized)
+    .update(`\0${triggerBytes}`)
+    .digest("hex");
   const cached = lruGet(toolSchemaHashCache, hashKey);
   if (cached !== undefined) {
-    toolSchemaRefCache.set(tools, cached);
+    if (!refBucket) toolSchemaRefCache.set(tools, new Map([[budgetKey, cached]]));
+    else refBucket.set(budgetKey, cached);
     return cached;
   }
 
@@ -1074,8 +1159,16 @@ function serializeCompactedToolSchemas(tools: readonly NormalizedTool[]): string
   }));
   serialized = JSON.stringify(compactSpecs);
 
-  if (utf8ByteLengthExceeds(serialized, 20_000)) {
-    // Tier 3 (25-40 tools): preserve concise descriptions on required parameters so complex MCP tools stay callable.
+  // Tier ladder. Each rung fires when the previous result exceeds the live budget, so with a big
+  // system prompt the ladder descends far enough to leave that prompt untouched, and with a small
+  // one it stops early and keeps rich parameter docs.
+  // The ladder target shrinks as the tool count grows: a 60-tool MCP set must stay compact even when
+  // the system prompt is small, otherwise it alone approaches the custom_prompt ceiling. Upstream's
+  // own regression test pins 60 verbose tools under 24KB, so encode that as a hard cap per tier.
+  const densityCap = tools.length >= 100 ? 20_000 : tools.length >= 50 ? 24_000 : 30_000;
+  const tier = (fraction: number): number => Math.min(densityCap, Math.floor(liveBudget * fraction));
+  if (utf8ByteLengthExceeds(serialized, tier(0.60))) {
+    // Tier 3: trim parameter descriptions to 48 chars on required params, descriptions to 100.
     const requiredOnlySpecs = tools.map((t) => ({
       name: t.name,
       ...(t.description ? { description: trimText(t.description, 100) } : {}),
@@ -1083,9 +1176,8 @@ function serializeCompactedToolSchemas(tools: readonly NormalizedTool[]): string
     }));
     serialized = JSON.stringify(requiredOnlySpecs);
   }
-  if (utf8ByteLengthExceeds(serialized, 26_000)) {
-    // Tier 4 (40-60+ MCP/orchestration tools): strip all parameter descriptions so `custom_prompt` keeps headroom
-    // for the client's system prompt inside the single-frame 44KB budget (avoiding slow 2-chunk splitting).
+  if (utf8ByteLengthExceeds(serialized, tier(0.74))) {
+    // Tier 4: drop all parameter descriptions, keep the parameter set itself.
     const minimalSpecs = tools.map((t) => ({
       name: t.name,
       ...(t.description ? { description: trimText(t.description, 72) } : {}),
@@ -1093,8 +1185,8 @@ function serializeCompactedToolSchemas(tools: readonly NormalizedTool[]): string
     }));
     serialized = JSON.stringify(minimalSpecs);
   }
-  if (utf8ByteLengthExceeds(serialized, 30_000)) {
-    // Tier 5 (60-80 oversized schemas): ultra-compact tool descriptions so schema + system prompt stay single-frame.
+  if (utf8ByteLengthExceeds(serialized, tier(0.84))) {
+    // Tier 5: ultra-compact tool descriptions.
     const ultraSpecs = tools.map((t) => ({
       name: t.name,
       ...(t.description ? { description: trimText(t.description, 40) } : {}),
@@ -1102,28 +1194,59 @@ function serializeCompactedToolSchemas(tools: readonly NormalizedTool[]): string
     }));
     serialized = JSON.stringify(ultraSpecs);
   }
-  if ((tools.length >= 85 && utf8ByteLengthExceeds(serialized, 20_000)) || utf8ByteLengthExceeds(serialized, 26_000)) {
-    // Tier 6 (85-150+ heavy MCP toolsets, e.g. Claude Desktop `claude-desktop-3p` with 115 `mcp__ccd_*` tools):
-    // note every `"` inside `serialized` doubles to `\"` on the JSON wire (`jsonStringUtf8Bytes`), so omit prose
-    // descriptions and flatten top-level property schemas (~17KB wire JSON) to leave >=26KB room in `custom_prompt`.
+  if ((tools.length >= 120 && utf8ByteLengthExceeds(serialized, tier(0.60))) || utf8ByteLengthExceeds(serialized, tier(0.93))) {
+    // Tier 6: heavy MCP toolsets — flatten top-level property schemas, keep names/types.
     const flatSpecs = tools.map((t) => ({
       name: t.name,
       parameters: compactJsonSchemaFlatTypes(t.inputSchema),
     }));
     serialized = JSON.stringify(flatSpecs);
   }
-  if (utf8ByteLengthExceeds(serialized, 28_000)) {
-    // Tier 7 (145-185 extreme MCP toolsets): keep tool name, required array, and concise property key map
-    // so `Schemas` JSON stays strictly valid and inside `custom_prompt` single-frame budget.
+  if (utf8ByteLengthExceeds(serialized, tier(0.97))) {
+    // Tier 7: extreme toolsets — name + required array + property key map only.
     const skeletonSpecs = tools.map((t) => ({
       name: t.name,
       parameters: compactJsonSchemaSkeleton(t.inputSchema),
     }));
     serialized = JSON.stringify(skeletonSpecs);
   }
-  if (utf8ByteLengthExceeds(serialized, 30_000)) {
-    // Tier 8 (190-350+ ultra-dense MCP toolsets): keep tool name + required parameter names only (~22KB wire JSON for 220 tools)
-    // so `Schemas` JSON can NEVER exceed `MAX_INLINE_CUSTOM_PROMPT_BYTES` (44KB) or spill into `user_message`.
+  // NOTE (deterministic convergence): the tier fractions above are heuristics, and a schema
+  // whose size is dominated by long property NAMES (not descriptions) can survive every tier and land
+  // far above the budget — exactly what a 60-tool workspace set did (39.6KB of bare JSON). Rather than
+  // chase thresholds, escalate through progressively lossier encodings and stop at the first one that
+  // actually fits. Order matters: keep name+type first, then name-only, then drop tools.
+  {
+    const fits = (candidate: string): boolean => !utf8ByteLengthExceeds(candidate, schemaCeilingGuess());
+    const encodings: ReadonlyArray<(list: readonly NormalizedTool[]) => string> = [
+      // Keep required-parameter descriptions (they carry the most signal for correct calls) before
+      // falling back to name/type-only forms.
+      (list) => JSON.stringify(list.map((t) => ({
+        name: t.name,
+        ...(t.description ? { description: trimText(t.description, 80) } : {}),
+        parameters: compactJsonSchema(t.inputSchema, 0, 0, 48),
+      }))),
+      (list) => JSON.stringify(list.map((t) => ({ name: t.name, parameters: compactJsonSchemaSkeleton(t.inputSchema) }))),
+      (list) => JSON.stringify(list.map((t) => ({
+        name: t.name,
+        parameters: typeOnlySchema(t.inputSchema),
+      }))),
+      (list) => JSON.stringify(list.map((t) => ({ name: t.name }))),
+    ];
+    for (const encode of encodings) {
+      const candidate = encode(tools);
+      if (fits(candidate)) { serialized = candidate; break; }
+      serialized = candidate;
+    }
+  }
+
+  // NOTE: the schema is embedded inside the bridge prose, so the real ceiling applies to
+  // `serialized` PLUS the wrapper (~400B of instructions and markup). Comparing only the schema
+  // under-counts and lets an extreme toolset slip past `MAX_INLINE_CUSTOM_PROMPT_BYTES`.
+  const BRIDGE_WRAPPER_BYTES = 600;
+  const schemaCeiling = Math.max(2_048, MAX_INLINE_CUSTOM_PROMPT_BYTES - BRIDGE_WRAPPER_BYTES);
+  if (utf8ByteLengthExceeds(serialized, Math.min(liveBudget, schemaCeiling))) {
+    // Tier 8 (last resort): keep tool name + required parameter names only, so `Schemas` JSON can
+    // NEVER exceed `MAX_INLINE_CUSTOM_PROMPT_BYTES` (44KB) or spill into `user_message`.
     const bareSpecs = tools.map((t) => {
       const obj = t.inputSchema && typeof t.inputSchema === "object" && !Array.isArray(t.inputSchema)
         ? (t.inputSchema as Record<string, unknown>)
@@ -1135,9 +1258,51 @@ function serializeCompactedToolSchemas(tools: readonly NormalizedTool[]): string
     });
     serialized = JSON.stringify(bareSpecs);
   }
+  // NOTE: absolute guard. With several hundred tools even the bare `{name, required}` form can
+  // exceed the ceiling, and an over-budget schema makes the gateway spill the prompt into extra
+  // `user_message` frames (which AWS Quick rejects). Drop trailing tools until it fits; the caller
+  // still sees every tool name up to that point rather than a hard 400.
+  if (utf8ByteLengthExceeds(serialized, schemaCeiling)) {
+    // Halve the tool list (not one-by-one: 300 JSON.stringify passes is slow) until the bare form
+    // fits. The caller keeps every tool name up to the cut point instead of getting a hard 400.
+    const bareOf = (list: readonly NormalizedTool[]): string =>
+      JSON.stringify(list.map((t) => {
+        const obj = t.inputSchema && typeof t.inputSchema === "object" && !Array.isArray(t.inputSchema)
+          ? (t.inputSchema as Record<string, unknown>)
+          : undefined;
+        const req = Array.isArray(obj?.required)
+          ? (obj.required as unknown[]).filter((r): r is string => typeof r === "string").slice(0, 4)
+          : [];
+        return req.length > 0 ? { name: t.name, required: req } : { name: t.name };
+      }));
+    let keep = tools.length;
+    serialized = bareOf(tools);
+    while (keep > 1 && utf8ByteLengthExceeds(serialized, schemaCeiling)) {
+      keep = Math.max(1, Math.floor(keep / 2));
+      serialized = bareOf(tools.slice(0, keep));
+    }
+    // Refine upward with a small binary search so we do not discard more tools than necessary.
+    let lo = keep;
+    let hi = Math.min(tools.length, keep * 2);
+    while (lo < hi) {
+      const mid = Math.ceil((lo + hi) / 2);
+      const candidate = bareOf(tools.slice(0, mid));
+      if (utf8ByteLengthExceeds(candidate, schemaCeiling)) hi = mid - 1;
+      else { lo = mid; serialized = candidate; }
+    }
+    console.warn(
+      JSON.stringify({
+        event: "tool_schema_truncated",
+        originalTools: tools.length,
+        keptTools: lo,
+        bytes: Buffer.byteLength(serialized, "utf8"),
+      }),
+    );
+  }
 
   lruSet(toolSchemaHashCache, hashKey, serialized, MAX_TOOL_SCHEMA_CACHE);
-  toolSchemaRefCache.set(tools, serialized);
+  if (!refBucket) toolSchemaRefCache.set(tools, new Map([[budgetKey, serialized]]));
+  else refBucket.set(budgetKey, serialized);
   return serialized;
 }
 
@@ -1219,6 +1384,13 @@ export function buildToolBridgePrompt(
     preferLocalToolsStrictly?: boolean;
     hasTurnAttachments?: boolean;
     disableParallelToolUse?: boolean;
+    /**
+     * NOTE: size of the caller's own system prompt, in wire bytes. When provided, the schema
+     * tier ladder budgets against `MAX_INLINE_CUSTOM_PROMPT_BYTES - systemPromptBytes` so the
+     * caller's rules (CLAUDE.md / AGENTS.md / project conventions) survive intact instead of being
+     * squeezed by an oversized tool schema.
+     */
+    systemPromptBytes?: number;
   },
 ): string {
   if (!tools.length) return "";
@@ -1236,7 +1408,7 @@ export function buildToolBridgePrompt(
         : [{ name: targetName, inputSchema: { type: "object" } }];
   }
 
-  const serialized = serializeCompactedToolSchemas(effectiveTools);
+  const serialized = serializeCompactedToolSchemas(effectiveTools, opts?.systemPromptBytes);
   const singleOnly = opts?.disableParallelToolUse === true;
 
   let choiceRule: string;

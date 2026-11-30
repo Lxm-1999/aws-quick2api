@@ -55,6 +55,7 @@ import {
   type QuickAttachment,
   type QuickImageAttachment,
 } from "./media-utils.js";
+import { compactFullTranscript } from "./context-compactor.js";
 import { applyTransientFastRetryHint, defaultPromptPipeline, PromptPipeline } from "./prompt-pipeline.js";
 import { RequestAttachmentCache } from "./request-attachment-cache.js";
 import {
@@ -79,6 +80,7 @@ import {
   type GatewayConfig,
   type GatewayStreamEvent,
   type ParsedProtocolTurn,
+  type SanitizeClientSystemPromptMode,
 } from "./types.js";
 import { StreamingUiTagSanitizer } from "./ui-tag-sanitizer.js";
 import {
@@ -131,6 +133,29 @@ export {
 
 const STANDBY_MAINTAIN_INTERVAL_MS = 60_000;
 const STANDBY_DIAL_FAILURE_BACKOFF_MS = [30_000, 120_000, 300_000, 900_000] as const;
+
+/**
+ * NOTE: pipeline stages to disable through the official `disabledStages` hook so the caller's
+ * agent keeps its own identity and tool manuals.
+ *
+ * Only the default pass-through mode (`"false"`) disables anything. Every explicit mode must keep
+ * upstream behaviour verbatim:
+ *   · `"true"`      — operator asked for deep sanitization;
+ *   · `"strip"`     — operator asked to drop the client prompt entirely;
+ *   · `"whitelist"` — v0.1.29's allowlist diet runs through `whitelist_ide_system_prompt`; disabling
+ *                     the sanitize stages here would silently defeat it.
+ */
+export function disabledPromptStagesFor(
+  sanitizeMode: SanitizeClientSystemPromptMode,
+): ReadonlySet<string> | undefined {
+  if (sanitizeMode !== "false") return undefined;
+  return IDENTITY_PASSTHROUGH_DISABLED_STAGES;
+}
+
+const IDENTITY_PASSTHROUGH_DISABLED_STAGES: ReadonlySet<string> = new Set([
+  "deep_sanitize_or_soften_identity",
+  "fingerprint_trim_ide_boilerplate",
+]);
 
 export class QuickExecutionEngine {
   private readonly config: GatewayConfig;
@@ -362,6 +387,13 @@ export class QuickExecutionEngine {
    * cooldown recovery, global setting toggles, or newly enabled accounts).
    */
   startStandbyMaintenance(keyPool: UpstreamKeyPool): void {
+    // NOTE: audit bound cloud agents once per boot, regardless of standby prewarm.
+    // `ensureCodingAgentForKey` only runs when a slot has NO agent bound, so a slot that already
+    // points at an agent whose instructions were cleared (created before the identity rules existed,
+    // or recreated server-side) was never re-checked — the model then answered as the built-in
+    // "I am AWS Quick, running in the cloud" persona and refused local tools. This one-shot pass
+    // republishes the template whenever the live instructions differ.
+    void this.auditBoundAgentInstructions(keyPool);
     if (!this.isStandbyPrewarmEnabled()) return;
     this.standbyKeyPool = keyPool;
     if (this.standbyMaintainTimer) return;
@@ -371,6 +403,62 @@ export class QuickExecutionEngine {
       this.warmStandbyPool(this.standbyKeyPool);
     }, this.standbyMaintainIntervalMs);
     this.standbyMaintainTimer.unref?.();
+  }
+
+  /**
+   * NOTE: one-shot boot audit of bound cloud-agent instructions (see `startStandbyMaintenance`).
+   * Concurrency-limited and fully fail-open: a broken account must never block startup.
+   */
+  private async auditBoundAgentInstructions(keyPool: UpstreamKeyPool): Promise<void> {
+    const template = (keyPool.getSettings().customAgentPrompt || DEFAULT_CODING_AGENT_INSTRUCTIONS).trim();
+    if (!template) return;
+    const slots = keyPool
+      .allManagedKeys()
+      .filter((k) => k.enabled && k.chatAgentId)
+      .slice(0, 16);
+    const queue = [...slots];
+    const worker = async (): Promise<void> => {
+      for (;;) {
+        const slot = queue.shift();
+        if (!slot) return;
+        try {
+          const agents = await this.listChatAgentsForKey(slot.rawKey, slot.proxyUrl);
+          const bound = normalizeChatAgentShortId(slot.chatAgentId || "");
+          const target = agents.find(
+            (a) => normalizeChatAgentShortId(a.shortId || a.agentId) === bound,
+          );
+          if (!target) continue;
+          const live = String(
+            (target as { systemPrompt?: unknown }).systemPrompt ?? "",
+          ).trim();
+          if (live === template) continue;
+          await this.updateAndPublishAgentForKey(
+            slot.rawKey,
+            normalizeChatAgentShortId(target.shortId || target.agentId),
+            { instructions: template },
+            slot.proxyUrl,
+          );
+          // Invalidate warm sessions so the next turn rebuilds against the new instructions.
+          this.warmPool.invalidateSlot(slot.slotId, { keepStandby: true });
+          console.warn(
+            JSON.stringify({
+              event: "coding_agent_instructions_refreshed_on_boot",
+              slotId: slot.slotId,
+              hadInstructions: live.length > 0,
+            }),
+          );
+        } catch (err) {
+          console.warn(
+            JSON.stringify({
+              event: "coding_agent_instructions_audit_failed",
+              slotId: slot.slotId,
+              reason: redactSecrets(err instanceof Error ? err.message : String(err)).slice(0, 160),
+            }),
+          );
+        }
+      }
+    };
+    await Promise.all([worker(), worker()]);
   }
 
   /**
@@ -688,6 +776,7 @@ export class QuickExecutionEngine {
 
     const work = (async (): Promise<string | undefined> => {
       try {
+        let templatePrompt = keyPool.getSettings().customAgentPrompt || DEFAULT_CODING_AGENT_INSTRUCTIONS;
         if (!opts?.forceCreate) {
           const agents = await this.listChatAgentsForKey(apiKey, proxyUrl);
           const customAgents = agents.filter((a) => !a.isSystem);
@@ -698,13 +787,49 @@ export class QuickExecutionEngine {
             const prevBound = normalizeChatAgentShortId(
               keyPool.allManagedKeys().find((k) => k.slotId === slotId)?.chatAgentId || "",
             );
+            // NOTE: reusing an agent by NAME alone is how the identity rules kept getting lost.
+            // Cloud agents created before the rules existed (or recreated server-side) carry empty
+            // instructions, and the previous code adopted them verbatim, so the model fell back to the
+            // built-in "I am AWS Quick, running in the cloud" persona and refused local tools. Compare
+            // the live instructions with the template and republish when they do not match.
+            const liveInstructions = String(
+              (preferred as { systemPrompt?: unknown; instructions?: unknown }).systemPrompt
+              ?? (preferred as { instructions?: unknown }).instructions
+              ?? "",
+            ).trim();
+            if (templatePrompt && liveInstructions !== templatePrompt.trim()) {
+              try {
+                await this.updateAndPublishAgentForKey(
+                  apiKey,
+                  chosenId,
+                  { instructions: templatePrompt },
+                  proxyUrl,
+                );
+                console.warn(
+                  JSON.stringify({
+                    event: "coding_agent_instructions_refreshed",
+                    slotId,
+                    agentId: chosenId,
+                    hadInstructions: liveInstructions.length > 0,
+                  }),
+                );
+              } catch (err) {
+                console.warn(
+                  JSON.stringify({
+                    event: "coding_agent_instructions_refresh_failed",
+                    slotId,
+                    agentId: chosenId,
+                    reason: redactSecrets(err instanceof Error ? err.message : String(err)).slice(0, 160),
+                  }),
+                );
+              }
+            }
             keyPool.updateSlotMeta(slotId, { chatAgentId: chosenId });
             if (chosenId !== prevBound) this.warmPool.invalidateSlot(slotId, { keepStandby: true });
             this.autoEnsureFailedSlots.delete(slotId);
             return chosenId;
           }
         }
-        const templatePrompt = keyPool.getSettings().customAgentPrompt || DEFAULT_CODING_AGENT_INSTRUCTIONS;
         const created = await this.createAndPublishCodingAgentForKey(
           apiKey,
           { instructions: templatePrompt },
@@ -943,6 +1068,28 @@ export class QuickExecutionEngine {
     }
     if (checkedRemoteUrls.size > 0) {
       await Promise.all([...checkedRemoteUrls].map((u) => assertSafeRemoteImageUrl(u)));
+    }
+
+    // NOTE: deterministic context compaction on the cold-replay transcript.
+    // With `INCOGNITO=true` the whole conversation is resent as one `fullTranscriptText` string on
+    // every turn, and upstream has no compression stage of its own — so long agent loops grow
+    // monotonically until the prompt crosses the 62KB single-frame budget and takes the OOB
+    // attachment path, where long `.txt` uploads are cut before the TLS handshake completes
+    // (observed `WebSocket closed (1006)` at 252,782 / 253,810 chars). Dropping whole stale turns
+    // here keeps the request inside the inline frame path. Whole turns only: truncating a single
+    // `[TOOL_RESULT]` makes the agent re-run the same command forever.
+    const compacted = compactFullTranscript(turn.fullTranscriptText);
+    if (compacted.droppedBlocks > 0) {
+      turn.fullTranscriptText = compacted.text;
+      turn.compactedBlocks = compacted.droppedBlocks;
+      console.warn(
+        JSON.stringify({
+          event: "context_compacted",
+          droppedBlocks: compacted.droppedBlocks,
+          charsBefore: compacted.charsBefore,
+          charsAfter: compacted.charsAfter,
+        }),
+      );
     }
 
     const excluded = new Set<string>();
@@ -1583,6 +1730,9 @@ export class QuickExecutionEngine {
       preferLocalToolsStrictly: true,
       hasTurnAttachments: hasNonInlineableFiles || (turn.images?.length ?? 0) > 0,
       ...(disableParallelToolUse ? { disableParallelToolUse: true } : {}),
+      // NOTE: let the schema tier ladder reserve space for the caller's own system prompt, so
+      // CLAUDE.md / AGENTS.md / project rules are not squeezed out by an oversized tool schema.
+      systemPromptBytes: turn.systemPrompt ? jsonStringUtf8Bytes(turn.systemPrompt) : 0,
     });
     const sanitizeMode = parseSanitizeClientSystemPromptMode(
       keyPool ? keyPool.getSettings().sanitizeClientSystemPrompt : this.config.sanitizeClientSystemPrompt,
@@ -1594,8 +1744,25 @@ export class QuickExecutionEngine {
       toolBridgePrompt,
       sanitizeMode,
       hasActiveClientTools,
-      forceStripSystemPrompt: Boolean(turnOpts?.forceStripSystemPrompt),
+      // NOTE: `forceStripSystemPrompt` (set on soft-refusal/hijack retries) makes `run()`
+      // take the `strip` early-return, dropping the client system prompt entirely — which is also a
+      // client-identity wipe, and stripping identity is exactly what makes the model answer as the
+      // built-in AWS Quick persona instead of calling the caller's tools. Suppress it unless the
+      // operator explicitly asked for strip mode.
+      forceStripSystemPrompt: sanitizeMode === "strip" && Boolean(turnOpts?.forceStripSystemPrompt),
       slotId: lease.slotId,
+      // NOTE (identity pass-through, zero upstream edits):
+      // Upstream v0.1.28 enables two stages whenever client tools are active:
+      //   · `deep_sanitize_or_soften_identity` -> `sanitizeClientSystemPromptForQuick()` deletes whole
+      //     "You are ZCode/Codex/..." sentences, so the model falls back to the built-in AWS Quick
+      //     persona and refuses the caller's local tools;
+      //   · `fingerprint_trim_ide_boilerplate` -> strips the client's own tool manuals, which ARE the
+      //     agent's operating instructions.
+      // Both are correct for a generic proxy, wrong for "let the caller's agent keep its identity".
+      // Rather than fork the stage implementations (which conflicts on every upstream release), the
+      // official `disabledStages` hook turns them off and rewriting stays opt-in per request via
+      // `SANITIZE_CLIENT_SYSTEM_PROMPT=true` (where `enabled()` gates on sanitizeMode anyway).
+      disabledStages: disabledPromptStagesFor(sanitizeMode),
     });
     if (pipelineOut.compactionEvent) {
       console.warn(
@@ -2070,6 +2237,9 @@ export class QuickExecutionEngine {
       agentMode: selection.agentMode,
       thinkingEffort: reportedThinkingEffort,
       effectiveSystemPromptChars,
+      transcriptChars: turn.fullTranscriptText.length,
+      ...(turn.compactedBlocks && turn.compactedBlocks > 0 ? { compactedBlocks: turn.compactedBlocks } : {}),
+      ...(turnOpts?.isHijackRetry ? { contentFilterRecovered: true } : {}),
       ...(turnOpts?.warmFallbackToCold ? { warmFallbackToCold: true } : {}),
       ...(!normalizedChatAgentId && !isInternalHelperCall ? { usedDefaultSystemAgent: true } : {}),
     });

@@ -261,6 +261,8 @@ function getRemainingPercentForPool(quota: QuickPlanQuotaView | undefined, pool:
 }
 
 export const DEFAULT_MAX_INFLIGHT_PER_SLOT = 4;
+/** Ceiling for a single rate-limit backoff when `RATE_LIMIT_COOLDOWN_MAX_MS` is unset. */
+export const DEFAULT_RATE_LIMIT_COOLDOWN_MAX_MS = 15 * 60 * 1000;
 export const DEFAULT_CONN_LIMIT_COOLDOWN_MS = 2_500;
 export const DEFAULT_CONCURRENCY_WAIT_MS = 4_000;
 
@@ -278,6 +280,8 @@ export class UpstreamKeyPool {
   private readonly quotaProbeCooldownBySlot = new Map<string, number>();
   private readonly baseCooldownMs: number;
   private readonly maxInflightPerSlot: number;
+  /** Ceiling for a single rate-limit backoff (`RATE_LIMIT_COOLDOWN_MAX_MS`, default 15 min). */
+  private readonly rateLimitCooldownMaxMs: number;
   private readonly envFilePath?: string;
   private readonly identityFilePath?: string;
   private readonly poolStateWriter?: PoolStateWriter;
@@ -329,9 +333,14 @@ export class UpstreamKeyPool {
     | "showRoutedModelInThinking"
   >> & {
     maxInflightPerSlot?: number;
+    rateLimitCooldownMaxMs?: number;
   }) {
     this.baseCooldownMs = config.keyCooldownMs;
     this.maxInflightPerSlot = Math.max(1, config.maxInflightPerSlot ?? DEFAULT_MAX_INFLIGHT_PER_SLOT);
+    this.rateLimitCooldownMaxMs = Math.max(
+      1_000,
+      config.rateLimitCooldownMaxMs ?? DEFAULT_RATE_LIMIT_COOLDOWN_MAX_MS,
+    );
     this.lbStrategy = config.lbStrategy;
     this.sessionAffinityEnabled = config.sessionAffinityEnabled;
     this.sessionAffinityTtlMs = config.sessionAffinityTtlMs;
@@ -1715,6 +1724,12 @@ export class UpstreamKeyPool {
    * (30s -> 60s -> 120s -> max 300s). Honors upstream `Retry-After` when supplied.
    * Deduplicates simultaneous burst 429s on the same slot within a 3s window so 4
    * concurrent requests hitting 1 burst do not escalate `consecutiveRateLimits` 4x.
+   *
+   * NOTE: the ceiling and the multiplier cap are now configurable (`RATE_LIMIT_COOLDOWN_MAX_MS`).
+   * AWS Quick throttles per account for minutes, not seconds: retrying a 429'd account after 300s
+   * routinely re-trips it and burns the escalation budget, whereas backing off for the full window
+   * lets the account actually recover. Escalation is also 2x faster (25x cap instead of 10x) so a
+   * chronically throttled account is parked quickly instead of being hammered every 5 minutes.
    */
   reportRateLimit(rawKey: string, retryAfterMs?: number): void {
     const slot = this.findSlotByRawKeyOrClientId(rawKey);
@@ -1726,13 +1741,14 @@ export class UpstreamKeyPool {
       slot.consecutiveRateLimits += 1;
       this.lastRateLimitEscalatedBySlot.set(slot.slotId, now);
     }
-    const multiplier = Math.min(10, 2 ** (slot.consecutiveRateLimits - 1));
-    const baseBackoff = Math.min(300_000, this.baseCooldownMs * multiplier);
+    const ceilingMs = this.rateLimitCooldownMaxMs;
+    const multiplier = Math.min(25, 2 ** (slot.consecutiveRateLimits - 1));
+    const baseBackoff = Math.min(ceilingMs, this.baseCooldownMs * multiplier);
     const jittered = Math.round(baseBackoff * (0.85 + Math.random() * 0.3));
     const effectiveBackoff =
       typeof retryAfterMs === "number" && Number.isFinite(retryAfterMs) && retryAfterMs > 0
-        ? Math.min(300_000, Math.max(1_000, Math.round(retryAfterMs)))
-        : Math.min(300_000, Math.max(1_000, jittered));
+        ? Math.min(ceilingMs, Math.max(1_000, Math.round(retryAfterMs)))
+        : Math.min(ceilingMs, Math.max(1_000, jittered));
     const until = now + effectiveBackoff;
     if (until > slot.cooldownUntil) slot.cooldownUntil = until;
     this.affinityTable.evictAllForKey(slot.rawKey);
