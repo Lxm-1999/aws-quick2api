@@ -1408,6 +1408,54 @@ export async function* runTurnStream(
         continue;
       }
 
+      // Auto-install prompt (`auto_install_request`, payload `request_id` / `session_id` / `agent_id` / `connectors` / `skills` /
+      // `unavailable_connectors` / `signature`). The official client renders an approval card, parks the turn in its
+      // awaiting-response state and answers with `auto_install_decision` carrying the same fields plus `approved`.
+      // The gateway never installs connectors or skills on the caller's behalf, so the answer is always `approved: false`;
+      // without it upstream waits on the decision and the turn stalls until the idle timer fires. Like the client, a frame
+      // that only reports a resolved `decision` or lists nothing to install is ignored.
+      if (evType === "auto_install_request" || (evType === "status" && payload.type === "auto_install_request")) {
+        const resolvedDecision = typeof payload.decision === "string" ? payload.decision : "";
+        const connectors = Array.isArray(payload.connectors) ? payload.connectors : [];
+        const skills = Array.isArray(payload.skills) ? payload.skills : [];
+        const requestId = typeof payload.request_id === "string" ? payload.request_id : "";
+        if ((!resolvedDecision || resolvedDecision === "pending") && (connectors.length > 0 || skills.length > 0)) {
+          try {
+            ws.send(
+              encodeFrame({
+                type: "auto_install_decision",
+                payload: {
+                  request_id: requestId,
+                  session_id:
+                    (typeof payload.session_id === "string" && payload.session_id) || evThreadId || threadId,
+                  agent_id: typeof payload.agent_id === "string" ? payload.agent_id : "",
+                  connectors,
+                  skills,
+                  unavailable_connectors:
+                    typeof payload.unavailable_connectors === "number" ? payload.unavailable_connectors : 0,
+                  signature: typeof payload.signature === "string" ? payload.signature : "",
+                  approved: false,
+                },
+              }),
+            );
+          } catch (denySendErr) {
+            onWsError(denySendErr instanceof Error ? denySendErr : new Error(String(denySendErr)));
+            return;
+          }
+          console.warn(
+            JSON.stringify({
+              event: "upstream_auto_install_request_declined",
+              requestId,
+              connectors: connectors.length,
+              skills: skills.length,
+            }),
+          );
+        }
+        touchIdleTimer();
+        if (checkCumulativeNoOutputCap()) return;
+        continue;
+      }
+
       if (evType === "keepalive" || evType === "status" || evType === "_transport_setup_ok") {
         // Transport-level heartbeats confirm socket liveness (missedPongs already reset),
         // but must NOT reset the content-progress idleTimer so silent upstream loops still time out.
