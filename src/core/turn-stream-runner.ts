@@ -1456,6 +1456,43 @@ export async function* runTurnStream(
         continue;
       }
 
+      // Microsoft Graph consent prompt (`graph_auth_request`, payload `request_id` / `auth_url` / `session_id` / `connector_id`).
+      // The official client renders a consent card, parks the turn until the user acts and answers with `graph_auth_response`
+      // (`{ request_id, session_id, error }`; a refusal carries `error: "cancelled"`). The gateway cannot open a browser consent
+      // window for the caller, so the answer is always a refusal; without it upstream waits on the consent and the turn stalls
+      // until the idle timer fires. Like the client, a frame without `request_id` and `auth_url` is ignored.
+      if (evType === "graph_auth_request" || (evType === "status" && payload.type === "graph_auth_request")) {
+        const requestId = typeof payload.request_id === "string" ? payload.request_id : "";
+        const authUrl = typeof payload.auth_url === "string" ? payload.auth_url : "";
+        if (requestId && authUrl) {
+          try {
+            ws.send(
+              encodeFrame({
+                type: "graph_auth_response",
+                payload: {
+                  request_id: requestId,
+                  session_id: (typeof payload.session_id === "string" && payload.session_id) || evThreadId || threadId,
+                  error: "cancelled",
+                },
+              }),
+            );
+          } catch (denySendErr) {
+            onWsError(denySendErr instanceof Error ? denySendErr : new Error(String(denySendErr)));
+            return;
+          }
+          console.warn(
+            JSON.stringify({
+              event: "upstream_graph_auth_request_declined",
+              requestId,
+              connectorId: typeof payload.connector_id === "string" ? payload.connector_id : undefined,
+            }),
+          );
+        }
+        touchIdleTimer();
+        if (checkCumulativeNoOutputCap()) return;
+        continue;
+      }
+
       if (evType === "keepalive" || evType === "status" || evType === "_transport_setup_ok") {
         // Transport-level heartbeats confirm socket liveness (missedPongs already reset),
         // but must NOT reset the content-progress idleTimer so silent upstream loops still time out.
