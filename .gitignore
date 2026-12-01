@@ -43,3 +43,6 @@ tmp-redeploy.sh
 
 # local scratch dir with admin tokens, request bodies and asar dumps
 .local-fixes/
+
+# borrows pool tokens directly (refresh-token race with the running gateway); use live-swap-probe-prod.mjs instead
+scripts/live-swap-probe.mjs
