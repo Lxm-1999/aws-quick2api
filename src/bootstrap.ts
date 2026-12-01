@@ -127,6 +127,16 @@ export interface BootstrapSupervisorOptions {
   onSpawn?: (target: BootTarget, child: ChildProcess) => void;
   /** Optional AbortSignal to stop the supervisor cleanly (useful in tests). */
   signal?: AbortSignal;
+  /** Restart the gateway after an unexpected exit (non-zero code or killed by signal). Default: true. */
+  crashRestart?: boolean;
+  /** Give up (and return the exit code) after more than this many crashes inside `crashWindowMs`. Default: 8. */
+  maxCrashRestarts?: number;
+  /** Sliding window for counting crashes. Default: 300_000 (5 min). */
+  crashWindowMs?: number;
+  /** Delay before the Nth consecutive restart (last entry repeats). Default: 500, 1000, 2000, 4000, 8000. */
+  crashBackoffMs?: readonly number[];
+  /** Injectable sleep so tests do not wait for real backoff. */
+  sleepFn?: (ms: number) => Promise<void>;
 }
 
 /**
@@ -145,6 +155,12 @@ export async function runBootstrapSupervisor(opts: BootstrapSupervisorOptions): 
 
   let activeChild: ChildProcess | null = null;
   let shuttingDown = false;
+  const crashRestartEnabled = opts.crashRestart !== false;
+  const maxCrashRestarts = opts.maxCrashRestarts ?? 8;
+  const crashWindowMs = opts.crashWindowMs ?? 300_000;
+  const crashBackoffMs = opts.crashBackoffMs && opts.crashBackoffMs.length > 0 ? opts.crashBackoffMs : [500, 1_000, 2_000, 4_000, 8_000];
+  const sleepFn = opts.sleepFn ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
+  let crashTimes: number[] = [];
 
   const forwardSignal = (sig: NodeJS.Signals) => {
     shuttingDown = true;
@@ -348,6 +364,39 @@ export async function runBootstrapSupervisor(opts: BootstrapSupervisorOptions): 
         } catch {
           // ignore
         }
+        continue;
+      }
+
+      // Unexpected exit of an already-promoted release: bring the gateway back instead of leaving clients with
+      // ECONNREFUSED until someone restarts it by hand. Bounded so a deterministic startup crash cannot spin forever.
+      const crashed = (outcome.code ?? 0) !== 0 || outcome.signal !== null;
+      if (crashed && crashRestartEnabled) {
+        const now = Date.now();
+        crashTimes = crashTimes.filter((t) => now - t < crashWindowMs);
+        crashTimes.push(now);
+        if (crashTimes.length > maxCrashRestarts) {
+          console.error(
+            JSON.stringify({
+              event: "gateway_crash_loop_giving_up",
+              crashes: crashTimes.length,
+              windowMs: crashWindowMs,
+              code: outcome.code,
+              signal: outcome.signal,
+            }),
+          );
+          return outcome.code ?? 1;
+        }
+        const delayMs = crashBackoffMs[Math.min(crashTimes.length - 1, crashBackoffMs.length - 1)] ?? 1_000;
+        console.error(
+          JSON.stringify({
+            event: "gateway_crashed_restarting",
+            code: outcome.code,
+            signal: outcome.signal,
+            attempt: crashTimes.length,
+            delayMs,
+          }),
+        );
+        await sleepFn(delayMs);
         continue;
       }
 
