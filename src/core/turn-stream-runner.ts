@@ -1331,6 +1331,52 @@ export async function* runTurnStream(
         continue;
       }
 
+      // SNCS connector permission prompt. The official client receives it either as a top-level
+      // `permission_request` frame or as a `status` frame whose `payload.type` is `permission_request`
+      // (handlers `R4t` / router), shows an approval card, and answers with a flat `permission_denied`
+      // (or `tool_approval`) frame. The gateway never runs cloud connector tools on the caller's behalf, so
+      // the safe answer is always a denial. Without a reply upstream waits on the approval and the turn
+      // sits silent until the idle timer aborts it; the old `status` branch below silently dropped these.
+      if (evType === "permission_request" || (evType === "status" && payload.type === "permission_request")) {
+        const rawEv = ev as Record<string, unknown>;
+        const pick = (...keys: string[]): string | undefined => {
+          for (const k of keys) {
+            const v = payload[k] ?? rawEv[k];
+            if (typeof v === "string" && v) return v;
+          }
+          return undefined;
+        };
+        const connectorId = pick("connector_id", "connectorId");
+        const actionId = pick("action_id", "actionId");
+        const paramsHash = pick("params_hash", "paramsHash");
+        const toolUseId = pick("call_tool_use_id", "callToolUseId", "tool_use_id", "toolUseId");
+        const agentId = pick("agent_id", "agentId");
+        const conversationId = pick("conversation_id", "conversationId");
+        try {
+          ws.send(
+            encodeFrame({
+              type: "permission_denied",
+              connectorId: connectorId ?? "",
+              actionId: actionId ?? "",
+              sessionId: evThreadId || threadId,
+              ...(paramsHash ? { paramsHash } : {}),
+              ...(agentId ? { agentId } : {}),
+              ...(conversationId ? { conversationId } : {}),
+              ...(toolUseId ? { toolUseId } : {}),
+            }),
+          );
+        } catch (denySendErr) {
+          onWsError(denySendErr instanceof Error ? denySendErr : new Error(String(denySendErr)));
+          return;
+        }
+        console.warn(
+          JSON.stringify({ event: "upstream_permission_request_denied", connectorId, actionId, toolUseId }),
+        );
+        touchIdleTimer();
+        if (checkCumulativeNoOutputCap()) return;
+        continue;
+      }
+
       if (evType === "keepalive" || evType === "status" || evType === "_transport_setup_ok") {
         // Transport-level heartbeats confirm socket liveness (missedPongs already reset),
         // but must NOT reset the content-progress idleTimer so silent upstream loops still time out.
