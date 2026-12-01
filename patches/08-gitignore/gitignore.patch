@@ -1,0 +1,11 @@
+diff --git a/.gitignore b/.gitignore
+index fc56b8c..13a0ef1 100644
+--- a/.gitignore
++++ b/.gitignore
+@@ -32,3 +32,6 @@ data/
+ .DS_Store
+ Thumbs.db
+ *-star
++# Contains full conversation content (verbatim turns); must never be committed.
++session-ledger.json
++session-ledger.json.bak-*

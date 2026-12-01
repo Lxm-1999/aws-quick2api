@@ -713,6 +713,8 @@ export function parseResponsesRequest(
         itemType === "apply_patch_call"
       ) {
         trailingToolResults.length = 0;
+        trailingUserText = undefined;
+        trailingImages.length = 0;
         const callId = typeof item.call_id === "string" ? item.call_id : "";
         const rawName =
           itemType === "local_shell_call"

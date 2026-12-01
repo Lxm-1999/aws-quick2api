@@ -559,7 +559,28 @@ export function parseAnthropicMessagesRequest(
     }
   });
 
-  const combinedSystemParts = [rawSystemPrompt, ...midConversationSystemParts].filter((s): s is string => Boolean(s));
+  // Ambient reminders (`<total_tokens>N tokens left</total_tokens>`, TodoWrite nudges) arrive as a fresh
+  // `role:"system"` turn on almost every step and differ only by their numbers. Merging them all grows the
+  // system prompt monotonically until the single-frame budget truncates the MIDDLE of it, which is where the
+  // client's real rules live. Only the newest reminder of each shape carries information; keep that one.
+  const dedupedMidParts = (() => {
+    const seen = new Set<string>();
+    const kept: string[] = [];
+    for (let i = midConversationSystemParts.length - 1; i >= 0; i -= 1) {
+      const part = midConversationSystemParts[i]!;
+      // Only short ambient reminders are deduped; a long part is real instructions and is always kept.
+      if (part.length > 600) {
+        kept.push(part);
+        continue;
+      }
+      const shape = part.replace(/\d+/g, "#");
+      if (seen.has(shape)) continue;
+      seen.add(shape);
+      kept.push(part);
+    }
+    return kept.reverse();
+  })();
+  const combinedSystemParts = [rawSystemPrompt, ...dedupedMidParts].filter((s): s is string => Boolean(s));
   const systemPrompt = combinedSystemParts.length > 0 ? combinedSystemParts.join("\n\n") : undefined;
 
   const lastItem = items[items.length - 1];
@@ -633,6 +654,9 @@ const MAX_USAGE_WATERMARK_ENTRIES = 512;
 const USAGE_WATERMARK_TTL_MS = 60 * 60 * 1000;
 
 function watermarkKeyForTurn(turn: ParsedProtocolTurn): string | undefined {
+  // Side calls (sub-agent forks) share the main line's key but carry a much smaller prompt; letting
+  // them touch the watermark would look like a client compaction and reset the main context meter.
+  if (turn.sideCall) return undefined;
   const convKey = turn.conversationKey?.trim();
   if (!convKey) return undefined;
   const canonicalModel = resolveKnownModelId(turn.requestedModel) ?? turn.requestedModel.trim().toLowerCase();

@@ -1,22 +1,11 @@
 import crypto from "node:crypto";
-import { MAX_INLINE_CUSTOM_PROMPT_BYTES } from "./media-utils.js";
+import { jsonStringUtf8Bytes, MAX_INLINE_CUSTOM_PROMPT_BYTES } from "./media-utils.js";
+import { defaultToolCallNormalizer, type ToolNameCanonicalizer } from "./tool-call-normalizer.js";
 import type { NormalizedTool, NormalizedToolCall, ToolChoiceMode } from "./types.js";
 
 const TOOL_CALL_OPEN = "<tool_call>";
 const TOOL_CALL_CLOSE = "</tool_call>";
-// NOTE: the schema tiers must budget against the CLIENT's system prompt, not just the hard
-// 44KB `custom_prompt` ceiling. Measured on a real workload (46 tools, 26,644-byte system prompt):
-//   · full per-parameter docs            -> 23,673B  => system prompt gets squeezed ~27%
-//   · tool-level docs + names/types only -> 14,795B  => system prompt fits intact
-// `custom_prompt` = sysText + toolBridgePrompt, so every byte the schema keeps is a byte the
-// caller's own rules lose — and losing those rules (CLAUDE.md / AGENTS.md / project conventions) is
-// far more damaging to answer quality than losing the prose description of a parameter whose name
-// and type are still present. Upstream's 12KB trigger was simply too tight in the other direction
-// (it cut tool-level descriptions on every request); this reserves the system prompt first.
-//
-// 0 means "let the tier ladder below decide using the live system-prompt size". A positive value
-// pins the trigger (used by tests and by operators who want full parameter docs at any cost).
-const COMPACT_SCHEMA_TRIGGER_BYTES = 0;
+const COMPACT_SCHEMA_TRIGGER_BYTES = 12_000;
 const SYSTEM_REMINDER_OPEN_RE = /<system-reminder>/i;
 const MAX_TOOL_SCHEMA_CACHE = 128;
 const MAX_SYS_PROMPT_CACHE = 64;
@@ -70,6 +59,18 @@ const CLOUD_HIJACK_REPLY_PATTERNS: readonly RegExp[] = [
   /AWS Quick\s*桌面端/i,
   /当前会话里没有\s*(?:Bash|shell)\s*工具/i,
   /没有连接可用的设备|任何已连接设备上都找不到|当前会话里没有可访问的本地设备/,
+  // NOTE (prose variant on balanced/smart): the model probes the cloud `list_outposts` tool, finds
+  // no connected outpost, and then *narrates* that conclusion instead of calling a client tool:
+  //   "当前没有任何已连接的设备" / "我现在跑在云端" / "在 AWS Quick 桌面应用里发起请求"
+  // None of those mention a tool name, so the patterns above missed them and the refusal was
+  // relayed to the client as a normal answer. Match the conclusion phrases themselves.
+  /没有任何已连接的设备|没有已连接(?:的)?设备|没有可用(?:的)?设备/,
+  /跑在云端|运行在云端|当前(?:这一轮|会话)?.{0,6}(?:没有|未).{0,4}设备授权/,
+  /(?:请|需要|须)?.{0,8}(?:在|从).{0,12}(?:AWS\s*Quick\s*)?桌面(?:端|应用|版).{0,12}(?:里|中)?.{0,6}(?:发起|重新发起)/,
+  // English equivalents of the same narration.
+  /\bno connected (?:device|outpost)s?\b/i,
+  /\brunning (?:in|on) (?:the )?cloud\b/i,
+  /\b(?:re-?)?(?:issue|send|run) (?:the|this|your) request (?:from|in) the .{0,20}desktop app\b/i,
 ];
 
 export function isLikelyCloudToolHijackReply(text: string): boolean {
@@ -108,8 +109,6 @@ export function buildFastClientToolPromptReminder(
   return `[Client tool formatting note: When calling a workspace tool from the schema list above, emit the XML tag format directly in your reply, e.g. ${exText}.]`;
 }
 
-// NOTE: key the ref cache by budget bucket as well, otherwise the first computed schema for a
-// given tool array is reused even when a larger system prompt changes the available budget.
 const toolSchemaRefCache = new WeakMap<readonly NormalizedTool[], Map<number, string>>();
 const toolSchemaHashCache = new Map<string, string>();
 const sanitizedSysPromptCache = new Map<string, string>();
@@ -808,7 +807,7 @@ export function extractCompactCustomSkillsFromRaw(raw: string): string {
 
   // 3. Claude Code `The following skills are available for use with the Skill tool:` -> drop 6 noisy built-in meta-skills, keep custom skills
   const ccSkillsRe =
-    /(?:^|\n)(The following skills are available for use with the Skill tool[^\n]*\n[\s\S]{1,8000}?)(?=\n#{1,2}\s+|\n<[a-z_]+>|$)/gi;
+    /(?:^|\n)(The following skills are available for use with the Skill tool[^\n]*\n[\s\S]+?)(?=\n#{1,2}\s+|\n<[a-z_]+>|$)/gi;
   while ((m = ccSkillsRe.exec(raw))) {
     const compacted = compactNoisyClaudeCodeBuiltinSkills(m[1] || "");
     const customLines = compacted
@@ -820,7 +819,12 @@ export function extractCompactCustomSkillsFromRaw(raw: string): string {
         return !Object.prototype.hasOwnProperty.call(CLAUDE_CODE_NOISY_BUILTIN_SKILLS, bm[1]!.toLowerCase());
       });
     if (customLines.length > 0) {
-      const folded = foldHighRiskSkillDescriptions(customLines.join("\n"));
+      let folded = foldHighRiskSkillDescriptions(customLines.join("\n"));
+      if (folded.length > 8_000) {
+        const sliced = folded.slice(0, 8_000);
+        const lastNl = sliced.lastIndexOf("\n");
+        folded = (lastNl > 4_000 ? sliced.slice(0, lastNl) : sliced).trimEnd();
+      }
       if (folded) skillChunks.push(folded);
     }
   }
@@ -908,9 +912,8 @@ function dropKnownIdeBoilerplateSections(sysText: string, requireFingerprints = 
     const isClineHeader =
       /^={4,}\s*$/.test(line) &&
       nextTrimmed.length >= 3 &&
-      /^[A-Z]{2,}[A-Z0-9 _/&'():.-]*(?:(?:v\d+(?:\.\d+)*|\([A-Za-z0-9 _/&'():.-]+\))[A-Z0-9 _/&'():.-]*)*$/.test(
-        nextTrimmed,
-      );
+      nextTrimmed.length <= 120 &&
+      /^[A-Z]{2}[A-Za-z0-9 _/&'():.-]*$/.test(nextTrimmed);
     if ((isMdHeader || isClineHeader) && cur.length > 0) {
       sections.push(cur.join("\n"));
       cur = [line];
@@ -1059,60 +1062,51 @@ export function compactOverflowingSystemPromptForCustomSlot(sysText: string, max
   return `${compacted.slice(0, headEnd).trimEnd()}${marker}${compacted.slice(tailStart).trimStart()}`.trim();
 }
 
+const SCHEMA_BRIDGE_WRAPPER_WIRE_BYTES = 1_200;
+const HARD_SCHEMA_WIRE_CEILING = Math.max(4_096, MAX_INLINE_CUSTOM_PROMPT_BYTES - SCHEMA_BRIDGE_WRAPPER_WIRE_BYTES);
 /**
- * NOTE: how many bytes the tool schema may occupy inside `custom_prompt`.
+ * Floor below which the schema stops being usable.
  *
- * `custom_prompt` carries BOTH the caller's system prompt and the tool bridge, and AWS Quick caps it
- * at `MAX_INLINE_CUSTOM_PROMPT_BYTES`. Reserving the system prompt first means the caller's own rules
- * survive intact and the schema absorbs the squeeze instead — the right way round, because a
- * parameter's prose description matters far less than the project rules telling the model what to do.
+ * `systemPromptBytes` is the size BEFORE the pipeline's `single_frame_budget_compact` stage runs, and
+ * that stage shrinks an oversized system prompt to fit `custom_prompt`. Reserving the RAW size here
+ * therefore double-counts: a 90KB client prompt (typical for an IDE agent shipping skill/rule
+ * manuals) reserved 90KB, clamped the schema to ~4KB, and every tool degraded to `{name}` — the model
+ * then saw tools with no parameters and refused to call them at all ("other models can do this").
  *
- * Falls back to the whole budget when the caller's system-prompt size is unknown.
+ * Keep this much schema room and let `single_frame_budget_compact` do the squeezing instead: a
+ * callable tool set is worth more than prompt text the model cannot act on.
  */
-function resolveSchemaBudgetBytes(systemPromptBytes?: number): number {
-  const hard = MAX_INLINE_CUSTOM_PROMPT_BYTES;
-  if (typeof systemPromptBytes !== "number" || !Number.isFinite(systemPromptBytes) || systemPromptBytes <= 0) {
-    return hard;
+const MIN_USABLE_SCHEMA_WIRE_BYTES = 12_000;
+
+function setToolSchemaRefCache(tools: readonly NormalizedTool[], budgetBucket: number, value: string): void {
+  let bucketMap = toolSchemaRefCache.get(tools);
+  if (!bucketMap) {
+    bucketMap = new Map();
+    toolSchemaRefCache.set(tools, bucketMap);
   }
-  // Leave room for the bridge prose itself; never let the schema starve to nothing even when the
-  // system prompt is pathologically large.
-  const reservedForProse = 6_000;
-  return Math.max(2_048, Math.min(hard, hard - systemPromptBytes - reservedForProse));
+  bucketMap.set(budgetBucket, value);
 }
 
-/** Schema-only byte ceiling (the bridge wrapper is excluded; see `schemaCeilingGuess`). */
-function schemaCeilingGuess(): number {
-  return Math.max(2_048, MAX_INLINE_CUSTOM_PROMPT_BYTES - 600);
-}
-
-/** `{type,...}` shape per property, no names-with-descriptions bloat. */
-function typeOnlySchema(schema: unknown): Record<string, unknown> {
-  if (!schema || typeof schema !== "object" || Array.isArray(schema)) return { type: "object" };
-  const obj = schema as Record<string, unknown>;
-  const props = obj.properties && typeof obj.properties === "object" && !Array.isArray(obj.properties)
-    ? (obj.properties as Record<string, unknown>)
-    : {};
-  const out: Record<string, unknown> = { type: "object" };
-  const shape: Record<string, unknown> = {};
-  for (const [k, v] of Object.entries(props)) {
-    const t = v && typeof v === "object" ? (v as Record<string, unknown>).type : undefined;
-    shape[k] = typeof t === "string" ? { type: t } : {};
-  }
-  if (Object.keys(shape).length > 0) out.properties = shape;
-  if (Array.isArray(obj.required) && obj.required.length > 0) {
-    out.required = (obj.required as unknown[]).filter((r): r is string => typeof r === "string");
-  }
-  return out;
-}
-
-function serializeCompactedToolSchemas(
-  tools: readonly NormalizedTool[],
-  systemPromptBytes?: number,
-): string {
-  const budgetKey = systemPromptBytes && systemPromptBytes > 0 ? Math.round(systemPromptBytes / 2048) : 0;
-  const refBucket = toolSchemaRefCache.get(tools);
-  const refHit = refBucket?.get(budgetKey);
+function serializeCompactedToolSchemas(tools: readonly NormalizedTool[], systemPromptBytes?: number): string {
+  const budgetBucket =
+    typeof systemPromptBytes === "number" && Number.isFinite(systemPromptBytes) && systemPromptBytes > 0
+      ? Math.ceil(systemPromptBytes / 2_048)
+      : 0;
+  const refHit = toolSchemaRefCache.get(tools)?.get(budgetBucket);
   if (refHit !== undefined) return refHit;
+
+  const wireBudgetBytes =
+    budgetBucket > 0
+      ? Math.max(
+        MIN_USABLE_SCHEMA_WIRE_BYTES,
+        Math.min(
+          HARD_SCHEMA_WIRE_CEILING,
+          MAX_INLINE_CUSTOM_PROMPT_BYTES - budgetBucket * 2_048 - SCHEMA_BRIDGE_WRAPPER_WIRE_BYTES,
+        ),
+      )
+      : HARD_SCHEMA_WIRE_CEILING;
+  const exceedsLiveWireBudget = (candidate: string): boolean =>
+    budgetBucket > 0 && jsonStringUtf8Bytes(candidate) > wireBudgetBytes;
 
   const fullSpecs = tools.map((t) => ({
     name: t.name,
@@ -1121,34 +1115,19 @@ function serializeCompactedToolSchemas(
   }));
 
   let serialized = JSON.stringify(fullSpecs);
-
-  // NOTE: budget the schema against what the caller's system prompt already needs.
-  // `custom_prompt` = sysText + toolBridgePrompt and is capped at MAX_INLINE_CUSTOM_PROMPT_BYTES,
-  // so a fat schema silently evicts the caller's own rules. When `systemPromptBytes` is known,
-  // reserve it (plus a small marker) and size every tier from the remainder.
-  const liveBudget = resolveSchemaBudgetBytes(systemPromptBytes);
-  // The early-return gate must honour the per-tool-count density cap: a large tool set is allowed far
-  // less room than the global 44KB ceiling, so gating only on `liveBudget` let a 60-tool workspace
-  // schema (40KB) bypass the whole ladder and ship at full size.
-  const densityCapEarly = tools.length >= 100 ? 20_000 : tools.length >= 50 ? 24_000 : 30_000;
-  const triggerBytes = COMPACT_SCHEMA_TRIGGER_BYTES > 0
-    ? Math.min(COMPACT_SCHEMA_TRIGGER_BYTES, liveBudget, densityCapEarly)
-    : Math.min(liveBudget, densityCapEarly);
-  if (!utf8ByteLengthExceeds(serialized, triggerBytes)) {
-    if (!refBucket) toolSchemaRefCache.set(tools, new Map([[budgetKey, serialized]]));
-    else refBucket.set(budgetKey, serialized);
+  if (!utf8ByteLengthExceeds(serialized, COMPACT_SCHEMA_TRIGGER_BYTES) && !exceedsLiveWireBudget(serialized)) {
+    setToolSchemaRefCache(tools, budgetBucket, serialized);
     return serialized;
   }
 
   const hashKey = crypto
     .createHash("sha256")
     .update(serialized)
-    .update(`\0${triggerBytes}`)
+    .update(`\0${budgetBucket}`)
     .digest("hex");
   const cached = lruGet(toolSchemaHashCache, hashKey);
   if (cached !== undefined) {
-    if (!refBucket) toolSchemaRefCache.set(tools, new Map([[budgetKey, cached]]));
-    else refBucket.set(budgetKey, cached);
+    setToolSchemaRefCache(tools, budgetBucket, cached);
     return cached;
   }
 
@@ -1159,16 +1138,8 @@ function serializeCompactedToolSchemas(
   }));
   serialized = JSON.stringify(compactSpecs);
 
-  // Tier ladder. Each rung fires when the previous result exceeds the live budget, so with a big
-  // system prompt the ladder descends far enough to leave that prompt untouched, and with a small
-  // one it stops early and keeps rich parameter docs.
-  // The ladder target shrinks as the tool count grows: a 60-tool MCP set must stay compact even when
-  // the system prompt is small, otherwise it alone approaches the custom_prompt ceiling. Upstream's
-  // own regression test pins 60 verbose tools under 24KB, so encode that as a hard cap per tier.
-  const densityCap = tools.length >= 100 ? 20_000 : tools.length >= 50 ? 24_000 : 30_000;
-  const tier = (fraction: number): number => Math.min(densityCap, Math.floor(liveBudget * fraction));
-  if (utf8ByteLengthExceeds(serialized, tier(0.60))) {
-    // Tier 3: trim parameter descriptions to 48 chars on required params, descriptions to 100.
+  if (utf8ByteLengthExceeds(serialized, 20_000) || exceedsLiveWireBudget(serialized)) {
+    // Tier 3 (25-40 tools or large system prompt): preserve concise descriptions on required parameters so complex MCP tools stay callable.
     const requiredOnlySpecs = tools.map((t) => ({
       name: t.name,
       ...(t.description ? { description: trimText(t.description, 100) } : {}),
@@ -1176,8 +1147,9 @@ function serializeCompactedToolSchemas(
     }));
     serialized = JSON.stringify(requiredOnlySpecs);
   }
-  if (utf8ByteLengthExceeds(serialized, tier(0.74))) {
-    // Tier 4: drop all parameter descriptions, keep the parameter set itself.
+  if (utf8ByteLengthExceeds(serialized, 26_000) || exceedsLiveWireBudget(serialized)) {
+    // Tier 4 (40-60+ MCP/orchestration tools): strip all parameter descriptions so `custom_prompt` keeps headroom
+    // for the client's system prompt inside the single-frame 44KB budget (avoiding slow 2-chunk splitting).
     const minimalSpecs = tools.map((t) => ({
       name: t.name,
       ...(t.description ? { description: trimText(t.description, 72) } : {}),
@@ -1185,8 +1157,8 @@ function serializeCompactedToolSchemas(
     }));
     serialized = JSON.stringify(minimalSpecs);
   }
-  if (utf8ByteLengthExceeds(serialized, tier(0.84))) {
-    // Tier 5: ultra-compact tool descriptions.
+  if (utf8ByteLengthExceeds(serialized, 30_000) || exceedsLiveWireBudget(serialized)) {
+    // Tier 5 (60-80 oversized schemas): ultra-compact tool descriptions so schema + system prompt stay single-frame.
     const ultraSpecs = tools.map((t) => ({
       name: t.name,
       ...(t.description ? { description: trimText(t.description, 40) } : {}),
@@ -1194,59 +1166,32 @@ function serializeCompactedToolSchemas(
     }));
     serialized = JSON.stringify(ultraSpecs);
   }
-  if ((tools.length >= 120 && utf8ByteLengthExceeds(serialized, tier(0.60))) || utf8ByteLengthExceeds(serialized, tier(0.93))) {
-    // Tier 6: heavy MCP toolsets — flatten top-level property schemas, keep names/types.
+  if (
+    (tools.length >= 85 && utf8ByteLengthExceeds(serialized, 20_000)) ||
+    utf8ByteLengthExceeds(serialized, 26_000) ||
+    exceedsLiveWireBudget(serialized)
+  ) {
+    // Tier 6 (85-150+ heavy MCP toolsets, e.g. Claude Desktop `claude-desktop-3p` with 115 `mcp__ccd_*` tools):
+    // note every `"` inside `serialized` doubles to `\"` on the JSON wire (`jsonStringUtf8Bytes`), so omit prose
+    // descriptions and flatten top-level property schemas (~17KB wire JSON) to leave >=26KB room in `custom_prompt`.
     const flatSpecs = tools.map((t) => ({
       name: t.name,
       parameters: compactJsonSchemaFlatTypes(t.inputSchema),
     }));
     serialized = JSON.stringify(flatSpecs);
   }
-  if (utf8ByteLengthExceeds(serialized, tier(0.97))) {
-    // Tier 7: extreme toolsets — name + required array + property key map only.
+  if (utf8ByteLengthExceeds(serialized, 28_000) || exceedsLiveWireBudget(serialized)) {
+    // Tier 7 (145-185 extreme MCP toolsets): keep tool name, required array, and concise property key map
+    // so `Schemas` JSON stays strictly valid and inside `custom_prompt` single-frame budget.
     const skeletonSpecs = tools.map((t) => ({
       name: t.name,
       parameters: compactJsonSchemaSkeleton(t.inputSchema),
     }));
     serialized = JSON.stringify(skeletonSpecs);
   }
-  // NOTE (deterministic convergence): the tier fractions above are heuristics, and a schema
-  // whose size is dominated by long property NAMES (not descriptions) can survive every tier and land
-  // far above the budget — exactly what a 60-tool workspace set did (39.6KB of bare JSON). Rather than
-  // chase thresholds, escalate through progressively lossier encodings and stop at the first one that
-  // actually fits. Order matters: keep name+type first, then name-only, then drop tools.
-  {
-    const fits = (candidate: string): boolean => !utf8ByteLengthExceeds(candidate, schemaCeilingGuess());
-    const encodings: ReadonlyArray<(list: readonly NormalizedTool[]) => string> = [
-      // Keep required-parameter descriptions (they carry the most signal for correct calls) before
-      // falling back to name/type-only forms.
-      (list) => JSON.stringify(list.map((t) => ({
-        name: t.name,
-        ...(t.description ? { description: trimText(t.description, 80) } : {}),
-        parameters: compactJsonSchema(t.inputSchema, 0, 0, 48),
-      }))),
-      (list) => JSON.stringify(list.map((t) => ({ name: t.name, parameters: compactJsonSchemaSkeleton(t.inputSchema) }))),
-      (list) => JSON.stringify(list.map((t) => ({
-        name: t.name,
-        parameters: typeOnlySchema(t.inputSchema),
-      }))),
-      (list) => JSON.stringify(list.map((t) => ({ name: t.name }))),
-    ];
-    for (const encode of encodings) {
-      const candidate = encode(tools);
-      if (fits(candidate)) { serialized = candidate; break; }
-      serialized = candidate;
-    }
-  }
-
-  // NOTE: the schema is embedded inside the bridge prose, so the real ceiling applies to
-  // `serialized` PLUS the wrapper (~400B of instructions and markup). Comparing only the schema
-  // under-counts and lets an extreme toolset slip past `MAX_INLINE_CUSTOM_PROMPT_BYTES`.
-  const BRIDGE_WRAPPER_BYTES = 600;
-  const schemaCeiling = Math.max(2_048, MAX_INLINE_CUSTOM_PROMPT_BYTES - BRIDGE_WRAPPER_BYTES);
-  if (utf8ByteLengthExceeds(serialized, Math.min(liveBudget, schemaCeiling))) {
-    // Tier 8 (last resort): keep tool name + required parameter names only, so `Schemas` JSON can
-    // NEVER exceed `MAX_INLINE_CUSTOM_PROMPT_BYTES` (44KB) or spill into `user_message`.
+  if (utf8ByteLengthExceeds(serialized, 30_000) || exceedsLiveWireBudget(serialized)) {
+    // Tier 8 (190-350+ ultra-dense MCP toolsets): keep tool name + required parameter names only (~22KB wire JSON for 220 tools)
+    // so `Schemas` JSON can NEVER exceed `MAX_INLINE_CUSTOM_PROMPT_BYTES` (44KB) or spill into `user_message`.
     const bareSpecs = tools.map((t) => {
       const obj = t.inputSchema && typeof t.inputSchema === "object" && !Array.isArray(t.inputSchema)
         ? (t.inputSchema as Record<string, unknown>)
@@ -1258,51 +1203,46 @@ function serializeCompactedToolSchemas(
     });
     serialized = JSON.stringify(bareSpecs);
   }
-  // NOTE: absolute guard. With several hundred tools even the bare `{name, required}` form can
-  // exceed the ceiling, and an over-budget schema makes the gateway spill the prompt into extra
-  // `user_message` frames (which AWS Quick rejects). Drop trailing tools until it fits; the caller
-  // still sees every tool name up to that point rather than a hard 400.
-  if (utf8ByteLengthExceeds(serialized, schemaCeiling)) {
-    // Halve the tool list (not one-by-one: 300 JSON.stringify passes is slow) until the bare form
-    // fits. The caller keeps every tool name up to the cut point instead of getting a hard 400.
+  if (jsonStringUtf8Bytes(serialized) > HARD_SCHEMA_WIRE_CEILING && tools.length > 1) {
+    // Absolute single-frame guard for extreme toolsets (e.g. 300-600+ MCP tools):
+    // binary-search the longest valid bare tool prefix that fits strictly within 44KB wire JSON.
     const bareOf = (list: readonly NormalizedTool[]): string =>
-      JSON.stringify(list.map((t) => {
-        const obj = t.inputSchema && typeof t.inputSchema === "object" && !Array.isArray(t.inputSchema)
-          ? (t.inputSchema as Record<string, unknown>)
-          : undefined;
-        const req = Array.isArray(obj?.required)
-          ? (obj.required as unknown[]).filter((r): r is string => typeof r === "string").slice(0, 4)
-          : [];
-        return req.length > 0 ? { name: t.name, required: req } : { name: t.name };
-      }));
-    let keep = tools.length;
-    serialized = bareOf(tools);
-    while (keep > 1 && utf8ByteLengthExceeds(serialized, schemaCeiling)) {
-      keep = Math.max(1, Math.floor(keep / 2));
-      serialized = bareOf(tools.slice(0, keep));
-    }
-    // Refine upward with a small binary search so we do not discard more tools than necessary.
-    let lo = keep;
-    let hi = Math.min(tools.length, keep * 2);
+      JSON.stringify(
+        list.map((t) => {
+          const obj = t.inputSchema && typeof t.inputSchema === "object" && !Array.isArray(t.inputSchema)
+            ? (t.inputSchema as Record<string, unknown>)
+            : undefined;
+          const req = Array.isArray(obj?.required)
+            ? (obj.required as unknown[]).filter((r): r is string => typeof r === "string").slice(0, 4)
+            : [];
+          return req.length > 0 ? { name: t.name, required: req } : { name: t.name };
+        }),
+      );
+    let lo = 1;
+    let hi = tools.length;
+    serialized = bareOf(tools.slice(0, 1));
     while (lo < hi) {
       const mid = Math.ceil((lo + hi) / 2);
       const candidate = bareOf(tools.slice(0, mid));
-      if (utf8ByteLengthExceeds(candidate, schemaCeiling)) hi = mid - 1;
-      else { lo = mid; serialized = candidate; }
+      if (jsonStringUtf8Bytes(candidate) > HARD_SCHEMA_WIRE_CEILING) {
+        hi = mid - 1;
+      } else {
+        lo = mid;
+        serialized = candidate;
+      }
     }
     console.warn(
       JSON.stringify({
         event: "tool_schema_truncated",
         originalTools: tools.length,
         keptTools: lo,
-        bytes: Buffer.byteLength(serialized, "utf8"),
+        wireBytes: jsonStringUtf8Bytes(serialized),
       }),
     );
   }
 
   lruSet(toolSchemaHashCache, hashKey, serialized, MAX_TOOL_SCHEMA_CACHE);
-  if (!refBucket) toolSchemaRefCache.set(tools, new Map([[budgetKey, serialized]]));
-  else refBucket.set(budgetKey, serialized);
+  setToolSchemaRefCache(tools, budgetBucket, serialized);
   return serialized;
 }
 
@@ -1384,12 +1324,7 @@ export function buildToolBridgePrompt(
     preferLocalToolsStrictly?: boolean;
     hasTurnAttachments?: boolean;
     disableParallelToolUse?: boolean;
-    /**
-     * NOTE: size of the caller's own system prompt, in wire bytes. When provided, the schema
-     * tier ladder budgets against `MAX_INLINE_CUSTOM_PROMPT_BYTES - systemPromptBytes` so the
-     * caller's rules (CLAUDE.md / AGENTS.md / project conventions) survive intact instead of being
-     * squeezed by an oversized tool schema.
-     */
+    /** Effective post-strategy wire byte length of the caller's system prompt, used to reserve headroom inside 44KB `custom_prompt`. */
     systemPromptBytes?: number;
   },
 ): string {
@@ -1730,12 +1665,11 @@ function repairJsonOutsideStrings(input: string): string {
       continue;
     }
     if (escaped) {
-      escapedOut += ch;
+      escapedOut += defaultToolCallNormalizer.formatJsonBackslashEscape(ch, input.slice(i + 1, i + 5));
       escaped = false;
       continue;
     }
     if (ch === "\\") {
-      escapedOut += ch;
       escaped = true;
       continue;
     }
@@ -1766,6 +1700,9 @@ function repairJsonOutsideStrings(input: string): string {
       if (code < 0x20) escapedOut += `\\u${code.toString(16).padStart(4, "0")}`;
       else escapedOut += ch;
     }
+  }
+  if (inString && escaped) {
+    escapedOut += "\\\\";
   }
 
   // Second pass: remove trailing commas strictly outside string literals.
@@ -1861,11 +1798,10 @@ function buildNormalizedToolCall(
   allowedToolNames?: ReadonlySet<string>,
   customToolNames?: ReadonlySet<string>,
 ): NormalizedToolCall | null {
-  const name = typeof parsed.name === "string" ? parsed.name.trim() : "";
+  const rawName = typeof parsed.name === "string" ? parsed.name.trim() : "";
+  if (!rawName) return null;
+  const name = defaultToolCallNormalizer.resolveAllowedToolName(rawName, allowedToolNames);
   if (!name) return null;
-  if (allowedToolNames && allowedToolNames.size > 0 && !allowedToolNames.has(name)) {
-    return null;
-  }
   const rawArgs = parsed.arguments ?? parsed.input;
   let argsObject: Record<string, unknown>;
   if (rawArgs === undefined || rawArgs === null) {
@@ -1943,6 +1879,7 @@ function isInsideOpenFence(state: FenceState): boolean {
 function findToolCallCloseOutsideJsonStrings(text: string, contentStart: number): number {
   const lower = text.toLowerCase();
   const closeLower = TOOL_CALL_CLOSE.toLowerCase();
+  const openLower = TOOL_CALL_OPEN.toLowerCase();
   const closeLen = closeLower.length;
   let inString = false;
   let escaped = false;
@@ -1962,13 +1899,28 @@ function findToolCallCloseOutsideJsonStrings(text: string, contentStart: number)
       inString = true;
       continue;
     }
-    if (ch === "<" && lower.startsWith(closeLower, i)) {
-      return i;
+    if (ch === "<") {
+      if (lower.startsWith(closeLower, i)) {
+        return i;
+      }
+      if (lower.startsWith(openLower, i)) {
+        // An unescaped `<tool_call>` opening tag outside JSON strings before `</tool_call>`
+        // indicates the first call omitted its closing tag; return -1 so balanced-JSON recovery splits both calls cleanly.
+        return -1;
+      }
     }
   }
-  // Fallback: if JSON string was unclosed/malformed, locate the last closing tag so recovery still works.
+  // Fallback: if JSON string was unclosed/malformed, locate the closing tag so recovery still works
+  // (unless an earlier `<tool_call>` opening tag preceded it outside strings).
   const fallback = lower.indexOf(closeLower, contentStart);
-  return fallback >= 0 && fallback + closeLen <= text.length ? fallback : -1;
+  if (fallback >= 0 && fallback + closeLen <= text.length) {
+    const earlierOpen = lower.indexOf(openLower, contentStart);
+    if (earlierOpen !== -1 && earlierOpen < fallback && !inString) {
+      return -1;
+    }
+    return fallback;
+  }
+  return -1;
 }
 
 const XML_STRING_ONLY_PARAMS = new Set([
@@ -2166,7 +2118,9 @@ export function parseToolCallsFromText(
     const inlineFenceCheck = /^\s*(`{3,}|~{3,})/.test(fence.linePrefix);
     const isInlineCode = idx > 0 && text[idx - 1] === "`";
     if (isInsideOpenFence(fence) || inlineFenceCheck || isInlineCode) {
-      scanFrom = idx + (isXmlNext ? xmlMatch!.length : openLower.length);
+      const skipLen = isXmlNext ? xmlMatch!.length : openLower.length;
+      updateFenceStateForSegment(fence, text.slice(idx, idx + skipLen));
+      scanFrom = idx + skipLen;
       continue;
     }
 
@@ -2190,6 +2144,7 @@ export function parseToolCallsFromText(
         scanFrom = nextPos;
         fence.linePrefix = "";
       } else {
+        updateFenceStateForSegment(fence, text.slice(idx, bodyStart));
         scanFrom = bodyStart;
       }
       continue;
@@ -2313,6 +2268,8 @@ interface ActiveStreamingCall {
   expectingKeyStack: boolean[];
   inString: boolean;
   escaped: boolean;
+  /** Non-null after seeing `\u` inside a JSON string while buffering up to 4 hex digits to distinguish valid `\uXXXX` from invalid `\users` / `\utils`. */
+  pendingUnicodeBuf: string | null;
   /** Non-null when an unescaped `"` inside a JSON string is awaiting 1+ chars of lookahead to distinguish closing vs inner quote. */
   pendingQuoteLookahead: string | null;
   pendingCommaWs: string;
@@ -2371,6 +2328,7 @@ function isReadonlyStringSet(val: unknown): val is ReadonlySet<string> {
  */
 export class StreamingToolCallFilter {
   private readonly allowedToolNames?: ReadonlySet<string>;
+  private readonly toolNameResolver: ToolNameCanonicalizer;
   private readonly customToolNames?: ReadonlySet<string>;
   private readonly allDeclaredToolNames?: ReadonlySet<string>;
   private readonly suppressDisallowedTools: boolean;
@@ -2384,6 +2342,7 @@ export class StreamingToolCallFilter {
   // Incremental streaming state machine fields
   private mode: "text" | "header" | "stream_args" | "post_args" | "buffered_block" | "xml_invoke" = "text";
   private blockBuf = "";
+  private bufferedBlockScanned = false;
   private nextToolIndex = 0;
   private activeCall: ActiveStreamingCall | null = null;
   private justParsedXmlInvoke = false;
@@ -2394,6 +2353,7 @@ export class StreamingToolCallFilter {
     opts?: StreamingToolCallFilterOptions,
   ) {
     this.allowedToolNames = allowedToolNames;
+    this.toolNameResolver = defaultToolCallNormalizer.createFastResolver(allowedToolNames);
     let resolvedOpts: StreamingToolCallFilterOptions | undefined;
     if (isReadonlyStringSet(customToolNamesOrOpts)) {
       this.customToolNames = customToolNamesOrOpts;
@@ -2407,24 +2367,29 @@ export class StreamingToolCallFilter {
     this.suppressDisallowedTools = resolvedOpts?.suppressDisallowedTools ?? false;
   }
 
-  private isToolAllowed(name: string): boolean {
-    if (!name) return false;
+  private resolveAllowedToolName(name: string): string | null {
+    const trimmed = name.trim();
+    if (!trimmed) return null;
     if (this.allowedToolNames) {
       if (this.allowedToolNames.size > 0) {
-        return this.allowedToolNames.has(name);
+        return this.toolNameResolver.resolve(trimmed);
       }
       if (
         this.explicitSuppressDisallowed ||
         (this.allDeclaredToolNames && this.allDeclaredToolNames.size > 0)
       ) {
-        return false;
+        return null;
       }
-      return true;
+      return trimmed;
     }
     if (this.explicitSuppressDisallowed) {
-      return false;
+      return null;
     }
-    return true;
+    return trimmed;
+  }
+
+  private isToolAllowed(name: string): boolean {
+    return this.resolveAllowedToolName(name) !== null;
   }
 
   private shouldSuppressDisallowedParsedBlock(parsed: Record<string, unknown> | null): boolean {
@@ -2518,7 +2483,7 @@ export class StreamingToolCallFilter {
     const openLower = TOOL_CALL_OPEN.toLowerCase();
     const closeLower = TOOL_CALL_CLOSE.toLowerCase();
 
-    while (input.length > 0) {
+    while (input.length > 0 || (this.mode === "buffered_block" && !this.bufferedBlockScanned)) {
       if (this.mode === "text") {
         let combined = this.pending + input;
         input = "";
@@ -2574,16 +2539,18 @@ export class StreamingToolCallFilter {
 
           let idx = -1;
           let kind: "tool_call" | "xml_invoke" = "tool_call";
-          for (const [candIdx, candKind] of [
-            [tcIdx, "tool_call"],
-            [invIdxA, "xml_invoke"],
-            [invIdxB, "xml_invoke"],
-            [fcIdxA, "xml_invoke"],
-            [fcIdxB, "xml_invoke"],
+          let matchLen = openLower.length;
+          for (const [candIdx, candKind, candLen] of [
+            [tcIdx, "tool_call", openLower.length],
+            [invIdxA, "xml_invoke", "<invoke".length],
+            [invIdxB, "xml_invoke", "<antml:invoke".length],
+            [fcIdxA, "xml_invoke", "<function_calls>".length],
+            [fcIdxB, "xml_invoke", "<antml:function_calls>".length],
           ] as const) {
             if (candIdx !== -1 && (idx === -1 || candIdx < idx)) {
               idx = candIdx;
               kind = candKind;
+              matchLen = candLen;
             }
           }
           if (idx === -1) break;
@@ -2597,6 +2564,7 @@ export class StreamingToolCallFilter {
               break;
             }
             if (!/\s/.test(afterChar) && afterChar !== ">") {
+              updateFenceStateForSegment(this.fence, combined.slice(searchFrom, idx + tagLen));
               searchFrom = idx + tagLen;
               continue;
             }
@@ -2628,7 +2596,9 @@ export class StreamingToolCallFilter {
             enteredTool = true;
             break;
           }
-          searchFrom = idx + (kind === "tool_call" ? openLower.length : 7);
+          const skipLen = matchLen;
+          updateFenceStateForSegment(this.fence, combined.slice(idx, idx + skipLen));
+          searchFrom = idx + skipLen;
         }
         if (enteredTool) continue;
 
@@ -2696,7 +2666,8 @@ export class StreamingToolCallFilter {
         if (!trimmedStart) break;
         if (trimmedStart.startsWith("```")) {
           this.mode = "buffered_block";
-          break;
+          this.bufferedBlockScanned = false;
+          continue;
         }
 
         const headerMatch = STREAM_HEADER_RE.exec(this.blockBuf);
@@ -2707,26 +2678,27 @@ export class StreamingToolCallFilter {
           } catch {
             decodedName = "";
           }
-          const isAllowed = this.isToolAllowed(decodedName);
+          const canonicalName = this.resolveAllowedToolName(decodedName);
           const firstValChar = headerMatch[2]!;
-          if (isAllowed && firstValChar === "{") {
+          if (canonicalName && firstValChar === "{") {
             const id = `call_${crypto.randomBytes(8).toString("hex")}`;
             const index = this.nextToolIndex++;
             this.activeCall = {
               index,
               id,
-              name: decodedName,
+              name: canonicalName,
               argsDepth: 1,
               bracketStack: ["{"],
               expectingKeyStack: [true],
               inString: false,
               escaped: false,
+              pendingUnicodeBuf: null,
               pendingQuoteLookahead: null,
               pendingCommaWs: "",
               streamedArgs: "{",
               rawArgs: "{",
             };
-            pushEvent({ kind: "tool_call_start", index, id, name: decodedName });
+            pushEvent({ kind: "tool_call_start", index, id, name: canonicalName });
             pushEvent({ kind: "tool_call_delta", index, id, argumentsDelta: "{" });
             input = this.blockBuf.slice(headerMatch[0].length);
             this.blockBuf = "";
@@ -2735,12 +2707,19 @@ export class StreamingToolCallFilter {
           }
           // Disallowed tool name or non-object arguments (e.g. custom raw patch string): buffer safely.
           this.mode = "buffered_block";
-          break;
+          this.bufferedBlockScanned = false;
+          continue;
         }
 
-        // If header grew beyond 512 chars (e.g. `"arguments"` appeared before `"name"`), buffer cleanly.
-        if (this.blockBuf.length > 512) {
+        // If header grew beyond 512 chars (e.g. `"arguments"` appeared before `"name"`) or a nested `<tool_call>`
+        // arrived after a complete JSON object (omitted `</tool_call>`), switch to buffered recovery immediately.
+        if (
+          this.blockBuf.length > 512 ||
+          (this.blockBuf.toLowerCase().includes(openLower) && findBalancedJsonObjectEnd(this.blockBuf, 0) !== -1)
+        ) {
           this.mode = "buffered_block";
+          this.bufferedBlockScanned = false;
+          continue;
         }
         break;
       }
@@ -2813,11 +2792,29 @@ export class StreamingToolCallFilter {
           }
           i += 1;
           if (call.inString) {
+            if (call.pendingUnicodeBuf !== null) {
+              if (/^[0-9a-fA-F]$/.test(ch)) {
+                call.pendingUnicodeBuf += ch;
+                if (call.pendingUnicodeBuf.length === 4) {
+                  deltaOut += `\\u${call.pendingUnicodeBuf}`;
+                  call.pendingUnicodeBuf = null;
+                }
+                continue;
+              }
+              // Non-hex after `\u` (e.g. `C:\users\...`, `src\utils\...`): emit escaped `\\u` + buffered hex prefix,
+              // then fall through to process `ch` normally inside the string.
+              deltaOut += `\\\\u${call.pendingUnicodeBuf}`;
+              call.pendingUnicodeBuf = null;
+            }
             if (call.escaped) {
-              deltaOut += ch;
-              call.escaped = false;
+              if (ch === "u") {
+                call.pendingUnicodeBuf = "";
+                call.escaped = false;
+              } else {
+                deltaOut += defaultToolCallNormalizer.formatJsonBackslashEscape(ch);
+                call.escaped = false;
+              }
             } else if (ch === "\\") {
-              deltaOut += ch;
               call.escaped = true;
             } else if (ch === "\"") {
               call.pendingQuoteLookahead = "";
@@ -2981,33 +2978,57 @@ export class StreamingToolCallFilter {
             !"<invoke".startsWith(lowerAfter) &&
             !"<antml:invoke".startsWith(lowerAfter)
           ) {
-            // Not an XML tool invocation block: flush verbatim as plain text.
-            const rawText = this.blockBuf;
+            // Not an XML tool invocation block: emit ONLY the rejected opening tag and re-scan the remainder
+            // so any trailing `<tool_call>` in the same chunk is parsed normally.
+            const rejectedTag = this.blockBuf.slice(0, fcWrap[0].length);
+            const remainder = this.blockBuf.slice(fcWrap[0].length);
             this.blockBuf = "";
             this.mode = "text";
-            updateFenceStateForSegment(this.fence, rawText);
-            if (rawText.length > 0) {
-              this.lastEmittedChar = rawText[rawText.length - 1]!;
-              pushText(rawText);
+            updateFenceStateForSegment(this.fence, rejectedTag);
+            if (rejectedTag.length > 0) {
+              this.lastEmittedChar = rejectedTag[rejectedTag.length - 1]!;
+              pushText(rejectedTag);
             }
-            break;
+            input = remainder;
+            continue;
           }
           bodyWork = trimmedAfter;
         }
 
+        const bodyOffset = this.blockBuf.length - bodyWork.length;
         const openMatch = XML_INVOKE_OPEN_RE.exec(bodyWork);
         if (!openMatch) {
-          // If the opening tag closed (`>`) without matching `name="..."`, or grew unreasonably long, release as text.
+          // If the opening tag closed (`>`), ran into another `<` tag, or grew unreasonably long without matching
+          // `name="..."`, emit ONLY the rejected opening prefix and re-scan the remainder in text mode.
           const gtIdx = bodyWork.indexOf(">");
-          if (gtIdx !== -1 || bodyWork.length > 256) {
-            const rawText = this.blockBuf;
+          const nextLtIdx = bodyWork.indexOf("<", 1);
+          if (nextLtIdx !== -1 && (gtIdx === -1 || nextLtIdx < gtIdx)) {
+            const rejectEnd = bodyOffset + nextLtIdx;
+            const rejectedTag = this.blockBuf.slice(0, rejectEnd);
+            const remainder = this.blockBuf.slice(rejectEnd);
             this.blockBuf = "";
             this.mode = "text";
-            updateFenceStateForSegment(this.fence, rawText);
-            if (rawText.length > 0) {
-              this.lastEmittedChar = rawText[rawText.length - 1]!;
-              pushText(rawText);
+            updateFenceStateForSegment(this.fence, rejectedTag);
+            if (rejectedTag.length > 0) {
+              this.lastEmittedChar = rejectedTag[rejectedTag.length - 1]!;
+              pushText(rejectedTag);
             }
+            input = remainder;
+            continue;
+          }
+          if (gtIdx !== -1 || bodyWork.length > 256) {
+            const rejectEnd = gtIdx !== -1 ? bodyOffset + gtIdx + 1 : this.blockBuf.length;
+            const rejectedTag = this.blockBuf.slice(0, rejectEnd);
+            const remainder = this.blockBuf.slice(rejectEnd);
+            this.blockBuf = "";
+            this.mode = "text";
+            updateFenceStateForSegment(this.fence, rejectedTag);
+            if (rejectedTag.length > 0) {
+              this.lastEmittedChar = rejectedTag[rejectedTag.length - 1]!;
+              pushText(rejectedTag);
+            }
+            input = remainder;
+            continue;
           }
           break;
         }
@@ -3038,16 +3059,20 @@ export class StreamingToolCallFilter {
             input = afterDisallowed;
             continue;
           }
-          // Undeclared XML `<invoke name="...">` tag (e.g. documentation prose): flush verbatim as plain text.
-          const rawText = this.blockBuf;
+          // Undeclared XML `<invoke name="...">` tag (e.g. documentation prose): emit ONLY the rejected opening tag
+          // and re-scan the remainder so any trailing `<tool_call>` in the same chunk is never swallowed.
+          const rejectEnd = bodyOffset + openMatch.index + openMatch[0].length;
+          const rejectedTag = this.blockBuf.slice(0, rejectEnd);
+          const remainder = this.blockBuf.slice(rejectEnd);
           this.blockBuf = "";
           this.mode = "text";
-          updateFenceStateForSegment(this.fence, rawText);
-          if (rawText.length > 0) {
-            this.lastEmittedChar = rawText[rawText.length - 1]!;
-            pushText(rawText);
+          updateFenceStateForSegment(this.fence, rejectedTag);
+          if (rejectedTag.length > 0) {
+            this.lastEmittedChar = rejectedTag[rejectedTag.length - 1]!;
+            pushText(rejectedTag);
           }
-          break;
+          input = remainder;
+          continue;
         }
 
         const bodyStart = openMatch.index + openMatch[0].length;
@@ -3081,10 +3106,10 @@ export class StreamingToolCallFilter {
         const prevLen = this.blockBuf.length;
         this.blockBuf += input;
         input = "";
-        const tailMayClose = this.blockBuf
-          .slice(Math.max(0, prevLen - (TOOL_CALL_CLOSE.length - 1)))
-          .toLowerCase()
-          .includes(closeLower);
+        const needFullScan = !this.bufferedBlockScanned;
+        this.bufferedBlockScanned = true;
+        const closeScanStart = needFullScan ? 0 : Math.max(0, prevLen - (TOOL_CALL_CLOSE.length - 1));
+        const tailMayClose = this.blockBuf.slice(closeScanStart).toLowerCase().includes(closeLower);
         const closeIdx = tailMayClose ? findToolCallCloseOutsideJsonStrings(this.blockBuf, 0) : -1;
         if (closeIdx !== -1) {
           const rawBlock = this.blockBuf.slice(0, closeIdx).trim();
@@ -3096,14 +3121,47 @@ export class StreamingToolCallFilter {
             parsed && isAllowedCall
               ? buildNormalizedToolCall(parsed, this.allowedToolNames, this.customToolNames)
               : null;
-          // If the first `<tool_call>` omitted `</tool_call>` and a second `<tool_call>` appeared
-          // before the closing tag in the same chunk, fall through to `STREAM_HEADER_RE` so both calls parse cleanly.
           if (tc || !rawBlock.toLowerCase().includes(openLower)) {
             const after = this.blockBuf.slice(closeIdx + TOOL_CALL_CLOSE.length);
             if (tc) {
               this.emitBufferedToolCall(tc, events, ordered);
             } else if (!this.shouldSuppressDisallowedParsedBlock(parsed)) {
               const rawText = `${TOOL_CALL_OPEN}${this.blockBuf.slice(0, closeIdx)}${TOOL_CALL_CLOSE}`;
+              pushText(rawText);
+              if (rawText.length > 0) this.lastEmittedChar = rawText[rawText.length - 1]!;
+            }
+            this.blockBuf = "";
+            this.fence.linePrefix = "";
+            this.mode = "text";
+            input = after;
+            continue;
+          }
+        }
+        // Recover cleanly when a model omitted `</tool_call>` before starting a second `<tool_call>`
+        // instead of buffering/deadlocking until EOF.
+        const openScanStart = needFullScan ? 0 : Math.max(0, prevLen - (TOOL_CALL_OPEN.length - 1));
+        const mayHaveNestedOpen =
+          tailMayClose || this.blockBuf.slice(openScanStart).toLowerCase().includes(openLower);
+        if (mayHaveNestedOpen) {
+          const balancedEnd = findBalancedJsonObjectEnd(this.blockBuf, 0);
+          if (balancedEnd !== -1 && this.blockBuf.slice(balancedEnd).toLowerCase().includes(openLower)) {
+            const balancedSlice = this.blockBuf.slice(0, balancedEnd).trim();
+            const parsedBalanced = tryParseJsonObject(balancedSlice);
+            const isAllowedBalanced = Boolean(
+              parsedBalanced && typeof parsedBalanced.name === "string" && this.isToolAllowed(parsedBalanced.name.trim()),
+            );
+            const tcBalanced =
+              parsedBalanced && isAllowedBalanced
+                ? buildNormalizedToolCall(parsedBalanced, this.allowedToolNames, this.customToolNames)
+                : null;
+            let nextPos = balancedEnd;
+            const strayClose = XML_STRAY_CLOSING_PREFIX_RE.exec(this.blockBuf.slice(nextPos));
+            if (strayClose) nextPos += strayClose[0].length;
+            const after = this.blockBuf.slice(nextPos);
+            if (tcBalanced) {
+              this.emitBufferedToolCall(tcBalanced, events, ordered);
+            } else if (!this.shouldSuppressDisallowedParsedBlock(parsedBalanced)) {
+              const rawText = `${TOOL_CALL_OPEN}${this.blockBuf.slice(0, balancedEnd)}`;
               pushText(rawText);
               if (rawText.length > 0) this.lastEmittedChar = rawText[rawText.length - 1]!;
             }
@@ -3153,6 +3211,94 @@ export class StreamingToolCallFilter {
         if (verdict === "close") {
           tail += "\"";
           call.inString = false;
+          // Replay lookahead characters that followed the closing quote (e.g. `,"b":true`) through the
+          // JSON structural tracker so fields buffered during lookahead are never silently dropped at EOF.
+          let replayInString = false;
+          let replayEscaped = false;
+          for (let ri = 0; ri < remQuoteBuf.length; ri += 1) {
+            const rc = remQuoteBuf[ri]!;
+            if (call.bracketStack.length === 0) {
+              // Arguments object already closed; ignore trailing outer wrapper `}` / `</tool_call>`.
+              break;
+            }
+            if (replayInString) {
+              if (replayEscaped) {
+                tail += defaultToolCallNormalizer.formatJsonBackslashEscape(rc, remQuoteBuf.slice(ri + 1, ri + 5));
+                replayEscaped = false;
+              } else if (rc === "\\") {
+                replayEscaped = true;
+              } else if (rc === "\"") {
+                tail += rc;
+                replayInString = false;
+              } else if (rc === "\n") {
+                tail += "\\n";
+              } else if (rc === "\r") {
+                tail += "\\r";
+              } else if (rc === "\t") {
+                tail += "\\t";
+              } else {
+                const code = rc.charCodeAt(0);
+                tail += code < 0x20 ? `\\u${code.toString(16).padStart(4, "0")}` : rc;
+              }
+              continue;
+            }
+            if (call.pendingCommaWs.length > 0) {
+              if (/\s/.test(rc)) {
+                call.pendingCommaWs += rc;
+                continue;
+              }
+              if (rc === "}" || rc === "]") {
+                call.pendingCommaWs = "";
+              } else {
+                tail += call.pendingCommaWs;
+                call.pendingCommaWs = "";
+              }
+            }
+            if (rc === ",") {
+              call.pendingCommaWs = ",";
+              if (call.expectingKeyStack.length > 0 && call.bracketStack[call.bracketStack.length - 1] === "{") {
+                call.expectingKeyStack[call.expectingKeyStack.length - 1] = true;
+              }
+              continue;
+            }
+            if (rc === "\"") {
+              replayInString = true;
+              tail += rc;
+            } else if (rc === "{") {
+              call.argsDepth += 1;
+              call.bracketStack.push("{");
+              call.expectingKeyStack.push(true);
+              tail += rc;
+            } else if (rc === "[") {
+              call.bracketStack.push("[");
+              call.expectingKeyStack.push(false);
+              tail += rc;
+            } else if (rc === "]") {
+              if (call.bracketStack[call.bracketStack.length - 1] === "[") {
+                call.bracketStack.pop();
+                call.expectingKeyStack.pop();
+                tail += rc;
+              }
+            } else if (rc === "}") {
+              if (call.bracketStack[call.bracketStack.length - 1] === "{") {
+                call.argsDepth = Math.max(0, call.argsDepth - 1);
+                call.bracketStack.pop();
+                call.expectingKeyStack.pop();
+                tail += rc;
+              }
+            } else if (rc === ":") {
+              if (call.expectingKeyStack.length > 0 && call.bracketStack[call.bracketStack.length - 1] === "{") {
+                call.expectingKeyStack[call.expectingKeyStack.length - 1] = false;
+              }
+              tail += rc;
+            } else {
+              tail += rc;
+            }
+          }
+          if (replayInString) {
+            call.inString = true;
+            call.escaped = replayEscaped;
+          }
         } else {
           tail += "\\\"";
           for (const rc of remQuoteBuf) {
@@ -3166,7 +3312,11 @@ export class StreamingToolCallFilter {
         }
       }
       if (call.inString) {
-        if (call.escaped) tail += "\\";
+        if (call.pendingUnicodeBuf !== null) {
+          tail += `\\\\u${call.pendingUnicodeBuf}`;
+          call.pendingUnicodeBuf = null;
+        }
+        if (call.escaped) tail += "\\\\";
         tail += "\"";
       }
       if (call.bracketStack.length > 0) {
@@ -3284,7 +3434,9 @@ export class StreamingToolCallFilter {
         this.pending = "";
         return before;
       }
-      searchFrom = idx + openLower.length;
+      const skipLen = openLower.length;
+      updateFenceStateForSegment(this.fence, combined.slice(idx, idx + skipLen));
+      searchFrom = idx + skipLen;
     }
 
     // Hold back a potential partial prefix of `<tool_call>` (case-insensitive) at the tail of the chunk.

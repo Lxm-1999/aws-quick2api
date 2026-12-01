@@ -1,0 +1,62 @@
+diff --git a/src/core/prompt-pipeline.ts b/src/core/prompt-pipeline.ts
+index ff35acd..b9de2be 100644
+--- a/src/core/prompt-pipeline.ts
++++ b/src/core/prompt-pipeline.ts
+@@ -1,4 +1,9 @@
+-import { jsonStringUtf8Bytes, MAX_INLINE_CUSTOM_PROMPT_BYTES } from "./media-utils.js";
++import {
++  jsonStringUtf8Bytes,
++  MAX_INLINE_CUSTOM_PROMPT_BYTES,
++  MIN_FINAL_TEXT_ROOM_BYTES,
++  resolveInlineCustomPromptCap,
++} from "./media-utils.js";
+ import {
+   defaultSystemPromptStrategyRegistry,
+   runIdeBoilerplateTrim,
+@@ -105,8 +110,15 @@ function applySingleFrameBudgetToContext(ctx: PromptPipelineContext): void {
+       [ctx.sysText, ctx.structuredOutputPrompt, ctx.toolBridgePrompt].filter(Boolean).join("\n\n"),
+     );
+ 
++  // NOTE: the ceiling is not a constant. A real ZCode session ships 44,429B of system prompt plus
++  // 9,700B of tool bridge = 54,129B, which is over the 44KB constant but comfortably inside a single
++  // 62KB frame. Using the constant clamped the prompt on EVERY request (5 consecutive
++  // `system_prompt_overflow_compacted` events in one turn batch) and cut skill/rule text the model
++  // needed. `resolveInlineCustomPromptCap` returns the relaxed ceiling only when the client actually
++  // sends a prompt that large, so ordinary callers keep the conservative limit.
+   const beforeTotalBytes = measureTotal();
+-  if (beforeTotalBytes <= MAX_INLINE_CUSTOM_PROMPT_BYTES) return;
++  const capBytes = resolveInlineCustomPromptCap(beforeTotalBytes);
++  if (beforeTotalBytes <= capBytes) return;
+ 
+   const beforeSysBytes = ctx.sysText ? jsonStringUtf8Bytes(ctx.sysText) : 0;
+   let compactedSys = false;
+@@ -115,7 +127,7 @@ function applySingleFrameBudgetToContext(ctx: PromptPipelineContext): void {
+   if (ctx.sysText) {
+     const reservedNonSysBytes =
+       jsonStringUtf8Bytes([ctx.structuredOutputPrompt, ctx.toolBridgePrompt].filter(Boolean).join("\n\n")) + 128;
+-    const maxSysBytes = Math.max(2_048, MAX_INLINE_CUSTOM_PROMPT_BYTES - reservedNonSysBytes);
++    const maxSysBytes = Math.max(2_048, capBytes - MIN_FINAL_TEXT_ROOM_BYTES - reservedNonSysBytes);
+     const compacted = compactOverflowingSystemPromptForCustomSlot(ctx.sysText, maxSysBytes);
+     if (compacted !== ctx.sysText) {
+       ctx.sysText = compacted;
+@@ -125,9 +137,9 @@ function applySingleFrameBudgetToContext(ctx: PromptPipelineContext): void {
+   }
+ 
+   let compactedStruct = false;
+-  if (measureTotal() > MAX_INLINE_CUSTOM_PROMPT_BYTES && ctx.structuredOutputPrompt) {
++  if (measureTotal() > capBytes && ctx.structuredOutputPrompt) {
+     const otherBytes = jsonStringUtf8Bytes([ctx.sysText, ctx.toolBridgePrompt].filter(Boolean).join("\n\n")) + 128;
+-    const structBudget = Math.max(512, MAX_INLINE_CUSTOM_PROMPT_BYTES - otherBytes);
++    const structBudget = Math.max(512, capBytes - MIN_FINAL_TEXT_ROOM_BYTES - otherBytes);
+     const compacted = compactStructuredOutputPromptToBudget(ctx.structuredOutputPrompt, structBudget);
+     if (compacted !== ctx.structuredOutputPrompt) {
+       ctx.structuredOutputPrompt = compacted;
+@@ -395,7 +407,7 @@ export function createDefaultPromptPipeline(
+         const total = jsonStringUtf8Bytes(
+           [ctx.sysText, ctx.structuredOutputPrompt, ctx.toolBridgePrompt].filter(Boolean).join("\n\n"),
+         );
+-        return total > MAX_INLINE_CUSTOM_PROMPT_BYTES;
++        return total > resolveInlineCustomPromptCap(total);
+       },
+       apply: (ctx) => {
+         applySingleFrameBudgetToContext(ctx);

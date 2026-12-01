@@ -1,4 +1,5 @@
-import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
+import { renameSyncWithRetry } from "../core/fs-rename.js";
 import path from "node:path";
 import type { SDKModel } from "../aws-quick/types.js";
 import { persistDisabledModelsToEnvFile } from "../core/config.js";
@@ -244,7 +245,7 @@ export class ModelAccessController {
           { mode: 0o600 },
         );
         try { chmodSync(tmp, 0o600); } catch { }
-        renameSync(tmp, this.stateFilePath);
+        renameSyncWithRetry(tmp, this.stateFilePath);
       } catch (err) {
         try { unlinkSync(tmp); } catch { }
         console.warn("[model-access] Failed to persist model-access.json:", err instanceof Error ? err.message : String(err));

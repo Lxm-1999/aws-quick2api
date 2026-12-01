@@ -290,7 +290,9 @@ export async function tryHandleWebAdminRoute(
     const includeDisabled = queryParams.get("includeDisabled") === "1" || queryParams.get("includeDisabled") === "true";
     const forceRefresh = queryParams.get("force") === "1";
     const slotIdsParam = (queryParams.get("slotIds") || "").trim();
-    const slotIds = slotIdsParam ? slotIdsParam.split(",").map((s) => s.trim()).filter(Boolean) : undefined;
+    const slotIds = slotIdsParam
+      ? slotIdsParam.split(",").map((s) => keyPool.resolveSlotId(s.trim())).filter(Boolean)
+      : undefined;
     // A manual sync probes quota-tripped keys AND non-revoked OAuth auth-tripped keys (subject to
     // the 15s anti-risk-control cooldown) so mis-disabled accounts self-heal on one-click Refresh.
     const accounts = await ctx.syncKeyQuotas({
@@ -450,26 +452,63 @@ export async function tryHandleWebAdminRoute(
   }
 
   // 6. Request Trace Logs
+  const MASKED_EMAIL_DETECT_RE = /\*\*\*[^@\s]*@[^\s@]+/;
+  const PURE_MASKED_EMAIL_RE = /^[^\s@]*\*\*\*[^@\s]*@[^\s@]+$/;
+  const EMBEDDED_MASKED_EMAIL_RE = /[^\s@()[\]]*\*\*\*[^@\s()[\]]*@[^\s@()[\]]+/;
+
+  const extractLiveSlotLabelInfo = (s: { label?: string; identity?: { userEmail?: string } }) => {
+    const candLabel = s.label?.trim();
+    const rawEmail = s.identity?.userEmail?.trim();
+    const liveEmail = rawEmail && !rawEmail.includes("***") ? rawEmail : "";
+    const liveLabel = candLabel && !candLabel.includes("***") ? candLabel : liveEmail;
+    return { liveLabel, liveEmail };
+  };
+
+  const applyHydratedLogLabel = (
+    accountLabel: string,
+    info: { liveLabel: string; liveEmail: string } | undefined,
+  ): string | null => {
+    if (!info || (!info.liveLabel && !info.liveEmail)) return null;
+    if (PURE_MASKED_EMAIL_RE.test(accountLabel)) {
+      return info.liveLabel || info.liveEmail || null;
+    }
+    if (info.liveEmail && EMBEDDED_MASKED_EMAIL_RE.test(accountLabel)) {
+      return accountLabel.replace(EMBEDDED_MASKED_EMAIL_RE, info.liveEmail);
+    }
+    return info.liveLabel || null;
+  };
+
   const hydrateLegacyMaskedLogLabel = <T extends { slotId?: string; accountLabel?: string }>(item: T): T => {
-    if (!item.slotId || !item.accountLabel || !/^[^\s@]+\*\*\*[^\s@]*@[^\s@]+$/.test(item.accountLabel)) {
+    if (!item.slotId || !item.accountLabel || !MASKED_EMAIL_DETECT_RE.test(item.accountLabel)) {
       return item;
     }
-    const slot = keyPool.statusSnapshot().find((s) => s.slotId === item.slotId);
-    const liveLabel = slot?.label?.trim() || slot?.identity?.userEmail?.trim();
-    if (!liveLabel || liveLabel.includes("***")) return item;
-    return { ...item, accountLabel: liveLabel };
+    const resolvedId = keyPool.resolveSlotId(item.slotId);
+    const slot = keyPool.statusSnapshot().find((s) => s.slotId === resolvedId);
+    if (!slot) return item;
+    const hydrated = applyHydratedLogLabel(item.accountLabel, extractLiveSlotLabelInfo(slot));
+    if (!hydrated || hydrated.includes("***")) return item;
+    return { ...item, accountLabel: hydrated };
   };
 
   if (route === "/v1/admin/logs" && req.method === "GET") {
-    const labelBySlot = new Map<string, string>();
-    for (const s of keyPool.statusSnapshot()) {
-      const liveLabel = s.label?.trim() || s.identity?.userEmail?.trim();
-      if (liveLabel && !liveLabel.includes("***")) labelBySlot.set(s.slotId, liveLabel);
+    const rawLogs = traceLogger.listSummaries(100);
+    const hasMasked = rawLogs.some(
+      (item) => Boolean(item.slotId && item.accountLabel && MASKED_EMAIL_DETECT_RE.test(item.accountLabel)),
+    );
+    if (!hasMasked) {
+      sendJson(res, 200, { logs: rawLogs });
+      return true;
     }
-    const logs = traceLogger.listSummaries(100).map((item) => {
-      if (item.slotId && item.accountLabel && /^[^\s@]+\*\*\*[^\s@]*@[^\s@]+$/.test(item.accountLabel)) {
-        const live = labelBySlot.get(item.slotId);
-        if (live) return { ...item, accountLabel: live };
+    const infoBySlot = new Map<string, { liveLabel: string; liveEmail: string }>();
+    for (const s of keyPool.statusSnapshot()) {
+      const info = extractLiveSlotLabelInfo(s);
+      if (info.liveLabel || info.liveEmail) infoBySlot.set(s.slotId, info);
+    }
+    const logs = rawLogs.map((item) => {
+      if (item.slotId && item.accountLabel && MASKED_EMAIL_DETECT_RE.test(item.accountLabel)) {
+        const resolvedId = keyPool.resolveSlotId(item.slotId);
+        const hydrated = applyHydratedLogLabel(item.accountLabel, infoBySlot.get(resolvedId));
+        if (hydrated && !hydrated.includes("***")) return { ...item, accountLabel: hydrated };
       }
       return item;
     });
@@ -720,7 +759,7 @@ export async function tryHandleWebAdminRoute(
   const scheduleEagerEnsureAgents = (slotIds: string[]): void => {
     if (!keyPool.getSettings().autoEnsureCodingAgent || slotIds.length === 0) return;
     const managedMap = new Map(keyPool.allManagedKeys().map((k) => [k.slotId, k]));
-    const queue = Array.from(new Set(slotIds))
+    const queue = Array.from(new Set(slotIds.map((id) => keyPool.resolveSlotId(id))))
       .map((id) => managedMap.get(id))
       .filter((m): m is NonNullable<typeof m> => Boolean(m && m.enabled && !m.chatAgentId));
     if (queue.length === 0) return;
@@ -750,7 +789,7 @@ export async function tryHandleWebAdminRoute(
     const slot = keyPool.addKey(body.apiKey, enabled, label, proxyUrl, chatAgentId, group);
     if (enabled) {
       await ctx.syncKeyQuotas({ includeDisabled: false }).catch(() => undefined);
-      scheduleEagerEnsureAgents([slot.slotId]);
+      scheduleEagerEnsureAgents([keyPool.resolveSlotId(slot.slotId)]);
     }
     sendJson(res, 200, {
       ok: true,
@@ -765,7 +804,7 @@ export async function tryHandleWebAdminRoute(
     const body = await readJsonBody(req, config.maxBodyBytes);
     const slotIds =
       isRecord(body) && Array.isArray(body.slotIds)
-        ? new Set(body.slotIds.filter((x): x is string => typeof x === "string"))
+        ? new Set(body.slotIds.filter((x): x is string => typeof x === "string").map((id) => keyPool.resolveSlotId(id)))
         : null;
     const all = keyPool.allManagedKeys();
     const picked = slotIds && slotIds.size > 0 ? all.filter((k) => slotIds.has(k.slotId)) : all;
@@ -796,30 +835,83 @@ export async function tryHandleWebAdminRoute(
       throw new GatewayError("`credentials` array required.", 400, "invalid_request_error");
     }
     let imported = 0;
-    const importedSlotIds: string[] = [];
-    for (const item of rawList) {
-      if (!isRecord(item) || typeof item.apiKey !== "string" || !item.apiKey.trim()) continue;
-      const added = keyPool.addKey(
-        item.apiKey,
-        item.enabled !== false,
-        typeof item.label === "string" ? item.label : undefined,
-        typeof item.proxyUrl === "string" ? item.proxyUrl : undefined,
-        typeof item.chatAgentId === "string" ? item.chatAgentId : undefined,
-        typeof item.group === "string" ? item.group : undefined,
-      );
-      if (added.enabled && !added.chatAgentId) importedSlotIds.push(added.slotId);
-      imported += 1;
+    let addedCount = 0;
+    let updatedCount = 0;
+    let skipped = 0;
+    const errors: Array<{ index: number; error: string }> = [];
+    const newlyAddedSlotIds: string[] = [];
+    const allImportedSlotIds: string[] = [];
+    for (let idx = 0; idx < rawList.length; idx += 1) {
+      const item = rawList[idx];
+      if (!isRecord(item) || typeof item.apiKey !== "string" || !item.apiKey.trim()) {
+        skipped += 1;
+        continue;
+      }
+      try {
+        const emailHint =
+          typeof item.email === "string" && item.email.trim()
+            ? item.email.trim()
+            : typeof item.userEmail === "string" && item.userEmail.trim()
+              ? item.userEmail.trim()
+              : undefined;
+        const resAdd = keyPool.addOrUpdateKey(
+          item.apiKey,
+          item.enabled !== false,
+          typeof item.label === "string" && item.label.trim() ? item.label : undefined,
+          typeof item.proxyUrl === "string" && item.proxyUrl.trim() ? item.proxyUrl : undefined,
+          typeof item.chatAgentId === "string" && item.chatAgentId.trim() ? item.chatAgentId : undefined,
+          typeof item.group === "string" && item.group.trim() ? item.group : undefined,
+          emailHint,
+        );
+        allImportedSlotIds.push(resAdd.slot.slotId);
+        if (resAdd.replaced) {
+          updatedCount += 1;
+        } else {
+          addedCount += 1;
+          newlyAddedSlotIds.push(resAdd.slot.slotId);
+        }
+        imported += 1;
+      } catch (err) {
+        skipped += 1;
+        errors.push({
+          index: idx,
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
     }
     if (imported === 0) {
-      throw new GatewayError("No valid credentials found in JSON payload.", 400, "invalid_request_error");
+      const firstErr = errors[0]?.error;
+      throw new GatewayError(
+        firstErr || "No valid credentials found in JSON payload.",
+        400,
+        "invalid_request_error",
+      );
     }
     await ctx.syncKeyQuotas({ includeDisabled: false }).catch(() => undefined);
-    scheduleEagerEnsureAgents(importedSlotIds);
+    if (newlyAddedSlotIds.length > 0) {
+      const dedup = keyPool.dedupeImportedOAuthSlots(newlyAddedSlotIds);
+      if (dedup.mergedCount > 0) {
+        updatedCount += dedup.mergedCount;
+        addedCount = Math.max(0, addedCount - dedup.mergedCount);
+      }
+    }
+    const postSlots = keyPool.statusSnapshot();
+    const eagerAgentIds = Array.from(new Set(allImportedSlotIds.map((id) => keyPool.resolveSlotId(id)))).filter(
+      (id) => {
+        const s = postSlots.find((x) => x.slotId === id);
+        return Boolean(s && s.enabled && !s.chatAgentId);
+      },
+    );
+    scheduleEagerEnsureAgents(eagerAgentIds);
     sendJson(res, 200, {
       ok: true,
       imported,
+      added: addedCount,
+      updated: updatedCount,
+      skipped,
+      ...(errors.length > 0 ? { errors } : {}),
       groups: keyPool.listGroupSummaries(clientKeys.countByAccountGroup()),
-      keyPool: keyPool.statusSnapshot(),
+      keyPool: postSlots,
     });
     return true;
   }
@@ -880,7 +972,7 @@ export async function tryHandleWebAdminRoute(
         }
       }
 
-      const uniqueIds = [...new Set(ids)];
+      const uniqueIds = [...new Set(ids.map((id) => keyPool.resolveSlotId(id)))];
       const beforeProxyBySlot = new Map(
         keyPool.allManagedKeys().map((k) => [k.slotId, k.proxyUrl || ""] as const),
       );
@@ -920,7 +1012,7 @@ export async function tryHandleWebAdminRoute(
       let affected = 0;
       for (const id of ids) {
         try {
-          keyPool.updateSlotMeta(id, { group: normalizedTarget });
+          keyPool.updateSlotMeta(keyPool.resolveSlotId(id), { group: normalizedTarget });
           affected += 1;
         } catch (err) {
           if (err instanceof GatewayError && err.code === "invalid_account_group") throw err;
@@ -939,6 +1031,7 @@ export async function tryHandleWebAdminRoute(
       const preSnapMap = new Map(keyPool.statusSnapshot().map((s) => [s.slotId, s] as const));
       const validIds: string[] = [];
       const probeIds: string[] = [];
+      const preMaskedByProbeId = new Map<string, string>();
       const seenIds = new Set<string>();
       for (const id of ids) {
         const resolved = keyPool.resolveSlotId(id);
@@ -950,17 +1043,30 @@ export async function tryHandleWebAdminRoute(
         // Never probe or re-enable manually disabled slots (`!pre.enabled && !pre.autoDisabledKind`).
         if (pre.enabled || pre.autoDisabledKind) {
           probeIds.push(resolved);
+          if (pre.maskedKey) preMaskedByProbeId.set(resolved, pre.maskedKey);
         }
       }
       const reports = probeIds.length
         ? await ctx.syncKeyQuotas({ includeDisabled: true, forceRefresh: true, slotIds: probeIds }).catch(() => [] as AccountQuotaReport[])
         : [];
-      for (let i = 0; i < probeIds.length; i += 1) {
-        const curId = keyPool.resolveSlotId(probeIds[i]!);
+      for (const probeId of probeIds) {
+        const curId = keyPool.resolveSlotId(probeId);
         const target = keyPool.allManagedKeys().find((k) => k.slotId === curId);
         if (!target) continue;
         const curSnap = keyPool.statusSnapshot().find((s) => s.slotId === curId);
-        const mine = reports[i] || reports.find((r) => r.maskedKey === curSnap?.maskedKey);
+        const preMasked = preMaskedByProbeId.get(probeId);
+        // Match strictly by resolved `slotId` first (prevents OAuth `maskedKey` prefix/suffix collisions);
+        // fall back to `maskedKey` ONLY when unambiguous (exactly 1 matching report, e.g. legacy mock fetchers).
+        const bySlotId = reports.find((r) => Boolean(r.slotId) && keyPool.resolveSlotId(r.slotId!) === curId);
+        const byMaskedMatches = bySlotId
+          ? []
+          : reports.filter(
+            (r) =>
+              !r.slotId &&
+              ((curSnap?.maskedKey && r.maskedKey === curSnap.maskedKey) ||
+                (preMasked && r.maskedKey === preMasked)),
+          );
+        const mine = bySlotId ?? (byMaskedMatches.length === 1 ? byMaskedMatches[0] : undefined);
         if (mine?.status === "ok") {
           if (curSnap?.enabled && curSnap.cooldownRemainingMs > 0) {
             keyPool.updateSlotMeta(curId, { clearCooldown: true });
@@ -992,12 +1098,13 @@ export async function tryHandleWebAdminRoute(
     let affected = 0;
     for (const id of ids) {
       try {
+        const resolvedId = keyPool.resolveSlotId(id);
         if (action === "delete") {
-          keyPool.removeKey(id);
-          engine.invalidateWarmSessionsForSlot(id);
+          keyPool.removeKey(resolvedId);
+          engine.invalidateWarmSessionsForSlot(resolvedId);
         } else {
-          keyPool.updateSlotMeta(id, { enabled: action === "enable" });
-          if (action === "disable") engine.invalidateWarmSessionsForSlot(id);
+          keyPool.updateSlotMeta(resolvedId, { enabled: action === "enable" });
+          if (action === "disable") engine.invalidateWarmSessionsForSlot(resolvedId);
         }
         affected += 1;
       } catch {
@@ -1127,7 +1234,7 @@ export async function tryHandleWebAdminRoute(
       group,
     );
     if (enabled) await ctx.syncKeyQuotas({ includeDisabled: false }).catch(() => undefined);
-    scheduleEagerEnsureAgents([slot.slotId]);
+    scheduleEagerEnsureAgents([keyPool.resolveSlotId(slot.slotId)]);
     sendJson(res, 200, { ok: true, slot, keyPool: keyPool.statusSnapshot() });
     return true;
   }
@@ -1153,7 +1260,8 @@ export async function tryHandleWebAdminRoute(
   const listCloudMatch = /^\/v1\/admin\/keys\/([a-f0-9]+)\/cloud-sessions$/.exec(route);
   if (listCloudMatch && req.method === "GET") {
     const slotId = listCloudMatch[1]!;
-    const target = keyPool.allManagedKeys().find((k) => k.slotId === slotId);
+    const resolvedId = keyPool.resolveSlotId(slotId);
+    const target = keyPool.allManagedKeys().find((k) => k.slotId === resolvedId);
     if (!target) throw new GatewayError(`Key slot '${slotId}' not found.`, 404, "not_found");
     const sessions = await listCloudSessionsForTarget(target);
     keyPool.updateSlotQuotaCache(target.rawKey, undefined, undefined, undefined, {
@@ -1176,11 +1284,12 @@ export async function tryHandleWebAdminRoute(
   if (route === "/v1/admin/keys/clear-cloud-sessions" && req.method === "POST") {
     const body = (await readJsonBody(req, config.maxBodyBytes)) as { slotIds?: string[] };
     const requestedIds = Array.isArray(body?.slotIds)
-      ? body.slotIds.map((id) => String(id || "").trim()).filter(Boolean)
+      ? body.slotIds.map((id) => keyPool.resolveSlotId(String(id || "").trim())).filter(Boolean)
       : [];
+    const requestedSet = new Set(requestedIds);
     const allKeys = keyPool.allManagedKeys();
-    const targets = requestedIds.length > 0
-      ? allKeys.filter((k) => requestedIds.includes(k.slotId))
+    const targets = requestedSet.size > 0
+      ? allKeys.filter((k) => requestedSet.has(k.slotId))
       : allKeys;
     const settled: Array<PromiseSettledResult<{ slotId: string; label: string; deleted: number; remaining: number }>> =
       new Array(targets.length);
@@ -1232,7 +1341,8 @@ export async function tryHandleWebAdminRoute(
   const clearCloudMatch = /^\/v1\/admin\/keys\/([a-f0-9]+)\/clear-cloud-sessions$/.exec(route);
   if (clearCloudMatch && req.method === "POST") {
     const slotId = clearCloudMatch[1]!;
-    const target = keyPool.allManagedKeys().find((k) => k.slotId === slotId);
+    const resolvedId = keyPool.resolveSlotId(slotId);
+    const target = keyPool.allManagedKeys().find((k) => k.slotId === resolvedId);
     if (!target) throw new GatewayError(`Key slot '${slotId}' not found.`, 404, "not_found");
     const r = await clearCloudForTarget(target);
     sendJson(res, 200, { ok: true, deleted: r.deleted, remaining: r.remaining, keyPool: keyPool.statusSnapshot() });
@@ -1260,19 +1370,32 @@ export async function tryHandleWebAdminRoute(
       .syncKeyQuotas({ includeDisabled: true, forceRefresh: true, slotIds: [resolvedPreId] })
       .catch(() => [] as AccountQuotaReport[]);
     const resolvedSlotId = keyPool.resolveSlotId(resolvedPreId);
-    const updatedTarget = keyPool.allManagedKeys().find((k) => k.slotId === resolvedSlotId) || target;
+    const updatedTarget = keyPool.allManagedKeys().find((k) => k.slotId === resolvedSlotId);
     const midSnap = keyPool.statusSnapshot().find((s) => s.slotId === resolvedSlotId);
-    const mine = reports[0] || reports.find((r) => r.maskedKey === midSnap?.maskedKey);
-    if (mine?.status === "ok") {
-      if (midSnap?.enabled && midSnap.cooldownRemainingMs > 0) {
-        keyPool.updateSlotMeta(resolvedSlotId, { clearCooldown: true });
-      }
-    } else if (mine?.status === "error" && isUpstreamRecheckAuthRejection(mine.error)) {
-      keyPool.reportAuthFailure(
-        updatedTarget.rawKey,
-        mine.error || "Recheck rejected by upstream (401/403).",
-        { permanent: isPermanentOAuthRevocationError(mine.error), fromQuotaSync: true },
+    const bySlotId = reports.find((r) => Boolean(r.slotId) && keyPool.resolveSlotId(r.slotId!) === resolvedSlotId);
+    const byMaskedMatches = bySlotId
+      ? []
+      : reports.filter(
+        (r) =>
+          !r.slotId &&
+          ((midSnap?.maskedKey && r.maskedKey === midSnap.maskedKey) ||
+            (preSnap.maskedKey && r.maskedKey === preSnap.maskedKey)),
       );
+    const mine =
+      bySlotId ??
+      (byMaskedMatches.length === 1 ? byMaskedMatches[0] : reports.length === 1 && !reports[0]?.slotId ? reports[0] : undefined);
+    if (updatedTarget) {
+      if (mine?.status === "ok") {
+        if (midSnap?.enabled && midSnap.cooldownRemainingMs > 0) {
+          keyPool.updateSlotMeta(resolvedSlotId, { clearCooldown: true });
+        }
+      } else if (mine?.status === "error" && isUpstreamRecheckAuthRejection(mine.error)) {
+        keyPool.reportAuthFailure(
+          updatedTarget.rawKey,
+          mine.error || "Recheck rejected by upstream (401/403).",
+          { permanent: isPermanentOAuthRevocationError(mine.error), fromQuotaSync: true },
+        );
+      }
     }
     const finalSnap = keyPool.statusSnapshot();
     const status = finalSnap.find((s) => s.slotId === resolvedSlotId);
@@ -1300,8 +1423,9 @@ export async function tryHandleWebAdminRoute(
       setAsDefault?: boolean;
     };
     const requestedIds = Array.isArray(body?.slotIds)
-      ? body.slotIds.map((id) => String(id || "").trim()).filter(Boolean)
+      ? body.slotIds.map((id) => keyPool.resolveSlotId(String(id || "").trim())).filter(Boolean)
       : [];
+    const requestedSet = new Set(requestedIds);
     const syncMode: "create" | "upgrade" = body?.mode === "upgrade" ? "upgrade" : "create";
     const syncName = typeof body?.name === "string" ? body.name.trim() : "";
     const syncDesc = typeof body?.description === "string" ? body.description.trim() : "";
@@ -1320,8 +1444,8 @@ export async function tryHandleWebAdminRoute(
 
     const allKeys = keyPool.allManagedKeys();
     const targets =
-      requestedIds.length > 0
-        ? allKeys.filter((k) => requestedIds.includes(k.slotId))
+      requestedSet.size > 0
+        ? allKeys.filter((k) => requestedSet.has(k.slotId))
         : allKeys.filter((k) => k.enabled);
 
     const settled: Array<
@@ -1409,12 +1533,13 @@ export async function tryHandleWebAdminRoute(
   const listAgentsMatch = /^\/v1\/admin\/keys\/([a-f0-9]+)\/agents$/.exec(route);
   if (listAgentsMatch && req.method === "GET") {
     const slotId = listAgentsMatch[1]!;
-    const target = keyPool.allManagedKeys().find((k) => k.slotId === slotId);
+    const resolvedId = keyPool.resolveSlotId(slotId);
+    const target = keyPool.allManagedKeys().find((k) => k.slotId === resolvedId);
     if (!target) throw new GatewayError(`Key slot '${slotId}' not found.`, 404, "not_found");
     const agents = await engine.listChatAgentsForKey(target.rawKey, target.proxyUrl);
     sendJson(res, 200, {
       ok: true,
-      slotId,
+      slotId: resolvedId,
       boundAgentId: target.chatAgentId || "",
       agents,
     });
@@ -1424,7 +1549,8 @@ export async function tryHandleWebAdminRoute(
   const ensureAgentMatch = /^\/v1\/admin\/keys\/([a-f0-9]+)\/agents\/ensure$/.exec(route);
   if (ensureAgentMatch && req.method === "POST") {
     const slotId = ensureAgentMatch[1]!;
-    const target = keyPool.allManagedKeys().find((k) => k.slotId === slotId);
+    const resolvedId = keyPool.resolveSlotId(slotId);
+    const target = keyPool.allManagedKeys().find((k) => k.slotId === resolvedId);
     if (!target) throw new GatewayError(`Key slot '${slotId}' not found.`, 404, "not_found");
     const body = await readJsonBody(req, 16_384);
     if (!isRecord(body)) {
@@ -1434,7 +1560,7 @@ export async function tryHandleWebAdminRoute(
     if (upgrade) {
       const synced = await engine.syncCodingAgentForKey(
         target.rawKey,
-        slotId,
+        resolvedId,
         keyPool,
         target.proxyUrl,
         {
@@ -1452,7 +1578,7 @@ export async function tryHandleWebAdminRoute(
       const agents = await engine.listChatAgentsForKey(target.rawKey, target.proxyUrl).catch(() => []);
       sendJson(res, 200, {
         ok: true,
-        slotId,
+        slotId: resolvedId,
         chatAgentId: synced.agentId,
         action: synced.action,
         boundAsDefault: synced.boundAsDefault,
@@ -1465,7 +1591,7 @@ export async function tryHandleWebAdminRoute(
     const forceCreate = isRecord(body) && body.forceCreate === true;
     const chatAgentId = await engine.ensureCodingAgentForKey(
       target.rawKey,
-      slotId,
+      resolvedId,
       keyPool,
       target.proxyUrl,
       { forceCreate },
@@ -1480,7 +1606,7 @@ export async function tryHandleWebAdminRoute(
     const agents = await engine.listChatAgentsForKey(target.rawKey, target.proxyUrl).catch(() => []);
     sendJson(res, 200, {
       ok: true,
-      slotId,
+      slotId: resolvedId,
       chatAgentId,
       agents,
       keyPool: keyPool.statusSnapshot(),
@@ -1491,7 +1617,8 @@ export async function tryHandleWebAdminRoute(
   const updateAgentMatch = /^\/v1\/admin\/keys\/([a-f0-9]+)\/agents\/update$/.exec(route);
   if (updateAgentMatch && req.method === "POST") {
     const slotId = updateAgentMatch[1]!;
-    const target = keyPool.allManagedKeys().find((k) => k.slotId === slotId);
+    const resolvedId = keyPool.resolveSlotId(slotId);
+    const target = keyPool.allManagedKeys().find((k) => k.slotId === resolvedId);
     if (!target) throw new GatewayError(`Key slot '${slotId}' not found.`, 404, "not_found");
     const body = await readJsonBody(req, 32_768);
     if (!isRecord(body) || typeof body.agentId !== "string" || typeof body.instructions !== "string") {
@@ -1517,15 +1644,15 @@ export async function tryHandleWebAdminRoute(
       target.proxyUrl,
     );
     if (body.setAsDefault === true) {
-      keyPool.updateSlotMeta(slotId, { chatAgentId: updated.agentId });
+      keyPool.updateSlotMeta(resolvedId, { chatAgentId: updated.agentId });
     }
     // Always invalidate warm sessions for this slot so active threads pick up the newly published instructions/agentId immediately
     // while keeping healthy standby sockets open (`session_connect` does not bind `chat_agent_id`).
-    engine.invalidateWarmSessionsForSlot(slotId, { keepStandby: true });
+    engine.invalidateWarmSessionsForSlot(resolvedId, { keepStandby: true });
     const agents = await engine.listChatAgentsForKey(target.rawKey, target.proxyUrl).catch(() => []);
     sendJson(res, 200, {
       ok: true,
-      slotId,
+      slotId: resolvedId,
       agentId: updated.agentId,
       agents,
       keyPool: keyPool.statusSnapshot(),
@@ -1536,9 +1663,10 @@ export async function tryHandleWebAdminRoute(
   const adminKeyMatch = /^\/v1\/admin\/keys\/([a-f0-9]+)$/.exec(route);
   if (adminKeyMatch) {
     const slotId = adminKeyMatch[1]!;
+    const resolvedId = keyPool.resolveSlotId(slotId);
     if (req.method === "DELETE") {
-      keyPool.removeKey(slotId);
-      engine.invalidateWarmSessionsForSlot(slotId);
+      keyPool.removeKey(resolvedId);
+      engine.invalidateWarmSessionsForSlot(resolvedId);
       sendJson(res, 200, {
         ok: true,
         groups: keyPool.listGroupSummaries(clientKeys.countByAccountGroup()),
@@ -1549,8 +1677,8 @@ export async function tryHandleWebAdminRoute(
     if (req.method === "PATCH") {
       const body = await readJsonBody(req, config.maxBodyBytes);
       if (!isRecord(body)) throw new GatewayError("JSON object expected.", 400, "invalid_request_error");
-      const before = keyPool.allManagedKeys().find((k) => k.slotId === slotId);
-      keyPool.updateSlotMeta(slotId, {
+      const before = keyPool.allManagedKeys().find((k) => k.slotId === resolvedId);
+      keyPool.updateSlotMeta(resolvedId, {
         ...(typeof body.enabled === "boolean" ? { enabled: body.enabled } : {}),
         ...(typeof body.label === "string" ? { label: body.label } : {}),
         ...(body.group === null || typeof body.group === "string" ? { group: body.group } : {}),
@@ -1558,16 +1686,16 @@ export async function tryHandleWebAdminRoute(
         ...(typeof body.chatAgentId === "string" ? { chatAgentId: body.chatAgentId } : {}),
         ...(body.clearCooldown === true ? { clearCooldown: true } : {})
       });
-      const after = keyPool.allManagedKeys().find((k) => k.slotId === slotId);
+      const after = keyPool.allManagedKeys().find((k) => k.slotId === resolvedId);
       const proxyChanged = !before || !after || (before.proxyUrl || "") !== (after.proxyUrl || "");
       const disabledNow = Boolean(before && after && before.enabled && !after.enabled);
       if (proxyChanged || disabledNow) {
-        engine.invalidateWarmSessionsForSlot(slotId);
+        engine.invalidateWarmSessionsForSlot(resolvedId);
       } else if (
         (before.chatAgentId || "") !== (after.chatAgentId || "") ||
         (before.group || "") !== (after.group || "")
       ) {
-        engine.invalidateWarmSessionsForSlot(slotId, { keepStandby: true });
+        engine.invalidateWarmSessionsForSlot(resolvedId, { keepStandby: true });
       }
       sendJson(res, 200, {
         ok: true,

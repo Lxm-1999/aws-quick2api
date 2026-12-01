@@ -16,6 +16,7 @@ export function renderDashboardHtml(dashboardPath = "/dashboard", nonce = ""): s
   <title>aws-quick-admin</title>
   <style>
     :root[data-theme="dark"] {
+      color-scheme: dark;
       --bg: #0a0a0b;
       --panel: #111113;
       --panel-hover: #18181b;
@@ -34,6 +35,7 @@ export function renderDashboardHtml(dashboardPath = "/dashboard", nonce = ""): s
       --track: #222227;
     }
     :root[data-theme="light"] {
+      color-scheme: light;
       --bg: #fafafa;
       --panel: #ffffff;
       --panel-hover: #f4f4f5;
@@ -161,6 +163,12 @@ export function renderDashboardHtml(dashboardPath = "/dashboard", nonce = ""): s
     .btn-ghost:hover { background: var(--panel-hover); color: var(--fg); border-color: transparent; }
     .btn-danger { color: var(--err); }
     .btn-danger:hover { border-color: var(--err); background: rgba(239,68,68,0.06); }
+    .btn-revoked { color: #7e22ce; border-color: rgba(126,34,206,0.4); }
+    .btn-revoked:hover { border-color: #7e22ce; background: rgba(126,34,206,0.08); }
+    .reason-revoked { color: #7e22ce; }
+    :root[data-theme="dark"] .btn-revoked { color: #c084fc; border-color: rgba(192,132,252,0.45); }
+    :root[data-theme="dark"] .btn-revoked:hover { border-color: #c084fc; background: rgba(192,132,252,0.12); }
+    :root[data-theme="dark"] .reason-revoked { color: #c084fc; }
     .btn-xs { height: 24px; padding: 0 8px; font-size: 11.5px; border-radius: 4px; white-space: nowrap; }
     /* Action Dropdowns (unified pixel-for-pixel with .c-sel-menu & viewport-fixed to prevent clipping) */
     .act-dd { position: relative; display: inline-flex; align-items: center; }
@@ -351,7 +359,7 @@ export function renderDashboardHtml(dashboardPath = "/dashboard", nonce = ""): s
     .tb-icon-btn svg { width: 15px; height: 15px; stroke-width: 1.8; flex-shrink: 0; }
     .tb-lbl { font-size: 10.5px; line-height: 1.1; white-space: nowrap; }
 
-    .workspace { padding: 24px; max-width: 1360px; width: 100%; min-width: 0; overflow-x: clip; }
+    .workspace { padding: 24px; max-width: none; width: 100%; min-width: 0; overflow-x: clip; }
     .view-pane { display: none; min-width: 0; }
     .view-pane.active { display: block; min-width: 0; max-width: 100%; }
 
@@ -496,7 +504,7 @@ export function renderDashboardHtml(dashboardPath = "/dashboard", nonce = ""): s
       .panel-box.is-loading::before, .inline-spin { animation: none; }
     }
     .panel-hdr {
-      padding: 12px 16px;
+      padding: 14px 18px;
       border-bottom: 1px solid var(--border);
       display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap;
     }
@@ -504,7 +512,7 @@ export function renderDashboardHtml(dashboardPath = "/dashboard", nonce = ""): s
     .panel-hdr p { font-size: 12px; color: var(--fg-muted); }
 
     .batch-bar {
-      padding: 12px 16px;
+      padding: 11px 18px;
       border-bottom: 1px solid var(--border);
       background: var(--subtle);
       display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap;
@@ -593,10 +601,12 @@ export function renderDashboardHtml(dashboardPath = "/dashboard", nonce = ""): s
       font-size: 10.5px; font-weight: 500; color: var(--ok); line-height: 1.35; white-space: nowrap;
     }
     .tok-sub-muted { font-size: 10.5px; color: var(--fg-faint); line-height: 1.35; white-space: nowrap; }
-    table.cred-table { width: 100%; }
+    table.cred-table, table.ov-cred-table { width: 100%; }
+    table.cred-table td, table.ov-cred-table td { padding: 10px 10px; }
     tr:last-child td { border-bottom: none; }
-    tr.row-disabled td { background: color-mix(in srgb, var(--panel) 94%, var(--subtle) 6%); }
-    tr.row-disabled .acct-title, tr.row-disabled .acct-meta { opacity: 0.68; }
+    tr.row-disabled td { background: color-mix(in srgb, var(--panel) 95%, var(--subtle) 5%); }
+    tr.row-disabled .acct-title { opacity: 0.68; }
+    tr.row-disabled .acct-meta, tr.row-disabled .cred-type-badge { opacity: 0.78; }
     tr.row-disabled td:not(.ops-cell) .muted-on-off { opacity: 0.58; }
     tr.clickable-row { cursor: pointer; transition: background-color 0.1s; }
     tr.clickable-row:hover td, tr:hover td { background: var(--panel-hover); }
@@ -607,10 +617,10 @@ export function renderDashboardHtml(dashboardPath = "/dashboard", nonce = ""): s
       z-index: 3;
       background: var(--panel);
       border-left: 1px solid var(--border);
-      box-shadow: -8px 0 12px -8px rgba(0, 0, 0, 0.14);
+      box-shadow: -6px 0 10px -8px rgba(0, 0, 0, 0.08);
     }
     :root[data-theme="dark"] th.ops-cell, :root[data-theme="dark"] td.ops-cell {
-      box-shadow: -8px 0 12px -8px rgba(0, 0, 0, 0.55);
+      box-shadow: -6px 0 12px -8px rgba(0, 0, 0, 0.45);
     }
     th.ops-cell { z-index: 4; background: var(--subtle); }
     tr:hover td.ops-cell, tr.clickable-row:hover td.ops-cell { background: var(--panel-hover); }
@@ -622,30 +632,115 @@ export function renderDashboardHtml(dashboardPath = "/dashboard", nonce = ""): s
     .row-menu-btn .act-dd-chev { width: 11px; height: 11px; }
     .row-menu-btn.open { border-color: var(--fg-muted); background: var(--panel-hover); }
     .row-menu-btn.open .act-dd-chev { transform: rotate(180deg); }
+    .acct-cell-flex {
+      display: flex; align-items: flex-start; gap: 8px; min-width: 0;
+    }
+    .acct-cell-body {
+      display: flex; flex-direction: column; min-width: 0; flex: 1;
+    }
+    .acct-head-row {
+      display: flex; align-items: center; gap: 7px; flex-wrap: nowrap; min-width: 0;
+    }
+    .acct-title {
+      font-weight: 500; font-size: 12.5px; color: var(--fg); line-height: 1.35;
+      overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 280px;
+    }
+    .cred-type-badge {
+      display: inline-flex; align-items: center; justify-content: center;
+      height: 18px; width: 52px; padding: 0 6px; border-radius: 99px; border: none;
+      font-size: 10.5px; font-weight: 500; letter-spacing: 0.01em; line-height: 1;
+      flex-shrink: 0; white-space: nowrap; margin-top: 1px;
+    }
+    .cred-type-oauth {
+      color: #1d4ed8; background: rgba(37,99,235,0.09);
+    }
+    :root[data-theme="dark"] .cred-type-oauth {
+      color: #93c5fd; background: rgba(59,130,246,0.16);
+    }
+    .cred-type-cookie {
+      color: #b45309; background: rgba(217,119,6,0.10);
+    }
+    :root[data-theme="dark"] .cred-type-cookie {
+      color: #fbbf24; background: rgba(245,158,11,0.16);
+    }
+    .cred-type-desktop {
+      color: #4338ca; background: rgba(79,70,229,0.09);
+    }
+    :root[data-theme="dark"] .cred-type-desktop {
+      color: #a5b4fc; background: rgba(129,140,248,0.16);
+    }
     .acct-meta-stream {
       display: flex; align-items: center; gap: 5px; flex-wrap: wrap;
-      font-size: 11.5px; color: var(--fg-muted); margin-top: 3px; line-height: 1.4;
+      font-size: 11px; color: var(--fg-faint); margin-top: 3px; line-height: 1.35;
     }
-    .acct-sub-tech {
-      display: flex; align-items: center; gap: 6px; flex-wrap: wrap;
-      font-size: 10.5px; color: var(--fg-faint); margin-top: 2px; line-height: 1.35;
+    .cred-plan-stack {
+      display: flex; flex-direction: column; gap: 4px; min-width: 0;
+    }
+    .cred-plan-row {
+      display: flex; align-items: center; gap: 5px; flex-wrap: wrap; min-height: 19px;
+    }
+    .agent-chip {
+      display: inline-flex; align-items: center; padding: 1px 7px; border-radius: 99px; border: none;
+      font-size: 10.5px; font-weight: 500; line-height: 1.45; white-space: nowrap;
+    }
+    .agent-chip-custom {
+      color: var(--fg-muted); background: var(--subtle);
+    }
+    .agent-chip-official {
+      color: #b45309; background: rgba(217,119,6,0.10);
+    }
+    :root[data-theme="dark"] .agent-chip-official {
+      color: #fbbf24; background: rgba(245,158,11,0.16);
+    }
+    .agent-chip-proxy {
+      color: #047857; background: rgba(5,150,105,0.09);
+    }
+    :root[data-theme="dark"] .agent-chip-proxy {
+      color: #34d399; background: rgba(16,185,129,0.16);
+    }
+    .plan-chip {
+      display: inline-flex; align-items: center; padding: 1px 7px; border-radius: 99px; border: none;
+      font-size: 10.5px; font-weight: 500; letter-spacing: 0.01em; line-height: 1.45; white-space: nowrap;
+    }
+    .plan-chip-free {
+      color: #0f766e; background: rgba(13,148,136,0.10);
+    }
+    :root[data-theme="dark"] .plan-chip-free {
+      color: #5eead4; background: rgba(20,184,166,0.16);
+    }
+    .plan-chip-trial {
+      color: #6d28d9; background: rgba(124,58,237,0.09);
+    }
+    :root[data-theme="dark"] .plan-chip-trial {
+      color: #c4b5fd; background: rgba(139,92,246,0.16);
+    }
+    .plan-chip-pro {
+      color: #047857; background: rgba(5,150,105,0.10);
+    }
+    :root[data-theme="dark"] .plan-chip-pro {
+      color: #34d399; background: rgba(16,185,129,0.18);
     }
     .grp-chip {
-      display: inline-flex; align-items: center; padding: 1px 6px; border-radius: 99px;
-      font-size: 10.5px; font-weight: 500; cursor: pointer; white-space: nowrap;
+      display: inline-flex; align-items: center; padding: 1px 7px; border-radius: 99px;
+      font-size: 10.5px; font-weight: 500; cursor: pointer; white-space: nowrap; flex-shrink: 0;
       max-width: 140px; overflow: hidden; text-overflow: ellipsis;
-      transition: background-color 0.12s, color 0.12s, border-color 0.12s;
+      transition: opacity 0.14s, background-color 0.12s, color 0.12s, border-color 0.12s;
     }
     .grp-chip-set { color: #4338ca; background: rgba(79,70,229,0.09); }
     .grp-chip-set:hover { background: rgba(79,70,229,0.16); }
     :root[data-theme="dark"] .grp-chip-set { color: #a5b4fc; background: rgba(129,140,248,0.16); }
-    .grp-chip-empty { color: var(--fg-faint); border: 1px dashed var(--border-strong); background: transparent; padding: 0 6px; }
-    .grp-chip-empty:hover { color: var(--fg); border-color: var(--fg-muted); }
-    .bill-cell, .run-cell { white-space: normal; max-width: 215px; }
+    .grp-chip-empty {
+      color: var(--fg-faint); border: 1px dashed var(--border-strong); background: transparent;
+      padding: 0 6px; opacity: 0;
+    }
+    tr:hover .grp-chip-empty, tr:focus-within .grp-chip-empty, .grp-chip-empty:focus-visible { opacity: 0.9; }
+    .grp-chip-empty:hover { opacity: 1; color: var(--fg); border-color: var(--fg-muted); }
+    @media (hover: none) { .grp-chip-empty { opacity: 0.65; } }
+    .bill-cell, .run-cell { white-space: normal; max-width: 220px; }
     .bill-cell > div, .run-cell > div { white-space: normal; }
 
     .status-line { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; white-space: nowrap; }
-    .dot { width: 7px; height: 7px; border-radius: 50%; display: inline-block; flex-shrink: 0; }
+    .dot { width: 6.5px; height: 6.5px; border-radius: 50%; display: inline-block; flex-shrink: 0; }
     .dot-ok { background: var(--ok); }
     .dot-warn { background: var(--warn); }
     .dot-orange { background: #ea580c; }
@@ -656,20 +751,20 @@ export function renderDashboardHtml(dashboardPath = "/dashboard", nonce = ""): s
     .dot-pulse { background: var(--warn); animation: pulseOp 1.2s infinite; }
 
     .status-pill {
-      display: inline-flex; align-items: center; gap: 5px; white-space: nowrap;
-      padding: 2px 8px; font-size: 11.5px; font-weight: 600; border-radius: 999px;
-      border: 1px solid var(--border); background: var(--subtle); color: var(--fg-muted);
+      display: inline-flex; align-items: center; gap: 6px; white-space: nowrap;
+      padding: 0; font-size: 12px; font-weight: 500; line-height: 1.35;
+      border: none; background: transparent; color: var(--fg);
     }
-    .status-pill.st-healthy { color: var(--ok); background: rgba(16,185,129,0.10); border-color: rgba(16,185,129,0.32); }
-    .status-pill.st-cooldown { color: #b45309; background: rgba(245,158,11,0.12); border-color: rgba(245,158,11,0.38); }
+    .status-pill.st-healthy { color: var(--fg); }
+    .status-pill.st-cooldown { color: #b45309; }
     :root[data-theme="dark"] .status-pill.st-cooldown { color: #fbbf24; }
-    .status-pill.st-monthly { color: #c2410c; background: rgba(234,88,12,0.11); border-color: rgba(234,88,12,0.36); }
+    .status-pill.st-monthly { color: #c2410c; }
     :root[data-theme="dark"] .status-pill.st-monthly { color: #fb923c; }
-    .status-pill.st-revoked { color: #7e22ce; background: rgba(147,51,234,0.10); border-color: rgba(147,51,234,0.34); }
+    .status-pill.st-revoked { color: #7e22ce; }
     :root[data-theme="dark"] .status-pill.st-revoked { color: #c084fc; }
-    .status-pill.st-suspended { color: #b91c1c; background: rgba(220,38,38,0.12); border-color: rgba(220,38,38,0.44); }
-    :root[data-theme="dark"] .status-pill.st-suspended { color: #f87171; background: rgba(239,68,68,0.18); border-color: rgba(239,68,68,0.48); }
-    .status-pill.st-disabled { color: var(--fg-muted); background: var(--subtle); border-color: var(--border); }
+    .status-pill.st-suspended { color: #b91c1c; }
+    :root[data-theme="dark"] .status-pill.st-suspended { color: #f87171; }
+    .status-pill.st-disabled { color: var(--fg-muted); font-weight: 400; }
 
     .tag, .badge {
       display: inline-flex; align-items: center; gap: 4px; white-space: nowrap;
@@ -1166,15 +1261,16 @@ export function renderDashboardHtml(dashboardPath = "/dashboard", nonce = ""): s
 
     /* Per-row compact quota refresh button */
     .quota-cell-wrap {
-      display: flex; align-items: center; justify-content: space-between; gap: 8px; min-width: 178px;
+      display: inline-flex; align-items: center; gap: 8px; width: 100%; max-width: 248px; min-width: 185px;
     }
     .quota-cell-main { flex: 1; min-width: 0; }
     .quota-refresh-btn {
       width: 24px; height: 24px; padding: 0; border-radius: 6px; flex-shrink: 0;
-      background: transparent; border: 1px solid transparent; color: var(--fg-faint);
+      background: transparent; border: 1px solid transparent; color: var(--fg-faint); opacity: 0.55;
       display: inline-flex; align-items: center; justify-content: center;
-      transition: background-color 0.14s, border-color 0.14s, color 0.14s;
+      transition: opacity 0.14s, background-color 0.14s, border-color 0.14s, color 0.14s;
     }
+    tr:hover .quota-refresh-btn, .quota-refresh-btn:focus-visible, .quota-refresh-btn.is-spinning { opacity: 1; }
     .quota-refresh-btn:hover:not(:disabled) {
       background: var(--subtle); border-color: var(--border); color: var(--fg);
     }
@@ -1371,13 +1467,14 @@ export function renderDashboardHtml(dashboardPath = "/dashboard", nonce = ""): s
               </div>
             </div>
             <div class="table-wrap">
-              <table>
+              <table class="ov-cred-table">
                 <thead>
                   <tr>
-                    <th>状态</th>
+                    <th style="width:115px;">状态</th>
                     <th>账号信息</th>
-                    <th style="min-width:175px;">额度余量</th>
-                    <th>运行与调度</th>
+                    <th style="width:210px;">套餐与智能体</th>
+                    <th style="width:265px;">额度余量</th>
+                    <th style="width:210px;">运行与调度</th>
                   </tr>
                 </thead>
                 <tbody id="overviewAccountsBody"></tbody>
@@ -1560,12 +1657,13 @@ export function renderDashboardHtml(dashboardPath = "/dashboard", nonce = ""): s
               <table class="cred-table">
                 <thead>
                   <tr>
-                    <th style="width:34px;"><input type="checkbox" id="credSelectAllCb" title="全选当前筛选列表" aria-label="全选当前筛选列表" /></th>
-                    <th style="width:48px;">启用</th>
+                    <th style="width:36px;"><input type="checkbox" id="credSelectAllCb" title="全选当前筛选列表" aria-label="全选当前筛选列表" /></th>
+                    <th style="width:52px;">启用</th>
                     <th>账号信息</th>
-                    <th style="min-width:178px;">额度余量</th>
-                    <th style="min-width:175px;">运行状态</th>
-                    <th class="ops-cell">操作</th>
+                    <th style="width:215px;min-width:170px;">套餐与智能体</th>
+                    <th style="width:265px;min-width:215px;">额度余量</th>
+                    <th style="width:195px;min-width:170px;">运行状态</th>
+                    <th class="ops-cell" style="width:1%;">操作</th>
                   </tr>
                 </thead>
                 <tbody id="credTableBody"></tbody>
@@ -2639,6 +2737,7 @@ export function renderDashboardHtml(dashboardPath = "/dashboard", nonce = ""): s
       "例如：team-a / vip / 研发一组": "e.g. team-a / vip / prod",
       "确认分组": "Apply Group",
       "账号信息": "Account Info",
+      "套餐与智能体": "Plan & Agent",
       "额度余量": "Quota Remaining",
       "运行状态": "Runtime Status",
       "快捷接入、分享与在线测试": "Quick Connect, Share & Live Test",
@@ -3232,22 +3331,22 @@ export function renderDashboardHtml(dashboardPath = "/dashboard", nonce = ""): s
     function renderStatusDot(slot) {
       const cat = classifySlotStatus(slot);
       if (cat === "account_suspended") {
-        return '<span class="status-pill st-suspended" title="' + esc(tr("AWS 账户已被风控冻结 (403 Account on Hold / sso-oauth:CreateToken)，无法续期，建议直接删除", "AWS Account suspended / on hold (403 sso-oauth:CreateToken). Cannot refresh; safe to delete.")) + '"><span class="dot dot-err"></span>' + esc(tr("风控冻结 · 可删", "Suspended · Deletable")) + '</span>';
+        return '<span class="status-pill st-suspended" title="' + esc(tr("AWS 账户已被风控冻结 (403 Account on Hold / sso-oauth:CreateToken)，无法续期，建议直接删除", "AWS Account suspended / on hold (403 sso-oauth:CreateToken). Cannot refresh; safe to delete.")) + '"><span class="dot dot-err"></span>' + esc(tr("风控冻结", "Suspended")) + '</span>';
       }
       if (cat === "token_revoked") {
-        return '<span class="status-pill st-revoked" title="' + esc(tr("OAuth 刷新令牌已吊销或过期 (400 invalid_grant)，可点击重新授权救活", "OAuth refresh token revoked/expired (400 invalid_grant). Click Re-authorize to recover.")) + '"><span class="dot dot-revoked"></span>' + esc(tr("令牌失效 · 可重登", "Token Revoked")) + '</span>';
+        return '<span class="status-pill st-revoked" title="' + esc(tr("OAuth 刷新令牌已吊销或过期 (400 invalid_grant)，可点击右侧「重登救活」重新授权", "OAuth refresh token revoked/expired (400 invalid_grant). Click Re-auth to recover.")) + '"><span class="dot dot-revoked"></span>' + esc(tr("令牌失效", "Token Revoked")) + '</span>';
       }
       if (cat === "monthly_exhausted") {
-        return '<span class="status-pill st-monthly" title="' + esc(tr("月度 10h 额度池已用尽，等待计费周期重置后自动恢复", "Monthly 10h quota pool exhausted; waiting for cycle reset.")) + '"><span class="dot dot-orange"></span>' + esc(tr("月度耗尽", "Monthly Exhausted")) + '</span>';
+        return '<span class="status-pill st-monthly" title="' + esc(tr("月度 10h 额度池已用尽，等待计费周期重置后自动恢复", "Monthly 10h quota pool exhausted; waiting for cycle reset.")) + '"><span class="dot dot-orange"></span>' + esc(tr("月度耗尽", "Monthly Full")) + '</span>';
       }
       if (cat === "cooldown") {
         const cdStr = slot.cooldownRemainingMs > 0 ? (" " + Math.ceil(slot.cooldownRemainingMs / 1000) + "s") : "";
         return '<span class="status-pill st-cooldown" title="' + esc(tr("短时 5h 窗口限额或 429 限流冷却中，结束后自动恢复", "5h burst window or rate-limit cooldown; recovers automatically.")) + '"><span class="dot dot-warn"></span>' + esc(tr("短时冷却", "Cooldown") + cdStr) + '</span>';
       }
       if (cat === "manual_disabled") {
-        return '<span class="status-pill st-disabled" title="' + esc(tr("管理员手动停用，当前不参与调度", "Manually disabled by admin; excluded from routing.")) + '"><span class="dot dot-off"></span>' + esc(tr("手动停用", "Manual Disabled")) + '</span>';
+        return '<span class="status-pill st-disabled" title="' + esc(tr("管理员手动停用，当前不参与调度", "Manually disabled by admin; excluded from routing.")) + '"><span class="dot dot-off"></span>' + esc(tr("手动停用", "Disabled")) + '</span>';
       }
-      return '<span class="status-pill st-healthy"><span class="dot dot-ok"></span>' + esc(tr("在线可用", "Healthy")) + '</span>';
+      return '<span class="status-pill st-healthy"><span class="dot dot-ok"></span>' + esc(tr("在线可用", "Online")) + '</span>';
     }
 
     // ==================== OVERVIEW (ledger-backed charts) ====================
@@ -3279,6 +3378,48 @@ export function renderDashboardHtml(dashboardPath = "/dashboard", nonce = ""): s
       const tip = $("ovTip");
       if (tip) tip.classList.remove("show");
     }
+    let activeChipTipEl = null;
+    function showChipTipForEl(el) {
+      const tip = $("ovTip");
+      if (!tip || !el) return;
+      const heading = el.getAttribute("data-tip-title") || "";
+      const val = el.getAttribute("data-tip-val") || "";
+      if (!heading && !val) return;
+      tip.innerHTML =
+        (heading ? '<div style="font-size:11px;font-weight:600;color:var(--fg);margin-bottom:2px;">' + esc(heading) + '</div>' : '') +
+        '<div class="mono" style="font-size:11px;color:var(--fg-muted);word-break:break-all;max-width:300px;">' + esc(val) + '</div>';
+      tip.classList.add("show");
+      const r = el.getBoundingClientRect();
+      const pad = 12;
+      const w = tip.offsetWidth || 200;
+      const h = tip.offsetHeight || 44;
+      const left = Math.max(pad, Math.min(window.innerWidth - w - pad, r.left + r.width / 2 - w / 2));
+      const top = r.top - h - 8 >= pad ? (r.top - h - 8) : (r.bottom + 8);
+      tip.style.left = left + "px";
+      tip.style.top = top + "px";
+    }
+    document.addEventListener("pointerover", (ev) => {
+      const el = ev.target && ev.target.closest ? ev.target.closest("[data-tip-val]") : null;
+      if (!el || el === activeChipTipEl) return;
+      activeChipTipEl = el;
+      showChipTipForEl(el);
+    });
+    document.addEventListener("pointerout", (ev) => {
+      if (!activeChipTipEl) return;
+      const rel = ev.relatedTarget;
+      if (rel && activeChipTipEl.contains(rel)) return;
+      const next = rel && rel.closest ? rel.closest("[data-tip-val]") : null;
+      if (next) {
+        activeChipTipEl = next;
+        showChipTipForEl(next);
+      } else {
+        activeChipTipEl = null;
+        hideOvTip();
+      }
+    });
+    window.addEventListener("scroll", () => {
+      if (activeChipTipEl) { activeChipTipEl = null; hideOvTip(); }
+    }, { capture: true, passive: true });
 
     function ovDonut(rows) {
       const total = rows.reduce((a, r) => a + r.totalTokens, 0);
@@ -3647,14 +3788,68 @@ export function renderDashboardHtml(dashboardPath = "/dashboard", nonce = ""): s
       const realEmail = idt.userEmail && idt.userEmail.includes("@") ? idt.userEmail : "";
       const title = s.label || realEmail || idt.userEmail || ("Account #" + (s.slotId || "").slice(0, 4));
       const authType = s.authType || (String(s.maskedKey || "").startsWith("oauth:") ? "oauth" : String(s.maskedKey || "").startsWith("web:") ? "cookie" : "outpost");
-      const authMetaText = authType === "oauth"
-        ? esc(tr("OAuth 90天", "OAuth 90d"))
-        : authType === "cookie"
-          ? '<span style="color:var(--warn);">Cookie</span>'
-          : esc(tr("本机桌面", "Desktop"));
-      const planRaw = shortPlan(q.membershipType);
-      const planNeat = planRaw ? planRaw.toLowerCase().replace(/\\b\\w/g, (c) => c.toUpperCase()) : "";
       const regionStr = String(s.region || idt.region || "").trim();
+      const authBadgeLabel = authType === "oauth"
+        ? "OAuth"
+        : authType === "cookie"
+          ? "Cookie"
+          : tr("桌面", "Desktop");
+      const authBadgeCls = authType === "oauth"
+        ? "cred-type-oauth"
+        : authType === "cookie"
+          ? "cred-type-cookie"
+          : "cred-type-desktop";
+      const authBadgeTitle = [
+        authType === "oauth"
+          ? tr("网页 OAuth 授权（90天自动续期）", "OAuth 90-day auto-refresh credential")
+          : authType === "cookie"
+            ? tr("Web Cookie 会话凭证", "Web Cookie session credential")
+            : tr("本机桌面端凭证", "Local Desktop credential"),
+        regionStr ? (tr("区域: ", "Region: ") + regionStr) : ""
+      ].filter(Boolean).join(" · ");
+      const authBadgeHtml = '<span class="cred-type-badge ' + authBadgeCls + '" data-tip-title="' + esc(tr("凭证类型", "Credential Type")) + '" data-tip-val="' + esc(authBadgeTitle) + '">' + esc(authBadgeLabel) + '</span>';
+
+      const textMetaItems = [];
+      if (realEmail && realEmail !== title) textMetaItems.push(esc(realEmail));
+      if (idt.displayName) textMetaItems.push(esc(idt.displayName));
+      if (includeAdded && s.addedAt) textMetaItems.push(esc(fmtRelTime(s.addedAt)));
+      if (!hasQuota && !realEmail && !idt.displayName) textMetaItems.push(esc(tr("待同步", "Pending sync")));
+
+      const addedFullTitle = [
+        regionStr ? (tr("区域：", "Region: ") + regionStr) : "",
+        s.addedAt ? (tr("导入时间：", "Added: ") + new Date(s.addedAt).toLocaleString()) : ""
+      ].filter(Boolean).join(" · ");
+      const groupChipHtml = s.group
+        ? '<span class="grp-chip grp-chip-set" data-click="editGroup" data-arg="' + esc(s.slotId) + '" data-arg2="' + esc(s.group) + '" title="' + esc(tr("所属分组：" + s.group + "（点击修改或移回未分组）", "Group: " + s.group + " (click to edit or ungroup)")) + '">' + esc(s.group) + '</span>'
+        : '<span class="grp-chip grp-chip-empty" data-click="editGroup" data-arg="' + esc(s.slotId) + '" data-arg2="" title="' + esc(tr("点击为该账号分配分组", "Click to assign account group")) + '">' + esc(tr("+ 分组", "+ Group")) + '</span>';
+
+      return '<div class="acct-cell-flex">' +
+          authBadgeHtml +
+          '<div class="acct-cell-body">' +
+            '<div class="acct-head-row">' +
+              '<span class="acct-title" title="' + esc(title) + '">' + esc(title) + '</span>' +
+              groupChipHtml +
+            '</div>' +
+            (textMetaItems.length
+              ? '<div class="acct-meta acct-meta-stream" title="' + esc(addedFullTitle) + '">' + textMetaItems.join('<span class="meta-dot">·</span>') + '</div>'
+              : '') +
+          '</div>' +
+        '</div>';
+    };
+    const buildPlanAndAgentHtml = (s) => {
+      const q = s.quota || {};
+      const planRaw = shortPlan(q.membershipType);
+      const planNeat = planRaw
+        ? planRaw.replace(/[_-]+/g, " ").toLowerCase().replace(/\\b\\w/g, (c) => c.toUpperCase()).replace(/\\s+Tier$/i, "")
+        : "";
+      const planChipCls = /pro|plus|enterprise|paid|advanced/i.test(planNeat)
+        ? "plan-chip-pro"
+        : /trial/i.test(planNeat)
+          ? "plan-chip-trial"
+          : "plan-chip-free";
+      const planChipHtml = planNeat
+        ? '<span class="plan-chip ' + planChipCls + '" title="' + esc(tr("账号套餐类型：", "Account Plan: ") + planNeat) + '">' + esc(planNeat) + '</span>'
+        : '<span style="font-size:11px;color:var(--fg-faint);">—</span>';
       const caps = s.capabilities || null;
       const slotModesHint = caps && Array.isArray(caps.modelSlots) && caps.modelSlots.length > 0
         ? caps.modelSlots.map((m) => m.mode).join(", ")
@@ -3662,44 +3857,19 @@ export function renderDashboardHtml(dashboardPath = "/dashboard", nonce = ""): s
       const advPillHtml = caps && caps.advancedModeEnabled
         ? '<span class="pill pill-ok" title="' + esc(tr("该账号已获 AWS Quick Advanced 高阶模式授权", "Account has AWS Quick Advanced entitlement") + (slotModesHint ? (" · slots: " + slotModesHint) : "")) + '">Advanced</span>'
         : "";
-      const metaItems = [authMetaText];
-      if (regionStr) metaItems.push('<span class="mono" style="font-size:11px;" title="' + esc(tr("账号所属 AWS 区域：", "AWS Region: ") + regionStr) + '">' + esc(regionStr) + '</span>');
-      if (planNeat) metaItems.push(esc(planNeat));
-      if (realEmail && realEmail !== title) metaItems.push(esc(realEmail));
-      if (idt.displayName) metaItems.push(esc(idt.displayName));
-      if (includeAdded && s.addedAt) metaItems.push(esc(fmtRelTime(s.addedAt)));
-      if (!hasQuota && !realEmail && !idt.displayName) metaItems.push(esc(tr("待同步", "Pending sync")));
-
-      const shortAgentId = s.chatAgentId
-        ? (s.chatAgentId.length > 16 ? (s.chatAgentId.slice(0, 8) + "…" + s.chatAgentId.slice(-4)) : s.chatAgentId)
-        : "";
       const globalAgentId = (window.__globalChatAgentId || "").trim();
-      const shortGlobalAgent = globalAgentId
-        ? (globalAgentId.length > 16 ? (globalAgentId.slice(0, 8) + "…" + globalAgentId.slice(-4)) : globalAgentId)
+      const agentChipHtml = s.chatAgentId
+        ? '<span class="agent-chip agent-chip-custom" data-tip-title="' + esc(tr("自定义智能体 ID", "Custom Agent ID")) + '" data-tip-val="' + esc(s.chatAgentId) + '">' + esc(tr("自定义智能体", "Custom Agent")) + '</span>'
+        : globalAgentId
+          ? '<span class="agent-chip agent-chip-custom" data-tip-title="' + esc(tr("继承全局智能体 ID", "Inherited Global Agent ID")) + '" data-tip-val="' + esc(globalAgentId) + '">' + esc(tr("全局智能体", "Global Agent")) + '</span>'
+          : '<span class="agent-chip agent-chip-official" data-tip-title="' + esc(tr("官方默认智能体", "Official Default Agent")) + '" data-tip-val="' + esc(tr("当前未绑定自定义智能体，可点击「同步云端智能体」或在管理菜单一键绑定", "Using official default assistant; bind a custom coding agent for better stability")) + '">' + esc(tr("官方智能体", "Official Agent")) + '</span>';
+      const proxyChipHtml = s.maskedProxy
+        ? '<span class="agent-chip agent-chip-proxy" data-tip-title="' + esc(tr("独立出口代理", "Dedicated Proxy")) + '" data-tip-val="' + esc(s.maskedProxy) + '">' + esc(tr("独立代理", "Proxy")) + '</span>'
         : "";
-      const techParts = [];
-      if (shortAgentId) {
-        techParts.push('<span class="mono" title="Agent: ' + esc(s.chatAgentId) + '">Agent ' + esc(shortAgentId) + '</span>');
-      } else if (shortGlobalAgent) {
-        techParts.push('<span class="mono" title="Global Agent: ' + esc(globalAgentId) + '">Agent ' + esc(tr("全局 ", "Global ") + shortGlobalAgent) + '</span>');
-      } else {
-        techParts.push('<span class="pill pill-warn" title="' + esc(tr("该账号未绑定自定义 Agent，请求将使用 AWS Quick 官方默认助手，可能触发设备锁/身份限制", "No custom Agent bound; requests use AWS Quick default assistant")) + '">' + esc(tr("未绑 Agent", "Unbound Agent")) + '</span>');
-      }
-      if (s.maskedProxy) {
-        techParts.push('<span class="mono" style="color:var(--ok);" title="Proxy: ' + esc(s.maskedProxy) + '">Proxy ' + esc(s.maskedProxy) + '</span>');
-      }
-      const addedFullTitle = s.addedAt ? (tr("导入时间：", "Added: ") + new Date(s.addedAt).toLocaleString()) : "";
-      const groupChipHtml = s.group
-        ? '<span class="grp-chip grp-chip-set" data-click="editGroup" data-arg="' + esc(s.slotId) + '" data-arg2="' + esc(s.group) + '" title="' + esc(tr("所属分组：" + s.group + "（点击修改或移回未分组）", "Group: " + s.group + " (click to edit or ungroup)")) + '">' + esc(s.group) + '</span>'
-        : '<span class="grp-chip grp-chip-empty" data-click="editGroup" data-arg="' + esc(s.slotId) + '" data-arg2="" title="' + esc(tr("点击为该账号分配分组", "Click to assign account group")) + '">' + esc(tr("+ 分组", "+ Group")) + '</span>';
-
-      return '<div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">' +
-          '<span class="acct-title" style="font-weight:600;font-size:13px;">' + esc(title) + '</span>' +
-          groupChipHtml +
-          advPillHtml +
-        '</div>' +
-        '<div class="acct-meta acct-meta-stream" title="' + esc(addedFullTitle) + '">' + metaItems.join('<span class="meta-dot">·</span>') + '</div>' +
-        '<div class="acct-meta acct-sub-tech">' + techParts.join('<span class="meta-dot">·</span>') + '</div>';
+      return '<div class="cred-plan-stack">' +
+          '<div class="cred-plan-row">' + planChipHtml + advPillHtml + '</div>' +
+          '<div class="cred-plan-row">' + agentChipHtml + proxyChipHtml + '</div>' +
+        '</div>';
     };
     const buildCompactQuotaHtml = (s, isSyncing) => {
       if (isSyncing) {
@@ -3850,6 +4020,7 @@ export function renderDashboardHtml(dashboardPath = "/dashboard", nonce = ""): s
             (s.autoDisabledReason ? '<div style="font-size:10.5px;color:' + (s.autoDisabledKind === 'quota' ? 'var(--warn)' : 'var(--err)') + ';margin-top:3px;max-width:165px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;" title="' + esc(s.autoDisabledReason) + '">' + esc(formatShortDisableReason(s.autoDisabledReason, s.autoDisabledKind, s.autoRecoverAt, s.authFailureCategory)) + '</div>' : '') +
           '</td>' +
           '<td title="' + esc(tr("凭证指纹: ", "Key: ") + s.maskedKey) + '">' + buildAccountInfoHtml(s, false) + '</td>' +
+          '<td>' + buildPlanAndAgentHtml(s) + '</td>' +
           '<td>' + buildQuotaCellWithRefreshHtml(s, isSyncing) + '</td>' +
           '<td class="mono" style="font-size:11.5px;">' +
             '<div>' + esc(tr('调度 ', 'Req ') + fmt(s.totalSelected) + ' · 429: ' + fmt(s.rateLimitHits) + ' · ' + tr('会话 ', 'Sess ') + (typeof s.cloudSessionCount === 'number' ? s.cloudSessionCount : '—')) + '</div>' +
@@ -3857,8 +4028,8 @@ export function renderDashboardHtml(dashboardPath = "/dashboard", nonce = ""): s
           '</td>' +
         '</tr>';
       }).join("") + (onlinePool.length > ovLimit
-        ? '<tr><td colspan="4" style="text-align:center;color:var(--fg-muted);font-size:11.5px;padding:10px;">' + esc(tr("仅展示前 " + ovLimit + " 个在线账号（共 " + onlinePool.length + " 个在线），点击右上角「管理凭证 →」查看全部", "Showing top " + ovLimit + " of " + onlinePool.length + " online accounts · click Manage Credentials for all")) + '</td></tr>'
-        : '')) : '<tr><td colspan="4" style="text-align:center;color:var(--fg-muted);padding:24px;">' + esc(pool.length ? tr("当前无在线凭证（可在「凭证与额度池」中查看或恢复）", "No online credentials (check Credentials)") : tr("暂无凭证", "No credentials")) + '</td></tr>';
+        ? '<tr><td colspan="5" style="text-align:center;color:var(--fg-muted);font-size:11.5px;padding:10px;">' + esc(tr("仅展示前 " + ovLimit + " 个在线账号（共 " + onlinePool.length + " 个在线），点击右上角「管理凭证 →」查看全部", "Showing top " + ovLimit + " of " + onlinePool.length + " online accounts · click Manage Credentials for all")) + '</td></tr>'
+        : '')) : '<tr><td colspan="5" style="text-align:center;color:var(--fg-muted);padding:24px;">' + esc(pool.length ? tr("当前无在线凭证（可在「凭证与额度池」中查看或恢复）", "No online credentials (check Credentials)") : tr("暂无凭证", "No credentials")) + '</td></tr>';
 
       renderCredTable();
 
@@ -3884,11 +4055,11 @@ export function renderDashboardHtml(dashboardPath = "/dashboard", nonce = ""): s
               : String(settings.sanitizeClientSystemPrompt);
         const existingLegacy = sel.querySelector('option[value="true"][data-legacy="1"]');
         if (sVal === "true") {
+          const legacyOpt = existingLegacy || document.createElement("option");
+          legacyOpt.textContent = tr("深度柔化（旧版兼容档）", "Deep Soften (Legacy Compat)");
           if (!existingLegacy) {
-            const legacyOpt = document.createElement("option");
             legacyOpt.value = "true";
             legacyOpt.setAttribute("data-legacy", "1");
-            legacyOpt.textContent = tr("深度柔化（旧版兼容档）", "Deep Soften (Legacy Compat)");
             const wlOpt = sel.querySelector('option[value="whitelist"]');
             sel.insertBefore(legacyOpt, wlOpt || null);
           }
@@ -4172,6 +4343,7 @@ export function renderDashboardHtml(dashboardPath = "/dashboard", nonce = ""): s
     }
 
     function renderCredTable() {
+      closeCredRowMenu();
       const filtered = getFilteredCreds();
       const filterActive = isCredFilterActive();
       renderCredStatusMs();
@@ -4219,35 +4391,32 @@ export function renderDashboardHtml(dashboardPath = "/dashboard", nonce = ""): s
         const quickActionBtn = cat === "account_suspended"
           ? '<button class="btn-xs btn-danger" data-click="deleteKey" data-arg="' + esc(s.slotId) + '" title="' + esc(tr('该 AWS 账户已被风控冻结，无法恢复，点击直接移除', 'AWS account suspended / on hold — click to remove')) + '">' + esc(tr('删除冻结号', 'Delete')) + '</button>'
           : cat === "token_revoked"
-            ? '<button class="btn-xs" style="color:#7e22ce;border-color:rgba(147,51,234,0.4);" data-click="reauthorizeSlot" data-arg="' + esc(s.slotId) + '" title="' + esc(tr('打开网页授权弹窗并保留原备注、分组与代理重新登录救活', 'Re-authorize via OAuth while keeping label, group & proxy')) + '">' + esc(tr('重登救活', 'Re-auth')) + '</button>'
+            ? '<button class="btn-xs btn-revoked" data-click="reauthorizeSlot" data-arg="' + esc(s.slotId) + '" title="' + esc(tr('打开网页授权弹窗并保留原备注、分组与代理重新登录救活', 'Re-authorize via OAuth while keeping label, group & proxy')) + '">' + esc(tr('重登救活', 'Re-auth')) + '</button>'
             : (s.cooldownRemainingMs > 0
               ? '<button class="btn-xs" data-click="clearKeyCd" data-arg="' + esc(s.slotId) + '">' + esc(tr('解封冷却', 'Unblock')) + '</button>'
               : '');
-        const subReasonColor = cat === "account_suspended"
-          ? "var(--err)"
-          : cat === "token_revoked"
-            ? "#9333ea"
-            : (cat === "cooldown" || cat === "monthly_exhausted") ? "var(--warn)" : "var(--err)";
-        const subReasonText = s.autoDisabledReason
-          ? formatShortDisableReason(s.autoDisabledReason, s.autoDisabledKind, s.autoRecoverAt, s.authFailureCategory)
-          : (cat === "account_suspended"
-            ? tr("账户已风控冻结 (403) · 不可救活", "Account on Hold (403) · Delete")
-            : cat === "token_revoked"
-              ? tr("授权令牌失效 (invalid_grant) · 可重登", "Token revoked · Re-authorize")
-              : "");
+        const recMs = s.autoRecoverAt ? Date.parse(s.autoRecoverAt) : NaN;
+        const hasShortRecoverClock = Number.isFinite(recMs) && recMs > Date.now() && (recMs - Date.now()) <= 24 * 3600 * 1000;
+        const subReasonText = (cat === "cooldown" && hasShortRecoverClock)
+          ? tr(fmtClockHm(recMs) + " 自动恢复", "Auto " + fmtClockHm(recMs))
+          : (cat !== "account_suspended" && cat !== "token_revoked" && cat !== "monthly_exhausted" && cat !== "manual_disabled" && cat !== "healthy" && s.autoDisabledReason)
+            ? formatShortDisableReason(s.autoDisabledReason, s.autoDisabledKind, s.autoRecoverAt, s.authFailureCategory)
+            : "";
+        const statusFullHint = s.autoDisabledReason || s.lastSyncError || "";
         return '<tr class="' + rowCls + '">' +
           '<td><input type="checkbox" ' + checked + ' data-change="toggleCredSelect" data-arg="' + esc(s.slotId) + '" aria-label="' + esc(tr("选择账号 ", "Select ") + (s.label || s.slotId)) + '" /></td>' +
           '<td><label class="switch"><input type="checkbox" ' + (s.enabled ? 'checked' : '') + ' data-change="toggleKey" data-arg="' + esc(s.slotId) + '" aria-label="' + esc(tr("启停账号 ", "Toggle ") + (s.label || s.slotId)) + '" /><span class="slider"></span></label></td>' +
           '<td title="' + esc(tr("凭证指纹: ", "Key: ") + s.maskedKey) + '">' + buildAccountInfoHtml(s, true) + '</td>' +
+          '<td>' + buildPlanAndAgentHtml(s) + '</td>' +
           '<td>' + buildQuotaCellWithRefreshHtml(s, isSyncing) + '</td>' +
-          '<td class="run-cell" style="font-size:11.5px;min-width:168px;max-width:215px;">' +
+          '<td class="run-cell" style="font-size:11.5px;min-width:168px;max-width:215px;"' + (statusFullHint ? ' title="' + esc(statusFullHint) + '"' : '') + '>' +
             '<div>' + renderStatusDot(s) + '</div>' +
-            '<div style="font-size:11px;color:var(--fg-muted);margin-top:3px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;" title="' + esc(tr('调度 ', 'Req ') + fmt(s.totalSelected) + ' · 429: ' + fmt(s.rateLimitHits) + ' · ' + tr('会话 ', 'Sess ') + (typeof s.cloudSessionCount === 'number' ? s.cloudSessionCount : '—')) + '">' +
+            '<div class="mono" style="font-size:11px;color:var(--fg-faint);margin-top:4px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;" title="' + esc(tr('调度 ', 'Req ') + fmt(s.totalSelected) + ' · 429: ' + fmt(s.rateLimitHits) + ' · ' + tr('会话 ', 'Sess ') + (typeof s.cloudSessionCount === 'number' ? s.cloudSessionCount : '—')) + '">' +
               (isClearing
                 ? '<span style="display:inline-flex;align-items:center;gap:5px;"><span class="inline-spin"></span>' + esc(tr('清理会话中...', 'Clearing...')) + '</span>'
                 : esc(tr('调度 ', 'Req ') + fmt(s.totalSelected) + ' · 429: ' + fmt(s.rateLimitHits) + ' · ' + tr('会话 ', 'Sess ') + (typeof s.cloudSessionCount === 'number' ? s.cloudSessionCount : '—'))) +
             '</div>' +
-            (subReasonText ? '<div style="font-size:10.5px;color:' + subReasonColor + ';margin-top:3px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;" title="' + esc(s.autoDisabledReason || s.lastSyncError || subReasonText) + '">' + esc(subReasonText) + '</div>' : '') +
+            (subReasonText ? '<div style="font-size:10.5px;color:var(--warn);margin-top:2px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">' + esc(subReasonText) + '</div>' : '') +
           '</td>' +
           '<td class="ops-cell"><div class="ops-row">' +
             quickActionBtn +
@@ -4258,7 +4427,7 @@ export function renderDashboardHtml(dashboardPath = "/dashboard", nonce = ""): s
             '</button>' +
           '</div></td>' +
         '</tr>';
-      }).join("") : '<tr><td colspan="6" style="text-align:center;color:var(--fg-muted);padding:28px;">' + esc(poolSlotsCache.length ? tr("当前筛选条件下无匹配凭证", "No matching credentials") : tr("暂无凭证，点击右上角「+ 添加凭证」导入第一个账号", "No credentials yet — click + Add Key to import your first account")) + '</td></tr>';
+      }).join("") : '<tr><td colspan="7" style="text-align:center;color:var(--fg-muted);padding:28px;">' + esc(poolSlotsCache.length ? tr("当前筛选条件下无匹配凭证", "No matching credentials") : tr("暂无凭证，点击右上角「+ 添加凭证」导入第一个账号", "No credentials yet — click + Add Key to import your first account")) + '</td></tr>';
     }
 
     window.toggleCredSelect = (slotId, checked) => {
@@ -4322,7 +4491,14 @@ export function renderDashboardHtml(dashboardPath = "/dashboard", nonce = ""): s
             throw new Error(tr("文件不是有效的 JSON 格式。", "Invalid JSON file."));
           }
           const r = await api("/v1/admin/keys/import-json", { method: "POST", body: JSON.stringify(parsed) });
-          notify(tr("已从 JSON 文件批量导入 " + (r.imported || 0) + " 条凭证并同步额度。", "Imported " + (r.imported || 0) + " credential(s) from JSON."));
+          const addN = typeof r.added === "number" ? r.added : (r.imported || 0);
+          const updN = typeof r.updated === "number" ? r.updated : 0;
+          const importMsg = updN > 0 && addN > 0
+            ? tr("JSON 导入完成：新增 " + addN + " 条，覆盖更新 " + updN + " 条凭证并同步额度。", "JSON import: added " + addN + ", updated " + updN + " credential(s).")
+            : updN > 0
+              ? tr("已覆盖更新 " + updN + " 条已有凭证并同步额度。", "Updated " + updN + " existing credential(s) in place.")
+              : tr("已从 JSON 文件批量导入 " + addN + " 条凭证并同步额度。", "Imported " + addN + " credential(s) from JSON.");
+          notify(importMsg);
           await loadConsoleData("?force=1");
         } catch (e) {
           notify(tr("批量导入失败: ", "Batch import failed: ") + e.message, true);
@@ -4412,8 +4588,8 @@ export function renderDashboardHtml(dashboardPath = "/dashboard", nonce = ""): s
       });
       if (typeof closeCredRowMenu === "function") closeCredRowMenu();
     }
-    let credRowMenuEl = null;
-    let credRowMenuTrigger = null;
+    var credRowMenuEl = null;
+    var credRowMenuTrigger = null;
     function closeCredRowMenu() {
       if (credRowMenuEl) {
         credRowMenuEl.classList.remove("open");
@@ -4472,8 +4648,11 @@ export function renderDashboardHtml(dashboardPath = "/dashboard", nonce = ""): s
       }
       closeCredRowMenu();
     });
+    document.addEventListener("keydown", (ev) => {
+      if (ev.key === "Escape") closeCredRowMenu();
+    });
     window.addEventListener("resize", closeCredRowMenu);
-    window.addEventListener("scroll", closeCredRowMenu, true);
+    window.addEventListener("scroll", closeCredRowMenu, { passive: true, capture: true });
     function openActDd(dd) {
       if (!dd) return;
       const trig = dd.querySelector(".act-dd-trigger");
@@ -5004,7 +5183,7 @@ export function renderDashboardHtml(dashboardPath = "/dashboard", nonce = ""): s
         const m = r.metrics || {};
         const ctxWin = Number(m.contextWindow || 0);
         const ctxTot = Number(m.totalTokens || 0) || ((m.inputTokens || 0) + (m.outputTokens || 0) + (m.cacheReadTokens || 0) + (m.cacheWriteTokens || 0));
-        const ctxPct = typeof m.contextPercent === "number"
+        const ctxPct = typeof m.contextPercent === "number" && Number.isFinite(m.contextPercent) && m.contextPercent > 0
           ? m.contextPercent
           : (ctxWin > 0 && ctxTot > 0 ? Math.round((ctxTot / ctxWin) * 1000) / 10 : null);
         const fmtCtxWinShort = (w) => {
@@ -5017,19 +5196,20 @@ export function renderDashboardHtml(dashboardPath = "/dashboard", nonce = ""): s
         };
 
         const sigItems = [];
-        if (ctxPct != null && (ctxWin > 0 || ctxTot > 0)) {
-          const lvl = ctxPct >= 80 ? " err" : ctxPct >= 65 ? " warn" : "";
+        if (ctxPct != null && Number.isFinite(ctxPct) && (ctxWin > 0 || ctxTot > 0)) {
+          const displayPct = Math.min(100, Math.max(0, ctxPct));
+          const lvl = displayPct >= 80 ? " err" : displayPct >= 65 ? " warn" : "";
           const ringCirc = 34.56;
-          const clampedPct = Math.min(100, Math.max(2, ctxPct));
+          const clampedPct = Math.min(100, Math.max(2, displayPct));
           const ringOffset = (ringCirc * (1 - clampedPct / 100)).toFixed(2);
-          const ctxTitle = tr("上下文窗口占用 ", "Context Window ") + ctxPct.toFixed(1) + '%' + (ctxWin > 0 ? (' / ' + fmtCtxWinShort(ctxWin)) : '') + (ctxTot > 0 ? (' (' + fmt(ctxTot) + ' tokens)') : '') + (ctxPct >= 80 ? tr(" · 建议新开线程", " · Consider new thread") : "");
+          const ctxTitle = tr("上下文窗口占用 ", "Context Window ") + displayPct.toFixed(1) + '%' + (ctxWin > 0 ? (' / ' + fmtCtxWinShort(ctxWin)) : '') + (ctxTot > 0 ? (' (' + fmt(ctxTot) + ' tokens)') : '') + (displayPct >= 80 ? tr(" · 建议新开线程", " · Consider new thread") : "");
           sigItems.push(
             '<span class="ctx-meter mono' + lvl + '" title="' + esc(ctxTitle) + '">' +
               '<svg class="ctx-ring" viewBox="0 0 16 16" aria-hidden="true">' +
                 '<circle class="ctx-ring-bg" cx="8" cy="8" r="5.5"/>' +
                 '<circle class="ctx-ring-fg" cx="8" cy="8" r="5.5" stroke-dasharray="34.56" stroke-dashoffset="' + ringOffset + '" transform="rotate(-90 8 8)"/>' +
               '</svg>' +
-              '<span>' + ctxPct.toFixed(1) + '%</span>' +
+              '<span>' + displayPct.toFixed(1) + '%</span>' +
             '</span>'
           );
         }
@@ -7148,11 +7328,12 @@ export function renderDashboardHtml(dashboardPath = "/dashboard", nonce = ""): s
       const seq = ++routingSaveSeq;
       setRoutingAutoSaveState("saving");
       try {
-        await api("/v1/admin/settings", {
+        const res = await api("/v1/admin/settings", {
           method: "POST",
           body: JSON.stringify(collectRoutingSettingsPayload())
         });
         if (seq !== routingSaveSeq) return;
+        if (lastConsoleData && res && res.settings) lastConsoleData.settings = res.settings;
         setRoutingAutoSaveState("saved", tr("已自动保存", "Auto-saved"));
         if ($("mStrategyTag") && $("cfgLbStrategy")) {
           $("mStrategyTag").textContent = $("cfgLbStrategy").value;
@@ -7276,7 +7457,8 @@ export function renderDashboardHtml(dashboardPath = "/dashboard", nonce = ""): s
         const defVal = (window.__defaultCustomAgentPrompt || "").trim();
         const normalized = val === defVal ? "" : val;
         try {
-          await api("/v1/admin/settings", { method: "POST", body: JSON.stringify({ customAgentPrompt: normalized }) });
+          const res = await api("/v1/admin/settings", { method: "POST", body: JSON.stringify({ customAgentPrompt: normalized }) });
+          if (lastConsoleData && res && res.settings) lastConsoleData.settings = res.settings;
           window.__activeCustomAgentPrompt = normalized;
           window.__syncPromptUiState();
           closePromptEditor();

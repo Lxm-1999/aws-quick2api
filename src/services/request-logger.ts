@@ -1,5 +1,6 @@
 import crypto from "node:crypto";
-import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
+import { renameSyncWithRetry, renameWithRetry } from "../core/fs-rename.js";
 import fsPromises from "node:fs/promises";
 import path from "node:path";
 import type { ParsedProtocolTurn, TurnTokenMetrics } from "../core/types.js";
@@ -42,6 +43,12 @@ export interface RequestTraceSummary {
   usedProxy?: boolean;
   /** Metadata-only boolean: true when warm_incremental failed/was evicted and fell back to cold replay. */
   warmFallbackToCold?: boolean;
+  /** Whole stale turns dropped by context compaction on this request. Absent = compaction did not run. */
+  compactedBlocks?: number;
+  /** Stale tool results shrunk to head+tail excerpts on this request. */
+  compactedExcerpts?: number;
+  /** Transcript size after compaction; compare with transcriptTotalChars to see how much history the model really received. */
+  compactedCharsAfter?: number;
   /** Metadata-only count: >0 when execution failed over across upstream accounts on this request. */
   accountFailoverCount?: number;
   /** Metadata-only boolean: true when the account had no custom Agent bound and ran on AWS Quick's default SYSTEM assistant. */
@@ -57,8 +64,6 @@ export interface RequestTraceSummary {
   hasThinking: boolean;
   upstreamSentChars: number;
   transcriptTotalChars: number;
-  /** Whole stale turns dropped by deterministic context compaction (absent = no compaction). */
-  compactedBlocks?: number;
   outputChars: number;
   metrics?: TurnTokenMetrics;
 }
@@ -191,10 +196,6 @@ export class RequestTraceLogger {
       agentMode?: string;
       thinkingEffort?: string;
       effectiveSystemPromptChars?: number;
-      /** Post-compaction transcript length (`executeTurnWithPool` folds stale turns away). */
-      transcriptChars?: number;
-      /** How many whole turns compaction dropped, for the dashboard's "compacted" badge. */
-      compactedBlocks?: number;
     }
   ): void {
     if (!traceId) return;
@@ -225,17 +226,6 @@ export class RequestTraceLogger {
     if (typeof meta.effectiveSystemPromptChars === "number" && Number.isFinite(meta.effectiveSystemPromptChars) && meta.effectiveSystemPromptChars >= 0) {
       rec.fullPromptChars = rec.transcriptTotalChars + meta.effectiveSystemPromptChars;
     }
-    if (typeof meta.transcriptChars === "number" && Number.isFinite(meta.transcriptChars) && meta.transcriptChars >= 0) {
-      // Compaction runs after `startTrace`, so the recorded length must be refreshed here or the
-      // dashboard keeps reporting the pre-compaction size forever.
-      rec.transcriptTotalChars = meta.transcriptChars;
-      if (typeof meta.effectiveSystemPromptChars === "number" && Number.isFinite(meta.effectiveSystemPromptChars)) {
-        rec.fullPromptChars = meta.transcriptChars + meta.effectiveSystemPromptChars;
-      }
-    }
-    if (typeof meta.compactedBlocks === "number" && meta.compactedBlocks > 0) {
-      rec.compactedBlocks = meta.compactedBlocks;
-    }
     if (meta.execMode === "parked_tool_resume") {
       rec.upstreamSentChars = Math.max(4, rec.toolResumeDeltaChars);
     } else if (meta.execMode === "warm_incremental") {
@@ -243,6 +233,29 @@ export class RequestTraceLogger {
     } else {
       rec.upstreamSentChars = rec.fullPromptChars;
     }
+  }
+
+  /** Content-free: record how much of the transcript compaction removed for this request. */
+  recordCompaction(
+    traceId: string | null,
+    turn: { compactedBlocks?: number; compactedExcerpts?: number; compactedCharsAfter?: number },
+  ): void {
+    if (!traceId || turn.compactedCharsAfter === undefined) return;
+    const rec = this.records.get(traceId);
+    if (!rec) return;
+    rec.compactedBlocks = turn.compactedBlocks ?? 0;
+    rec.compactedExcerpts = turn.compactedExcerpts ?? 0;
+    rec.compactedCharsAfter = turn.compactedCharsAfter;
+  }
+
+  resetTraceProgress(traceId: string | null): void {
+    if (!traceId) return;
+    const rec = this.records.get(traceId);
+    if (!rec) return;
+    rec.outputChars = 0;
+    rec.hasThinking = false;
+    rec.emittedToolCallsCount = 0;
+    rec.ttftMs = null;
   }
 
   /** Counts only; the text itself is discarded immediately. */
@@ -349,7 +362,7 @@ export class RequestTraceLogger {
       } catch {
         // Non-POSIX
       }
-      renameSync(tmpPath, this.filePath);
+      renameSyncWithRetry(tmpPath, this.filePath);
     } catch {
       try {
         unlinkSync(tmpPath);
@@ -419,7 +432,7 @@ export class RequestTraceLogger {
           }
           return;
         }
-        await fsPromises.rename(tmpPath, targetPath);
+        await renameWithRetry(tmpPath, targetPath);
       })
       .catch(async () => {
         try {
@@ -467,6 +480,13 @@ export class RequestTraceLogger {
           ...(typeof r.execMode === "string" ? { execMode: r.execMode } : {}),
           ...(r.usedProxy ? { usedProxy: true } : {}),
           ...(r.warmFallbackToCold ? { warmFallbackToCold: true } : {}),
+          ...(typeof r.compactedCharsAfter === "number"
+            ? {
+              compactedBlocks: typeof r.compactedBlocks === "number" ? r.compactedBlocks : 0,
+              compactedExcerpts: typeof r.compactedExcerpts === "number" ? r.compactedExcerpts : 0,
+              compactedCharsAfter: r.compactedCharsAfter,
+            }
+            : {}),
           ...(typeof r.accountFailoverCount === "number" && r.accountFailoverCount > 0
             ? { accountFailoverCount: r.accountFailoverCount }
             : {}),

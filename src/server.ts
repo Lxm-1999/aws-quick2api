@@ -26,7 +26,7 @@ import {
   openAiChatAdapter,
   openAiResponsesAdapter
 } from "./protocols/openai.js";
-import { ClientGatewayKeyManager } from "./services/client-keys.js";
+import { ClientGatewayKeyManager, type AuthenticatedClientIdentity } from "./services/client-keys.js";
 import { ModelAccessController } from "./services/model-access.js";
 import {
   contextWindowForModel,
@@ -36,6 +36,7 @@ import {
   resolveEffectiveCapabilityModelId,
   resolveKnownModelId,
   resolveModelSelection,
+  type ResolvedModelSelection,
 } from "./services/model-catalog.js";
 import { fetchAllAccountQuotas } from "./services/quota-service.js";
 import { RequestTraceLogger, type RequestProtocolTag } from "./services/request-logger.js";
@@ -44,7 +45,7 @@ import { readPackageVersion } from "./services/update-checker.js";
 import { UsageLedger } from "./services/usage-ledger.js";
 import { UsageTracker } from "./services/usage-tracker.js";
 import { redactSecrets } from "./utils/hash.js";
-import { classifyClient, sanitizeUserAgent } from "./utils/user-agent.js";
+import { classifyClient, isSideCallUserAgent, sanitizeUserAgent } from "./utils/user-agent.js";
 import { AdminAuthManager, AuthFailureThrottle, clientIpOf, isDirectLoopbackRequest } from "./web/admin-auth.js";
 import { localizeAdminError, resolveAdminLang } from "./web/admin-i18n.js";
 import { tryHandleWebAdminRoute } from "./web/admin-routes.js";
@@ -528,6 +529,47 @@ export function createGatewayServer(options: GatewayServerOptions): GatewayServe
     }
   }
 
+  /**
+   * Enforce global disabled-model and per-key allowlist rules.
+   * When Claude Code 2.1.x sends its implicit default `thinking: { type: "adaptive", display: "omitted" }`
+   * on a non-`-think` base model (e.g. `quick-smart` or `quick-balanced`), keep thinking enabled when the
+   * `-think` capability is permitted, or cleanly fall back to the base model with thinking `"off"` if only
+   * the base model is allowed (preventing spurious 403s on restricted keys/servers).
+   */
+  function enforceModelAccessWithAdaptiveFallback(
+    clientAuth: AuthenticatedClientIdentity,
+    canonicalModelId: string,
+    selection: ResolvedModelSelection,
+    rawBody: Record<string, unknown>,
+  ): { fallbackToBase: boolean } {
+    const effectiveModelId = resolveEffectiveCapabilityModelId(selection);
+    if (selection.implicitAdaptiveOmitted && effectiveModelId !== canonicalModelId) {
+      modelAccess.assertModelAllowed(canonicalModelId);
+      clientKeys.assertModelPermitted(clientAuth, canonicalModelId);
+      try {
+        modelAccess.assertModelAllowed(effectiveModelId);
+        clientKeys.assertModelPermitted(clientAuth, effectiveModelId);
+        return { fallbackToBase: false };
+      } catch (err) {
+        if (
+          err instanceof GatewayError &&
+          err.status === 403 &&
+          (err.code === "model_disabled" || err.code === "model_not_allowed_for_key")
+        ) {
+          selection.thinkingEffort = "off";
+          selection.explicitThinkingEffort = false;
+          return { fallbackToBase: true };
+        }
+        throw err;
+      }
+    }
+    modelAccess.assertModelAllowed(canonicalModelId, rawBody);
+    modelAccess.assertModelAllowed(effectiveModelId);
+    clientKeys.assertModelPermitted(clientAuth, canonicalModelId, rawBody);
+    clientKeys.assertModelPermitted(clientAuth, effectiveModelId);
+    return { fallbackToBase: false };
+  }
+
   async function* tapStreamWithTrace(
     events: AsyncGenerator<GatewayStreamEvent, void, unknown>,
     traceId: string | null,
@@ -541,7 +583,10 @@ export function createGatewayServer(options: GatewayServerOptions): GatewayServe
     let settled = false;
     try {
       for await (const ev of events) {
-        if (ev.type === "thinking") traceLogger.recordThinkingDelta(traceId, ev.text);
+        if (ev.type === "reset") {
+          traceLogger.resetTraceProgress(traceId);
+          doneReason = undefined;
+        } else if (ev.type === "thinking") traceLogger.recordThinkingDelta(traceId, ev.text);
         else if (ev.type === "text") traceLogger.recordTextDelta(traceId, ev.text);
         else if (ev.type === "tool_call_start") traceLogger.recordToolCallStart(traceId);
         else if (ev.type === "tool_call_end") traceLogger.recordToolCallCompleted(traceId);
@@ -580,6 +625,7 @@ export function createGatewayServer(options: GatewayServerOptions): GatewayServe
     let routedModel: string | undefined;
     let ttftMs: number | undefined;
     let status = 200;
+    let completed = false;
     let logged = false;
     const finish = () => {
       if (logged) return;
@@ -606,7 +652,9 @@ export function createGatewayServer(options: GatewayServerOptions): GatewayServe
     };
     try {
       for await (const ev of events) {
-        if (
+        if (ev.type === "reset") {
+          ttftMs = undefined;
+        } else if (
           ttftMs === undefined &&
           (ev.type === "text" || ev.type === "thinking" || ev.type === "tool_call_start" || ev.type === "tool_calls")
         ) {
@@ -624,10 +672,15 @@ export function createGatewayServer(options: GatewayServerOptions): GatewayServe
         }
         yield ev;
       }
+      completed = true;
     } catch (err) {
+      completed = true;
       status = mapSdkError(err).status;
       throw err;
     } finally {
+      if (!completed && status === 200) {
+        status = 499;
+      }
       // Also covers a client that disconnects mid-stream (generator return()).
       finish();
     }
@@ -665,8 +718,20 @@ export function createGatewayServer(options: GatewayServerOptions): GatewayServe
       proxyByKey: (k) => keyPool.proxyUrlForKey(k),
     });
 
+    const annotatedReports = reports.map((rep, idx) => {
+      const rawKey = rawKeys[idx];
+      const allNow = keyPool.allManagedKeys();
+      const matchedSlot =
+        (rawKey ? allNow.find((m) => m.rawKey === rawKey) : undefined) ||
+        (targetManaged[idx]
+          ? allNow.find((m) => m.slotId === keyPool.resolveSlotId(targetManaged[idx]!.slotId))
+          : undefined);
+      const slotId = matchedSlot?.slotId ?? (targetManaged[idx] ? keyPool.resolveSlotId(targetManaged[idx]!.slotId) : undefined);
+      return slotId ? { ...rep, slotId } : rep;
+    });
+
     rawKeys.forEach((rawKey, idx) => {
-      const rep = reports[idx];
+      const rep = annotatedReports[idx];
       if (rep) {
         keyPool.updateSlotQuotaCache(rawKey, rep.identity, rep.quota, rep.bot, {
           cloudSessionCount: rep.cloudSessionCount,
@@ -700,7 +765,7 @@ export function createGatewayServer(options: GatewayServerOptions): GatewayServe
         }
       }
     });
-    return reports;
+    return annotatedReports;
   };
 
   // Upstream quota is fetched on explicit admin action AND as a single debounced one-shot probe
@@ -896,11 +961,7 @@ export function createGatewayServer(options: GatewayServerOptions): GatewayServe
           const countBodyObj =
             body && typeof body === "object" && !Array.isArray(body) ? (body as Record<string, unknown>) : {};
           const { selection: countSelection } = resolveModelSelection(rawCountModel, countBodyObj);
-          const effectiveCountModelId = resolveEffectiveCapabilityModelId(countSelection);
-          modelAccess.assertModelAllowed(canonicalModelId, countBodyObj);
-          modelAccess.assertModelAllowed(effectiveCountModelId);
-          clientKeys.assertModelPermitted(clientAuth, canonicalModelId, countBodyObj);
-          clientKeys.assertModelPermitted(clientAuth, effectiveCountModelId);
+          enforceModelAccessWithAdaptiveFallback(clientAuth, canonicalModelId, countSelection, countBodyObj);
         }
         sendJson(res, 200, { input_tokens: estimateAnthropicTokens(body) }, { allowCors: true });
         return;
@@ -911,6 +972,9 @@ export function createGatewayServer(options: GatewayServerOptions): GatewayServe
         const clientAuth = authenticateProtocolClient(req, { checkQuotaCap: true });
         const body = await readJsonBody(req, res, config.maxBodyBytes);
         const turn = protocolAdapter.parse(body, req.headers, abortController.signal);
+        // Client side calls (ZCode goal verifier / memory extractor) reuse the main conversation's
+        // session id but carry unrelated prompts; keep them out of the session ledger.
+        if (isSideCallUserAgent(sanitizeUserAgent(req.headers["user-agent"]))) turn.sideCall = true;
         const clientKeyId = clientAuth.kind === "gateway_key" ? clientAuth.keyId : undefined;
         turn.scope = clientKeyId ?? "master";
         if (turn.conversationKey) turn.conversationKey = `${turn.scope}:${turn.conversationKey}`;
@@ -997,15 +1061,21 @@ export function createGatewayServer(options: GatewayServerOptions): GatewayServe
               userAgent: ua,
             })
             : null;
+          let reqSelection: ResolvedModelSelection;
           try {
             const canonicalModelId = resolveKnownModelId(turn.requestedModel) ?? turn.requestedModel;
             await assertModelExists(canonicalModelId, clientAuth.accountGroup);
-            const { selection: reqSelection } = resolveModelSelection(turn.requestedModel, turn.rawBody);
-            const effectiveModelId = resolveEffectiveCapabilityModelId(reqSelection);
-            modelAccess.assertModelAllowed(canonicalModelId, turn.rawBody);
-            modelAccess.assertModelAllowed(effectiveModelId);
-            clientKeys.assertModelPermitted(clientAuth, canonicalModelId, turn.rawBody);
-            clientKeys.assertModelPermitted(clientAuth, effectiveModelId);
+            reqSelection = resolveModelSelection(turn.requestedModel, turn.rawBody).selection;
+            const { fallbackToBase } = enforceModelAccessWithAdaptiveFallback(
+              clientAuth,
+              canonicalModelId,
+              reqSelection,
+              turn.rawBody,
+            );
+            if (fallbackToBase) {
+              const { thinking: _omittedAdaptiveThinking, ...restBody } = turn.rawBody;
+              turn.rawBody = restBody;
+            }
             clientKeys.tryReserveRequest(clientKeyId);
           } catch (err) {
             const gwErr = mapSdkError(err);
@@ -1050,6 +1120,7 @@ export function createGatewayServer(options: GatewayServerOptions): GatewayServe
             keyPool,
             (meta) => {
               traceLogger.bindExecutionMeta(traceId, meta);
+              traceLogger.recordCompaction(traceId, turn);
               ledgerMeta.account = meta.accountLabel || meta.maskedKey;
               ledgerMeta.execMode = meta.execMode;
               ledgerMeta.usedProxy = Boolean(meta.usedProxy);
@@ -1090,7 +1161,9 @@ export function createGatewayServer(options: GatewayServerOptions): GatewayServe
                 (protocolEntry.tag === "anthropic-messages" && turn.tools.length > 0) ||
                 turn.images.length > 0 ||
                 (turn.files && turn.files.length > 0) ||
-                /(?:smart|think|max)/i.test(turn.requestedModel)
+                reqSelection.agentMode === "smart" ||
+                reqSelection.agentMode === "advanced" ||
+                (Boolean(reqSelection.thinkingEffort) && reqSelection.thinkingEffort !== "off")
               ) {
                 flushEarly = true;
               } else {

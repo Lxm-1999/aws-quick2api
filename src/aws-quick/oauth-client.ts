@@ -562,12 +562,19 @@ export async function startOAuthPkceFlow(params: {
   // Bind a temporary local HTTP server for automatic browser callback (falls back to ephemeral port)
   const server = http.createServer();
   await new Promise<void>((resolve, reject) => {
-    server.once("error", () => {
+    const onBindErr = () => {
       // Fallback to ephemeral port 0 if preferred port is busy
       server.once("error", reject);
-      server.listen(0, "127.0.0.1", () => resolve());
+      server.listen(0, "127.0.0.1", () => {
+        server.off("error", reject);
+        resolve();
+      });
+    };
+    server.once("error", onBindErr);
+    server.listen(params.callbackPort ?? 18080, "127.0.0.1", () => {
+      server.off("error", onBindErr);
+      resolve();
     });
-    server.listen(params.callbackPort ?? 18080, "127.0.0.1", () => resolve());
   });
   const addr = server.address();
   const port = typeof addr === "object" && addr ? addr.port : 18080;
@@ -1025,6 +1032,7 @@ async function callOAuthQbsEvent(
       proxyUrl,
     );
     if (resp.status === 401 && !refreshedOn401) {
+      await resp.text().catch(() => "");
       refreshedOn401 = true;
       forceRefresh = true;
       failedAccessToken = accessToken;
@@ -1060,7 +1068,11 @@ async function callOAuthQbsEvent(
     }
     if (!resp.ok) {
       const summary = await readShortBodySummary();
-      throw new Error(`qbs-event ${path} failed (${resp.status})${summary ? `: ${summary}` : ""}`);
+      const err = new Error(`qbs-event ${path} failed (${resp.status})${summary ? `: ${summary}` : ""}`);
+      if (resp.status === 401 && refreshedOn401) {
+        (err as Error & { oauthAlreadyRefreshed?: boolean }).oauthAlreadyRefreshed = true;
+      }
+      throw err;
     }
     let envelope: {
       errorMessage?: unknown;
@@ -1114,7 +1126,11 @@ async function callOAuthQbsEvent(
         await sleepWithAbort(jitterMs * (attempt + 1), signal);
         continue;
       }
-      throw new Error(`qbs-event ${path} failed (inner ${innerStatus})${bodySnippet ? `: ${bodySnippet}` : ""}`);
+      const err = new Error(`qbs-event ${path} failed (inner ${innerStatus})${bodySnippet ? `: ${bodySnippet}` : ""}`);
+      if (innerStatus === 401 && refreshedOn401) {
+        (err as Error & { oauthAlreadyRefreshed?: boolean }).oauthAlreadyRefreshed = true;
+      }
+      throw err;
     }
     if (typeof apiResp?.body === "string") {
       if (!apiResp.body.trim()) return {};
@@ -1526,6 +1542,7 @@ export async function uploadOAuthBinaryAttachment(
       proxyUrl,
     );
     if (upRes.status === 401 && !refreshedOnUpload401) {
+      await upRes.text().catch(() => "");
       refreshedOnUpload401 = true;
       ({ accessToken } = await resolveOAuthAccessToken(cred, true, proxyUrl, { failedAccessToken: accessToken }));
       attempt -= 1;
@@ -1541,7 +1558,11 @@ export async function uploadOAuthBinaryAttachment(
   if (!upRes.ok) {
     const errBody = await upRes.text().catch(() => "");
     const detail = sanitizeSmithyUploadError(errBody);
-    throw new Error(`upload-attachment failed (${upRes.status})${detail ? `: ${detail}` : ""}`);
+    const err = new Error(`upload-attachment failed (${upRes.status})${detail ? `: ${detail}` : ""}`);
+    if (upRes.status === 401 && refreshedOnUpload401) {
+      (err as Error & { oauthAlreadyRefreshed?: boolean }).oauthAlreadyRefreshed = true;
+    }
+    throw err;
   }
   const upJson = (await upRes.json()) as { attachmentId?: string; id?: string };
   const attachmentId = (upJson.attachmentId || upJson.id || "").trim();
@@ -1600,7 +1621,11 @@ export async function uploadOAuthBinaryAttachment(
     }
     if (!dlpRes.ok) {
       await dlpRes.text().catch(() => "");
-      throw new Error(`attachment-dlp-status failed (${dlpRes.status})`);
+      const err = new Error(`attachment-dlp-status failed (${dlpRes.status})`);
+      if (dlpRes.status === 401 && refreshedOnDlp401) {
+        (err as Error & { oauthAlreadyRefreshed?: boolean }).oauthAlreadyRefreshed = true;
+      }
+      throw err;
     }
     const dlpJson = (await dlpRes.json()) as {
       dlpJobStatus?: string;

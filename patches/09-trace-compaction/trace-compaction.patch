@@ -1,0 +1,87 @@
+diff --git a/src/services/request-logger.ts b/src/services/request-logger.ts
+--- a/src/services/request-logger.ts
++++ b/src/services/request-logger.ts
+@@ -42,6 +42,12 @@ export interface RequestTraceSummary {
+   usedProxy?: boolean;
+   /** Metadata-only boolean: true when warm_incremental failed/was evicted and fell back to cold replay. */
+   warmFallbackToCold?: boolean;
++  /** Whole stale turns dropped by context compaction on this request. Absent = compaction did not run. */
++  compactedBlocks?: number;
++  /** Stale tool results shrunk to head+tail excerpts on this request. */
++  compactedExcerpts?: number;
++  /** Transcript size after compaction; compare with transcriptTotalChars to see how much history the model really received. */
++  compactedCharsAfter?: number;
+   /** Metadata-only count: >0 when execution failed over across upstream accounts on this request. */
+   accountFailoverCount?: number;
+   /** Metadata-only boolean: true when the account had no custom Agent bound and ran on AWS Quick's default SYSTEM assistant. */
+@@ -228,6 +234,19 @@ export class RequestTraceLogger {
+     }
+   }
+ 
++  /** Content-free: record how much of the transcript compaction removed for this request. */
++  recordCompaction(
++    traceId: string | null,
++    turn: { compactedBlocks?: number; compactedExcerpts?: number; compactedCharsAfter?: number },
++  ): void {
++    if (!traceId || turn.compactedCharsAfter === undefined) return;
++    const rec = this.records.get(traceId);
++    if (!rec) return;
++    rec.compactedBlocks = turn.compactedBlocks ?? 0;
++    rec.compactedExcerpts = turn.compactedExcerpts ?? 0;
++    rec.compactedCharsAfter = turn.compactedCharsAfter;
++  }
++
+   resetTraceProgress(traceId: string | null): void {
+     if (!traceId) return;
+     const rec = this.records.get(traceId);
+@@ -460,6 +479,13 @@ export class RequestTraceLogger {
+           ...(typeof r.execMode === "string" ? { execMode: r.execMode } : {}),
+           ...(r.usedProxy ? { usedProxy: true } : {}),
+           ...(r.warmFallbackToCold ? { warmFallbackToCold: true } : {}),
++          ...(typeof r.compactedCharsAfter === "number"
++            ? {
++              compactedBlocks: typeof r.compactedBlocks === "number" ? r.compactedBlocks : 0,
++              compactedExcerpts: typeof r.compactedExcerpts === "number" ? r.compactedExcerpts : 0,
++              compactedCharsAfter: r.compactedCharsAfter,
++            }
++            : {}),
+           ...(typeof r.accountFailoverCount === "number" && r.accountFailoverCount > 0
+             ? { accountFailoverCount: r.accountFailoverCount }
+             : {}),
+diff --git a/src/server.ts b/src/server.ts
+--- a/src/server.ts
++++ b/src/server.ts
+@@ -1117,6 +1117,7 @@ export function createGatewayServer(options: GatewayServerOptions): GatewayServe
+             keyPool,
+             (meta) => {
+               traceLogger.bindExecutionMeta(traceId, meta);
++              traceLogger.recordCompaction(traceId, turn);
+               ledgerMeta.account = meta.accountLabel || meta.maskedKey;
+               ledgerMeta.execMode = meta.execMode;
+               ledgerMeta.usedProxy = Boolean(meta.usedProxy);
+diff --git a/src/core/engine.ts b/src/core/engine.ts
+--- a/src/core/engine.ts
++++ b/src/core/engine.ts
+@@ -1113,6 +1113,8 @@ export class QuickExecutionEngine {
+     if (compacted.droppedBlocks > 0 || (compacted.excerptedBlocks ?? 0) > 0) {
+       turn.fullTranscriptText = compacted.text;
+       turn.compactedBlocks = compacted.droppedBlocks;
++      turn.compactedExcerpts = compacted.excerptedBlocks ?? 0;
++      turn.compactedCharsAfter = compacted.charsAfter;
+       console.warn(
+         JSON.stringify({
+           event: "context_compacted",
+diff --git a/src/core/types.ts b/src/core/types.ts
+--- a/src/core/types.ts
++++ b/src/core/types.ts
+@@ -104,6 +104,10 @@ export interface ParsedProtocolTurn {
+   fullTranscriptText: string;
+   /** Whole stale turns dropped by deterministic compaction this turn (diagnostics only). */
+   compactedBlocks?: number;
++  /** Stale tool results shrunk to head+tail excerpts by compaction this turn (diagnostics only). */
++  compactedExcerpts?: number;
++  /** Transcript length after compaction; absent when compaction did not run. */
++  compactedCharsAfter?: number;
+   priorPrefixHash?: string;
+   currentInputPrefixHash?: string;
+   /** Number of completed assistant turns preceding the current user/tool input group. */

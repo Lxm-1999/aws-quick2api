@@ -1,5 +1,6 @@
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
-import { mkdir, rename, unlink, writeFile } from "node:fs/promises";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { renameSyncWithRetry, renameWithRetry } from "../core/fs-rename.js";
+import { mkdir, unlink, writeFile } from "node:fs/promises";
 import path from "node:path";
 
 /**
@@ -205,7 +206,7 @@ export class UsageLedger {
       mkdirSync(path.dirname(this.filePath), { recursive: true });
       const tmp = `${this.filePath}.${process.pid}.${++this.tmpSeq}.tmp`;
       writeFileSync(tmp, JSON.stringify({ v: 1, buckets: [...this.buckets.values()], recent: this.recent.slice(0, 30) }), { mode: 0o600 });
-      renameSync(tmp, this.filePath);
+      renameSyncWithRetry(tmp, this.filePath);
     } catch {
       this.dirty = true; // keep counting in memory; retry on the next flush
     }
@@ -228,7 +229,7 @@ export class UsageLedger {
             await unlink(tmp).catch(() => { });
             return;
           }
-          await rename(tmp, filePath);
+          await renameWithRetry(tmp, filePath);
         } catch {
           await unlink(tmp).catch(() => { });
           if (epoch === this.writeEpoch) this.dirty = true;

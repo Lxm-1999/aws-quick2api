@@ -64,6 +64,8 @@ export interface BotQuotaView {
 }
 
 export interface AccountQuotaReport {
+  /** Resolved slot identifier populated by `syncKeyQuotas` so batch/single rechecks never collide on `maskedKey`. */
+  slotId?: string;
   maskedKey: string;
   status: "ok" | "error";
   bot?: BotQuotaView;

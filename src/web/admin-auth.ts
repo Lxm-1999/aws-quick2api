@@ -1,5 +1,6 @@
 import crypto from "node:crypto";
-import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
+import { renameSyncWithRetry } from "../core/fs-rename.js";
 import net from "node:net";
 import path from "node:path";
 import type http from "node:http";
@@ -504,8 +505,6 @@ export class AdminAuthManager {
     if (/[\x00-\x1f\x7f]/.test(trimmed) || trimmed.length > 128) {
       throw new GatewayError("New admin password must be 128 chars or fewer with no control characters.", 400, "invalid_password");
     }
-    this.adminPassword = trimmed;
-    this.signingSecret = this.rotateSecret();
     let persistedInDataDir = false;
     if (this.passwordFilePath) {
       const dir = path.dirname(this.passwordFilePath);
@@ -518,7 +517,7 @@ export class AdminAuthManager {
           { mode: 0o600 },
         );
         try { chmodSync(tmp, 0o600); } catch { }
-        renameSync(tmp, this.passwordFilePath);
+        renameSyncWithRetry(tmp, this.passwordFilePath);
         persistedInDataDir = true;
       } catch {
         try { unlinkSync(tmp); } catch { }
@@ -530,6 +529,8 @@ export class AdminAuthManager {
       if (!persistedInDataDir) throw err;
       // `.env` may be mounted read-only in Docker; password is safely stored in `${dataDir}/admin-password.json`.
     }
+    this.adminPassword = trimmed;
+    this.signingSecret = this.rotateSecret();
     return this.issueSessionToken();
   }
 

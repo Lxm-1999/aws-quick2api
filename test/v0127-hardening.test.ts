@@ -1694,8 +1694,8 @@ describe("v0.1.27 hardening, Issue #19 compaction, and PR #20 fast-mode hijack r
     const { clientIpOf } = await import("../src/web/admin-auth.js");
     const { UpstreamKeyPool } = await import("../src/core/key-pool.js");
 
-    // 1. P0-01: package.json & update-checker report 0.1.29
-    assert.equal(readPackageVersion(), "0.1.29");
+    // 1. P0-01: package.json & update-checker report 0.1.30
+    assert.equal(readPackageVersion(), "0.1.30");
 
     // 2. P1-11: redactSecrets covers semicolon Web cookies, single-token proxies, OIDC refresh tokens & email masking
     const redactedWeb = redactSecrets(
@@ -2072,7 +2072,7 @@ describe("v0.1.27 hardening, Issue #19 compaction, and PR #20 fast-mode hijack r
   it("Issue #19 follow-up: compacts 115-220+ MCP tools without slicing Schemas JSON into user_message and scrubs CLI directives inside <system-reminder>", async () => {
     const { buildToolBridgePrompt, normalizeSystemReminderTagsForUpstream } = await import("../src/core/tool-bridge.js");
     const { defaultPromptPipeline } = await import("../src/core/prompt-pipeline.js");
-    const { jsonStringUtf8Bytes, MAX_INLINE_CUSTOM_PROMPT_BYTES, splitPromptIntoSafeChunks } = await import("../src/core/media-utils.js");
+    const { jsonStringUtf8Bytes, MAX_INLINE_CUSTOM_PROMPT_BYTES, MAX_INLINE_CUSTOM_PROMPT_BYTES_RELAXED, splitPromptIntoSafeChunks } = await import("../src/core/media-utils.js");
 
     // 1. 115 tools (28 Claude Code + 87 `mcp__ccd_*` / `mcp__Claude_Browser__*` tools) stay well below 44KB custom_prompt ceiling
     const base28 = [
@@ -2117,7 +2117,11 @@ describe("v0.1.27 hardening, Issue #19 compaction, and PR #20 fast-mode hijack r
       sanitizeMode: "false",
       hasActiveClientTools: true,
     });
-    assert.ok(pipe115.customPrompt && jsonStringUtf8Bytes(pipe115.customPrompt) <= MAX_INLINE_CUSTOM_PROMPT_BYTES);
+    // NOTE: the ceiling is dynamic since the relaxed-cap change. A 15KB system prompt + 32KB tool
+    // bridge is ALREADY over the 44KB default, so resolveInlineCustomPromptCap legitimately raises
+    // it to the relaxed value (57KB, which still leaves ~2.6KB inside the 59,600B single-frame text
+    // budget). Asserting the old constant here would forbid the exact case the relaxation exists for.
+    assert.ok(pipe115.customPrompt && jsonStringUtf8Bytes(pipe115.customPrompt) <= MAX_INLINE_CUSTOM_PROMPT_BYTES_RELAXED);
     const split115 = splitPromptIntoSafeChunks("梳理项目代码和文件", pipe115.customPrompt);
     assert.equal(split115.chunks.length, 1, "115-tool Turn 1 must fit cleanly in 1 single frame");
     assert.ok(!split115.chunks[0]!.includes("Output format preference:"), "tool-bridge header must NEVER spill into user_message");
@@ -2765,13 +2769,13 @@ describe("v0.1.27 hardening, Issue #19 compaction, and PR #20 fast-mode hijack r
           capturedCustomPrompts.push(String(inner.payload?.custom_prompt || ""));
           const tid = String(inner.payload?.thread_id || "th-hs");
           sendCloudOut(ws, { type: "message_start", thread_id: tid, payload: { role: "assistant" } });
-          sendCloudOut(ws, { type: "text_delta", thread_id: tid, payload: { text: "OK" } });
+          sendCloudOut(ws, { type: "text_delta", thread_id: tid, payload: { delta: "OK" } });
           sendCloudOut(ws, {
             type: "turn_usage",
             thread_id: tid,
             payload: { input_tokens: 10, output_tokens: 2, total_tokens: 12, model: "us.anthropic.claude-sonnet-5-5" },
           });
-          sendCloudOut(ws, { type: "turn_complete", thread_id: tid, payload: {} });
+          sendCloudOut(ws, { type: "message_complete", thread_id: tid, payload: {} });
         });
       });
     });
@@ -2908,6 +2912,7 @@ describe("v0.1.27 hardening, Issue #19 compaction, and PR #20 fast-mode hijack r
           client.terminate();
         } catch { }
       }
+      gw.server.closeAllConnections?.();
       await gw.close();
       await new Promise<void>((resolve) => wss.close(() => mockUpstream.close(() => resolve())));
       rmSync(tmpDir, { recursive: true, force: true });

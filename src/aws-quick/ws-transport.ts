@@ -453,8 +453,12 @@ export async function deleteCloudSessionsForKey(
         clearTimeout(sendTimer);
         sendTimer = null;
       }
-      for (const id of targets) {
-        ws.send(encodeFrame({ type: "session_delete", payload: { session_id: id } }));
+      try {
+        for (const id of targets) {
+          ws.send(encodeFrame({ type: "session_delete", payload: { session_id: id } }));
+        }
+      } catch (err) {
+        cleanup(() => reject(err));
       }
     };
     const timer = setTimeout(() => cleanup(() => resolve(deleted)), 8_000);
@@ -479,17 +483,22 @@ export async function deleteCloudSessionsForKey(
     ws.once("close", () => cleanup(() => resolve(deleted)));
     const onDeleteOpen = () => {
       if (settled || ws.readyState !== WebSocket.OPEN) return;
-      ws.send(
-        encodeFrame({
-          type: "session_connect",
-          payload: {
-            ...(actorArn ? { actor_id: actorArn } : {}),
-            surfaceType,
-            outpostId,
-            appVersion,
-          },
-        }),
-      );
+      try {
+        ws.send(
+          encodeFrame({
+            type: "session_connect",
+            payload: {
+              ...(actorArn ? { actor_id: actorArn } : {}),
+              surfaceType,
+              outpostId,
+              appVersion,
+            },
+          }),
+        );
+      } catch (err) {
+        cleanup(() => reject(err));
+        return;
+      }
       sendTimer = setTimeout(() => triggerDeleteBatch(), 250);
       sendTimer.unref?.();
     };

@@ -138,7 +138,7 @@ export function localizeAdminMessage(msg: string, lang: AdminLang): string {
   const modelNotFound = /^Model '([^']+)' not found\.$/.exec(msg);
   if (modelNotFound) return `模型 '${modelNotFound[1]}' 不存在或暂未开放。`;
 
-  const agentLen = /^Agent (name|description|instructions) must be (\d+) characters or fewer\.$/.exec(msg);
+  const agentLen = /^Agent `?(name|description|instructions)`? must be ([\d,]+) characters or fewer\.$/.exec(msg);
   if (agentLen) {
     const fieldZh = agentLen[1] === "name" ? "名称" : agentLen[1] === "description" ? "描述" : "指令";
     return `智能体${fieldZh}长度不能超过 ${agentLen[2]} 个字符。`;

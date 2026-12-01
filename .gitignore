@@ -15,9 +15,6 @@ usage-ledger.json.*
 request-traces.json
 request-traces.json.*
 pool-state.json
-# LOCAL PATCH: backups of the pool state carry every account's OAuth credentials. The bare
-# `pool-state.json` rule below is an exact match, so `pool-state.json.bak-*` slipped through and
-# was one `git add -A` away from being committed.
 pool-state.json.*
 model-access.json
 model-access.json.*
@@ -35,6 +32,14 @@ data/
 .DS_Store
 Thumbs.db
 *-star
+# Contains full conversation content (verbatim turns); must never be committed.
+session-ledger.json
+session-ledger.json.bak-*
 
-# local hotfix backups (not upstream)
+# runtime backups and one-off deploy scripts (may contain tokens / conversation data)
+pool-state.backup-*.json
+session-ledger.backup-*.json
+tmp-redeploy.sh
+
+# local scratch dir with admin tokens, request bodies and asar dumps
 .local-fixes/

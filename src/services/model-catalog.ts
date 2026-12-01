@@ -174,11 +174,20 @@ export function resolveKnownModelId(requestedModel: string | undefined): string 
   return matchKnownModel(requestedModel).found?.id ?? null;
 }
 
+export interface ResolvedModelSelection extends ModelSelection {
+  /**
+   * True when thinking effort was promoted solely by Claude Code's implicit default
+   * `thinking: { type: "adaptive", display: "omitted" }` on a non-`-think` base model
+   * (no explicit effort override in model ID or request body).
+   */
+  implicitAdaptiveOmitted?: boolean;
+}
+
 export function resolveModelSelection(
   requestedModel: string | undefined,
   body: Record<string, unknown> = {},
   _modelSchema?: SDKModel,
-): { selection: ModelSelection; canonicalId: string } {
+): { selection: ResolvedModelSelection; canonicalId: string } {
   const { found: matched, bracketParams, suffixEffort } = matchKnownModel(requestedModel);
   if (!matched) {
     throw new GatewayError(`Model '${requestedModel}' not found.`, 404, "model_not_found", "model");
@@ -266,13 +275,26 @@ export function resolveModelSelection(
   }
 
   const explicitThinkingEffort = Boolean(thinkingDisabled || explicitBodyEffort || explicitModelEffort);
+  const effectiveThinkingEffort: QuickThinkingEffort = found.agentMode === "fast" ? "off" : effort;
+  const implicitAdaptiveOmitted = Boolean(
+    !thinkingDisabled &&
+    !explicitBodyEffort &&
+    !explicitModelEffort &&
+    body.enable_thinking !== true &&
+    found.thinkingEffort === "off" &&
+    found.agentMode !== "fast" &&
+    thinkingObj?.type === "adaptive" &&
+    thinkingObj?.display === "omitted" &&
+    effectiveThinkingEffort !== "off",
+  );
 
   return {
     selection: {
       model: found.id,
       agentMode: found.agentMode,
-      thinkingEffort: found.agentMode === "fast" ? "off" : effort,
+      thinkingEffort: effectiveThinkingEffort,
       explicitThinkingEffort,
+      ...(implicitAdaptiveOmitted ? { implicitAdaptiveOmitted: true } : {}),
     },
     canonicalId: found.id,
   };

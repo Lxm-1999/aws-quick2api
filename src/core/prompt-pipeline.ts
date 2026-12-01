@@ -1,4 +1,9 @@
-import { jsonStringUtf8Bytes, MAX_INLINE_CUSTOM_PROMPT_BYTES } from "./media-utils.js";
+import {
+  jsonStringUtf8Bytes,
+  MAX_INLINE_CUSTOM_PROMPT_BYTES,
+  MIN_FINAL_TEXT_ROOM_BYTES,
+  resolveInlineCustomPromptCap,
+} from "./media-utils.js";
 import {
   defaultSystemPromptStrategyRegistry,
   runIdeBoilerplateTrim,
@@ -22,7 +27,8 @@ import type { NormalizedTool, SanitizeClientSystemPromptMode } from "./types.js"
  */
 export interface PromptPipelineContext {
   readonly rawSystemPrompt: string;
-  readonly structuredOutputPrompt: string;
+  /** Mutable working structured-output rule (may be compacted under single-frame budget pressure). */
+  structuredOutputPrompt: string;
   readonly toolBridgePrompt: string;
   readonly sanitizeMode: SanitizeClientSystemPromptMode;
   readonly hasActiveClientTools: boolean;
@@ -30,7 +36,7 @@ export interface PromptPipelineContext {
   readonly slotId?: string;
   /** Mutable working system prompt text transformed across stages. */
   sysText: string;
-  /** Trace of stages that actually modified `sysText`, for observability & telemetry. */
+  /** Trace of stages that actually modified `sysText` or `structuredOutputPrompt`, for observability & telemetry. */
   appliedStages: string[];
   /** Non-empty when compaction reduced an overflowing/bloated system prompt. */
   compactionEvent?: {
@@ -39,6 +45,136 @@ export interface PromptPipelineContext {
     afterBytes: number;
     maxSysBytes?: number;
   };
+}
+
+function compactStructuredOutputPromptToBudget(structRule: string, maxBytes: number): string {
+  if (!structRule || maxBytes <= 0) return "";
+  if (jsonStringUtf8Bytes(structRule) <= maxBytes) return structRule;
+
+  // Step 1: Minify any embedded pretty-printed JSON schema object and strip redundant indentation/blank lines.
+  let minified = structRule;
+  const firstBrace = minified.indexOf("{");
+  const lastBrace = minified.lastIndexOf("}");
+  if (firstBrace !== -1 && lastBrace > firstBrace) {
+    const candidate = minified.slice(firstBrace, lastBrace + 1);
+    try {
+      const parsed = JSON.parse(candidate);
+      minified = `${minified.slice(0, firstBrace)}${JSON.stringify(parsed)}${minified.slice(lastBrace + 1)}`;
+    } catch {
+      // Not a standalone JSON block; fall through to whitespace compaction
+    }
+  }
+  minified = minified
+    .replace(/\r\n/g, "\n")
+    .replace(/\n[ \t]+/g, "\n")
+    .replace(/[ \t]{2,}/g, " ")
+    .replace(/\n{3,}/g, "\n\n")
+    .trim();
+
+  if (jsonStringUtf8Bytes(minified) <= maxBytes) return minified;
+
+  // Step 2: Still above budget — truncate safely while preserving a clear JSON-output directive.
+  const suffix =
+    "\n[... JSON schema truncated to fit single-frame budget; output a single strictly valid JSON value matching the fields above ...]";
+  const suffixBytes = jsonStringUtf8Bytes(suffix);
+  const headBudget = maxBytes - suffixBytes - 32;
+  if (headBudget <= 64) {
+    const fallbackNote = "Output ONLY a single strictly valid JSON value matching the requested schema.";
+    return jsonStringUtf8Bytes(fallbackNote) <= maxBytes ? fallbackNote : fallbackNote.slice(0, Math.max(0, maxBytes));
+  }
+
+  let end = 0;
+  let bytes = 0;
+  while (end < minified.length) {
+    const c0 = minified.charCodeAt(end);
+    const step =
+      c0 >= 0xd800 &&
+      c0 <= 0xdbff &&
+      end + 1 < minified.length &&
+      minified.charCodeAt(end + 1) >= 0xdc00 &&
+      minified.charCodeAt(end + 1) <= 0xdfff
+        ? 2
+        : 1;
+    const glyph = minified.slice(end, end + step);
+    const chBytes = jsonStringUtf8Bytes(glyph) - 2;
+    if (bytes + chBytes > headBudget) break;
+    bytes += chBytes;
+    end += step;
+  }
+  return `${minified.slice(0, end).trimEnd()}${suffix}`;
+}
+
+function applySingleFrameBudgetToContext(ctx: PromptPipelineContext): void {
+  const measureTotal = () =>
+    jsonStringUtf8Bytes(
+      [ctx.sysText, ctx.structuredOutputPrompt, ctx.toolBridgePrompt].filter(Boolean).join("\n\n"),
+    );
+
+  // NOTE: the ceiling is not a constant. A real ZCode session ships 44,429B of system prompt plus
+  // 9,700B of tool bridge = 54,129B, which is over the 44KB constant but comfortably inside a single
+  // 62KB frame. Using the constant clamped the prompt on EVERY request (5 consecutive
+  // `system_prompt_overflow_compacted` events in one turn batch) and cut skill/rule text the model
+  // needed. `resolveInlineCustomPromptCap` returns the relaxed ceiling only when the client actually
+  // sends a prompt that large, so ordinary callers keep the conservative limit.
+  const beforeTotalBytes = measureTotal();
+  const capBytes = resolveInlineCustomPromptCap(beforeTotalBytes);
+  if (beforeTotalBytes <= capBytes) return;
+
+  const beforeSysBytes = ctx.sysText ? jsonStringUtf8Bytes(ctx.sysText) : 0;
+  let compactedSys = false;
+  let maxSysBytesUsed: number | undefined;
+
+  if (ctx.sysText) {
+    const reservedNonSysBytes =
+      jsonStringUtf8Bytes([ctx.structuredOutputPrompt, ctx.toolBridgePrompt].filter(Boolean).join("\n\n")) + 128;
+    const maxSysBytes = Math.max(2_048, capBytes - MIN_FINAL_TEXT_ROOM_BYTES - reservedNonSysBytes);
+    const compacted = compactOverflowingSystemPromptForCustomSlot(ctx.sysText, maxSysBytes);
+    if (compacted !== ctx.sysText) {
+      ctx.sysText = compacted;
+      compactedSys = true;
+      maxSysBytesUsed = maxSysBytes;
+    }
+  }
+
+  let compactedStruct = false;
+  if (measureTotal() > capBytes && ctx.structuredOutputPrompt) {
+    const otherBytes = jsonStringUtf8Bytes([ctx.sysText, ctx.toolBridgePrompt].filter(Boolean).join("\n\n")) + 128;
+    const structBudget = Math.max(512, capBytes - MIN_FINAL_TEXT_ROOM_BYTES - otherBytes);
+    const compacted = compactStructuredOutputPromptToBudget(ctx.structuredOutputPrompt, structBudget);
+    if (compacted !== ctx.structuredOutputPrompt) {
+      ctx.structuredOutputPrompt = compacted;
+      compactedStruct = true;
+    }
+  }
+
+  // If sysText still pushes total above ceiling (e.g. non-sys parts were large so maxSysBytes floored at 2048),
+  // tighten sysText down to the remaining available headroom.
+  if (measureTotal() > MAX_INLINE_CUSTOM_PROMPT_BYTES && ctx.sysText) {
+    const nonSysBytes = jsonStringUtf8Bytes([ctx.structuredOutputPrompt, ctx.toolBridgePrompt].filter(Boolean).join("\n\n")) + 128;
+    const tightSysBudget = Math.max(512, MAX_INLINE_CUSTOM_PROMPT_BYTES - nonSysBytes);
+    const tighter = compactOverflowingSystemPromptForCustomSlot(ctx.sysText, tightSysBudget);
+    if (tighter !== ctx.sysText) {
+      ctx.sysText = tighter;
+      compactedSys = true;
+      maxSysBytesUsed = tightSysBudget;
+    }
+  }
+
+  if (compactedStruct) {
+    ctx.compactionEvent = {
+      reason: "single_frame_budget",
+      beforeBytes: beforeTotalBytes,
+      afterBytes: measureTotal(),
+      ...(maxSysBytesUsed !== undefined ? { maxSysBytes: maxSysBytesUsed } : {}),
+    };
+  } else if (compactedSys) {
+    ctx.compactionEvent = {
+      reason: "single_frame_budget",
+      beforeBytes: beforeSysBytes,
+      afterBytes: jsonStringUtf8Bytes(ctx.sysText),
+      ...(maxSysBytesUsed !== undefined ? { maxSysBytes: maxSysBytesUsed } : {}),
+    };
+  }
 }
 
 export interface PromptPipelineStage {
@@ -98,28 +234,48 @@ export class PromptPipeline {
     const toolBridgePrompt = input.toolBridgePrompt || "";
 
     if (input.sanitizeMode === "strip" || input.forceStripSystemPrompt) {
-      const parts: string[] = [];
-      let effectiveSystemPromptChars = 0;
       const stripStrategy = this.strategyRegistry.resolve("strip");
       const stripped = stripStrategy.transform({
         sysText: input.rawSystemPrompt?.trim() || "",
         rawSystemPrompt: input.rawSystemPrompt || "",
-        hasTools: input.hasActiveClientTools || Boolean(toolBridgePrompt),
+        hasTools: input.hasActiveClientTools,
         preserveDeferredToolSearch: Boolean(input.forceStripSystemPrompt && input.sanitizeMode !== "strip"),
       });
-      if (stripped.sysText) {
-        effectiveSystemPromptChars += stripped.sysText.length;
-        parts.push(stripped.sysText);
+      const stripCtx: PromptPipelineContext = {
+        rawSystemPrompt: input.rawSystemPrompt?.trim() || "",
+        structuredOutputPrompt: structRule,
+        toolBridgePrompt,
+        sanitizeMode: input.sanitizeMode,
+        hasActiveClientTools: input.hasActiveClientTools,
+        forceStripSystemPrompt: Boolean(input.forceStripSystemPrompt),
+        slotId: input.slotId,
+        sysText: stripped.sysText,
+        appliedStages: ["strip_system_prompt"],
+      };
+      if (!input.disabledStages?.has("single_frame_budget_compact")) {
+        const beforeSys = stripCtx.sysText;
+        const beforeStruct = stripCtx.structuredOutputPrompt;
+        applySingleFrameBudgetToContext(stripCtx);
+        if (stripCtx.sysText !== beforeSys || stripCtx.structuredOutputPrompt !== beforeStruct) {
+          stripCtx.appliedStages.push("single_frame_budget_compact");
+        }
       }
-      if (structRule) {
-        effectiveSystemPromptChars += structRule.length;
-        parts.push(structRule);
+      const parts: string[] = [];
+      let effectiveSystemPromptChars = 0;
+      if (stripCtx.sysText) {
+        effectiveSystemPromptChars += stripCtx.sysText.length;
+        parts.push(stripCtx.sysText);
+      }
+      if (stripCtx.structuredOutputPrompt) {
+        effectiveSystemPromptChars += stripCtx.structuredOutputPrompt.length;
+        parts.push(stripCtx.structuredOutputPrompt);
       }
       if (toolBridgePrompt) parts.push(toolBridgePrompt);
       return {
         customPrompt: parts.length > 0 ? parts.join("\n\n") : null,
         effectiveSystemPromptChars,
-        appliedStages: ["strip_system_prompt"],
+        appliedStages: stripCtx.appliedStages,
+        ...(stripCtx.compactionEvent ? { compactionEvent: stripCtx.compactionEvent } : {}),
       };
     }
 
@@ -136,13 +292,14 @@ export class PromptPipeline {
       appliedStages: [],
     };
 
-    if (ctx.sysText) {
+    if (ctx.sysText || ctx.structuredOutputPrompt || ctx.toolBridgePrompt) {
       for (const stage of this.stages) {
         if (input.disabledStages?.has(stage.name)) continue;
         if (!stage.enabled(ctx)) continue;
-        const before = ctx.sysText;
+        const beforeSys = ctx.sysText;
+        const beforeStruct = ctx.structuredOutputPrompt;
         stage.apply(ctx);
-        if (ctx.sysText !== before) {
+        if (ctx.sysText !== beforeSys || ctx.structuredOutputPrompt !== beforeStruct) {
           ctx.appliedStages.push(stage.name);
         }
       }
@@ -154,9 +311,9 @@ export class PromptPipeline {
       effectiveSystemPromptChars += ctx.sysText.length;
       parts.push(ctx.sysText);
     }
-    if (structRule) {
-      effectiveSystemPromptChars += structRule.length;
-      parts.push(structRule);
+    if (ctx.structuredOutputPrompt) {
+      effectiveSystemPromptChars += ctx.structuredOutputPrompt.length;
+      parts.push(ctx.structuredOutputPrompt);
     }
     if (toolBridgePrompt) parts.push(toolBridgePrompt);
 
@@ -189,7 +346,6 @@ export function createDefaultPromptPipeline(
       enabled: (ctx) =>
         Boolean(ctx.sysText) &&
         !ctx.hasActiveClientTools &&
-        !ctx.toolBridgePrompt &&
         ctx.sanitizeMode !== "true",
       apply: (ctx) => {
         ctx.sysText = normalizeSystemReminderTagsForUpstream(ctx.sysText);
@@ -201,7 +357,7 @@ export function createDefaultPromptPipeline(
       enabled: (ctx) =>
         Boolean(ctx.sysText) &&
         ctx.sanitizeMode === "whitelist" &&
-        (ctx.hasActiveClientTools || Boolean(ctx.toolBridgePrompt)),
+        ctx.hasActiveClientTools,
       apply: (ctx) => {
         const res = strategyRegistry.resolve("whitelist").transform({
           sysText: ctx.sysText,
@@ -218,15 +374,13 @@ export function createDefaultPromptPipeline(
       enabled: (ctx) =>
         Boolean(ctx.sysText) &&
         ctx.sanitizeMode !== "whitelist" &&
-        (ctx.sanitizeMode === "true" ||
-          ctx.hasActiveClientTools ||
-          Boolean(ctx.toolBridgePrompt)),
+        (ctx.sanitizeMode === "true" || ctx.hasActiveClientTools),
       apply: (ctx) => {
         const strategy = strategyRegistry.resolve(ctx.sanitizeMode === "true" ? "true" : "false");
         const res = strategy.transform({
           sysText: ctx.sysText,
           rawSystemPrompt: ctx.rawSystemPrompt,
-          hasTools: ctx.hasActiveClientTools || Boolean(ctx.toolBridgePrompt),
+          hasTools: ctx.hasActiveClientTools,
         });
         ctx.sysText = res.sysText;
         if (res.compactionEvent) ctx.compactionEvent = res.compactionEvent;
@@ -238,7 +392,7 @@ export function createDefaultPromptPipeline(
       enabled: (ctx) =>
         Boolean(ctx.sysText) &&
         ctx.sanitizeMode !== "whitelist" &&
-        (ctx.hasActiveClientTools || Boolean(ctx.toolBridgePrompt)) &&
+        ctx.hasActiveClientTools &&
         ctx.sysText.length >= 6_000,
       apply: (ctx) => {
         const res = runIdeBoilerplateTrim(ctx.sysText);
@@ -250,25 +404,13 @@ export function createDefaultPromptPipeline(
       name: "single_frame_budget_compact",
       phase: "budget",
       enabled: (ctx) => {
-        if (!ctx.sysText) return false;
         const total = jsonStringUtf8Bytes(
           [ctx.sysText, ctx.structuredOutputPrompt, ctx.toolBridgePrompt].filter(Boolean).join("\n\n"),
         );
-        return total > MAX_INLINE_CUSTOM_PROMPT_BYTES;
+        return total > resolveInlineCustomPromptCap(total);
       },
       apply: (ctx) => {
-        const beforeBytes = jsonStringUtf8Bytes(ctx.sysText);
-        const reservedNonSysBytes =
-          jsonStringUtf8Bytes([ctx.structuredOutputPrompt, ctx.toolBridgePrompt].filter(Boolean).join("\n\n")) + 128;
-        const maxSysBytes = Math.max(2_048, MAX_INLINE_CUSTOM_PROMPT_BYTES - reservedNonSysBytes);
-        const compacted = compactOverflowingSystemPromptForCustomSlot(ctx.sysText, maxSysBytes);
-        ctx.sysText = compacted;
-        ctx.compactionEvent = {
-          reason: "single_frame_budget",
-          beforeBytes,
-          afterBytes: jsonStringUtf8Bytes(compacted),
-          maxSysBytes,
-        };
+        applySingleFrameBudgetToContext(ctx);
       },
     });
 

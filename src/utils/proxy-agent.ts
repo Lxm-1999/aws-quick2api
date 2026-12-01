@@ -317,13 +317,16 @@ class HttpConnectTunnelAgent extends https.Agent {
       req.destroy(new Error("Proxy CONNECT handshake timed out after 10s"));
     });
 
-    req.once("connect", (res, socket) => {
+    req.once("connect", (res, socket, head) => {
       if (res.statusCode !== 200) {
         socket.destroy();
         done(new Error(`Proxy CONNECT failed (${res.statusCode} ${res.statusMessage || ""})`), socket);
         return;
       }
       socket.setNoDelay?.(true);
+      if (head && head.length > 0) {
+        socket.unshift(head);
+      }
       if (options.protocol === "http:") {
         done(null, socket);
         return;

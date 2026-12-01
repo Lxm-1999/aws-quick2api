@@ -2,6 +2,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { renameSyncWithRetry } from "../core/fs-rename.js";
 import { GatewayError } from "../core/types.js";
 import { extractTarGzSafely } from "./tar-archive.js";
 import {
@@ -199,7 +200,7 @@ export function saveSelfUpdateState(dataDir: string, state: SelfUpdateState): vo
   } catch {
     // Non-POSIX
   }
-  fs.renameSync(tmpPath, filePath);
+  renameSyncWithRetry(tmpPath, filePath);
 }
 
 /**
@@ -578,7 +579,7 @@ export async function applySelfUpdate(opts: {
     if (fs.existsSync(targetDir)) {
       fs.rmSync(targetDir, { recursive: true, force: true });
     }
-    fs.renameSync(stagingDir, targetDir);
+    renameSyncWithRetry(stagingDir, targetDir);
 
     const prevState = loadSelfUpdateState(opts.dataDir);
     const nextState: SelfUpdateState = {
@@ -629,6 +630,9 @@ export function rollbackSelfUpdate(opts: {
       "self_update_not_supervised",
     );
   }
+  if (updateInProgress) {
+    throw new GatewayError("An update is already in progress.", 409, "update_in_progress");
+  }
   const builtin = readBuiltinRuntimeInfo(opts.builtinAppRoot);
   const state = loadSelfUpdateState(opts.dataDir);
   if (!state.activeVersion) {
@@ -636,7 +640,7 @@ export function rollbackSelfUpdate(opts: {
   }
 
   let targetVersion: string | null = null;
-  if (state.previousVersion) {
+  if (state.previousVersion && compareSemver(state.previousVersion, builtin.version) > 0) {
     const prevDir = releaseDirForVersion(opts.dataDir, state.previousVersion);
     if (readAndValidateReleaseManifest(prevDir, builtin.depsHash)) {
       targetVersion = state.previousVersion;

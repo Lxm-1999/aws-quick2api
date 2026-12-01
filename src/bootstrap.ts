@@ -185,6 +185,7 @@ export async function runBootstrapSupervisor(opts: BootstrapSupervisorOptions): 
         promoted: boolean;
         timedOut: boolean;
       }>((resolve) => {
+        let settled = false;
         let restartRequested = false;
         let promoted = !target.isPendingVerification;
         let readyReceived = false;
@@ -199,6 +200,32 @@ export async function runBootstrapSupervisor(opts: BootstrapSupervisorOptions): 
           stdio: "inherit",
         });
         activeChild = child;
+
+        const finish = (code: number | null, signal: NodeJS.Signals | null) => {
+          if (settled) return;
+          settled = true;
+          if (healthyTimer) {
+            clearTimeout(healthyTimer);
+            healthyTimer = null;
+          }
+          if (readyTimer) {
+            clearTimeout(readyTimer);
+            readyTimer = null;
+          }
+          if (forceKillTimer) {
+            clearTimeout(forceKillTimer);
+            forceKillTimer = null;
+          }
+          if (activeChild === child) activeChild = null;
+          resolve({ code, signal, restartRequested, promoted, timedOut });
+        };
+
+        child.once("error", () => {
+          if (child.pid === undefined || child.exitCode !== null || child.killed) {
+            finish(1, null);
+          }
+        });
+
         opts.onSpawn?.(target, child);
 
         const promotePendingRelease = () => {
@@ -270,20 +297,7 @@ export async function runBootstrapSupervisor(opts: BootstrapSupervisorOptions): 
         });
 
         child.once("exit", (code, signal) => {
-          if (healthyTimer) {
-            clearTimeout(healthyTimer);
-            healthyTimer = null;
-          }
-          if (readyTimer) {
-            clearTimeout(readyTimer);
-            readyTimer = null;
-          }
-          if (forceKillTimer) {
-            clearTimeout(forceKillTimer);
-            forceKillTimer = null;
-          }
-          if (activeChild === child) activeChild = null;
-          resolve({ code, signal, restartRequested, promoted, timedOut });
+          finish(code, signal);
         });
       });
 
@@ -305,7 +319,11 @@ export async function runBootstrapSupervisor(opts: BootstrapSupervisorOptions): 
       if (target.kind === "hot" && target.isPendingVerification && !outcome.promoted) {
         const st = loadSelfUpdateState(resolvedDataDir);
         const rollbackTo =
-          st.previousVersion && st.previousVersion !== target.version ? st.previousVersion : null;
+          st.previousVersion &&
+            st.previousVersion !== target.version &&
+            compareSemver(st.previousVersion, builtin.version) > 0
+            ? st.previousVersion
+            : null;
         const reason = outcome.timedOut
           ? `v${target.version} did not become ready within ${Math.round(startupReadyTimeoutMs / 1000)}s; auto-rolled back to v${rollbackTo ?? builtin.version}.`
           : `v${target.version} exited during startup verification (code=${outcome.code ?? "null"}, signal=${outcome.signal ?? "none"}); auto-rolled back to v${rollbackTo ?? builtin.version}.`;

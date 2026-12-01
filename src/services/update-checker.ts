@@ -40,13 +40,46 @@ export function readPackageVersion(explicitAppRoot?: string): string {
   return "0.1.0";
 }
 
+function parseSemverParts(raw: string): { core: [number, number, number]; pre: string[] } {
+  const cleaned = raw.trim().replace(/^v/i, "").split("+", 1)[0] ?? "";
+  const dashIdx = cleaned.indexOf("-");
+  const coreStr = dashIdx >= 0 ? cleaned.slice(0, dashIdx) : cleaned;
+  const preStr = dashIdx >= 0 ? cleaned.slice(dashIdx + 1) : "";
+  const nums = coreStr.split(".").map((n) => Number.parseInt(n, 10) || 0);
+  const core: [number, number, number] = [nums[0] ?? 0, nums[1] ?? 0, nums[2] ?? 0];
+  const pre = preStr ? preStr.split(".").filter((s) => s.length > 0) : [];
+  return { core, pre };
+}
+
 export function compareSemver(a: string, b: string): number {
-  const pa = a.replace(/^v/i, "").split(".").map((n) => Number.parseInt(n, 10) || 0);
-  const pb = b.replace(/^v/i, "").split(".").map((n) => Number.parseInt(n, 10) || 0);
+  const pa = parseSemverParts(a);
+  const pb = parseSemverParts(b);
   for (let i = 0; i < 3; i++) {
-    const da = pa[i] ?? 0;
-    const db = pb[i] ?? 0;
+    const da = pa.core[i]!;
+    const db = pb.core[i]!;
     if (da !== db) return da - db;
+  }
+  const aHasPre = pa.pre.length > 0;
+  const bHasPre = pb.pre.length > 0;
+  if (!aHasPre && !bHasPre) return 0;
+  if (!aHasPre) return 1;
+  if (!bHasPre) return -1;
+  const len = Math.max(pa.pre.length, pb.pre.length);
+  for (let i = 0; i < len; i++) {
+    const ia = pa.pre[i];
+    const ib = pb.pre[i];
+    if (ia === undefined) return -1;
+    if (ib === undefined) return 1;
+    if (ia === ib) continue;
+    const aNum = /^\d+$/.test(ia);
+    const bNum = /^\d+$/.test(ib);
+    if (aNum && bNum) {
+      const diff = Number.parseInt(ia, 10) - Number.parseInt(ib, 10);
+      if (diff !== 0) return diff;
+      continue;
+    }
+    if (aNum !== bNum) return aNum ? -1 : 1;
+    return ia < ib ? -1 : 1;
   }
   return 0;
 }

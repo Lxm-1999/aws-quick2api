@@ -262,7 +262,38 @@ export function normalizeUserTurnForHash(input: string): string {
     .replace(VOLATILE_CLOCK_LINE_RE, "<TIME_LINE>")
     .trim();
   const substantive = stripped.includes("<TIME_LINE>") ? stripped.replace(/<TIME_LINE>/g, "").trim() : stripped;
-  return substantive ? stripped : normalizedLf.trim();
+  if (!substantive) return normalizedLf.trim();
+  // NOTE: the system-prompt path runs `normalizeVolatileTimestamps`; this user-turn path did not, so a
+  // client that prefixes its first message with a timestamp got a different `conversationKey` on
+  // every turn and lost sticky account affinity. Observed shapes:
+  //   `[Context: 2026-12-01 08:40:33]`, `时间：2026-12-01 08:40`, `(2026-12-01T08:40:33Z)`
+  //
+  // Replacing the timestamp with a placeholder is NOT enough here: `"<prompt>"` and
+  // `"<prompt> [Context: <ISO_TS>]"` would still hash differently, which is exactly the split this
+  // is meant to remove. For affinity purposes the clock prefix carries no identity, so drop any line
+  // that becomes empty/placeholder-only, leaving the stable user text.
+  const timestamped = normalizeVolatileTimestamps(stripped);
+  // A line whose ONLY remaining content is a clock placeholder plus punctuation/labels carries no
+  // identity, so drop the whole line. Anything with real words survives untouched — a pasted log
+  // line like `2026-12-01 08:40:33 ERROR ...` keeps its `<ISO_TS>` substitution and still differs
+  // from a bare `2026-12-01 08:40:33` line, which is the intended behavior.
+  const CLOCK_ONLY_LINE_RE =
+    /^[\s\p{P}\p{S}]*(?:(?:<)?(?:TIME_LINE|ISO_TS|CN_TS|HMS)(?:>)?|context|时间|当前时间|current\s*time|timestamp|now)?[\s\p{P}\p{S}<>]*$/iu;
+  const withoutClockLines = timestamped
+    .split("\n")
+    .filter((line) => {
+      if (!line.trim()) return true; // genuine blank line: keep as a paragraph separator
+      // Drop a line that is nothing but clock metadata. Checked in two forms: the raw placeholder
+      // (`<TIME_LINE>` from a `Current time:` header) and the post-substitution shape
+      // (`[Context: <ISO_TS>]`), which still has brackets and a bare `context` label left over.
+      if (CLOCK_ONLY_LINE_RE.test(line)) return false;
+      const cleaned = line.replace(/<[A-Z_]{3,}>/g, "");
+      if (!cleaned.trim()) return false;
+      return !CLOCK_ONLY_LINE_RE.test(cleaned);
+    })
+    .join("\n")
+    .trim();
+  return withoutClockLines || timestamped || stripped;
 }
 
 /**

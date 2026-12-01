@@ -22,13 +22,21 @@ export function assertSafeWsHost(rawHost: string | undefined): string {
 }
 
 export async function getSharedOutpost(): Promise<OutpostHandle> {
-  if (sharedOutpost) return sharedOutpost;
+  if (sharedOutpost) {
+    if (sharedOutpost.isAlive()) return sharedOutpost;
+    sharedOutpost = null;
+  }
   if (startingPromise) return startingPromise;
   const port = Number(process.env.QUICKWORK_OUTPOST_PORT || 18780);
   const agentPath = process.env.QUICKWORK_AGENT_PATH?.trim() || undefined;
   startingPromise = OutpostHandle.start({ port, agentPath })
     .then((handle) => {
       sharedOutpost = handle;
+      handle.onExit(() => {
+        if (sharedOutpost === handle) {
+          sharedOutpost = null;
+        }
+      });
       return handle;
     })
     .finally(() => {

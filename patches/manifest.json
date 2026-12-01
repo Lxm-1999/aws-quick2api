@@ -1,0 +1,137 @@
+{
+  "name": "aws-quick2api local patch set",
+  "description": "与我们本地改造相关的全部补丁。上游升级后按 order 顺序重放；某个补丁失败只影响它自己的功能域。",
+  "baseline": "v0.1.30",
+  "patches": [
+    {
+      "id": "01-new-files",
+      "order": 1,
+      "type": "copy",
+      "desc": "全新文件，不与上游冲突。账本(session-ledger)、重放规划器(replay-planner)、三个测试。",
+      "files": {
+        "src/core/session-ledger.ts": "session-ledger.ts",
+        "src/core/replay-planner.ts": "replay-planner.ts",
+        "test/session-ledger.test.ts": "session-ledger.test.ts",
+        "test/context-compactor.test.ts": "context-compactor.test.ts",
+        "test/context-summarization.test.ts": "context-summarization.test.ts"
+      },
+      "verify": [
+        "grep -q findKeyByContent src/core/session-ledger.ts",
+        "grep -q mergeForReplay src/core/session-ledger.ts"
+      ]
+    },
+    {
+      "id": "02-ledger",
+      "order": 2,
+      "type": "patch",
+      "file": "ledger-engine.patch",
+      "desc": "把账本接进 engine 与 turn-stream-runner：构造、disposeAll 刷新、rekey 传播、key 内容匹配恢复、重放合并。",
+      "critical": "engine.ts 里 `ledger: this.ledger` 必须传给 runTurnStream，漏了会静默不写账本(无任何报错)。",
+      "verify": [
+        "grep -q 'ledger: this.ledger' src/core/engine.ts",
+        "grep -q 'this.ledger?.close()' src/core/engine.ts",
+        "grep -q 'findKeyByContent' src/core/engine.ts"
+      ]
+    },
+    {
+      "id": "03-compactor",
+      "order": 3,
+      "type": "copy",
+      "desc": "上下文压缩器本体(我们的新文件)：BLOCK_START_RE 修复、分级瘦身、永不增长、digest 去标记。",
+      "note": "上游从不调用 compactFullTranscript，调用点在我们的 02/04 补丁里。",
+      "verify": [
+        "grep -q 'DEFAULT_PROTECT_TAIL_BLOCKS = 2' src/core/context-compactor.ts",
+        "grep -q 'text.length >= charsBefore' src/core/context-compactor.ts"
+      ],
+      "files": {
+        "src/core/context-compactor.ts": "context-compactor.ts"
+      }
+    },
+    {
+      "id": "04-prompt-budget",
+      "order": 4,
+      "type": "patch",
+      "desc": "动态提示上限：44KB→57KB 按需放宽，并给最终正文留 MIN_FINAL_TEXT_ROOM_BYTES。含压缩器调用插入。",
+      "critical": "三处都要改：入口判定、二次收紧、stage 闸门。只改入口会被二次收紧压回 44KB。",
+      "verify": [
+        "grep -q resolveInlineCustomPromptCap src/core/media-utils.ts",
+        "grep -q resolveInlineCustomPromptCap src/core/prompt-pipeline.ts",
+        "grep -q \"compactFullTranscript(turn.fullTranscriptText)\" src/core/engine.ts"
+      ],
+      "files_to_patch": [
+        "prompt-budget.patch",
+        "media-utils.patch",
+        "v0127-test.patch"
+      ]
+    },
+    {
+      "id": "05-schema-budget",
+      "order": 5,
+      "type": "patch",
+      "file": "schema-budget.patch",
+      "desc": "工具 schema 12KB 可用下限（上游是 4KB），防止大 system prompt 把工具压成裸名字导致模型拒调。",
+      "verify": [
+        "grep -q 'MIN_USABLE_SCHEMA_WIRE_BYTES' src/core/tool-bridge.ts"
+      ]
+    },
+    {
+      "id": "06-error-classify",
+      "order": 6,
+      "type": "patch",
+      "desc": "补官方错误码：session_stale/stream_interrupted 可恢复、IDLE_TIMEOUT/turn_duration_exceeded 归轮次超时、同槽优先重试谓词。",
+      "verify": [
+        "grep -q 'isTurnTimeoutErr' src/core/upstream-errors.ts",
+        "grep -q 'shouldRetryOnSameSlotBeforeFailover' src/core/upstream-errors.ts"
+      ],
+      "files_to_patch": [
+        "upstream-errors.patch",
+        "aws-quick-test.patch"
+      ]
+    },
+    {
+      "id": "07-hash",
+      "order": 7,
+      "type": "patch",
+      "file": "hash.patch",
+      "desc": "会话亲和键的时间戳清洗：客户端在首条消息前加时间戳会导致每轮 key 不同，丢失粘性。",
+      "verify": [
+        "grep -q 'CLOCK_ONLY_LINE_RE' src/utils/hash.ts"
+      ]
+    },
+    {
+      "id": "08-gitignore",
+      "order": 8,
+      "type": "patch",
+      "file": "gitignore.patch",
+      "desc": "忽略 session-ledger.json（含完整对话原文）。上游升级会覆盖 .gitignore，必须重放。",
+      "critical": "漏了会把对话全文暴露给 git。每次升级后必须 git check-ignore 验证。",
+      "verify": [
+        "git check-ignore -q session-ledger.json"
+      ]
+    },
+    {
+      "id": "09-trace-compaction",
+      "order": 9,
+      "type": "patch",
+      "file": "trace-compaction.patch",
+      "desc": "trace 记录每次压缩的结果(compactedBlocks/compactedExcerpts/compactedCharsAfter)，让用户觉得丢上下文时能直接查到丢了多少。",
+      "critical": "依赖 02/04 补丁里的 compactFullTranscript 调用点；字段只在压缩实际发生时才写入。",
+      "verify": [
+        "grep -q recordCompaction src/services/request-logger.ts",
+        "grep -q recordCompaction src/server.ts",
+        "grep -q compactedCharsAfter src/core/engine.ts"
+      ]
+    },
+    {
+      "id": "10-midsystem-dedupe",
+      "order": 10,
+      "type": "patch",
+      "file": "midsystem-dedupe.patch",
+      "desc": "ZCode/Claude Code 每步都会塞一条 role=system 的环境提醒(<total_tokens>、TodoWrite 提示)，原先全部拼进系统提示导致单调增长、被单帧预算截掉中段真规则。这里只对 600 字符以内、数字归一化后形状相同的提醒保留最新一条，长规则一律保留。",
+      "critical": "只改 parseAnthropicMessagesRequest 里 combinedSystemParts 的来源；不影响前缀哈希(不含 systemPrompt)与会话键。",
+      "verify": [
+        "grep -q dedupedMidParts src/protocols/anthropic.ts"
+      ]
+    }
+  ]
+}

@@ -1,0 +1,79 @@
+diff --git a/test/aws-quick.test.ts b/test/aws-quick.test.ts
+--- a/test/aws-quick.test.ts
++++ b/test/aws-quick.test.ts
+@@ -36,6 +36,7 @@
+   assertSafeRemoteImageUrl,
+   buildQuickImageAttachments,
+   classifyUpstreamError,
++  shouldRetryOnSameSlotBeforeFailover,
+   estimatePromptTokens,
+   isPrivateOrReservedIp,
+   isPseudo200UsageLimitPrefix,
+@@ -971,6 +972,66 @@
+     assert.equal(isPseudo200UsageLimitText("You can reach your usage limit if you run too many jobs."), false);
+   });
+ 
++  // Codes taken from the official client's error table. Its "recoverable" set is
++  // {session_stale, stream_interrupted, service_error, timeout, buffered_stream_exhausted} and its
++  // "never retry" set is {context_overflow, bad_request, IDLE_TIMEOUT, turn_duration_exceeded,
++  // usage_limit, FrameTooLarge, content_filtered, ...}. We previously matched only
++  // `thread|session|conversation expired`, so a stale session got no retry at all.
++  it("classifies official-client error codes: stale/interrupted recover, turn timeouts are not account faults", () => {
++    const stale = classifyUpstreamError(new GatewayError("upstream error: session_stale", 502, "upstream_error"));
++    assert.equal(stale.isSessionLifecycleErr, true, "session_stale must be recoverable");
++    assert.equal(stale.isQuotaErr, false);
++    assert.equal(stale.isAuthErr, false);
++
++    const interrupted = classifyUpstreamError(new GatewayError("buffered_stream_exhausted", 502, "upstream_error"));
++    assert.equal(interrupted.isSessionLifecycleErr, true);
++
++    const truncated = classifyUpstreamError(new GatewayError("stream_interrupted", 502, "upstream_error"));
++    assert.equal(truncated.isSessionLifecycleErr, true);
++
++    // A turn timeout describes the TURN, never the account: it must not be quarantined as quota/auth.
++    for (const m of ["IDLE_TIMEOUT: Client sent no frames for >95 seconds", "turn_duration_exceeded"]) {
++      const t = classifyUpstreamError(new GatewayError(m, 504, "upstream_error"));
++      assert.equal(t.isTurnTimeoutErr, true, `${m} must classify as a turn timeout`);
++      assert.equal(t.isQuotaErr, false, `${m} must not be treated as quota`);
++      assert.equal(t.isAuthErr, false, `${m} must not be treated as auth`);
++    }
++
++    // FrameTooLarge stays a client-side payload problem (fail fast, do not burn the pool).
++    assert.equal(
++      classifyUpstreamError(new GatewayError("FrameTooLarge", 400, "upstream_error")).isPayloadOrContextSizeErr,
++      true,
++    );
++  });
++
++  // Upstream prompt cache is per-account, so switching accounts for a dead STREAM discards the whole
++  // cached prefix and pays a full cold start. These must be retried on the SAME account first.
++  it("prefers a same-slot retry over an account switch for recoverable stream errors", () => {
++    const stale = classifyUpstreamError(new GatewayError("session_stale", 502, "upstream_error"));
++    assert.equal(shouldRetryOnSameSlotBeforeFailover(stale), true);
++
++    const interrupted = classifyUpstreamError(new GatewayError("stream_interrupted", 502, "upstream_error"));
++    assert.equal(shouldRetryOnSameSlotBeforeFailover(interrupted), true);
++
++    // Genuine account faults must NOT be retried in place — they need a different account.
++    const quota = classifyUpstreamError(new GatewayError("Monthly usage limit exceeded", 402, "quota_exhausted"));
++    assert.equal(shouldRetryOnSameSlotBeforeFailover(quota), false);
++
++    const auth = classifyUpstreamError(new GatewayError("unauthorized", 401, "upstream_error"));
++    assert.equal(shouldRetryOnSameSlotBeforeFailover(auth), false);
++
++    const rate = classifyUpstreamError(new GatewayError("rate limit exceeded", 429, "upstream_error"));
++    assert.equal(shouldRetryOnSameSlotBeforeFailover(rate), false);
++
++    // An oversized payload is a client-side 400: no retry anywhere.
++    const tooLarge = classifyUpstreamError(new GatewayError("FrameTooLarge", 400, "upstream_error"));
++    assert.equal(shouldRetryOnSameSlotBeforeFailover(tooLarge), false);
++
++    // A plain turn timeout is retried on another attempt, but it is not a stream error.
++    const idle = classifyUpstreamError(new GatewayError("IDLE_TIMEOUT", 504, "upstream_error"));
++    assert.equal(shouldRetryOnSameSlotBeforeFailover(idle), false);
++  });
++
+   it("validates, persists, and resolves global + per-account chat_agent_id overrides", async () => {
+     const fs = await import("node:fs");
+     const os = await import("node:os");
+

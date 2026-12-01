@@ -1,0 +1,52 @@
+diff --git a/src/core/tool-bridge.ts b/src/core/tool-bridge.ts
+index a8a6282..b10a34b 100644
+--- a/src/core/tool-bridge.ts
++++ b/src/core/tool-bridge.ts
+@@ -59,6 +59,18 @@ const CLOUD_HIJACK_REPLY_PATTERNS: readonly RegExp[] = [
+   /AWS Quick\s*桌面端/i,
+   /当前会话里没有\s*(?:Bash|shell)\s*工具/i,
+   /没有连接可用的设备|任何已连接设备上都找不到|当前会话里没有可访问的本地设备/,
++  // NOTE (prose variant on balanced/smart): the model probes the cloud `list_outposts` tool, finds
++  // no connected outpost, and then *narrates* that conclusion instead of calling a client tool:
++  //   "当前没有任何已连接的设备" / "我现在跑在云端" / "在 AWS Quick 桌面应用里发起请求"
++  // None of those mention a tool name, so the patterns above missed them and the refusal was
++  // relayed to the client as a normal answer. Match the conclusion phrases themselves.
++  /没有任何已连接的设备|没有已连接(?:的)?设备|没有可用(?:的)?设备/,
++  /跑在云端|运行在云端|当前(?:这一轮|会话)?.{0,6}(?:没有|未).{0,4}设备授权/,
++  /(?:请|需要|须)?.{0,8}(?:在|从).{0,12}(?:AWS\s*Quick\s*)?桌面(?:端|应用|版).{0,12}(?:里|中)?.{0,6}(?:发起|重新发起)/,
++  // English equivalents of the same narration.
++  /\bno connected (?:device|outpost)s?\b/i,
++  /\brunning (?:in|on) (?:the )?cloud\b/i,
++  /\b(?:re-?)?(?:issue|send|run) (?:the|this|your) request (?:from|in) the .{0,20}desktop app\b/i,
+ ];
+ 
+ export function isLikelyCloudToolHijackReply(text: string): boolean {
+@@ -1052,6 +1064,19 @@ export function compactOverflowingSystemPromptForCustomSlot(sysText: string, max
+ 
+ const SCHEMA_BRIDGE_WRAPPER_WIRE_BYTES = 1_200;
+ const HARD_SCHEMA_WIRE_CEILING = Math.max(4_096, MAX_INLINE_CUSTOM_PROMPT_BYTES - SCHEMA_BRIDGE_WRAPPER_WIRE_BYTES);
++/**
++ * Floor below which the schema stops being usable.
++ *
++ * `systemPromptBytes` is the size BEFORE the pipeline's `single_frame_budget_compact` stage runs, and
++ * that stage shrinks an oversized system prompt to fit `custom_prompt`. Reserving the RAW size here
++ * therefore double-counts: a 90KB client prompt (typical for an IDE agent shipping skill/rule
++ * manuals) reserved 90KB, clamped the schema to ~4KB, and every tool degraded to `{name}` — the model
++ * then saw tools with no parameters and refused to call them at all ("other models can do this").
++ *
++ * Keep this much schema room and let `single_frame_budget_compact` do the squeezing instead: a
++ * callable tool set is worth more than prompt text the model cannot act on.
++ */
++const MIN_USABLE_SCHEMA_WIRE_BYTES = 12_000;
+ 
+ function setToolSchemaRefCache(tools: readonly NormalizedTool[], budgetBucket: number, value: string): void {
+   let bucketMap = toolSchemaRefCache.get(tools);
+@@ -1073,7 +1098,7 @@ function serializeCompactedToolSchemas(tools: readonly NormalizedTool[], systemP
+   const wireBudgetBytes =
+     budgetBucket > 0
+       ? Math.max(
+-        4_096,
++        MIN_USABLE_SCHEMA_WIRE_BYTES,
+         Math.min(
+           HARD_SCHEMA_WIRE_CEILING,
+           MAX_INLINE_CUSTOM_PROMPT_BYTES - budgetBucket * 2_048 - SCHEMA_BRIDGE_WRAPPER_WIRE_BYTES,

@@ -1,6 +1,7 @@
 import crypto from "node:crypto";
-import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
-import { chmod, mkdir, rename, unlink, writeFile } from "node:fs/promises";
+import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { renameSyncWithRetry, renameWithRetry } from "../core/fs-rename.js";
+import { chmod, mkdir, unlink, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { normalizeAccountGroup } from "../core/key-pool.js";
 import { GatewayError, type GatewayConfig } from "../core/types.js";
@@ -148,7 +149,7 @@ export class ClientGatewayKeyManager {
     } catch {
       // Ignore on platforms/filesystems without POSIX chmod
     }
-    renameSync(tmpPath, this.tombstoneFilePath);
+    renameSyncWithRetry(tmpPath, this.tombstoneFilePath);
   }
 
   private loadAndSeed(envTokens: ReadonlySet<string>): void {
@@ -310,7 +311,7 @@ export class ClientGatewayKeyManager {
     } catch {
       // Ignore
     }
-    renameSync(tmpPath, this.stateFilePath);
+    renameSyncWithRetry(tmpPath, this.stateFilePath);
   }
 
   private enqueueAsyncPersist(): void {
@@ -330,7 +331,7 @@ export class ClientGatewayKeyManager {
             await unlink(tmpPath).catch(() => { });
             return;
           }
-          await rename(tmpPath, targetPath);
+          await renameWithRetry(tmpPath, targetPath);
         } catch {
           await unlink(tmpPath).catch(() => { });
         }

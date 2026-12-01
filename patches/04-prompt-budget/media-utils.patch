@@ -1,0 +1,56 @@
+diff --git a/src/core/media-utils.ts b/src/core/media-utils.ts
+--- a/src/core/media-utils.ts
++++ b/src/core/media-utils.ts
+@@ -42,6 +42,51 @@
+ export const MAX_WS_PAYLOAD_UTF8_BYTES = 62_000;
+ export const WS_FRAME_ENVELOPE_MARGIN_BYTES = 2_400;
+ export const MAX_INLINE_CUSTOM_PROMPT_BYTES = 44_000;
++/**
++ * Relaxed ceiling used only when the client's own system prompt would otherwise be truncated.
++ *
++ * The frame total is fixed at `MAX_WS_PAYLOAD_UTF8_BYTES` regardless, so this constant does not
++ * change how many bytes reach upstream — it only decides how the fixed budget is split between
++ * `custom_prompt` (system prompt + tool schemas) and `text` (conversation). At 44,000 a real ZCode
++ * prompt (40.3KB) plus its tool bridge (11.4KB) overflowed and
++ * `compactOverflowingSystemPromptForCustomSlot` cut ~7.8KB of the client's skill/rule manual on
++ * *every* turn (66 such events in one session's log).
++ *
++ * The ceiling exists to keep `custom_prompt` (system prompt + tool schemas) inside one frame. Text
++ * that does not fit the remainder is NOT a failure — `splitPromptIntoSafeChunks` turns it into
++ * `[Context segment i/N]` frames — so the ceiling should be set just below the frame total, not so
++ * low that the client's own instructions get truncated every single turn.
++ *
++ * Measured on a real ZCode session: system prompt 44,429B + tool bridge 9,700B = 54,129B. Any ceiling
++ * below that forced `compactOverflowingSystemPromptForCustomSlot` to cut skill/rule text on every
++ * request (5 consecutive `system_prompt_overflow_compacted` events in one turn batch).
++ *
++ * 57,000 leaves ~2.6KB of envelope room under the 59,600 single-frame text budget.
++ */
++export const MAX_INLINE_CUSTOM_PROMPT_BYTES_RELAXED = 57_000;
++/**
++ * Never let the relaxed split starve the turn's own text below this.
++ *
++ * Kept small on purpose. A turn whose text does not fit the remainder does NOT fail — the gateway
++ * splits it into `[Context segment i/N]` frames automatically — so reserving a generous slice here
++ * only steals room from the client's system prompt and causes it to be truncated every turn. At 9,600
++ * the guard capped `custom_prompt` at ~49.8KB while a real ZCode prompt + tool bridge needs ~54KB, so
++ * the skill/rule manual was still being cut on every request.
++ */
++export const MIN_FINAL_TEXT_ROOM_BYTES = 2_048;
++
++/**
++ * Pick the `custom_prompt` ceiling for one turn.
++ *
++ * Uses the relaxed ceiling only when the caller's prompt genuinely does not fit the default one —
++ * a turn whose prompt already fits must not give up final-frame room, because that turns a
++ * single-chunk replay into a two-chunk one (measured: 20KB transcript + 40KB prompt goes from
++ * 1 chunk to 2 purely because the ceiling moved).
++ */
++export function resolveInlineCustomPromptCap(requestedPromptBytes: number): number {
++  if (requestedPromptBytes <= MAX_INLINE_CUSTOM_PROMPT_BYTES) return MAX_INLINE_CUSTOM_PROMPT_BYTES;
++  return MAX_INLINE_CUSTOM_PROMPT_BYTES_RELAXED;
++}
+ 
+ export function clampSurrogateEnd(str: string, end: number): number {
+   if (end > 0 && end < str.length) {
+

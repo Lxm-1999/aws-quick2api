@@ -26,6 +26,7 @@ import {
   type OutboundEditBranch,
 } from "./turn-frame-builder.js";
 import { TurnProtocolTracker } from "./turn-protocol-state.js";
+import type { SessionLedger } from "./session-ledger.js";
 import {
   GatewayError,
   parseRoutedModelThinkingMode,
@@ -109,6 +110,12 @@ export interface RunTurnStreamParams {
   webSearchEnabled: boolean;
   usageTracker: UsageTracker;
   warmPool: WarmSessionPool;
+  /**
+   * Durable conversation record. `warmPool` only keeps thread locations in memory, so on restart /
+   * slot invalidation / account switch the conversation used to lose its thread entirely. The ledger
+   * holds the verbatim turns and current (thread, account) binding so history survives all three.
+   */
+  ledger?: SessionLedger;
 }
 
 /**
@@ -168,6 +175,7 @@ export async function* runTurnStream(
     webSearchEnabled,
     usageTracker,
     warmPool,
+    ledger,
   } = params;
 
   const totalChunks = chunks.length;
@@ -265,6 +273,21 @@ export async function* runTurnStream(
     clearIdleTimer();
     clearStandbyLivenessTimer();
   };
+  /**
+   * Extra idle allowance granted while upstream reports a BLOCKING summarisation.
+   *
+   * `context_summarization{status:started, blocking:true}` advertises `wait_budget_seconds` (observed
+   * 300) during which upstream legitimately sends nothing else. A single `touchIdleTimer()` is not
+   * enough for that: the timer would simply fire again `idleTimeoutMs` later, in the middle of the
+   * window it was told to expect. Measured with `RUN_IDLE_TIMEOUT_MS=1200` and a 2.6s summarisation
+   * window, the turn still died with "AWS Quick stream idle timed out".
+   *
+   * So a blocking announcement raises the per-frame allowance to the advertised budget (plus slack)
+   * until the matching completion arrives. The cumulative no-output cap is untouched, so a runaway
+   * summarisation still cannot hold a turn forever.
+   */
+  let summarizationGraceMs = 0;
+  const effectiveIdleMs = () => Math.max(idleTimeoutMs, summarizationGraceMs);
   const touchIdleTimer = () => {
     if (!idleTimeoutMs || ended) return;
     clearIdleTimer();
@@ -277,7 +300,7 @@ export async function* runTurnStream(
           ws.close();
         } catch { }
       }
-    }, idleTimeoutMs);
+    }, effectiveIdleMs());
     idleTimer.unref?.();
   };
 
@@ -449,14 +472,19 @@ export async function* runTurnStream(
     );
   };
 
-  const abortPseudo200ContentFilter = () => {
+  const abortPseudo200ContentFilter = (allowParkWs = true) => {
     clearAllStreamTimers();
     ended = true;
     contentFilterPrefixBuf = "";
     pendingRoutedThinking = null;
     const gatewayErr = buildContentFilterError("BUILT_IN automated check");
     push({ type: "__error", error: gatewayErr });
-    if (warmPool.isPrimarySharedWs(slotId, ws) && ws.readyState === WebSocket.OPEN && warmPool.releaseUntouchedWs(slotId, ws)) {
+    if (
+      allowParkWs &&
+      warmPool.isPrimarySharedWs(slotId, ws) &&
+      ws.readyState === WebSocket.OPEN &&
+      warmPool.releaseUntouchedWs(slotId, ws)
+    ) {
       wsParked = true;
     } else {
       safeCloseWs();
@@ -728,7 +756,7 @@ export async function* runTurnStream(
     }
     if (contentFilterPrefixBuf) {
       if (!hasEmittedToolCall && isPseudo200ContentFilterText(contentFilterPrefixBuf)) {
-        abortPseudo200ContentFilter();
+        abortPseudo200ContentFilter(allowParkWs);
         return;
       }
       contentFilterPrefixChecked = true;
@@ -850,6 +878,53 @@ export async function* runTurnStream(
         ws.off("message", onWsMessage);
         ws.off("error", onWsError);
         ws.off("close", onWsClose);
+        // Persist this exchange BEFORE parking the thread. The ledger is the only durable copy:
+        // `warmPool.park()` keeps its mapping in memory and loses it on restart, on slot
+        // invalidation, and whenever the conversation lands on a different account (verified: the
+        // same `thread_id` on another account returns "UNKNOWN"). Without this, a long conversation
+        // loses its history the first time it is forced onto a new account.
+        if (ledger && turn.conversationKey && !turn.sideCall) {
+          try {
+            // Store only what THIS turn adds. `fullTranscriptText` is the entire conversation, so
+            // appending it verbatim would re-store every earlier turn on every request and the
+            // ledger would grow quadratically (observed: one 2-turn chat recorded 81 chars of
+            // history as a single 81-char "turn" containing the whole transcript).
+            const turnText = isWarmIncremental
+              ? (turn.incrementalUserText ?? "")
+              : ledger.deltaFor(
+                  turn.conversationKey,
+                  turn.originalTranscriptText ?? turn.fullTranscriptText ?? "",
+                );
+            if (turnText.trim()) {
+              ledger.appendTurn(turn.conversationKey, {
+                role: "user",
+                text: turnText,
+                threadId: effectiveFinishThreadId,
+                slotId,
+              });
+              if (assistantOutputText.trim()) {
+                ledger.appendTurn(turn.conversationKey, {
+                  role: "assistant",
+                  text: assistantOutputText,
+                  threadId: effectiveFinishThreadId,
+                  slotId,
+                });
+              }
+              ledger.bindThread(turn.conversationKey, {
+                threadId: effectiveFinishThreadId,
+                slotId,
+              });
+            }
+          } catch (ledgerErr) {
+            // Never let bookkeeping break a turn the client already received.
+            console.warn(
+              JSON.stringify({
+                event: "session_ledger_append_failed",
+                message: ledgerErr instanceof Error ? ledgerErr.message : String(ledgerErr),
+              }),
+            );
+          }
+        }
         // Guard `editKey` registration against theoretical shared-API-key Turn-1 collisions:
         // only enable native `edit_message` Retry/Edit when the caller supplies an explicit session
         // identifier (`hdr_`/`pck_`/`meta_`/`usr_`, i.e. not implicit first-message `anc_`) OR the
@@ -905,11 +980,13 @@ export async function* runTurnStream(
 
   let intermediateChunkChars = 0;
   let intermediateChunkCloudToolUsed = false;
+  let intermediateChunkTextBuf = "";
 
   const sendChunkMessage = (idx: number) => {
     if (ws.readyState !== WebSocket.OPEN || ended) return;
     const isFinal = idx >= totalChunks - 1;
     awaitingChunkAck = !isFinal;
+    intermediateChunkTextBuf = "";
     const chunkText =
       totalChunks === 1
         ? chunks[idx]!
@@ -919,6 +996,7 @@ export async function* runTurnStream(
     const msgId = `msg-${crypto.randomUUID().replace(/-/g, "").slice(0, 8)}`;
     if (isFinal) {
       lastSentMessageId = msgId;
+      cumulativeNoOutputStartedAt = 0;
       onFinalChunkDispatched?.();
     }
     touchIdleTimer();
@@ -1124,6 +1202,18 @@ export async function* runTurnStream(
   };
   const advanceIntermediateChunk = (forChunkIdx: number) => {
     if (!awaitingChunkAck || advancingChunk || ended || activeChunkIndex !== forChunkIdx || activeChunkIndex >= totalChunks - 1) return;
+    if (intermediateChunkTextBuf) {
+      const chunkReply = intermediateChunkTextBuf;
+      intermediateChunkTextBuf = "";
+      if (isPseudo200UsageLimitText(chunkReply)) {
+        abortPseudo200QuotaLimit();
+        return;
+      }
+      if (isPseudo200ContentFilterText(chunkReply)) {
+        abortPseudo200ContentFilter(false);
+        return;
+      }
+    }
     awaitingChunkAck = false;
     clearPostUsageTimer();
     advancingChunk = true;
@@ -1247,10 +1337,52 @@ export async function* runTurnStream(
         continue;
       }
 
+      // Server-side context summarisation (`context_summarization` / `context_summarized`).
+      //
+      // The official client treats these as first-class progress frames: a `blocking` summarisation
+      // carries `wait_budget_seconds` (observed 300) during which upstream emits NOTHING else and
+      // the recap arrives afterwards. We previously fell through to the generic path, so a blocking
+      // window looked exactly like a silent stall — the idle timer fired mid-window and aborted a
+      // turn upstream was actively working on (reproduced: "AWS Quick stream idle timed out").
+      //
+      // These frames are genuine server progress, so they raise the idle allowance to the advertised
+      // budget (see `summarizationGraceMs`) and reset the timer, but they are never counted as
+      // assistant output.
+      if (evType === "context_summarization" || evType === "context_summarized") {
+        const opStatus = typeof payload.status === "string" ? payload.status : "";
+        const waitBudget = typeof payload.wait_budget_seconds === "number" ? payload.wait_budget_seconds : 0;
+        if (opStatus === "started" && payload.blocking === true) {
+          // Cap the grace at the turn's own ceiling so a bogus budget cannot extend a turn forever.
+          summarizationGraceMs = Math.min(Math.max(waitBudget * 1_000, idleTimeoutMs), runMaxTimeoutMs);
+          console.warn(
+            JSON.stringify({
+              event: "upstream_context_summarization_blocking",
+              operationId: typeof payload.operation_id === "string" ? payload.operation_id : undefined,
+              waitBudgetSeconds: waitBudget,
+              graceMs: summarizationGraceMs,
+            }),
+          );
+        } else if (opStatus !== "started") {
+          summarizationGraceMs = 0;
+        }
+        touchIdleTimer();
+        continue;
+      }
+
       if (advancingChunk && evType !== "error" && evType !== "guardrail_blocked") continue;
       if (activeChunkIndex < totalChunks - 1) {
         const curIdx = activeChunkIndex;
         if (evType === "message_complete") {
+          const chunkReply = intermediateChunkTextBuf;
+          intermediateChunkTextBuf = "";
+          if (chunkReply && isPseudo200UsageLimitText(chunkReply)) {
+            abortPseudo200QuotaLimit();
+            return;
+          }
+          if (chunkReply && isPseudo200ContentFilterText(chunkReply)) {
+            abortPseudo200ContentFilter(false);
+            return;
+          }
           advanceIntermediateChunk(curIdx);
           continue;
         } else if (evType === "stream_ended" || evType === "turn_aborted" || evType === "session_end") {
@@ -1265,7 +1397,11 @@ export async function* runTurnStream(
           touchIdleTimer();
           if (checkCumulativeNoOutputCap()) return;
           if (evType === "text_delta") {
-            intermediateChunkChars += String(payload.delta || "").trim().length;
+            const deltaText = String(payload.delta || "");
+            intermediateChunkChars += deltaText.trim().length;
+            if (deltaText && intermediateChunkTextBuf.length < 512) {
+              intermediateChunkTextBuf += deltaText.slice(0, 512 - intermediateChunkTextBuf.length);
+            }
           } else if (evType === "tool_start" || evType === "tool_result") {
             intermediateChunkCloudToolUsed = true;
           }
@@ -1524,7 +1660,7 @@ export async function* runTurnStream(
         finalizeTurn(String(ev.thread_id || threadId), evType === "message_complete");
         return;
       } else if (evType === "turn_aborted" || evType === "session_end") {
-        if (hasEmittedText || sawRealThinking || usageLimitPrefixBuf.length > 0 || contentFilterPrefixBuf.length > 0 || hijackGuardBuf.length > 0) {
+        if (hasEmittedText || hasEmittedToolCall || usageLimitPrefixBuf.length > 0 || contentFilterPrefixBuf.length > 0 || hijackGuardBuf.length > 0) {
           finalizeTurn(String(ev.thread_id || threadId), false);
         } else {
           clearAllStreamTimers();
@@ -1739,11 +1875,13 @@ export async function* runTurnStream(
       onWsOpen = null;
     }
     ws.off("pong", onWsPong);
-    if (!wsParked && !deferredGraceClose) {
+    if (!deferredGraceClose) {
       ws.off("message", onWsMessage);
       ws.off("error", onWsError);
       ws.off("close", onWsClose);
-      safeCloseWs();
+      if (!wsParked) {
+        safeCloseWs();
+      }
     }
   }
 }

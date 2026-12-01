@@ -1,0 +1,377 @@
+diff --git a/src/core/engine.ts b/src/core/engine.ts
+index ede1f42..5db6805 100644
+--- a/src/core/engine.ts
++++ b/src/core/engine.ts
+@@ -81,9 +81,12 @@ import {
+   type GatewayStreamEvent,
+   type ParsedProtocolTurn,
+ } from "./types.js";
++import { SessionLedger } from "./session-ledger.js";
++import { compactFullTranscript } from "./context-compactor.js";
+ import { StreamingUiTagSanitizer } from "./ui-tag-sanitizer.js";
+ import {
+   classifyUpstreamError,
++  shouldRetryOnSameSlotBeforeFailover,
+   isLikelySoftRefusal,
+   isPseudo200ContentFilterPrefix,
+   isPseudo200ContentFilterText,
+@@ -102,6 +105,7 @@ export {
+   buildOutOfBandContextPrompt,
+   buildQuickImageAttachments,
+   classifyUpstreamError,
++  shouldRetryOnSameSlotBeforeFailover,
+   deepSanitizeClientSystemPrompt,
+   defaultPromptPipeline,
+   PromptPipeline,
+@@ -135,6 +139,7 @@ const STANDBY_DIAL_FAILURE_BACKOFF_MS = [30_000, 120_000, 300_000, 900_000] as c
+ 
+ export class QuickExecutionEngine {
+   private readonly config: GatewayConfig;
++  private readonly ledger?: SessionLedger;
+   private readonly usageTracker: UsageTracker;
+   private readonly modelListFetcher?: (apiKey: string) => Promise<SDKModel[]>;
+   private readonly webSocketFactory?: QuickWebSocketFactory;
+@@ -166,8 +171,17 @@ export class QuickExecutionEngine {
+     standbyTtlMs?: number;
+     standbyMaintainIntervalMs?: number;
+     standbyReplenishDelayMs?: number;
++    /** Injectable for tests; defaults to SessionLedger under config.dataDir. */
++    ledger?: SessionLedger;
+   }) {
+     this.config = options.config;
++    // NOTE: only attach a ledger when a real `dataDir` is configured. Falling back to
++    // `process.cwd()` made unit tests share one `session-ledger.json` with the developer's own
++    // runs, so a test that planted `SECRET-W01` leaked it into another test case.
++    const ledgerDir = options.config.dataDir?.trim() || process.env.DATA_DIR?.trim();
++    this.ledger =
++      options.ledger ?? (ledgerDir ? new SessionLedger({ dataDir: ledgerDir }) : undefined);
++
+     this.usageTracker = options.usageTracker;
+     this.modelListFetcher = options.modelListFetcher;
+     this.webSocketFactory = options.webSocketFactory;
+@@ -237,6 +251,20 @@ export class QuickExecutionEngine {
+ 
+   async disposeAll(): Promise<void> {
+     this.disposed = true;
++    // Flush the ledger BEFORE tearing anything down (note to future readers:
++    // `appendTurn` only schedules a debounced async write, and `close()` is the synchronous
++    // variant). Without this the last turns of a session are lost on every restart; measured:
++    // an abrupt exit right after appendTurn leaves no file at all.
++    try {
++      this.ledger?.close();
++    } catch (err) {
++      console.warn(
++        JSON.stringify({
++          event: "session_ledger_close_failed",
++          message: err instanceof Error ? err.message : String(err),
++        }),
++      );
++    }
+     if (this.standbyMaintainTimer) {
+       clearInterval(this.standbyMaintainTimer);
+       this.standbyMaintainTimer = undefined;
+@@ -277,6 +305,10 @@ export class QuickExecutionEngine {
+    */
+   rekeyWarmSessionsForSlot(oldSlotId: string, newSlotId: string, newRawKey?: string): void {
+     this.warmPool.rekeySlot(oldSlotId, newSlotId, newRawKey);
++    // Keep the ledger in step: the stored binding still names `oldSlotId`, the next lease
++    // reports `newSlotId`, and `accountMovedFromLedger` would force a full cold replay on a
++    // conversation that never actually left the account.
++    this.ledger?.rekeySlot(oldSlotId, newSlotId);
+     const oldWsId = this.workingSessionIds.get(oldSlotId);
+     if (oldWsId) {
+       this.workingSessionIds.delete(oldSlotId);
+@@ -983,6 +1015,115 @@ export class QuickExecutionEngine {
+       await Promise.all([...checkedRemoteUrls].map((u) => assertSafeRemoteImageUrl(u)));
+     }
+ 
++    // Key recovered from ledger content match (see below): a trimmed client's incremental view is a
++    // strict subset of what we have on disk, so it must not take the warm path.
++    let ledgerKeyRecovered = false;
++
++    // NOTE: the client's own transcript is authoritative for WHAT to say this turn, but it is not
++    // the most complete record we have — a client that trims history (or reconnects with a shortened
++    // conversation) would silently shrink what upstream sees. Log when the ledger holds materially
++    // more history than the client sent, so that case is visible instead of looking like data loss.
++    if (turn.conversationKey) {
++      const ledgerChars = this.ledger?.charCount(turn.conversationKey) ?? 0;
++      const sentChars = turn.fullTranscriptText.length;
++      if (ledgerChars > sentChars * 1.5 && ledgerChars - sentChars > 20_000) {
++        console.warn(
++          JSON.stringify({
++            event: "session_ledger_ahead_of_client",
++            conversationKey: turn.conversationKey.slice(0, 16),
++            ledgerChars,
++            sentChars,
++          }),
++        );
++      }
++    }
++
++    // KEY MISS RECOVERY — must run BEFORE the warm/cold decision, and independently of it.
++    //
++    // `conversationKey` is anchored on the client's FIRST user message, so a client that trimmed
++    // its own history derives a DIFFERENT key and would never reach the stored conversation —
++    // precisely the situation the ledger exists for. Verified live: with all four turns on disk, a
++    // trimmed client asking "what did I first tell you?" was told "I can't see that", because the
++    // new key missed and the ledger was never consulted.
++    //
++    // It also has to run regardless of `incrementalUserText`: a trimmed client still sends only its
++    // new message as the "increment", so gating recovery on cold replay left the exact case broken.
++    // Adopting the matched key here means the warm lookup, the replay merge, and the end-of-turn
++    // append all operate on the same conversation instead of forking a fresh one.
++    if (turn.conversationKey && (this.ledger?.turns(turn.conversationKey).length ?? 0) === 0) {
++      const matched = this.ledger?.findKeyByContent(turn.fullTranscriptText);
++      if (matched) {
++        const recoveredTurns = this.ledger?.turns(matched).length ?? 0;
++        console.warn(
++          JSON.stringify({
++            event: "session_ledger_key_recovered_by_content",
++            fromKey: turn.conversationKey.slice(0, 16),
++            toKey: matched.slice(0, 16),
++            turns: recoveredTurns,
++            incremental: turn.incrementalUserText !== undefined,
++          }),
++        );
++        turn.conversationKey = matched;
++        // A trimmed client's view is a strict subset of the stored one, so a warm incremental turn
++        // would still lose everything the client dropped. Force the replay path for this turn.
++        if (recoveredTurns > 0) ledgerKeyRecovered = true;
++      }
++    }
++
++    // Cold-replay history: when the ledger knows this conversation, it — not the client — supplies
++    // the record of what was already said. Two cases need this:
++    //   · the conversation just moved to another account (server history does not follow it), and
++    //   · the client trimmed its own history and would otherwise silently shrink the context.
++    // The merge is an ALIGNED merge, not a prefix: see `SessionLedger.mergeForReplay`. Prefixing
++    // duplicated whatever the client had kept (measured: `Q2` delivered twice in a row) and would
++    // also drop the client's live turn if the ledger happened to be unaware of it.
++    //
++    // `ledgerKeyRecovered` re-enters this branch for a trimmed client: it DID send an incremental
++    // line, but its history is a strict subset of ours, so the merge is still what has to happen —
++    // and it appends the client's own new turn, so nothing is lost either way.
++    if (turn.conversationKey && (turn.incrementalUserText === undefined || ledgerKeyRecovered)) {
++      const ledgerTurns = this.ledger?.turns(turn.conversationKey) ?? [];
++      if (ledgerTurns.length > 0) {
++        const clientChars = turn.fullTranscriptText.length;
++        const merged = this.ledger?.mergeForReplay(turn.conversationKey, turn.fullTranscriptText)
++          ?? turn.fullTranscriptText;
++        if (merged.length > clientChars) {
++          console.warn(
++            JSON.stringify({
++              event: "session_ledger_replay_used",
++              conversationKey: turn.conversationKey.slice(0, 16),
++              ledgerChars: merged.length,
++              clientChars,
++            }),
++          );
++          turn.fullTranscriptText = merged;
++        }
++      }
++    }
++
++    // NOTE: deterministic context compaction on the cold-replay transcript.
++    // With `INCOGNITO=true` the whole conversation is resent as one `fullTranscriptText` string on
++    // every turn, and upstream has no compression stage of its own — so long agent loops grow
++    // monotonically until the prompt crosses the 62KB single-frame budget and takes the OOB
++    // attachment path, where long `.txt` uploads are cut before the TLS handshake completes
++    // (observed `WebSocket closed (1006)` at 252,782 / 253,810 chars). Dropping whole stale turns
++    // here keeps the request inside the inline frame path. Whole turns only: truncating a single
++    // `[TOOL_RESULT]` makes the agent re-run the same command forever.
++    const compacted = compactFullTranscript(turn.fullTranscriptText);
++    if (compacted.droppedBlocks > 0 || (compacted.excerptedBlocks ?? 0) > 0) {
++      turn.fullTranscriptText = compacted.text;
++      turn.compactedBlocks = compacted.droppedBlocks;
++      console.warn(
++        JSON.stringify({
++          event: "context_compacted",
++          droppedBlocks: compacted.droppedBlocks,
++          excerptedBlocks: compacted.excerptedBlocks ?? 0,
++          charsBefore: compacted.charsBefore,
++          charsAfter: compacted.charsAfter,
++        }),
++      );
++    }
++
+     const excluded = new Set<string>();
+     const retriedAuthRefreshKeys = new Set<string>();
+     let totalAuthRefreshRetries = 0;
+@@ -2502,6 +2643,10 @@ export class QuickExecutionEngine {
+ 
+     yield* runTurnStream({
+       ws,
++      // The ledger is the only durable copy of this conversation. Without passing it here the turn
++      // runs normally but nothing is ever recorded, so every later replay finds an empty history and
++      // a trimmed client loses everything (reproduced on v0.1.30: turns=0 for every conversation).
++      ledger: this.ledger,
+       isReusedOpenWs,
+       isStandbyWs,
+       alreadyTrackedActive,
+diff --git a/src/core/turn-stream-runner.ts b/src/core/turn-stream-runner.ts
+index 8210729..5779c6c 100644
+--- a/src/core/turn-stream-runner.ts
++++ b/src/core/turn-stream-runner.ts
+@@ -26,6 +26,7 @@ import {
+   type OutboundEditBranch,
+ } from "./turn-frame-builder.js";
+ import { TurnProtocolTracker } from "./turn-protocol-state.js";
++import type { SessionLedger } from "./session-ledger.js";
+ import {
+   GatewayError,
+   parseRoutedModelThinkingMode,
+@@ -109,6 +110,12 @@ export interface RunTurnStreamParams {
+   webSearchEnabled: boolean;
+   usageTracker: UsageTracker;
+   warmPool: WarmSessionPool;
++  /**
++   * Durable conversation record. `warmPool` only keeps thread locations in memory, so on restart /
++   * slot invalidation / account switch the conversation used to lose its thread entirely. The ledger
++   * holds the verbatim turns and current (thread, account) binding so history survives all three.
++   */
++  ledger?: SessionLedger;
+ }
+ 
+ /**
+@@ -168,6 +175,7 @@ export async function* runTurnStream(
+     webSearchEnabled,
+     usageTracker,
+     warmPool,
++    ledger,
+   } = params;
+ 
+   const totalChunks = chunks.length;
+@@ -265,6 +273,21 @@ export async function* runTurnStream(
+     clearIdleTimer();
+     clearStandbyLivenessTimer();
+   };
++  /**
++   * Extra idle allowance granted while upstream reports a BLOCKING summarisation.
++   *
++   * `context_summarization{status:started, blocking:true}` advertises `wait_budget_seconds` (observed
++   * 300) during which upstream legitimately sends nothing else. A single `touchIdleTimer()` is not
++   * enough for that: the timer would simply fire again `idleTimeoutMs` later, in the middle of the
++   * window it was told to expect. Measured with `RUN_IDLE_TIMEOUT_MS=1200` and a 2.6s summarisation
++   * window, the turn still died with "AWS Quick stream idle timed out".
++   *
++   * So a blocking announcement raises the per-frame allowance to the advertised budget (plus slack)
++   * until the matching completion arrives. The cumulative no-output cap is untouched, so a runaway
++   * summarisation still cannot hold a turn forever.
++   */
++  let summarizationGraceMs = 0;
++  const effectiveIdleMs = () => Math.max(idleTimeoutMs, summarizationGraceMs);
+   const touchIdleTimer = () => {
+     if (!idleTimeoutMs || ended) return;
+     clearIdleTimer();
+@@ -277,7 +300,7 @@ export async function* runTurnStream(
+           ws.close();
+         } catch { }
+       }
+-    }, idleTimeoutMs);
++    }, effectiveIdleMs());
+     idleTimer.unref?.();
+   };
+ 
+@@ -855,6 +878,50 @@ export async function* runTurnStream(
+         ws.off("message", onWsMessage);
+         ws.off("error", onWsError);
+         ws.off("close", onWsClose);
++        // Persist this exchange BEFORE parking the thread. The ledger is the only durable copy:
++        // `warmPool.park()` keeps its mapping in memory and loses it on restart, on slot
++        // invalidation, and whenever the conversation lands on a different account (verified: the
++        // same `thread_id` on another account returns "UNKNOWN"). Without this, a long conversation
++        // loses its history the first time it is forced onto a new account.
++        if (ledger && turn.conversationKey) {
++          try {
++            // Store only what THIS turn adds. `fullTranscriptText` is the entire conversation, so
++            // appending it verbatim would re-store every earlier turn on every request and the
++            // ledger would grow quadratically (observed: one 2-turn chat recorded 81 chars of
++            // history as a single 81-char "turn" containing the whole transcript).
++            const turnText = isWarmIncremental
++              ? (turn.incrementalUserText ?? "")
++              : ledger.deltaFor(turn.conversationKey, turn.fullTranscriptText ?? "");
++            if (turnText.trim()) {
++              ledger.appendTurn(turn.conversationKey, {
++                role: "user",
++                text: turnText,
++                threadId: effectiveFinishThreadId,
++                slotId,
++              });
++              if (assistantOutputText.trim()) {
++                ledger.appendTurn(turn.conversationKey, {
++                  role: "assistant",
++                  text: assistantOutputText,
++                  threadId: effectiveFinishThreadId,
++                  slotId,
++                });
++              }
++              ledger.bindThread(turn.conversationKey, {
++                threadId: effectiveFinishThreadId,
++                slotId,
++              });
++            }
++          } catch (ledgerErr) {
++            // Never let bookkeeping break a turn the client already received.
++            console.warn(
++              JSON.stringify({
++                event: "session_ledger_append_failed",
++                message: ledgerErr instanceof Error ? ledgerErr.message : String(ledgerErr),
++              }),
++            );
++          }
++        }
+         // Guard `editKey` registration against theoretical shared-API-key Turn-1 collisions:
+         // only enable native `edit_message` Retry/Edit when the caller supplies an explicit session
+         // identifier (`hdr_`/`pck_`/`meta_`/`usr_`, i.e. not implicit first-message `anc_`) OR the
+@@ -1267,6 +1334,38 @@ export async function* runTurnStream(
+         continue;
+       }
+ 
++      // Server-side context summarisation (`context_summarization` / `context_summarized`).
++      //
++      // The official client treats these as first-class progress frames: a `blocking` summarisation
++      // carries `wait_budget_seconds` (observed 300) during which upstream emits NOTHING else and
++      // the recap arrives afterwards. We previously fell through to the generic path, so a blocking
++      // window looked exactly like a silent stall — the idle timer fired mid-window and aborted a
++      // turn upstream was actively working on (reproduced: "AWS Quick stream idle timed out").
++      //
++      // These frames are genuine server progress, so they raise the idle allowance to the advertised
++      // budget (see `summarizationGraceMs`) and reset the timer, but they are never counted as
++      // assistant output.
++      if (evType === "context_summarization" || evType === "context_summarized") {
++        const opStatus = typeof payload.status === "string" ? payload.status : "";
++        const waitBudget = typeof payload.wait_budget_seconds === "number" ? payload.wait_budget_seconds : 0;
++        if (opStatus === "started" && payload.blocking === true) {
++          // Cap the grace at the turn's own ceiling so a bogus budget cannot extend a turn forever.
++          summarizationGraceMs = Math.min(Math.max(waitBudget * 1_000, idleTimeoutMs), runMaxTimeoutMs);
++          console.warn(
++            JSON.stringify({
++              event: "upstream_context_summarization_blocking",
++              operationId: typeof payload.operation_id === "string" ? payload.operation_id : undefined,
++              waitBudgetSeconds: waitBudget,
++              graceMs: summarizationGraceMs,
++            }),
++          );
++        } else if (opStatus !== "started") {
++          summarizationGraceMs = 0;
++        }
++        touchIdleTimer();
++        continue;
++      }
++
+       if (advancingChunk && evType !== "error" && evType !== "guardrail_blocked") continue;
+       if (activeChunkIndex < totalChunks - 1) {
+         const curIdx = activeChunkIndex;
+diff --git a/src/core/types.ts b/src/core/types.ts
+index 4fc0269..2a4be00 100644
+--- a/src/core/types.ts
++++ b/src/core/types.ts
+@@ -102,6 +102,8 @@ export interface ParsedProtocolTurn {
+   /** Gateway-generated JSON/JSON-Schema constraint bridged from `response_format` / `text.format` / `output_config.format` (preserved even when `SANITIZE_CLIENT_SYSTEM_PROMPT=strip`). */
+   structuredOutputPrompt?: string;
+   fullTranscriptText: string;
++  /** Whole stale turns dropped by deterministic compaction this turn (diagnostics only). */
++  compactedBlocks?: number;
+   priorPrefixHash?: string;
+   currentInputPrefixHash?: string;
+   /** Number of completed assistant turns preceding the current user/tool input group. */

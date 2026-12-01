@@ -1,0 +1,26 @@
+diff --git a/test/v0127-hardening.test.ts b/test/v0127-hardening.test.ts
+--- a/test/v0127-hardening.test.ts
++++ b/test/v0127-hardening.test.ts
+@@ -2072,7 +2072,7 @@
+   it("Issue #19 follow-up: compacts 115-220+ MCP tools without slicing Schemas JSON into user_message and scrubs CLI directives inside <system-reminder>", async () => {
+     const { buildToolBridgePrompt, normalizeSystemReminderTagsForUpstream } = await import("../src/core/tool-bridge.js");
+     const { defaultPromptPipeline } = await import("../src/core/prompt-pipeline.js");
+-    const { jsonStringUtf8Bytes, MAX_INLINE_CUSTOM_PROMPT_BYTES, splitPromptIntoSafeChunks } = await import("../src/core/media-utils.js");
++    const { jsonStringUtf8Bytes, MAX_INLINE_CUSTOM_PROMPT_BYTES, MAX_INLINE_CUSTOM_PROMPT_BYTES_RELAXED, splitPromptIntoSafeChunks } = await import("../src/core/media-utils.js");
+ 
+     // 1. 115 tools (28 Claude Code + 87 `mcp__ccd_*` / `mcp__Claude_Browser__*` tools) stay well below 44KB custom_prompt ceiling
+     const base28 = [
+@@ -2117,7 +2117,11 @@
+       sanitizeMode: "false",
+       hasActiveClientTools: true,
+     });
+-    assert.ok(pipe115.customPrompt && jsonStringUtf8Bytes(pipe115.customPrompt) <= MAX_INLINE_CUSTOM_PROMPT_BYTES);
++    // NOTE: the ceiling is dynamic since the relaxed-cap change. A 15KB system prompt + 32KB tool
++    // bridge is ALREADY over the 44KB default, so resolveInlineCustomPromptCap legitimately raises
++    // it to the relaxed value (57KB, which still leaves ~2.6KB inside the 59,600B single-frame text
++    // budget). Asserting the old constant here would forbid the exact case the relaxation exists for.
++    assert.ok(pipe115.customPrompt && jsonStringUtf8Bytes(pipe115.customPrompt) <= MAX_INLINE_CUSTOM_PROMPT_BYTES_RELAXED);
+     const split115 = splitPromptIntoSafeChunks("梳理项目代码和文件", pipe115.customPrompt);
+     assert.equal(split115.chunks.length, 1, "115-tool Turn 1 must fit cleanly in 1 single frame");
+     assert.ok(!split115.chunks[0]!.includes("Output format preference:"), "tool-bridge header must NEVER spill into user_message");
+

@@ -551,7 +551,7 @@ export async function finalizePromptChunksAndOutOfBandText(params: {
         const hasClientTools = turn.tools.length > 0 && turn.toolChoice !== "none";
         const fitInlineExcerpt = (hint: string | undefined): { lo: number; wrapped: string } => {
           let lo = 0;
-          let hi = Math.min(32_000, prompt.length);
+          let hi = forceOobArchive ? Math.min(1_500, prompt.length) : Math.min(32_000, prompt.length);
           let bestWrapped = buildOutOfBandContextPrompt(prompt, effectiveOobFileName, 0, isWarmIncremental, hint, hasClientTools);
           while (lo < hi) {
             const mid = Math.ceil((lo + hi) / 2);

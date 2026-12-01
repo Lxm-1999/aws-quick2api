@@ -1,6 +1,6 @@
 {
   "name": "aws-quick2api",
-  "version": "0.1.29",
+  "version": "0.1.30",
   "private": true,
   "description": "Headless OpenAI & Anthropic compatible API gateway for AWS Quick (Amazon Quick) with OAuth PKCE, Web Cookie, and Local Outpost support.",
   "license": "MIT",
@@ -19,7 +19,8 @@
     "preflight": "node scripts/preflight-review.mjs",
     "ai-review": "node scripts/preflight-review.mjs --ai",
     "probe:live": "node scripts/live-protocol-probe.mjs",
-    "qa:clients": "node scripts/qa-clients-gate.mjs"
+    "qa:clients": "node scripts/qa-clients-gate.mjs",
+    "qa:blindspot": "node scripts/qa-blindspot-matrix.mjs"
   },
   "dependencies": {
     "sharp": "^0.35.5",

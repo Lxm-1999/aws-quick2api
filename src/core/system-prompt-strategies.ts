@@ -1,3 +1,5 @@
+import crypto from "node:crypto";
+import { defaultClientProfileRegistry } from "./client-profiles.js";
 import { jsonStringUtf8Bytes } from "./media-utils.js";
 import {
   deepSanitizeClientSystemPrompt,
@@ -44,46 +46,99 @@ export interface SystemPromptStrategy {
   transform(ctx: SystemPromptStrategyContext): SystemPromptStrategyResult;
 }
 
-const FOREIGN_IDE_BRAND_RE =
-  /\b(?:Claude Code|Claude Agent SDK|Codex(?: CLI)?|You are Codex|powered by Claude|operate exclusively in Cursor|Windsurf|Cascade|Antigravity|Cline|Roo Code|Kilo Code|OpenCode|DeepSeek Harness)\b/i;
+const MAX_WHITELIST_CACHE = 64;
+const whitelistPromptCache = new Map<string, { text: string; isForeignIdeWrapper: boolean }>();
 
-const FOREIGN_IDE_STRUCTURAL_MARKERS: readonly RegExp[] = [
-  /\bapply_patch\b/,
-  /\bbypassPermissions\b/,
-  /\bdangerously-skip-permissions\b/,
-  /\bToolSearch\b/,
-  /<environment_context>/i,
-  /^Primary working directory:/im,
-  /^#{1,3}\s*claudeMd\b/im,
-  /====\s*USER'S CUSTOM INSTRUCTIONS/i,
-  /\bTodoWrite\b/,
-  /<mcp_servers>/i,
-  /pair programming with a USER/i,
-  /\bexec_command\b/,
-  /\bwrite_stdin\b/,
-  /\bTOOL USE\s*\(/i,
-];
-
-export function looksLikeForeignCodingIdeSystemPrompt(raw: string): boolean {
-  if (!raw || raw.length < 240) return false;
-  if (FOREIGN_IDE_BRAND_RE.test(raw)) return true;
-  let hits = 0;
-  for (const re of FOREIGN_IDE_STRUCTURAL_MARKERS) {
-    if (re.test(raw)) {
-      hits += 1;
-      if (hits >= 2) return true;
+function truncateAtLineBoundary(text: string, maxChars: number): string {
+  const trimmed = text.trim();
+  if (trimmed.length <= maxChars) return trimmed;
+  let end = maxChars;
+  if (end > 0 && end < trimmed.length) {
+    const prev = trimmed.charCodeAt(end - 1);
+    const next = trimmed.charCodeAt(end);
+    if (prev >= 0xd800 && prev <= 0xdbff && next >= 0xdc00 && next <= 0xdfff) {
+      end -= 1;
     }
   }
-  return false;
+  const sliced = trimmed.slice(0, end);
+  const lastNl = sliced.lastIndexOf("\n");
+  if (lastNl > Math.floor(maxChars * 0.5)) {
+    return sliced.slice(0, lastNl).trimEnd();
+  }
+  return sliced.trimEnd();
+}
+
+export function looksLikeForeignCodingIdeSystemPrompt(raw: string): boolean {
+  return defaultClientProfileRegistry.isForeignCodingIdePrompt(raw);
 }
 
 export function extractDeferredToolSearchBlock(rawSystemPrompt: string): string {
   if (!rawSystemPrompt) return "";
   const match =
-    /(?:^|\n)(The following deferred tools are now available via ToolSearch[^\n]*\n[\s\S]{1,3000}?)(?=\n\n|$)/i.exec(
+    /(?:^|\n)(The following deferred tools are now available via ToolSearch[^\n]*\n[\s\S]+?)(?=\n\n|$)/i.exec(
       rawSystemPrompt,
     );
-  return match?.[1]?.trim() || "";
+  if (!match?.[1]) return "";
+  return truncateAtLineBoundary(match[1], 4800);
+}
+
+const SIBLING_IDE_BOUNDARY_INNER =
+  "(?:Contents of |Instructions from:|The following (?:deferred tools|skills)\\b|={4,}|<(?:environment_context|user_info|user_information|system-reminder|skills|skills_instructions|mcp_servers|workspace_context|mode_instructions|memories|user_rules|project_rules|workspace_rules|cursor_rules_context|custom_instructions)\\b|<\\/(?:system-reminder|instructions|user_instructions|project_instructions|workspace_instructions|context|claude_md)>|#[ \\t]+(?:Environment|Doing tasks|Executing actions|Using your tools|Tone and style|Tool usage|Tool Guidelines|Tool definitions|Available Tools|Output efficiency|How you work|AGENTS\\.md spec|Task Management|System|Harness|Session-specific guidance|Context management|Finishing work|Memory, notes and feedback)[ \\t]*(?=\\r?\\n|$))";
+
+const SIBLING_IDE_BOUNDARY = `(?=\\n${SIBLING_IDE_BOUNDARY_INNER}|$)`;
+
+/** Hard scan ceiling (512KB) & match caps for whitelist rule extraction to guarantee O(n) latency even on multi-MB floods. */
+const MAX_WHITELIST_SCAN_CHARS = 512_000;
+const MAX_RULE_MATCHES_PER_PATTERN = 64;
+const MAX_KEPT_WHITELIST_BLOCKS = 64;
+
+/**
+ * Strictly O(n) linear-time XML block extractor using `indexOf` on the lowercased text.
+ * Immune to O(n^2) regex backtracking when adversarial inputs contain thousands of unclosed opening tags:
+ * if no closing tag exists ahead of `bodyStart`, scanning terminates immediately.
+ */
+function extractLinearXmlTagBlocks(
+  text: string,
+  asciiLowerText: string,
+  openTagRe: RegExp,
+  closeTagLowerPrefix: string,
+  opts: { maxMatches: number; wholeMatch?: boolean; closeRequiresGt?: boolean },
+): Array<{ start: number; end: number; content: string }> {
+  if (!asciiLowerText.includes(closeTagLowerPrefix)) return [];
+  const out: Array<{ start: number; end: number; content: string }> = [];
+  openTagRe.lastIndex = 0;
+  let m: RegExpExecArray | null;
+  while ((m = openTagRe.exec(text)) && out.length < opts.maxMatches) {
+    const start = m.index;
+    const bodyStart = m.index + m[0].length;
+    let closeIdx = -1;
+    let end = -1;
+    let searchPos = bodyStart;
+    while (searchPos < asciiLowerText.length) {
+      const idx = asciiLowerText.indexOf(closeTagLowerPrefix, searchPos);
+      if (idx === -1) break;
+      if (opts.closeRequiresGt) {
+        const afterPrefix = asciiLowerText[idx + closeTagLowerPrefix.length];
+        if (afterPrefix !== ">" && afterPrefix !== "[") {
+          searchPos = idx + closeTagLowerPrefix.length;
+          continue;
+        }
+        const gtIdx = text.indexOf(">", idx + closeTagLowerPrefix.length);
+        if (gtIdx === -1 || gtIdx - idx > 256) break;
+        closeIdx = idx;
+        end = gtIdx + 1;
+        break;
+      }
+      closeIdx = idx;
+      end = idx + closeTagLowerPrefix.length;
+      break;
+    }
+    if (closeIdx === -1 || end === -1) break;
+    const content = opts.wholeMatch ? text.slice(start, end) : text.slice(bodyStart, closeIdx);
+    out.push({ start, end, content });
+    openTagRe.lastIndex = end;
+  }
+  return out;
 }
 
 /**
@@ -91,11 +146,16 @@ export function extractDeferredToolSearchBlock(rawSystemPrompt: string): string 
  * - For non-IDE custom API prompts (e.g., bespoke business personas with custom tools), preserves
  *   the caller's system prompt intact (only applying minimal safe identity/reminder cleanup).
  * - For heavy third-party coding IDE/CLI wrappers (Codex CLI ~19.7KB, Claude Code 2.1.x ~12-28KB,
- *   Cursor, Windsurf, Cline, Roo, Kilo, Antigravity), drops foreign IDE identity & redundant tool
- *   manuals and keeps ONLY:
- *     1. Workspace environment (`cwd`, `Platform`, `Shell`, `<environment_context>`, `<user_info>`);
- *     2. User-authored project/global rules (`CLAUDE.md`, `AGENTS.md`, `MEMORY.md`, `.cursor/rules`,
- *        `.windsurfrules`, `.clinerules`, `<user_rules>`, `USER'S CUSTOM INSTRUCTIONS`, `# claudeMd`, custom `# Rules`);
+ *   Cursor, Windsurf, Cline, Roo, Kilo, OpenCode, ZCode, DeepSeek Harness, Antigravity/Gemini/Copilot),
+ *   drops foreign IDE identity & redundant tool manuals and keeps ONLY:
+ *     1. Workspace environment (`cwd`, `Platform`, `Shell`, `<environment_context>`, `<user_info>`, `<user_information>`, `<workspace_context>`);
+ *     2. User-authored project/global rules (`CLAUDE.md`, `CLAUDE.local.md`, `.claude/rules`, `MEMORY.md`,
+ *        `AGENTS.md`, `AGENTS.override.md`, `AGENTS.local.md`, `.cursor/rules`, `.cursorrules`,
+ *        `.windsurf/rules`, `.windsurfrules`, `global_rules.md`, `.clinerules`, `.cline/rules`, `.roo/rules`, `.roorules`,
+ *        `.kilo/rules`, `.kilocode/rules`, `GEMINI.md`, `.agents/rules`, `.agent/rules`,
+ *        `.github/copilot-instructions.md`, `.github/instructions/`, `Instructions from:`, `# AGENTS.md instructions for`,
+ *        `<user_rules>`, `<project_rules>`, `<workspace_rules>`, `<cursor_rules_context>`, `<custom_instructions>`,
+ *        `<RULE[...]>`, `<mode_instructions>`, `<memories>`, `USER'S CUSTOM INSTRUCTIONS`, `# claudeMd`, custom `# Rules`);
  *     3. Deferred `ToolSearch` index (if present);
  *     4. Custom user-installed workspace skills (folded & stripped of built-in IDE meta-skills).
  */
@@ -105,88 +165,247 @@ export function extractWhitelistClientSystemPrompt(systemPrompt: string): {
 } {
   const raw = systemPrompt.trim();
   if (!raw) return { text: "", isForeignIdeWrapper: false };
+
+  const cacheKey = crypto
+    .createHash("sha256")
+    .update(`v${defaultClientProfileRegistry.getVersion()}\0`)
+    .update(raw)
+    .digest("hex");
+  const cached = whitelistPromptCache.get(cacheKey);
+  if (cached) {
+    whitelistPromptCache.delete(cacheKey);
+    whitelistPromptCache.set(cacheKey, cached);
+    return { ...cached };
+  }
+
+  const storeCache = (result: { text: string; isForeignIdeWrapper: boolean }) => {
+    if (whitelistPromptCache.size >= MAX_WHITELIST_CACHE) {
+      const oldest = whitelistPromptCache.keys().next().value;
+      if (oldest) whitelistPromptCache.delete(oldest);
+    }
+    whitelistPromptCache.set(cacheKey, result);
+    return { ...result };
+  };
+
   if (!looksLikeForeignCodingIdeSystemPrompt(raw)) {
-    return {
+    return storeCache({
       text: sanitizeClientSystemPromptForQuick(raw, true),
       isForeignIdeWrapper: false,
-    };
+    });
   }
 
   const kept: string[] = [];
+  const keptHashes = new Set<string>();
   const pushUnique = (block: string) => {
+    if (kept.length >= MAX_KEPT_WHITELIST_BLOCKS) return;
     const clean = block.trim();
     if (!clean) return;
-    const fp = clean.slice(0, 96);
-    if (!kept.some((k) => k.includes(fp))) {
+    const normalized = clean.replace(/\r\n/g, "\n").replace(/[ \t]+$/gm, "");
+    const fp = crypto.createHash("sha256").update(normalized).digest("hex");
+    if (!keptHashes.has(fp)) {
+      keptHashes.add(fp);
       kept.push(clean);
     }
   };
 
-  // 1. Concise workspace environment lines & <environment_context>/<user_info>
+  const scanText = raw.length > MAX_WHITELIST_SCAN_CHARS ? raw.slice(0, MAX_WHITELIST_SCAN_CHARS) : raw;
+  // ASCII-only lowercasing guarantees 1:1 UTF-16 index parity with `scanText` (even with Turkish `İ` U+0130).
+  const scanLower = scanText.replace(/[A-Z]/g, (c) => c.toLowerCase());
+
+  // 1. Concise workspace environment lines & <environment_context>/<user_info>/<user_information>/<workspace_context>
+  const envLineRe =
+    /^(?:Primary working directory|Working directory|Current working directory|cwd|Platform|OS Version|Operating System|OS|Default Shell|Shell|Home Directory|Is directory a git repo|Today's date|Current date|Git branch):/i;
   const envLines: string[] = [];
-  for (const line of raw.split("\n")) {
+  for (const line of scanText.split("\n")) {
     const t = line.trim();
-    if (
-      /^(?:Primary working directory|Working directory|Current working directory|cwd|Platform|OS Version|OS|Shell|Is directory a git repo|Today's date|Current date|Git branch):/i.test(
-        t,
-      ) ||
-      /^<cwd>.*<\/cwd>$/i.test(t)
-    ) {
+    if (envLineRe.test(t) || /^<cwd>.*<\/cwd>$/i.test(t)) {
       envLines.push(t);
+      if (envLines.length >= 48) break;
     }
   }
-  const envXml = /<environment_context>[\s\S]{1,1500}?<\/environment_context>/i.exec(raw);
-  if (envXml?.[0]) {
-    const inner = envXml[0].replace(/<\/?environment_context>/gi, "").trim();
-    if (inner) envLines.push(inner);
-  }
-  const userInfoXml = /<user_info>[\s\S]{1,1000}?<\/user_info>/i.exec(raw);
-  if (userInfoXml?.[0]) {
-    const inner = userInfoXml[0].replace(/<\/?user_info>/gi, "").trim();
-    if (inner) envLines.push(inner);
+  const envXmlTags = ["environment_context", "user_info", "user_information", "workspace_context"] as const;
+  for (const tag of envXmlTags) {
+    const blocks = extractLinearXmlTagBlocks(
+      scanText,
+      scanLower,
+      new RegExp(`<${tag}>`, "gi"),
+      `</${tag}>`,
+      { maxMatches: 16 },
+    );
+    for (const b of blocks) {
+      const inner = truncateAtLineBoundary(b.content, 2000);
+      if (inner) envLines.push(inner);
+    }
   }
   if (envLines.length > 0) {
-    pushUnique(`## Workspace Environment\n${Array.from(new Set(envLines)).slice(0, 16).join("\n")}`);
+    pushUnique(`## Workspace Environment\n${Array.from(new Set(envLines)).slice(0, 24).join("\n")}`);
   }
 
-  // 2. User-authored project/global rule blocks
-  const ruleBlockPatterns: readonly RegExp[] = [
-    /(?:^|\n)(#{1,3}\s*claudeMd[\s\S]{1,12000}?)(?=\n#{1,2}\s+[A-Z]|\n<[a-z_]+>|\nThe following (?:deferred tools|skills)\b|$)/gi,
-    /(?:^|\n)(Contents of [^\n]*(?:(?:CLAUDE|AGENTS|MEMORY|GEMINI|COPILOT)\.md|\.cursor\/rules|\.windsurfrules|\.clinerules)[^\n]*\n[\s\S]{1,12000}?)(?=\n#{1,2}\s+[A-Z]|\n<[a-z_]+>|\nThe following (?:deferred tools|skills)\b|$)/gi,
-    /(?:^|\n)(====\s*USER'S CUSTOM INSTRUCTIONS[\s\S]{1,12000}?)(?=\n====|$)/gi,
-    /<user_rules>([\s\S]{1,12000}?)<\/user_rules>/gi,
-    /(?:^|\n)(#{1,3}\s*(?:Project Rules|Workspace Conventions|Memory|Rules)\b[^\n]*\n[\s\S]{1,8000}?)(?=\n#{1,2}\s+[A-Z]|\n====|\nThe following (?:deferred tools|skills)\b|$)/gi,
+  // 2. User-authored project/global rule blocks (explicit IDE rule containers compiled from ClientProfileRegistry)
+  const coveredExplicitRanges: Array<[number, number]> = [];
+  const addCoveredRange = (start: number, end: number) => {
+    const last = coveredExplicitRanges[coveredExplicitRanges.length - 1];
+    if (last && start <= last[1] + 2 && start >= last[0]) {
+      last[1] = Math.max(last[1], end);
+      return;
+    }
+    coveredExplicitRanges.push([start, end]);
+  };
+  const isInsideExplicitRange = (start: number, end: number): boolean =>
+    coveredExplicitRanges.some(([s, e]) => start >= s && end <= e);
+
+  // Zero-copy linear-time O(n) scanner for `Contents of <ruleFile>:\n...` blocks using `lastIndex` directly
+  // on `scanText` (eliminates both regex backtracking and O(K^2) slice/range-scan amplification on header floods).
+  const ruleFileRe = defaultClientProfileRegistry.getRuleFileRegex();
+  if (ruleFileRe) {
+    const contentsHeaderRe = /^(Contents of [^\n]{1,512})\r?\n/gim;
+    const siblingBoundaryGlobalRe = new RegExp(`^${SIBLING_IDE_BOUNDARY_INNER}`, "gim");
+    let hm: RegExpExecArray | null;
+    let matches = 0;
+    while ((hm = contentsHeaderRe.exec(scanText)) && matches < MAX_RULE_MATCHES_PER_PATTERN && kept.length < MAX_KEPT_WHITELIST_BLOCKS) {
+      const headerLine = hm[1] || "";
+      if (!ruleFileRe.test(headerLine)) continue;
+      matches += 1;
+      const mStart = hm.index;
+      const bodyStart = hm.index + hm[0].length;
+      siblingBoundaryGlobalRe.lastIndex = bodyStart;
+      const boundaryMatch = siblingBoundaryGlobalRe.exec(scanText);
+      const mEnd = boundaryMatch ? boundaryMatch.index : scanText.length;
+      if (isInsideExplicitRange(mStart, mEnd)) {
+        contentsHeaderRe.lastIndex = Math.max(bodyStart, mEnd);
+        continue;
+      }
+      const blk = truncateAtLineBoundary(scanText.slice(mStart, mEnd), 12000);
+      if (blk) {
+        addCoveredRange(mStart, mEnd);
+        pushUnique(blk);
+      }
+      contentsHeaderRe.lastIndex = Math.max(bodyStart, mEnd);
+    }
+  }
+
+  // Strictly O(n) linear XML / `<INSTRUCTIONS>` rule containers (immune to unclosed-tag backtracking)
+  const linearXmlRuleContainers: ReadonlyArray<{
+    openRe: RegExp;
+    closePrefix: string;
+    maxChars: number;
+    wholeMatch?: boolean;
+    closeRequiresGt?: boolean;
+  }> = [
+    {
+      openRe: /^#{1,3}\s*AGENTS\.md instructions for [^\n]{1,512}\r?\n/gim,
+      closePrefix: "</instructions>",
+      maxChars: 12000,
+      wholeMatch: true,
+    },
+    { openRe: /<user_rules>/gi, closePrefix: "</user_rules>", maxChars: 12000 },
+    { openRe: /<project_rules>/gi, closePrefix: "</project_rules>", maxChars: 12000 },
+    { openRe: /<workspace_rules>/gi, closePrefix: "</workspace_rules>", maxChars: 12000 },
+    { openRe: /<cursor_rules_context>/gi, closePrefix: "</cursor_rules_context>", maxChars: 12000 },
+    { openRe: /<custom_instructions>/gi, closePrefix: "</custom_instructions>", maxChars: 12000 },
+    {
+      openRe: /<RULE\[[^\]]{0,512}\]>/gi,
+      closePrefix: "</rule",
+      maxChars: 12000,
+      wholeMatch: true,
+      closeRequiresGt: true,
+    },
+    { openRe: /<mode_instructions>/gi, closePrefix: "</mode_instructions>", maxChars: 8000 },
+    { openRe: /<memories>/gi, closePrefix: "</memories>", maxChars: 8000 },
   ];
-  for (const re of ruleBlockPatterns) {
-    re.lastIndex = 0;
-    let m: RegExpExecArray | null;
-    while ((m = re.exec(raw))) {
-      const blk = (m[1] || "").trim();
-      // Skip generic IDE boilerplate even if wrapped under a `Rules` heading
-      if (blk && !/\b(?:apply_patch|bypassPermissions|You are Codex|You are Claude Code)\b/i.test(blk)) {
+  for (const spec of linearXmlRuleContainers) {
+    if (kept.length >= MAX_KEPT_WHITELIST_BLOCKS) break;
+    const blocks = extractLinearXmlTagBlocks(scanText, scanLower, spec.openRe, spec.closePrefix, {
+      maxMatches: MAX_RULE_MATCHES_PER_PATTERN,
+      wholeMatch: spec.wholeMatch,
+      closeRequiresGt: spec.closeRequiresGt,
+    });
+    for (const b of blocks) {
+      if (kept.length >= MAX_KEPT_WHITELIST_BLOCKS) break;
+      if (isInsideExplicitRange(b.start, b.end)) continue;
+      const blk = truncateAtLineBoundary(b.content, spec.maxChars);
+      if (blk) {
+        addCoveredRange(b.start, b.end);
         pushUnique(blk);
       }
     }
   }
 
+  const explicitRulePatterns: ReadonlyArray<{ re: RegExp; maxChars: number; wholeMatch?: boolean }> = [
+    {
+      re: new RegExp(`(?:^|\\n)(#{1,3}\\s*claudeMd\\b[\\s\\S]+?)${SIBLING_IDE_BOUNDARY}`, "gi"),
+      maxChars: 12000,
+    },
+    {
+      re: new RegExp(`(?:^|\\n)(Instructions from:[ \\t]*[^\\n]{1,512}\\n[\\s\\S]+?)${SIBLING_IDE_BOUNDARY}`, "gi"),
+      maxChars: 12000,
+    },
+    {
+      re: /(?:^|\n)(====\s*USER'S CUSTOM INSTRUCTIONS[\s\S]+?)(?=\n====|$)/gi,
+      maxChars: 12000,
+    },
+  ];
+
+  for (const { re, maxChars, wholeMatch } of explicitRulePatterns) {
+    if (kept.length >= MAX_KEPT_WHITELIST_BLOCKS) break;
+    re.lastIndex = 0;
+    let m: RegExpExecArray | null;
+    let matches = 0;
+    while ((m = re.exec(scanText)) && matches < MAX_RULE_MATCHES_PER_PATTERN && kept.length < MAX_KEPT_WHITELIST_BLOCKS) {
+      matches += 1;
+      const mStart = m.index;
+      const mEnd = m.index + m[0].length;
+      if (isInsideExplicitRange(mStart, mEnd)) continue;
+      const candidate = wholeMatch ? m[0] : (m[1] || "");
+      const blk = truncateAtLineBoundary(candidate, maxChars);
+      if (blk) {
+        addCoveredRange(mStart, mEnd);
+        pushUnique(blk);
+      }
+    }
+  }
+
+  // Generic `# Project Rules` / `# Workspace Conventions` / `# Memory` / `# Rules` fallback:
+  // Apply IDE boilerplate rejection ONLY here, NEVER to explicit rule files above.
+  const genericRuleFallbackRe = new RegExp(
+    `(?:^|\\n)(#{1,3}\\s*(?:Project Rules|Workspace Conventions|Memory(?!, notes and feedback)|Rules)\\b[^\\n]*\\n[\\s\\S]+?)${SIBLING_IDE_BOUNDARY}`,
+    "gi",
+  );
+  let fm: RegExpExecArray | null;
+  let genericMatches = 0;
+  while (
+    (fm = genericRuleFallbackRe.exec(scanText)) &&
+    genericMatches < MAX_RULE_MATCHES_PER_PATTERN &&
+    kept.length < MAX_KEPT_WHITELIST_BLOCKS
+  ) {
+    genericMatches += 1;
+    const mStart = fm.index;
+    const mEnd = fm.index + fm[0].length;
+    if (isInsideExplicitRange(mStart, mEnd)) continue;
+    const blk = truncateAtLineBoundary(fm[1] || "", 8000);
+    if (blk && !/\b(?:apply_patch|bypassPermissions|You are Codex|You are Claude Code)\b/i.test(blk)) {
+      pushUnique(blk);
+    }
+  }
+
   // 3. Deferred ToolSearch index (Claude Code MCP discovery)
-  const deferred = extractDeferredToolSearchBlock(raw);
+  const deferred = extractDeferredToolSearchBlock(scanText);
   if (deferred) {
     pushUnique(deferred);
   }
 
   // 4. Custom user-installed workspace skills (folded & stripped of built-in IDE meta-skills)
-  const customSkills = extractCompactCustomSkillsFromRaw(raw);
+  const customSkills = extractCompactCustomSkillsFromRaw(scanText);
   if (customSkills) {
     pushUnique(customSkills);
   }
 
   const joined = kept.join("\n\n").trim();
   if (!joined) {
-    return { text: "", isForeignIdeWrapper: true };
+    return storeCache({ text: "", isForeignIdeWrapper: true });
   }
   const cleaned = sanitizeClientSystemPromptForQuick(normalizeSystemReminderTagsForUpstream(joined), true);
-  return { text: cleaned, isForeignIdeWrapper: true };
+  return storeCache({ text: cleaned, isForeignIdeWrapper: true });
 }
 
 /** Mode `"false"` (default): 100% verbatim on plain chat; minimal brand-collision softening on tool turns. */

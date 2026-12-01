@@ -92,6 +92,8 @@ export class OutpostHandle {
       },
     });
 
+    child.stderr?.resume();
+    child.stdin.on('error', () => {});
     child.stdin.write(`${instanceToken}\n`);
 
     await new Promise<void>((resolve, reject) => {
@@ -105,6 +107,9 @@ export class OutpostHandle {
           clearTimeout(timer);
           child.stdout.off('data', onData);
           child.off('exit', onExit);
+          child.off('error', onError);
+          child.stdout?.resume();
+          child.stderr?.resume();
           resolve();
         }
       };
@@ -113,13 +118,23 @@ export class OutpostHandle {
         settled = true;
         clearTimeout(timer);
         child.stdout.off('data', onData);
+        child.off('error', onError);
         reject(new Error(`quickwork-agent exited early with code ${code}`));
+      };
+      const onError = (err: Error) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        child.stdout.off('data', onData);
+        child.off('exit', onExit);
+        reject(err);
       };
       const timer = setTimeout(() => {
         if (settled) return;
         settled = true;
         child.stdout.off('data', onData);
         child.off('exit', onExit);
+        child.off('error', onError);
         try {
           child.kill('SIGKILL');
         } catch {
@@ -129,8 +144,10 @@ export class OutpostHandle {
       }, timeoutMs);
       child.stdout.on('data', onData);
       child.once('exit', onExit);
+      child.once('error', onError);
     });
 
+    child.on('error', () => {});
     return new OutpostHandle(child, port, instanceToken);
   }
 
@@ -293,6 +310,18 @@ export class OutpostHandle {
       updated_at: Number(s.updated_at || 0),
       message_count: Number(s.message_count || 0),
     }));
+  }
+
+  isAlive(): boolean {
+    return this.child.exitCode === null && this.child.signalCode === null && !this.child.killed;
+  }
+
+  onExit(cb: () => void): void {
+    if (!this.isAlive()) {
+      cb();
+      return;
+    }
+    this.child.once('exit', () => cb());
   }
 
   stop(): void {

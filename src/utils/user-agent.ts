@@ -10,11 +10,22 @@ export function sanitizeUserAgent(raw: string | string[] | undefined): string {
   return v.replace(/[\u0000-\u001f\u007f]/g, " ").trim().slice(0, MAX_UA_CHARS);
 }
 
+/**
+ * True for a sub-agent / side-call request that shares the main conversation's session id
+ * (ZCode's goal verifier, memory extractor, ...). ZCode's main line sends `ZCode/<ver> ai-sdk/...`;
+ * its side calls add an `ai/<ver>` token: `ZCode/<ver> ai/<ver> ai-sdk/...`.
+ */
+export function isSideCallUserAgent(ua: string): boolean {
+  return /^zcode\/\S+\s+ai\/\d/i.test(ua);
+}
+
 /** Coarse, stable client label used for grouping/filtering in the console. */
 export function classifyClient(ua: string): string {
   const s = ua.toLowerCase();
   if (!s) return "unknown";
   const table: Array<[RegExp, string]> = [
+    // ZCode ships `ZCode/<ver> ai/<ver> ai-sdk/...`; anchor it first so the generic ai-sdk rule below cannot swallow it.
+    [/^zcode\//, "ZCode"],
     [/kilo/, "Kilo"],
     [/claude-cli|claude-code|claude code|claude-cli/, "Claude Code"],
     [/roo[-\s]?code|roocode/, "Roo Code"],

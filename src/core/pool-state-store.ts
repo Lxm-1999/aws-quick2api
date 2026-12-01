@@ -1,5 +1,6 @@
 import crypto from "node:crypto";
-import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
+import { renameSyncWithRetry, renameWithRetry } from "./fs-rename.js";
 import fsPromises from "node:fs/promises";
 import path from "node:path";
 import { mirrorPoolConfigToEnvFileAsync, mirrorPoolConfigToEnvFileSyncBestEffort } from "./config.js";
@@ -273,7 +274,7 @@ export class PoolStateWriter {
           }
           return;
         }
-        await fsPromises.rename(tmpPath, this.filePath);
+        await renameWithRetry(tmpPath, this.filePath);
         this.writeCount += 1;
         this.lastError = null;
       })
@@ -371,7 +372,7 @@ export class PoolStateWriter {
         } catch {
           // Non-POSIX
         }
-        renameSync(tmpPath, this.filePath);
+        renameSyncWithRetry(tmpPath, this.filePath);
         this.writeCount += 1;
         this.lastError = null;
       } catch (err) {

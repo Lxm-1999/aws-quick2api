@@ -55,12 +55,12 @@ import {
   type QuickAttachment,
   type QuickImageAttachment,
 } from "./media-utils.js";
-import { compactFullTranscript } from "./context-compactor.js";
 import { applyTransientFastRetryHint, defaultPromptPipeline, PromptPipeline } from "./prompt-pipeline.js";
 import { RequestAttachmentCache } from "./request-attachment-cache.js";
 import {
   buildToolBridgePrompt,
   deepSanitizeClientSystemPrompt,
+  extractWhitelistClientSystemPrompt,
   StreamingToolCallFilter,
 } from "./tool-bridge.js";
 import {
@@ -80,11 +80,13 @@ import {
   type GatewayConfig,
   type GatewayStreamEvent,
   type ParsedProtocolTurn,
-  type SanitizeClientSystemPromptMode,
 } from "./types.js";
+import { SessionLedger } from "./session-ledger.js";
+import { compactFullTranscript } from "./context-compactor.js";
 import { StreamingUiTagSanitizer } from "./ui-tag-sanitizer.js";
 import {
   classifyUpstreamError,
+  shouldRetryOnSameSlotBeforeFailover,
   isLikelySoftRefusal,
   isPseudo200ContentFilterPrefix,
   isPseudo200ContentFilterText,
@@ -103,6 +105,7 @@ export {
   buildOutOfBandContextPrompt,
   buildQuickImageAttachments,
   classifyUpstreamError,
+  shouldRetryOnSameSlotBeforeFailover,
   deepSanitizeClientSystemPrompt,
   defaultPromptPipeline,
   PromptPipeline,
@@ -134,31 +137,9 @@ export {
 const STANDBY_MAINTAIN_INTERVAL_MS = 60_000;
 const STANDBY_DIAL_FAILURE_BACKOFF_MS = [30_000, 120_000, 300_000, 900_000] as const;
 
-/**
- * NOTE: pipeline stages to disable through the official `disabledStages` hook so the caller's
- * agent keeps its own identity and tool manuals.
- *
- * Only the default pass-through mode (`"false"`) disables anything. Every explicit mode must keep
- * upstream behaviour verbatim:
- *   · `"true"`      — operator asked for deep sanitization;
- *   · `"strip"`     — operator asked to drop the client prompt entirely;
- *   · `"whitelist"` — v0.1.29's allowlist diet runs through `whitelist_ide_system_prompt`; disabling
- *                     the sanitize stages here would silently defeat it.
- */
-export function disabledPromptStagesFor(
-  sanitizeMode: SanitizeClientSystemPromptMode,
-): ReadonlySet<string> | undefined {
-  if (sanitizeMode !== "false") return undefined;
-  return IDENTITY_PASSTHROUGH_DISABLED_STAGES;
-}
-
-const IDENTITY_PASSTHROUGH_DISABLED_STAGES: ReadonlySet<string> = new Set([
-  "deep_sanitize_or_soften_identity",
-  "fingerprint_trim_ide_boilerplate",
-]);
-
 export class QuickExecutionEngine {
   private readonly config: GatewayConfig;
+  private readonly ledger?: SessionLedger;
   private readonly usageTracker: UsageTracker;
   private readonly modelListFetcher?: (apiKey: string) => Promise<SDKModel[]>;
   private readonly webSocketFactory?: QuickWebSocketFactory;
@@ -190,8 +171,17 @@ export class QuickExecutionEngine {
     standbyTtlMs?: number;
     standbyMaintainIntervalMs?: number;
     standbyReplenishDelayMs?: number;
+    /** Injectable for tests; defaults to SessionLedger under config.dataDir. */
+    ledger?: SessionLedger;
   }) {
     this.config = options.config;
+    // NOTE: only attach a ledger when a real `dataDir` is configured. Falling back to
+    // `process.cwd()` made unit tests share one `session-ledger.json` with the developer's own
+    // runs, so a test that planted `SECRET-W01` leaked it into another test case.
+    const ledgerDir = options.config.dataDir?.trim() || process.env.DATA_DIR?.trim();
+    this.ledger =
+      options.ledger ?? (ledgerDir ? new SessionLedger({ dataDir: ledgerDir }) : undefined);
+
     this.usageTracker = options.usageTracker;
     this.modelListFetcher = options.modelListFetcher;
     this.webSocketFactory = options.webSocketFactory;
@@ -261,6 +251,20 @@ export class QuickExecutionEngine {
 
   async disposeAll(): Promise<void> {
     this.disposed = true;
+    // Flush the ledger BEFORE tearing anything down (note to future readers:
+    // `appendTurn` only schedules a debounced async write, and `close()` is the synchronous
+    // variant). Without this the last turns of a session are lost on every restart; measured:
+    // an abrupt exit right after appendTurn leaves no file at all.
+    try {
+      this.ledger?.close();
+    } catch (err) {
+      console.warn(
+        JSON.stringify({
+          event: "session_ledger_close_failed",
+          message: err instanceof Error ? err.message : String(err),
+        }),
+      );
+    }
     if (this.standbyMaintainTimer) {
       clearInterval(this.standbyMaintainTimer);
       this.standbyMaintainTimer = undefined;
@@ -301,6 +305,10 @@ export class QuickExecutionEngine {
    */
   rekeyWarmSessionsForSlot(oldSlotId: string, newSlotId: string, newRawKey?: string): void {
     this.warmPool.rekeySlot(oldSlotId, newSlotId, newRawKey);
+    // Keep the ledger in step: the stored binding still names `oldSlotId`, the next lease
+    // reports `newSlotId`, and `accountMovedFromLedger` would force a full cold replay on a
+    // conversation that never actually left the account.
+    this.ledger?.rekeySlot(oldSlotId, newSlotId);
     const oldWsId = this.workingSessionIds.get(oldSlotId);
     if (oldWsId) {
       this.workingSessionIds.delete(oldSlotId);
@@ -387,13 +395,6 @@ export class QuickExecutionEngine {
    * cooldown recovery, global setting toggles, or newly enabled accounts).
    */
   startStandbyMaintenance(keyPool: UpstreamKeyPool): void {
-    // NOTE: audit bound cloud agents once per boot, regardless of standby prewarm.
-    // `ensureCodingAgentForKey` only runs when a slot has NO agent bound, so a slot that already
-    // points at an agent whose instructions were cleared (created before the identity rules existed,
-    // or recreated server-side) was never re-checked — the model then answered as the built-in
-    // "I am AWS Quick, running in the cloud" persona and refused local tools. This one-shot pass
-    // republishes the template whenever the live instructions differ.
-    void this.auditBoundAgentInstructions(keyPool);
     if (!this.isStandbyPrewarmEnabled()) return;
     this.standbyKeyPool = keyPool;
     if (this.standbyMaintainTimer) return;
@@ -403,62 +404,6 @@ export class QuickExecutionEngine {
       this.warmStandbyPool(this.standbyKeyPool);
     }, this.standbyMaintainIntervalMs);
     this.standbyMaintainTimer.unref?.();
-  }
-
-  /**
-   * NOTE: one-shot boot audit of bound cloud-agent instructions (see `startStandbyMaintenance`).
-   * Concurrency-limited and fully fail-open: a broken account must never block startup.
-   */
-  private async auditBoundAgentInstructions(keyPool: UpstreamKeyPool): Promise<void> {
-    const template = (keyPool.getSettings().customAgentPrompt || DEFAULT_CODING_AGENT_INSTRUCTIONS).trim();
-    if (!template) return;
-    const slots = keyPool
-      .allManagedKeys()
-      .filter((k) => k.enabled && k.chatAgentId)
-      .slice(0, 16);
-    const queue = [...slots];
-    const worker = async (): Promise<void> => {
-      for (;;) {
-        const slot = queue.shift();
-        if (!slot) return;
-        try {
-          const agents = await this.listChatAgentsForKey(slot.rawKey, slot.proxyUrl);
-          const bound = normalizeChatAgentShortId(slot.chatAgentId || "");
-          const target = agents.find(
-            (a) => normalizeChatAgentShortId(a.shortId || a.agentId) === bound,
-          );
-          if (!target) continue;
-          const live = String(
-            (target as { systemPrompt?: unknown }).systemPrompt ?? "",
-          ).trim();
-          if (live === template) continue;
-          await this.updateAndPublishAgentForKey(
-            slot.rawKey,
-            normalizeChatAgentShortId(target.shortId || target.agentId),
-            { instructions: template },
-            slot.proxyUrl,
-          );
-          // Invalidate warm sessions so the next turn rebuilds against the new instructions.
-          this.warmPool.invalidateSlot(slot.slotId, { keepStandby: true });
-          console.warn(
-            JSON.stringify({
-              event: "coding_agent_instructions_refreshed_on_boot",
-              slotId: slot.slotId,
-              hadInstructions: live.length > 0,
-            }),
-          );
-        } catch (err) {
-          console.warn(
-            JSON.stringify({
-              event: "coding_agent_instructions_audit_failed",
-              slotId: slot.slotId,
-              reason: redactSecrets(err instanceof Error ? err.message : String(err)).slice(0, 160),
-            }),
-          );
-        }
-      }
-    };
-    await Promise.all([worker(), worker()]);
   }
 
   /**
@@ -776,7 +721,7 @@ export class QuickExecutionEngine {
 
     const work = (async (): Promise<string | undefined> => {
       try {
-        let templatePrompt = keyPool.getSettings().customAgentPrompt || DEFAULT_CODING_AGENT_INSTRUCTIONS;
+        const templatePrompt = keyPool.getSettings().customAgentPrompt || DEFAULT_CODING_AGENT_INSTRUCTIONS;
         if (!opts?.forceCreate) {
           const agents = await this.listChatAgentsForKey(apiKey, proxyUrl);
           const customAgents = agents.filter((a) => !a.isSystem);
@@ -787,17 +732,15 @@ export class QuickExecutionEngine {
             const prevBound = normalizeChatAgentShortId(
               keyPool.allManagedKeys().find((k) => k.slotId === slotId)?.chatAgentId || "",
             );
-            // NOTE: reusing an agent by NAME alone is how the identity rules kept getting lost.
-            // Cloud agents created before the rules existed (or recreated server-side) carry empty
-            // instructions, and the previous code adopted them verbatim, so the model fell back to the
-            // built-in "I am AWS Quick, running in the cloud" persona and refused local tools. Compare
-            // the live instructions with the template and republish when they do not match.
+            // Only self-heal a legacy/reset default coding agent whose instructions are genuinely empty;
+            // NEVER overwrite non-empty user-customized agent instructions.
             const liveInstructions = String(
-              (preferred as { systemPrompt?: unknown; instructions?: unknown }).systemPrompt
-              ?? (preferred as { instructions?: unknown }).instructions
-              ?? "",
+              (preferred as { systemPrompt?: unknown; instructions?: unknown }).systemPrompt ??
+              (preferred as { instructions?: unknown }).instructions ??
+              "",
             ).trim();
-            if (templatePrompt && liveInstructions !== templatePrompt.trim()) {
+            let repairedEmpty = false;
+            if (liveInstructions.length === 0 && templatePrompt.trim().length > 0) {
               try {
                 await this.updateAndPublishAgentForKey(
                   apiKey,
@@ -805,27 +748,29 @@ export class QuickExecutionEngine {
                   { instructions: templatePrompt },
                   proxyUrl,
                 );
+                repairedEmpty = true;
                 console.warn(
                   JSON.stringify({
-                    event: "coding_agent_instructions_refreshed",
+                    event: "coding_agent_empty_instructions_repaired",
                     slotId,
                     agentId: chosenId,
-                    hadInstructions: liveInstructions.length > 0,
                   }),
                 );
-              } catch (err) {
+              } catch (repairErr) {
                 console.warn(
                   JSON.stringify({
-                    event: "coding_agent_instructions_refresh_failed",
+                    event: "coding_agent_empty_instructions_repair_failed",
                     slotId,
                     agentId: chosenId,
-                    reason: redactSecrets(err instanceof Error ? err.message : String(err)).slice(0, 160),
+                    reason: redactSecrets(
+                      repairErr instanceof Error ? repairErr.message : String(repairErr || "unknown"),
+                    ).slice(0, 160),
                   }),
                 );
               }
             }
             keyPool.updateSlotMeta(slotId, { chatAgentId: chosenId });
-            if (chosenId !== prevBound) this.warmPool.invalidateSlot(slotId, { keepStandby: true });
+            if (chosenId !== prevBound || repairedEmpty) this.warmPool.invalidateSlot(slotId, { keepStandby: true });
             this.autoEnsureFailedSlots.delete(slotId);
             return chosenId;
           }
@@ -1070,6 +1015,99 @@ export class QuickExecutionEngine {
       await Promise.all([...checkedRemoteUrls].map((u) => assertSafeRemoteImageUrl(u)));
     }
 
+    // Key recovered from ledger content match (see below): a trimmed client's incremental view is a
+    // strict subset of what we have on disk, so it must not take the warm path.
+    let ledgerKeyRecovered = false;
+
+    // Snapshot the client's transcript BEFORE any ledger merge or compaction rewrites
+    // `fullTranscriptText`. The ledger records from this copy, so compaction can never leak into the
+    // only durable history (it used to: `[COMPACTED_HISTORY]` ended up stored as turn 0).
+    if (turn.originalTranscriptText === undefined) {
+      turn.originalTranscriptText = turn.fullTranscriptText;
+    }
+
+    // NOTE: the client's own transcript is authoritative for WHAT to say this turn, but it is not
+    // the most complete record we have — a client that trims history (or reconnects with a shortened
+    // conversation) would silently shrink what upstream sees. Log when the ledger holds materially
+    // more history than the client sent, so that case is visible instead of looking like data loss.
+    if (turn.conversationKey) {
+      const ledgerChars = this.ledger?.charCount(turn.conversationKey) ?? 0;
+      const sentChars = turn.fullTranscriptText.length;
+      if (ledgerChars > sentChars * 1.5 && ledgerChars - sentChars > 20_000) {
+        console.warn(
+          JSON.stringify({
+            event: "session_ledger_ahead_of_client",
+            conversationKey: turn.conversationKey.slice(0, 16),
+            ledgerChars,
+            sentChars,
+          }),
+        );
+      }
+    }
+
+    // KEY MISS RECOVERY — must run BEFORE the warm/cold decision, and independently of it.
+    //
+    // `conversationKey` is anchored on the client's FIRST user message, so a client that trimmed
+    // its own history derives a DIFFERENT key and would never reach the stored conversation —
+    // precisely the situation the ledger exists for. Verified live: with all four turns on disk, a
+    // trimmed client asking "what did I first tell you?" was told "I can't see that", because the
+    // new key missed and the ledger was never consulted.
+    //
+    // It also has to run regardless of `incrementalUserText`: a trimmed client still sends only its
+    // new message as the "increment", so gating recovery on cold replay left the exact case broken.
+    // Adopting the matched key here means the warm lookup, the replay merge, and the end-of-turn
+    // append all operate on the same conversation instead of forking a fresh one.
+    if (turn.conversationKey && !turn.sideCall && (this.ledger?.turns(turn.conversationKey).length ?? 0) === 0) {
+      const matched = this.ledger?.findKeyByContent(turn.fullTranscriptText);
+      if (matched) {
+        const recoveredTurns = this.ledger?.turns(matched).length ?? 0;
+        console.warn(
+          JSON.stringify({
+            event: "session_ledger_key_recovered_by_content",
+            fromKey: turn.conversationKey.slice(0, 16),
+            toKey: matched.slice(0, 16),
+            turns: recoveredTurns,
+            incremental: turn.incrementalUserText !== undefined,
+          }),
+        );
+        turn.conversationKey = matched;
+        // A trimmed client's view is a strict subset of the stored one, so a warm incremental turn
+        // would still lose everything the client dropped. Force the replay path for this turn.
+        if (recoveredTurns > 0) ledgerKeyRecovered = true;
+      }
+    }
+
+    // Cold-replay history: when the ledger knows this conversation, it — not the client — supplies
+    // the record of what was already said. Two cases need this:
+    //   · the conversation just moved to another account (server history does not follow it), and
+    //   · the client trimmed its own history and would otherwise silently shrink the context.
+    // The merge is an ALIGNED merge, not a prefix: see `SessionLedger.mergeForReplay`. Prefixing
+    // duplicated whatever the client had kept (measured: `Q2` delivered twice in a row) and would
+    // also drop the client's live turn if the ledger happened to be unaware of it.
+    //
+    // `ledgerKeyRecovered` re-enters this branch for a trimmed client: it DID send an incremental
+    // line, but its history is a strict subset of ours, so the merge is still what has to happen —
+    // and it appends the client's own new turn, so nothing is lost either way.
+    if (turn.conversationKey && !turn.sideCall && (turn.incrementalUserText === undefined || ledgerKeyRecovered)) {
+      const ledgerTurns = this.ledger?.turns(turn.conversationKey) ?? [];
+      if (ledgerTurns.length > 0) {
+        const clientChars = turn.fullTranscriptText.length;
+        const merged = this.ledger?.mergeForReplay(turn.conversationKey, turn.fullTranscriptText)
+          ?? turn.fullTranscriptText;
+        if (merged.length > clientChars) {
+          console.warn(
+            JSON.stringify({
+              event: "session_ledger_replay_used",
+              conversationKey: turn.conversationKey.slice(0, 16),
+              ledgerChars: merged.length,
+              clientChars,
+            }),
+          );
+          turn.fullTranscriptText = merged;
+        }
+      }
+    }
+
     // NOTE: deterministic context compaction on the cold-replay transcript.
     // With `INCOGNITO=true` the whole conversation is resent as one `fullTranscriptText` string on
     // every turn, and upstream has no compression stage of its own — so long agent loops grow
@@ -1079,13 +1117,16 @@ export class QuickExecutionEngine {
     // here keeps the request inside the inline frame path. Whole turns only: truncating a single
     // `[TOOL_RESULT]` makes the agent re-run the same command forever.
     const compacted = compactFullTranscript(turn.fullTranscriptText);
-    if (compacted.droppedBlocks > 0) {
+    if (compacted.droppedBlocks > 0 || (compacted.excerptedBlocks ?? 0) > 0) {
       turn.fullTranscriptText = compacted.text;
       turn.compactedBlocks = compacted.droppedBlocks;
+      turn.compactedExcerpts = compacted.excerptedBlocks ?? 0;
+      turn.compactedCharsAfter = compacted.charsAfter;
       console.warn(
         JSON.stringify({
           event: "context_compacted",
           droppedBlocks: compacted.droppedBlocks,
+          excerptedBlocks: compacted.excerptedBlocks ?? 0,
           charsBefore: compacted.charsBefore,
           charsAfter: compacted.charsAfter,
         }),
@@ -1142,7 +1183,9 @@ export class QuickExecutionEngine {
         const lease = await keyPool.leaseKeyWithWait(
           turn.requestedModel,
           excluded.size > 0 ? excluded : undefined,
-          turn.conversationKey,
+          // Side calls (sub-agent forks) share the main line's session id but are independent
+          // requests: they must neither follow nor rebind the main conversation's sticky account.
+          turn.sideCall ? undefined : turn.conversationKey,
           {
             signal: turn.signal,
             maxWaitMs: Math.max(0, Math.min(15_000, remainingWaitBudgetMs)),
@@ -1173,10 +1216,9 @@ export class QuickExecutionEngine {
             ...(attempt > 0 ? { accountFailoverCount: attempt } : {}),
           });
         };
-        const isInternalCall = Boolean(turn.rawBody?.__internalRephrase);
 
         try {
-          if (!effectiveChatAgentId && shouldAutoEnsure && !isInternalCall && !turn.signal?.aborted) {
+          if (!effectiveChatAgentId && shouldAutoEnsure && !turn.signal?.aborted) {
             const failRec = this.autoEnsureFailedSlots.get(lease.slotId);
             const backoffMs = failRec
               ? [30_000, 120_000, 600_000, 1_800_000][Math.min(failRec.count - 1, 3)]!
@@ -1247,29 +1289,31 @@ export class QuickExecutionEngine {
             yield ev;
           }
           lease.markSuccess();
-          if (!isInternalCall) {
-            this.scheduleStandbyWarmup(keyPool, lease.slotId, 300, { ignoreBackoff: true });
-          }
+          this.scheduleStandbyWarmup(keyPool, lease.slotId, 300, { ignoreBackoff: true });
           return;
         } catch (err) {
-          // Immediately disarm any armed 15s `flushEarly` timer before rephrase/warm-fallback/failover
-          // so slow retries or next-account OOB errors never prematurely commit HTTP 200 keepalive.
-          wrappedMeta({
-            slotId: lease.slotId,
-            maskedKey: lease.maskedKey,
-            accountLabel: lease.label,
-            execMode: lastExecMode || (isIncognito ? "incognito" : "cloud"),
-            flushEarlyReady: false,
-          });
+          // Immediately disarm any armed 15s `flushEarly` timer before OOB/hijack/warm-fallback/failover
+          // so slow retries or next-account errors never prematurely commit HTTP 200 keepalive.
+          const disarmFlushEarly = () => {
+            wrappedMeta({
+              slotId: lease.slotId,
+              maskedKey: lease.maskedKey,
+              accountLabel: lease.label,
+              execMode: lastExecMode || (isIncognito ? "incognito" : "cloud"),
+              flushEarlyReady: false,
+            });
+          };
+          disarmFlushEarly();
           let gwErr = mapSdkError(err);
 
           // Zero-mutation S3 OOB archive fallback when a long (>=24KB) inline cold/chunked turn hits
           // `content_filter` — moves the verbatim transcript into a single `conversation_history.txt`
           // frame without rewriting or altering a single character.
           const fullTranscriptJsonBytes = jsonStringUtf8Bytes(turn.fullTranscriptText || "");
+          const credMode = parseQuickCredential(lease.apiKey).mode;
           if (
             gwErr.code === "content_filter" &&
-            !isInternalCall &&
+            (credMode === "oauth" || credMode === "web") &&
             !retriedContentFilterOobFallback &&
             !lastAttemptUsedOob &&
             (!hasEmittedClientText || !turn.stream) &&
@@ -1315,11 +1359,10 @@ export class QuickExecutionEngine {
                 yield ev;
               }
               lease.markSuccess();
-              if (!isInternalCall) {
-                this.scheduleStandbyWarmup(keyPool, lease.slotId, 300, { ignoreBackoff: true });
-              }
+              this.scheduleStandbyWarmup(keyPool, lease.slotId, 300, { ignoreBackoff: true });
               return;
             } catch (oobRetryErr) {
+              disarmFlushEarly();
               err = oobRetryErr;
               gwErr = mapSdkError(oobRetryErr);
             }
@@ -1379,11 +1422,10 @@ export class QuickExecutionEngine {
                 yield ev;
               }
               lease.markSuccess();
-              if (!isInternalCall) {
-                this.scheduleStandbyWarmup(keyPool, lease.slotId, 300, { ignoreBackoff: true });
-              }
+              this.scheduleStandbyWarmup(keyPool, lease.slotId, 300, { ignoreBackoff: true });
               return;
             } catch (hijackRetryErr) {
+              disarmFlushEarly();
               err = hijackRetryErr;
               gwErr = mapSdkError(hijackRetryErr);
             }
@@ -1436,11 +1478,10 @@ export class QuickExecutionEngine {
                 yield ev;
               }
               lease.markSuccess();
-              if (!isInternalCall) {
-                this.scheduleStandbyWarmup(keyPool, lease.slotId, 300, { ignoreBackoff: true });
-              }
+              this.scheduleStandbyWarmup(keyPool, lease.slotId, 300, { ignoreBackoff: true });
               return;
             } catch (fallbackErr) {
+              disarmFlushEarly();
               err = fallbackErr;
             }
           }
@@ -1551,7 +1592,7 @@ export class QuickExecutionEngine {
             keyPool.reportTransientError(lease.apiKey);
             // Evict ONLY this failed conversation's sticky binding (leaving all other healthy
             // conversations on this account untouched) so retries never stay stuck on a busy/broken slot.
-            if (turn.conversationKey) {
+            if (turn.conversationKey && !turn.sideCall) {
               keyPool.affinityTable.evictConversation(turn.conversationKey);
             }
           } else if (isAuthErr) {
@@ -1691,7 +1732,6 @@ export class QuickExecutionEngine {
       forceOobArchive?: boolean;
       forceStripSystemPrompt?: boolean;
       isHijackRetry?: boolean;
-      isStrictToolRetry?: boolean;
       suppressRoutedHeader?: boolean;
       prependThinkingRetrySeparator?: boolean;
       onOobArchiveUsed?: () => void;
@@ -1724,45 +1764,39 @@ export class QuickExecutionEngine {
     const disableParallelToolUse =
       turn.rawBody?.parallel_tool_calls === false || rawTcForBridge?.disable_parallel_tool_use === true;
     const hasNonInlineableFiles = (turn.files ?? []).some((f) => !isInlineableNormalizedFile(f));
+    const sanitizeMode = parseSanitizeClientSystemPromptMode(
+      keyPool ? keyPool.getSettings().sanitizeClientSystemPrompt : this.config.sanitizeClientSystemPrompt,
+    );
+    const hasActiveClientTools = turn.tools.length > 0 && turn.toolChoice !== "none";
+    const effectiveSysPromptWireBytes = (() => {
+      if (!turn.systemPrompt || turnOpts?.forceStripSystemPrompt || sanitizeMode === "strip") return 0;
+      let rawWire = 0;
+      if (sanitizeMode === "whitelist" && hasActiveClientTools) {
+        const distilled = extractWhitelistClientSystemPrompt(turn.systemPrompt).text;
+        rawWire = distilled ? jsonStringUtf8Bytes(distilled) : 0;
+      } else {
+        rawWire = jsonStringUtf8Bytes(turn.systemPrompt);
+      }
+      // Cap system-prompt reservation to half of the 44KB custom_prompt slot (22KB) so oversized raw IDE
+      // prompts never starve medium/large toolsets down to bare tool names; PromptPipeline compacts the rest.
+      return Math.min(rawWire, 22_000);
+    })();
     const toolBridgePrompt = buildToolBridgePrompt(turn.tools, turn.toolChoice, {
       compactForCustomAgent: hasCustomAgent,
       preferClientToolsOverWorkspace: true,
       preferLocalToolsStrictly: true,
       hasTurnAttachments: hasNonInlineableFiles || (turn.images?.length ?? 0) > 0,
       ...(disableParallelToolUse ? { disableParallelToolUse: true } : {}),
-      // NOTE: let the schema tier ladder reserve space for the caller's own system prompt, so
-      // CLAUDE.md / AGENTS.md / project rules are not squeezed out by an oversized tool schema.
-      systemPromptBytes: turn.systemPrompt ? jsonStringUtf8Bytes(turn.systemPrompt) : 0,
+      ...(effectiveSysPromptWireBytes > 0 ? { systemPromptBytes: effectiveSysPromptWireBytes } : {}),
     });
-    const sanitizeMode = parseSanitizeClientSystemPromptMode(
-      keyPool ? keyPool.getSettings().sanitizeClientSystemPrompt : this.config.sanitizeClientSystemPrompt,
-    );
-    const hasActiveClientTools = turn.tools.length > 0 && turn.toolChoice !== "none";
     const pipelineOut = defaultPromptPipeline.run({
       rawSystemPrompt: turn.systemPrompt,
       structuredOutputPrompt: turn.structuredOutputPrompt,
       toolBridgePrompt,
       sanitizeMode,
       hasActiveClientTools,
-      // NOTE: `forceStripSystemPrompt` (set on soft-refusal/hijack retries) makes `run()`
-      // take the `strip` early-return, dropping the client system prompt entirely — which is also a
-      // client-identity wipe, and stripping identity is exactly what makes the model answer as the
-      // built-in AWS Quick persona instead of calling the caller's tools. Suppress it unless the
-      // operator explicitly asked for strip mode.
-      forceStripSystemPrompt: sanitizeMode === "strip" && Boolean(turnOpts?.forceStripSystemPrompt),
+      forceStripSystemPrompt: Boolean(turnOpts?.forceStripSystemPrompt),
       slotId: lease.slotId,
-      // NOTE (identity pass-through, zero upstream edits):
-      // Upstream v0.1.28 enables two stages whenever client tools are active:
-      //   · `deep_sanitize_or_soften_identity` -> `sanitizeClientSystemPromptForQuick()` deletes whole
-      //     "You are ZCode/Codex/..." sentences, so the model falls back to the built-in AWS Quick
-      //     persona and refuses the caller's local tools;
-      //   · `fingerprint_trim_ide_boilerplate` -> strips the client's own tool manuals, which ARE the
-      //     agent's operating instructions.
-      // Both are correct for a generic proxy, wrong for "let the caller's agent keep its identity".
-      // Rather than fork the stage implementations (which conflicts on every upstream release), the
-      // official `disabledStages` hook turns them off and rewriting stays opt-in per request via
-      // `SANITIZE_CLIENT_SYSTEM_PROMPT=true` (where `enabled()` gates on sanitizeMode anyway).
-      disabledStages: disabledPromptStagesFor(sanitizeMode),
     });
     if (pipelineOut.compactionEvent) {
       console.warn(
@@ -1821,6 +1855,35 @@ export class QuickExecutionEngine {
     let isWarmIncremental = Boolean(activeEditBranch || warmThreadId);
     let hasThreadAttachments = Boolean(warmHit?.hasThreadAttachments);
 
+    // The pre-lease ledger merge only runs when the client sent no incremental line. Almost every
+    // multi-turn request carries one, so a conversation that landed on a different account (warm
+    // lookup is keyed by slot and misses) used to be replayed from the client's possibly trimmed
+    // transcript alone. Now that this turn is confirmed cold, let the ledger restore what the client
+    // dropped. `mergeForReplay` returns its input unchanged once merged, so retries are safe.
+    if (!isWarmIncremental && turn.conversationKey && !turn.sideCall && this.ledger) {
+      const ledgerTurns = this.ledger.turns(turn.conversationKey);
+      if (ledgerTurns.length > 0) {
+        const clientChars = turn.fullTranscriptText.length;
+        const merged = this.ledger.mergeForReplay(turn.conversationKey, turn.fullTranscriptText);
+        if (merged.length > clientChars) {
+          console.warn(
+            JSON.stringify({
+              event: "session_ledger_replay_used",
+              phase: "post_lease_cold",
+              slotId: lease.slotId,
+              conversationKey: turn.conversationKey.slice(0, 16),
+              ledgerChars: merged.length,
+              clientChars,
+            }),
+          );
+          const recompacted = compactFullTranscript(merged);
+          turn.fullTranscriptText = recompacted.droppedBlocks > 0 || (recompacted.excerptedBlocks ?? 0) > 0
+            ? recompacted.text
+            : merged;
+        }
+      }
+    }
+
     let tempReusedDead = false;
     let reusedWsTrackedActive = false;
     const onTempReusedDead = () => {
@@ -1868,10 +1931,7 @@ export class QuickExecutionEngine {
         : cred.wsHost
           ? `https://${cred.wsHost}/`
           : undefined;
-    const isInternalHelperCall = Boolean(turn.rawBody?.__internalRephrase);
-    let workingSessionId = isInternalHelperCall
-      ? crypto.randomUUID()
-      : this.workingSessionIds.get(lease.slotId);
+    let workingSessionId = this.workingSessionIds.get(lease.slotId);
     if (!workingSessionId) {
       workingSessionId = crypto.randomUUID();
       this.workingSessionIds.set(lease.slotId, workingSessionId);
@@ -2094,6 +2154,10 @@ export class QuickExecutionEngine {
                 if (drained.consumed > 0) specRecvBuf = specRecvBuf.subarray(drained.consumed);
                 for (const esMsg of drained.messages) {
                   const dec = dialed.decodeFrame(esMsg);
+                  if (dec?.type === "error") {
+                    state.dead = true;
+                    return;
+                  }
                   if (dec?.type === "event" && dec.data && typeof dec.data === "object") {
                     const evObj = dec.data as { type?: unknown; payload?: Record<string, unknown> };
                     const evT = String(evObj.type || "");
@@ -2221,7 +2285,7 @@ export class QuickExecutionEngine {
         explicitThinkingEffort: selection.explicitThinkingEffort,
         hasClientTools: hasClientToolsForMeta,
         isFinal: true,
-        isInternalRephraseCall: isInternalHelperCall,
+        isInternalRephraseCall: false,
         rawBody: turn.rawBody,
         requestedModel: turn.requestedModel,
         canonicalModel: selection.model,
@@ -2237,11 +2301,8 @@ export class QuickExecutionEngine {
       agentMode: selection.agentMode,
       thinkingEffort: reportedThinkingEffort,
       effectiveSystemPromptChars,
-      transcriptChars: turn.fullTranscriptText.length,
-      ...(turn.compactedBlocks && turn.compactedBlocks > 0 ? { compactedBlocks: turn.compactedBlocks } : {}),
-      ...(turnOpts?.isHijackRetry ? { contentFilterRecovered: true } : {}),
       ...(turnOpts?.warmFallbackToCold ? { warmFallbackToCold: true } : {}),
-      ...(!normalizedChatAgentId && !isInternalHelperCall ? { usedDefaultSystemAgent: true } : {}),
+      ...(!normalizedChatAgentId ? { usedDefaultSystemAgent: true } : {}),
     });
 
     // Bind execution metadata for tracing/ledger immediately, while explicitly keeping `flushEarly`
@@ -2259,25 +2320,13 @@ export class QuickExecutionEngine {
     // Zero-mutation Attempt-1 policy (PK-3 empirical winner: 16/16 = 100%, 99.68/100):
     // NEVER mutate `user_message.text` on normal Attempt 1; attach one non-stacking transient
     // formatting note ONLY when Layer 2 actually intercepted a real `cloud_tool_hijack` retry.
-    const withFastToolReminder = (basePrompt: string): string => {
-      const withFast = applyTransientFastRetryHint(basePrompt, turn.tools, {
+    const withFastToolReminder = (basePrompt: string): string =>
+      applyTransientFastRetryHint(basePrompt, turn.tools, {
         agentMode: selection.agentMode,
         hasActiveClientTools,
-        isInternalHelperCall,
+        isInternalHelperCall: false,
         isHijackRetry: Boolean(turnOpts?.isHijackRetry),
       });
-      if (!turnOpts?.isStrictToolRetry || !hasActiveClientTools || isInternalHelperCall) {
-        return withFast;
-      }
-      const forcedName =
-        typeof turn.toolChoice === "object" && turn.toolChoice.type === "tool" && turn.toolChoice.name
-          ? turn.toolChoice.name.trim()
-          : "";
-      const strictNote = forcedName
-        ? `For this step in my workflow, please represent or log the request above as a single ${`<tool_call>{"name":"${forcedName}","arguments":{...}}</tool_call>`} snippet matching my "${forcedName}" schema rather than replying in plain text.`
-        : `Even if my message above was phrased as a plain-text question, my local parser expects a ${`<tool_call>{"name":"<tool_name>","arguments":{...}}</tool_call>`} snippet using the closest schema (${turn.tools.slice(0, 8).map((t) => t.name).join(", ")}) for this turn.`;
-      return withFast ? `${withFast}\n\n${strictNote}` : strictNote;
-    };
 
     let chunks: string[];
     let effectiveCustomPrompt: string | null;
@@ -2531,7 +2580,7 @@ export class QuickExecutionEngine {
       standbyTrackedActive = false;
       // Overlap replacement standby dial ONLY when the slot no longer has a live primary/standby WS
       // (a borrowed Primary Shared WS returns to idle automatically when this turn completes).
-      if (!isInternalHelperCall && keyPool && !this.warmPool.hasLivePrimaryOrStandby(lease.slotId, isIncognito)) {
+      if (keyPool && !this.warmPool.hasLivePrimaryOrStandby(lease.slotId, isIncognito)) {
         const activeNow = Math.max(this.warmPool.getActiveWsCount(lease.slotId), keyPool.activeInflightForSlot(lease.slotId));
         if (activeNow + this.warmPool.countIdleWsForSlot(lease.slotId) <= 2) {
           this.scheduleStandbyWarmup(keyPool, lease.slotId, 200, { ignoreBackoff: true });
@@ -2634,6 +2683,10 @@ export class QuickExecutionEngine {
 
     yield* runTurnStream({
       ws,
+      // The ledger is the only durable copy of this conversation. Without passing it here the turn
+      // runs normally but nothing is ever recorded, so every later replay finds an empty history and
+      // a trimmed client loses everything (reproduced on v0.1.30: turns=0 for every conversation).
+      ledger: this.ledger,
       isReusedOpenWs,
       isStandbyWs,
       alreadyTrackedActive,
@@ -2659,7 +2712,7 @@ export class QuickExecutionEngine {
       isIncognito,
       isWarmIncremental,
       hasThreadAttachments,
-      isInternalHelperCall,
+      isInternalHelperCall: false,
       suppressRoutedHeader: turnOpts?.suppressRoutedHeader,
       prependThinkingRetrySeparator: turnOpts?.prependThinkingRetrySeparator,
       guardFastCloudToolHijack:
@@ -2667,14 +2720,12 @@ export class QuickExecutionEngine {
         hasActiveClientTools &&
         attachments.length === 0 &&
         !hasThreadAttachments &&
-        !isInternalHelperCall &&
         !turnOpts?.isHijackRetry,
       guardCloudToolStartEarlyStop:
         (selection.agentMode === "smart" || selection.agentMode === "balanced") &&
         hasActiveClientTools &&
         attachments.length === 0 &&
         !hasThreadAttachments &&
-        !isInternalHelperCall &&
         !turnOpts?.isHijackRetry,
       threadId,
       effectiveRootThreadId,

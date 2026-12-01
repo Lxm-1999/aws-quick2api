@@ -11,6 +11,7 @@ export function classifyUpstreamError(finalErr: GatewayError): {
   isConnLimitErr: boolean;
   isPayloadOrContextSizeErr: boolean;
   isSessionLifecycleErr: boolean;
+  isTurnTimeoutErr: boolean;
   isQuotaErr: boolean;
   isRateLimitErr: boolean;
   isAuthErr: boolean;
@@ -22,8 +23,24 @@ export function classifyUpstreamError(finalErr: GatewayError): {
     /too.?many.?active.?connections|maximum.?allowed|connection.?limit|limitexceededexception/i.test(lower);
   const isPayloadOrContextSizeErr =
     /message.?size|payload.?size|frame.?limit|context.?limit|too.?large|too.?long|max.?length/i.test(lower);
+  // NOTE: codes taken from the official client's error table in `startup-DxYwJAEw.js`. It splits
+  // failures into "never retry" (context_overflow, IDLE_TIMEOUT, turn_duration_exceeded,
+  // FrameTooLarge, ...) and "retry after 750ms" (session_stale, stream_interrupted, service_error,
+  // timeout, buffered_stream_exhausted, ...). We previously matched only
+  // `thread|session|conversation expired`, so a `session_stale` / `stream_interrupted` reply fell
+  // through to "unknown" and got no retry at all.
+  //
+  // `session_stale` and `stream_interrupted` are RECOVERABLE: the thread is still there, the stream
+  // just died, and a fresh dial or a same-account re-send recovers it. They are grouped with the
+  // lifecycle class because that is the class the engine retries/fails over on.
   const isSessionLifecycleErr =
-    /thread.?expired|session.?expired|conversation.?expired/i.test(lower);
+    /thread.?expired|session.?expired|conversation.?expired|session_stale|stream_interrupted|buffered_stream_exhausted/i.test(lower);
+  // The server stops a turn that runs too long or a client that goes quiet. Both are permanent for
+  // THIS attempt but not for the account, so they must not be treated as quota/auth failures (which
+  // would disable or long-cooldown a perfectly healthy account). `IDLE_TIMEOUT` in particular means
+  // "you sent no frames for >95s" — the fix is to retry with a live connection, not to drop the key.
+  const isTurnTimeoutErr =
+    /idle_timeout|turn_duration_exceeded|turn.?timed?.?out/i.test(lower);
   // Check proxy/transport errors BEFORE auth so `Proxy CONNECT failed (407 Proxy Authentication Required)`
   // and `SOCKS5 username/password authentication failed` never permanently disable a healthy AWS account.
   // Never match `Unexpected server response: 401/403/429` here so WS 401 triggers OAuth refresh & WS 429 triggers rate-limit backoff.
@@ -33,9 +50,20 @@ export function classifyUpstreamError(finalErr: GatewayError): {
     finalErr.status === 529 ||
     finalErr.code === "overloaded" ||
     /service\s+is\s+busy|temporarily\s+unavailable|model\s+(?:is\s+)?overloaded|overloaded_error|server\s+is\s+overloaded|too\s+busy|capacity\s+(?:exceeded|unavailable)/i.test(lower);
+  const isExplicitThrottleOrAuthText =
+    /throttl|rate.?limit|too many requests|quota.?exceeded|usage.?limit|expired.?token|invalid_grant|unauthorized/i.test(lower);
+  const isClientOrFilterErr =
+    finalErr.status === 400 &&
+    (finalErr.code === "content_filter" ||
+      finalErr.code === "content_filtered" ||
+      (finalErr.code === "invalid_request_error" && !isExplicitThrottleOrAuthText) ||
+      finalErr.code === "invalid_image" ||
+      finalErr.code === "invalid_image_url" ||
+      finalErr.code === "ssrf_blocked");
   // Check explicit quota exhaustion BEFORE generic HTTP 429 so `QuotaExceededException`, `monthly limit exceeded`,
   // and 429 responses carrying explicit quota text trip quota circuit-breaking instead of 3s transient backoff.
   const isQuotaErr =
+    !isClientOrFilterErr &&
     !isPayloadOrContextSizeErr &&
     !isConnLimitErr &&
     !isExplicitProxyOrNetErr &&
@@ -44,6 +72,7 @@ export function classifyUpstreamError(finalErr: GatewayError): {
       finalErr.status === 402 ||
       /usage.?limit|credits?.?(?:exhausted|insufficient|exceeded)|insufficient.?(?:quota|credits?|balance)|quota.?exceeded|exceeded\s+(?:your\s+)?(?:current\s+)?quota|quota\s+(?:has\s+been\s+)?(?:exhausted|exceeded|insufficient)|monthly\s+limit\s+exceeded|reached (?:your|its) (?:usage|session|monthly) limit/i.test(lower));
   const isRateLimitErr =
+    !isClientOrFilterErr &&
     !isExplicitProxyOrNetErr &&
     !isExplicitOverloadErr &&
     !isQuotaErr &&
@@ -51,6 +80,7 @@ export function classifyUpstreamError(finalErr: GatewayError): {
       finalErr.status === 429 ||
       /unexpected server response:\s*429|rate.?limit|too many requests|toomanyrequestsexception|throttl/i.test(lower));
   const isAuthErr =
+    !isClientOrFilterErr &&
     !isExplicitProxyOrNetErr &&
     !isExplicitOverloadErr &&
     !isRateLimitErr &&
@@ -61,6 +91,7 @@ export function classifyUpstreamError(finalErr: GatewayError): {
       finalErr.status === 403 ||
       /unexpected server response:\s*(?:401|403)|oidc refresh_token failed \((?:401|403)\)|unauthorized|invalid.?grant|invalid.?client|unauthorized.?client|expired.?token|invalid refresh token|(?:token|oauth|cookie|credential).?expired|access.?denied|authentication|oauth token refresh failed|session cookie/i.test(lower));
   const isProxyOrConnErr =
+    !isClientOrFilterErr &&
     !isPayloadOrContextSizeErr &&
     (isExplicitProxyOrNetErr ||
       isExplicitOverloadErr ||
@@ -73,11 +104,40 @@ export function classifyUpstreamError(finalErr: GatewayError): {
     isConnLimitErr,
     isPayloadOrContextSizeErr,
     isSessionLifecycleErr,
+    isTurnTimeoutErr,
     isQuotaErr,
     isRateLimitErr,
     isAuthErr,
     isProxyOrConnErr,
   };
+}
+
+/**
+ * Should this failure be retried on the SAME account before any account switch?
+ *
+ * `session_stale` / `stream_interrupted` / `buffered_stream_exhausted` mean the STREAM died, not the
+ * account: the thread is still there and a fresh dial recovers it. Upstream prompt cache is
+ * per-account, so switching accounts for these throws away the whole cached prefix and pays a full
+ * cold start on the next one — a strictly worse outcome than re-dialing the account we are on.
+ *
+ * Kept as a standalone predicate because it has to be evaluated BEFORE the generic failover branch:
+ * `isSessionLifecycleErr` also appears in that branch's condition, so ordering decides whether a
+ * same-slot retry is ever reachable.
+ */
+export function shouldRetryOnSameSlotBeforeFailover(cls: {
+  isSessionLifecycleErr: boolean;
+  isQuotaErr: boolean;
+  isAuthErr: boolean;
+  isRateLimitErr: boolean;
+  isPayloadOrContextSizeErr: boolean;
+}): boolean {
+  return (
+    cls.isSessionLifecycleErr &&
+    !cls.isQuotaErr &&
+    !cls.isAuthErr &&
+    !cls.isRateLimitErr &&
+    !cls.isPayloadOrContextSizeErr
+  );
 }
 
 const PSEUDO_200_USAGE_LIMIT_PHRASES = [
