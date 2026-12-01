@@ -1369,6 +1369,16 @@ export async function* runTurnStream(
         continue;
       }
 
+      // `task_wait_progress` is the official client's "turn is still waiting on a background task" heartbeat:
+      // it re-arms the client watchdog (`task_wait_beat`) while upstream emits nothing else. Treat it as genuine
+      // server progress so a long task wait is not mistaken for a silent stall. It is never assistant output, so
+      // the cumulative no-output cap still bounds a turn that only ever heartbeats.
+      if (evType === "task_wait_progress") {
+        touchIdleTimer();
+        if (checkCumulativeNoOutputCap()) return;
+        continue;
+      }
+
       if (advancingChunk && evType !== "error" && evType !== "guardrail_blocked") continue;
       if (activeChunkIndex < totalChunks - 1) {
         const curIdx = activeChunkIndex;
