@@ -34,6 +34,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import fsPromises from "node:fs/promises";
 import path from "node:path";
+import { chmodBestEffort, chmodBestEffortSync } from "./fs-chmod.js";
 import { renameSyncWithRetry, renameWithRetry } from "./fs-rename.js";
 
 export interface LedgerTurn {
@@ -265,7 +266,8 @@ export class SessionLedger {
       const dir = path.dirname(this.filePath);
       await fsPromises.mkdir(dir, { recursive: true });
       const tmp = `${this.filePath}.${crypto.randomBytes(4).toString("hex")}.tmp`;
-      await fsPromises.writeFile(tmp, body, "utf8");
+      await fsPromises.writeFile(tmp, body, { encoding: "utf8", mode: 0o600 });
+      await chmodBestEffort(tmp, 0o600);
       await renameWithRetry(tmp, this.filePath);
     } catch (err) {
       console.warn(
@@ -297,7 +299,8 @@ export class SessionLedger {
         slotAliases: [...this.slotAliases.entries()],
       };
       const tmp = `${this.filePath}.${crypto.randomBytes(4).toString("hex")}.tmp`;
-      fs.writeFileSync(tmp, JSON.stringify(payload), "utf8");
+      fs.writeFileSync(tmp, JSON.stringify(payload), { encoding: "utf8", mode: 0o600 });
+      chmodBestEffortSync(tmp, 0o600);
       renameSyncWithRetry(tmp, this.filePath);
     } catch (err) {
       console.warn(

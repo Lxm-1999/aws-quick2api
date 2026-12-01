@@ -6,6 +6,7 @@ import os from "node:os";
 import path from "node:path";
 import { describe, it } from "node:test";
 import vm from "node:vm";
+import { chmodBestEffortSync } from "../src/core/fs-chmod.js";
 import {
   cborDecode,
   cborEncode,
@@ -4049,7 +4050,7 @@ describe("Security hardening regressions (SSRF, CBOR/EventStream, wsHost, redact
     const initialEnv = `QUICK_TOKENS=${k1},${k2}\nINCOGNITO=true\nDISABLED_MODELS=quick-advanced\n`;
     writeFileSync(envPath, initialEnv, "utf8");
     // Simulate read-only Docker bind mount (`./.env:/app/.env:ro` or `0644 root:root`)
-    fs.chmodSync(envPath, 0o444);
+    chmodBestEffortSync(envPath, 0o444);
 
     try {
       // 1) First boot: auto-migrates from read-only `.env` into `data/pool-state.json` without touching `.env`
@@ -4274,7 +4275,7 @@ describe("Security hardening regressions (SSRF, CBOR/EventStream, wsHost, redact
       // `assertDataDirWritable` must fail fast instead of silently swallowing writes.
       const roDir = path.join(tmpDir, "ro-data");
       fs.mkdirSync(roDir, { recursive: true });
-      fs.chmodSync(roDir, 0o555);
+      chmodBestEffortSync(roDir, 0o555);
       const isRoot = typeof process.getuid === "function" && process.getuid() === 0;
       // Windows ignores POSIX mode bits on directories (chmod only toggles the read-only attribute, which does not
       // block creating files inside a directory), so the EACCES simulation is only meaningful on POSIX non-root.
@@ -4286,7 +4287,7 @@ describe("Security hardening regressions (SSRF, CBOR/EventStream, wsHost, redact
           "assertDataDirWritable must throw EACCES immediately on non-writable dataDir",
         );
       }
-      fs.chmodSync(roDir, 0o700);
+      chmodBestEffortSync(roDir, 0o700);
       assert.doesNotThrow(() => assertDataDirWritable(roDir));
     } finally {
       rmSync(tmpDir, { recursive: true, force: true });
