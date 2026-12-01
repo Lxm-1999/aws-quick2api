@@ -1377,6 +1377,37 @@ export async function* runTurnStream(
         continue;
       }
 
+      // Cloud tool-approval prompt (`approval_requested`, payload `approval_id` / `tool_id` / `tool_name` / `arguments`).
+      // The official client routes it into its approval store and answers with `approval_decision`
+      // (`{ approval_id, decision, session_id }`). The gateway never runs cloud tools on the caller's behalf, so the
+      // safe answer is `denied`; without it upstream waits on the approval and the turn stalls until the idle timer fires.
+      if (evType === "approval_requested" || (evType === "status" && payload.type === "approval_requested")) {
+        const approvalId = typeof payload.approval_id === "string" ? payload.approval_id : "";
+        if (approvalId) {
+          try {
+            ws.send(
+              encodeFrame({
+                type: "approval_decision",
+                payload: { approval_id: approvalId, decision: "denied", session_id: evThreadId || threadId },
+              }),
+            );
+          } catch (denySendErr) {
+            onWsError(denySendErr instanceof Error ? denySendErr : new Error(String(denySendErr)));
+            return;
+          }
+          console.warn(
+            JSON.stringify({
+              event: "upstream_approval_requested_denied",
+              approvalId,
+              toolName: typeof payload.tool_name === "string" ? payload.tool_name : undefined,
+            }),
+          );
+        }
+        touchIdleTimer();
+        if (checkCumulativeNoOutputCap()) return;
+        continue;
+      }
+
       if (evType === "keepalive" || evType === "status" || evType === "_transport_setup_ok") {
         // Transport-level heartbeats confirm socket liveness (missedPongs already reset),
         // but must NOT reset the content-progress idleTimer so silent upstream loops still time out.
