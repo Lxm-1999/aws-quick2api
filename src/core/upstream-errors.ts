@@ -21,8 +21,11 @@ export function classifyUpstreamError(finalErr: GatewayError): {
   const lower = msg.toLowerCase();
   const isConnLimitErr =
     /too.?many.?active.?connections|maximum.?allowed|connection.?limit|limitexceededexception/i.test(lower);
+  // Official client marks `context_overflow` / `bad_request` / `conversation_format` / `INVALID_REQUEST` as "never retry".
+  // The stream runner surfaces them as `AWS Quick upstream error (<code>): ...` with HTTP 502, which would otherwise fall
+  // into `isProxyOrConnErr` and burn the whole pool replaying the same rejected conversation on every account.
   const isPayloadOrContextSizeErr =
-    /message.?size|payload.?size|frame.?limit|context.?limit|too.?large|too.?long|max.?length/i.test(lower);
+    /message.?size|payload.?size|frame.?limit|context.?limit|too.?large|too.?long|max.?length|context_overflow|bad_request|conversation_format|invalid_request(?!_error)/i.test(lower);
   // NOTE: codes taken from the official client's error table in `startup-DxYwJAEw.js`. It splits
   // failures into "never retry" (context_overflow, IDLE_TIMEOUT, turn_duration_exceeded,
   // FrameTooLarge, ...) and "retry after 750ms" (session_stale, stream_interrupted, service_error,
