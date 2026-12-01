@@ -76,7 +76,10 @@ export interface GatewayServerInstance {
   usageTracker: UsageTracker;
   usageLedger: UsageLedger;
   traceLogger: RequestTraceLogger;
-  close: () => Promise<void>;
+  /** Number of HTTP requests currently being served. */
+  inflightCount: () => number;
+  /** `drainMs > 0` waits up to that long for in-flight requests before cutting connections (default 0 = immediate). */
+  close: (opts?: { drainMs?: number }) => Promise<void>;
 }
 
 const SSE_KEEPALIVE_INTERVAL_MS = 10_000;
@@ -776,7 +779,13 @@ export function createGatewayServer(options: GatewayServerOptions): GatewayServe
 
   const activeByClientKey = new Map<string, number>();
   const activeByClientKeyIp = new Map<string, number>();
+  // Requests currently being served (any route). `close({ drainMs })` waits on this before cutting connections.
+  let inflightRequests = 0;
   const server = http.createServer({ maxHeaderSize: 16_384 }, async (req, res) => {
+    inflightRequests += 1;
+    res.once("close", () => {
+      inflightRequests -= 1;
+    });
     const route = normalizeRoutePath(req.url);
     const adminSurface = isAdminSurfaceRoute(route, config.dashboardPath);
 
@@ -1263,11 +1272,29 @@ export function createGatewayServer(options: GatewayServerOptions): GatewayServe
     usageTracker,
     usageLedger,
     traceLogger,
-    close: async () => {
+    inflightCount: () => inflightRequests,
+    /**
+     * `drainMs > 0`: stop accepting new connections, then give streaming requests up to `drainMs` to finish
+     * on their own before the connections are cut. Default 0 keeps the previous immediate teardown.
+     */
+    close: async (closeOpts?: { drainMs?: number }) => {
+      const drainMs = Math.max(0, closeOpts?.drainMs ?? 0);
+      const closed = new Promise<void>((resolve) => server.close(() => resolve()));
+      if (drainMs > 0) {
+        server.closeIdleConnections?.();
+        const deadline = Date.now() + drainMs;
+        while (inflightRequests > 0 && Date.now() < deadline) {
+          await new Promise<void>((resolve) => setTimeout(resolve, 50));
+          server.closeIdleConnections?.();
+        }
+        if (inflightRequests > 0) {
+          console.warn(JSON.stringify({ event: "gateway_drain_timeout", inflight: inflightRequests, drainMs }));
+        }
+      }
       closeAllOAuthServers();
       await engine.disposeAll();
       server.closeAllConnections?.();
-      await new Promise<void>((resolve) => server.close(() => resolve()));
+      await closed;
       await keyPool.flushStateAsync().catch(() => { });
       await keyPool.flushEnvMirrorAsync().catch(() => { });
       keyPool.dispose();
@@ -1464,7 +1491,8 @@ if (isMain) {
 
   const shutdown = async (sig: string) => {
     console.log(JSON.stringify({ event: "gateway_shutdown", signal: sig }));
-    await instance.close();
+    const envDrain = Number.parseInt(process.env.SHUTDOWN_DRAIN_MS || "", 10);
+    await instance.close({ drainMs: Number.isFinite(envDrain) && envDrain >= 0 ? envDrain : 8_000 });
     process.exit(0);
   };
 
