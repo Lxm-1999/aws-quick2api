@@ -48,14 +48,24 @@ const failures = [];
 for (const p of patches) {
   const label = `${String(p.order).padStart(2, "0")} ${p.id}`;
 
-  // 1) copy-type patches: only create files that are missing (never clobber local edits)
+  // 1) copy-type patches: create missing files; never clobber local edits. When the destination
+  // already exists, compare contents — a silent skip hides the fact that the copy has drifted from
+  // the source (the exact failure mode that makes verify report green while the fix is gone).
   if (p.type === "copy" && !VERIFY_ONLY) {
     let copied = 0, skipped = 0;
+    const drifted = [];
     for (const [dest, src] of Object.entries(p.files)) {
       // src may be a plain filename in this patch dir, or a relative path into a sibling dir.
       const from = src.startsWith("../") ? path.join(ROOT, "patches", p.id, src) : path.join(ROOT, "patches", p.id, src);
       const to = path.join(ROOT, dest);
-      if (fs.existsSync(to)) { skipped += 1; continue; }
+      if (fs.existsSync(to)) {
+        skipped += 1;
+        try {
+          const norm = (f) => fs.readFileSync(f, "utf8").replace(/\r\n/g, "\n");
+          if (fs.existsSync(from) && norm(from) !== norm(to)) drifted.push(dest);
+        } catch { /* unreadable: leave it to verify */ }
+        continue;
+      }
       if (CHECK_ONLY) { copied += 1; continue; }
       fs.mkdirSync(path.dirname(to), { recursive: true });
       fs.copyFileSync(from, to);
@@ -63,6 +73,12 @@ for (const p of patches) {
     }
     const tag = copied > 0 ? `${G}${CHECK_ONLY ? "待复制" : "已复制"} ${copied}${X}` : `${D}已存在${X}`;
     console.log(`  ${label.padEnd(22)} ${tag}${skipped ? ` ${D}(跳过 ${skipped} 个已存在)${X}` : ""}`);
+    if (drifted.length) {
+      // Report, do not overwrite: the working tree may legitimately be ahead of the copy. The point
+      // is that a drifted copy cannot restore these files after an upstream upgrade.
+      console.log(`  ${"".padEnd(22)} ${Y}副本与源码不一致 ${drifted.length} 个${X} ${D}${drifted.join(", ")}${X}`);
+      console.log(`  ${"".padEnd(22)} ${D}升级前请从源码重拷：cp <src> patches/${p.id}/<file>${X}`);
+    }
   }
 
   // 2) patch-type patches

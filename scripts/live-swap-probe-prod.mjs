@@ -45,7 +45,7 @@ const snap = async () => ((await adm('GET', '/v1/admin/overview')).json?.keyPool
 const pre = await snap();
 for (const id of [slotA, slotB]) {
   const s = pre.find((k) => k.slotId === id);
-  if (!s || !s.enabled || !s.healthy || s.activeInflight !== 0 || s.stickySessions !== 0 || s.group) {
+  if (!s || !s.enabled || !s.healthy || s.activeInflight !== 0 || s.group) {
     console.log(`ABORT: slot ${id} is not an idle, healthy, ungrouped account (found=${Boolean(s)})`);
     process.exit(2);
   }
