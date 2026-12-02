@@ -38,7 +38,7 @@ session-ledger.json.bak-*
 
 # runtime backups and one-off deploy scripts (may contain tokens / conversation data)
 pool-state.backup-*.json
-session-ledger.backup-*.json
+session-ledger.backup-*
 tmp-redeploy.sh
 
 # local scratch dir with admin tokens, request bodies and asar dumps
@@ -46,3 +46,5 @@ tmp-redeploy.sh
 
 # borrows pool tokens directly (refresh-token race with the running gateway); use live-swap-probe-prod.mjs instead
 scripts/live-swap-probe.mjs
+memory-store.json
+memory-store.json.*

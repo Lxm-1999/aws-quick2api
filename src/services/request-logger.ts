@@ -144,6 +144,52 @@ export class RequestTraceLogger {
     const priorPrefix = short(turn.priorPrefixHash);
     const currentPrefix = short(turn.currentInputPrefixHash);
 
+    // DIAGNOSTIC: REQUEST_SHAPE_DEBUG=true logs the *shape* of the client's request (field names,
+    // block types, sizes) with no message text, so a real client's protocol usage can be observed
+    // without guessing from source. Point is to answer "what does ZCode actually send that we
+    // silently drop?" — the answer decides what an adaption fix should do.
+    if (process.env.REQUEST_SHAPE_DEBUG === "true") {
+      try {
+        const raw = turn.rawBody as Record<string, unknown>;
+        const sys = raw.system;
+        const messages = raw.messages;
+        const shape = {
+          event: "client_request_shape",
+          protocol,
+          topLevelKeys: Object.keys(raw).sort(),
+          systemKind: Array.isArray(sys) ? `blocks(${sys.length})` : typeof sys,
+          systemBlockTypes: Array.isArray(sys)
+            ? sys.map((b) => (b && typeof b === "object" ? Object.keys(b as object).join("+") : typeof b))
+            : [],
+          messageCount: Array.isArray(messages) ? messages.length : 0,
+          contentBlockTypes: Array.isArray(messages)
+            ? [...new Set(messages.flatMap((mm) => {
+                const c = (mm as { content?: unknown })?.content;
+                if (Array.isArray(c)) return c.map((b) => (b && typeof b === "object" ? String((b as { type?: unknown }).type ?? "?") : typeof b));
+                return [typeof c];
+              }))].sort()
+            : [],
+          toolsCount: Array.isArray(raw.tools) ? raw.tools.length : 0,
+          hasThinking: raw.thinking !== undefined,
+          hasOutputConfig: raw.output_config !== undefined,
+          hasTemperature: raw.temperature !== undefined,
+          hasTopP: raw.top_p !== undefined,
+          hasStopSequences: raw.stop_sequences !== undefined,
+          hasContextManagement: raw.context_management !== undefined,
+          hasMetadata: raw.metadata !== undefined,
+          hasServiceTier: raw.service_tier !== undefined,
+          hasCacheControl: JSON.stringify(sys ?? "").includes("cache_control"),
+          userAgent: clientKeyMeta?.userAgent ?? undefined,
+          fullChars: turn.fullTranscriptText.length,
+          incrementalChars: turn.incrementalUserText?.length ?? null,
+          conversationKeyPrefix: turn.conversationKey?.slice(0, 8),
+        };
+        console.warn(JSON.stringify(shape));
+      } catch {
+        // diagnostics must never break a turn
+      }
+    }
+
     this.records.set(id, {
       id,
       startedAt: new Date(now).toISOString(),

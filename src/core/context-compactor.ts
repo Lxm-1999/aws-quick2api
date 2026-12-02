@@ -76,10 +76,48 @@ function envInt(name: string, fallback: number, min: number): number {
   return Number.isFinite(parsed) && parsed >= min ? parsed : fallback;
 }
 
-/** Below this many characters the transcript is left completely untouched. */
-export const DEFAULT_CONTEXT_COMPACT_TRIGGER_CHARS = 100_000;
+/**
+ * Below this many characters the transcript is left completely untouched.
+ *
+ * MEASURED, NOT GUESSED. Live probes through this gateway against real AWS Quick, planting 12
+ * codewords at fixed positions across the transcript and asking for all 12 back, then reading the
+ * service's own `total_tokens` for each turn. Three separate limits exist; only one of them loses data.
+ *
+ *   A. HTTP / transport — NOT a problem. Multi-frame (`[Context segment i/N]`) delivery plus
+ *      server-side accumulation carried 2.6 M / 4.0 M chars and still returned FULL history. At ~8 M
+ *      the request is refused outright: HTTP 413 "Request body exceeds limit of 16777216 bytes".
+ *
+ *   B. Deterministic window — also NOT a cliff. 1.2-1.5 M chars returned FULL on 13/13 probes.
+ *
+ *   C. Probabilistic silent summarisation — THIS is the real hazard, and it is stochastic rather than a
+ *      threshold. The signal is unmistakable in `total_tokens`: a healthy turn reports ~92-97 K, while
+ *      a summarised turn reports a suspiciously flat ~70.1 K (70,133-70,173 across 28 samples) — that
+ *      is the service replacing the conversation with a server-side summary and answering HTTP 200 with
+ *      no warning. Measured loss rate by transcript size:
+ *
+ *          < 0.8 M chars :  0 / 24  lost   (0 %)
+ *        0.8 - 1.2 M     :  0 /  3  lost   (0 %)
+ *        1.2 - 1.5 M     :  0 / 13  lost   (0 %)   <- 26 consecutive FULL turns
+ *        1.5 - 1.8 M     : 24 / 44  lost  (55 %)   <- cliff
+ *        1.8 - 2.4 M     :  6 / 13  lost  (46 %)
+ *
+ *      Asked directly at 1.6 M ("what is the earliest message you can see?"), the model answers that the
+ *      newest question "is the first message in the conversation" and recalls 0 of 12 codewords.
+ *
+ * So 1.5 M chars is the empirical cliff, and the trigger is set at 1.2 M — comfortably inside the region
+ * where 0 losses were observed across every probe, with margin for how tokenisation varies between
+ * CJK (~1.5 chars/token) and code/ASCII (~3-4 chars/token). The target is 0.9 M so a triggered turn
+ * lands well back inside the zero-loss zone instead of hovering at the edge.
+ *
+ * The previous values were wrong in both directions and are recorded here so they are not repeated:
+ * 480 K / 400 K was 3x too aggressive (a 1.85 M-char conversation was cut to 396 K, dropping 809 of
+ * 1,132 blocks with only 6.1 % of them named in the digest — self-inflicted amnesia), and 2.4 M / 1.6 M
+ * was too loose (it left the 1.5-2.4 M band, where roughly half of all turns silently lose history,
+ * completely unprotected).
+ */
+export const DEFAULT_CONTEXT_COMPACT_TRIGGER_CHARS = 1_200_000;
 /** Compacted transcripts are cut down to roughly this many characters. */
-export const DEFAULT_CONTEXT_COMPACT_TARGET_CHARS = 55_000;
+export const DEFAULT_CONTEXT_COMPACT_TARGET_CHARS = 900_000;
 /** Always keep at least this many trailing blocks regardless of size. */
 export const DEFAULT_CONTEXT_COMPACT_KEEP_BLOCKS = 40;
 /** Stale tool results longer than this are eligible for head+tail shrinking. */
@@ -291,12 +329,17 @@ export function compactFullTranscript(
   let tailStart = 0;
   let keptChars = working.reduce((sum, b) => sum + b.text.length + 2, 0);
 
-  // The digest is a memory aid, not a substitute history: it must never crowd out the turns it is
-  // describing. Bound it by the caller's target rather than a constant, and keep the *reservation*
-  // and the *writer* on the same number — the old code reserved `DIGEST_MAX_CHARS + 512` but then
-  // truncated the digest at `DIGEST_MAX_CHARS`, so on a long history the tail of the index was
-  // silently dropped while the budget accounting still counted it as spent.
-  const DIGEST_MAX_CHARS = Math.max(800, Math.min(6_000, Math.floor(targetChars / 4)));
+  // The digest is a memory aid, not a substitute history, but it must also not be a token gesture.
+  //
+  // Why this is a corrected design rather than a tuned constant: the original digest walked the
+  // dropped range front-to-back and stopped at 6,000 chars. Measured on the live ledger that named
+  // 49 of 809 dropped blocks (6.1 %) and left the remaining 93.9 % with a single
+  // "(761 more earlier turns, also removed)" line — indistinguishable from memory loss to the user.
+  //
+  // The index is capped as a fraction of the target (never re-inflating the prompt) with a floor so a
+  // tiny compaction still gets a usable skeleton. During the drop loop below we only need a
+  // conservative *upper bound* on the finished digest, which is this cap plus the wrapper prose.
+  const DIGEST_MAX_CHARS = Math.max(2_000, Math.min(80_000, Math.floor(targetChars * 0.06)));
   const summaryOverheadChars = 512; // the `[COMPACTED_HISTORY]` wrapper prose itself
   const digestBudget = () =>
     Math.min(DIGEST_MAX_CHARS, Math.max(0, digestChars)) + summaryOverheadChars;
@@ -319,21 +362,60 @@ export function compactFullTranscript(
 
   const headChars = working.slice(0, tailStart).reduce((sum, b) => sum + b.text.length + 2, 0);
   const kept = working.slice(tailStart);
-  let digest = "";
-  let included = 0;
-  for (let i = 0; i < tailStart; i += 1) {
-    const line = summarize(working[i]!);
-    if (digest.length + line.length + 1 > DIGEST_MAX_CHARS) break;
-    digest += `\n${line}`;
-    included += 1;
-  }
-  if (included < tailStart) {
-    digest += `\n- ...(${tailStart - included} more earlier turns, also removed)`;
-  }
+
+  // Sample the dropped range EVENLY instead of walking it front-to-back.
+  //
+  // The old loop stopped the moment `DIGEST_MAX_CHARS` was reached, so on a long history the digest
+  // described only the oldest turns and *every* turn after them fell out of the skeleton unnoticed.
+  // Measured on the live ledger: 809 blocks dropped, 49 named (6.1 %), and the single line
+  // "(761 more earlier turns, also removed)" was the sole trace of the other 93.9 %. From the user's
+  // side that is memory loss, not compaction — they ask about something discussed a few hundred turns
+  // ago and the model has never heard of it.
+  //
+  // Even sampling keeps the *shape* of the whole discarded span cheaply: the agent learns which topics
+  // existed and roughly when, and can re-read a file or re-run a command to restore detail. Blocks are
+  // picked by stride so the first and last dropped turn always survive.
+  const buildDigest = (): { digest: string; included: number } => {
+    if (tailStart <= 0) return { digest: "", included: 0 };
+    // Sample the dropped range EVENLY, with a usable line per sample.
+    //
+    // Two failure modes to avoid at once. (a) Walking front-to-back and stopping at the cap drops the
+    // whole middle out of the index (the original 6.1 %-coverage bug). (b) Giving every one of 800
+    // blocks an equal share collapses each line to ~24 chars — `- user said: 26 chars —` with no
+    // content — which is technically 100 % coverage and informationally useless.
+    //
+    // So: fix a readable line width, then pick however many samples fit. The stride guarantees the
+    // span is covered end-to-end rather than only its beginning.
+    const PER_LINE = 150;
+    const trailerReserve = 120; // room for the "N more, sampled evenly" trailer
+    const slots = Math.max(1, Math.floor((DIGEST_MAX_CHARS - trailerReserve) / (PER_LINE + 1)));
+    const stride = Math.max(1, Math.ceil(tailStart / slots));
+    const lineFor = (i: number): string => summarizeBlock(working[i]!, PER_LINE);
+    let digest = "";
+    let included = 0;
+    for (let i = 0; i < tailStart; i += stride) {
+      digest += `\n${lineFor(i)}`;
+      included += 1;
+    }
+    // Always name the newest dropped block: it is the one most likely still relevant to the user.
+    const lastIdx = tailStart - 1;
+    if ((included - 1) * stride !== lastIdx) {
+      digest += `\n${lineFor(lastIdx)}`;
+      included += 1;
+    }
+    return { digest, included };
+  };
+  const { digest, included } = buildDigest();
+  const omitted = tailStart - Math.min(tailStart, Math.max(included, 0));
+  const omittedLabel =
+    omitted > 0
+      ? `\n- ...(above is an even sample of the ${tailStart} dropped turns; ${omitted} more earlier turns, also removed)`
+      : "";
   const summary =
     `[COMPACTED_HISTORY]:\n` +
     `本会话更早的 ${tailStart} 轮历史（约 ${headChars} 字符）已因长度上限从当前请求中移除。下面是这些轮次的骨架清单：\n` +
     digest.trim() +
+    omittedLabel +
     `\n那些轮次里的工具调用结果已不在上下文中：如果仍然需要其中的文件内容或命令输出，请重新读取/重新执行，` +
     `不要凭记忆断言其结果。最近 ${kept.length} 轮保持原文。\n` +
     `[/COMPACTED_HISTORY]`;

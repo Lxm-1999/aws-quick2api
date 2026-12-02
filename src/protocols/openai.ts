@@ -10,7 +10,7 @@ import {
   type TurnTokenMetrics
 } from "../core/types.js";
 import { computeDialogPrefixHashes, extractFirstUserTurnText, type HashableDialogItem } from "../utils/hash.js";
-import { deriveConversationAffinityKey } from "../core/session-affinity.js";
+import { deriveConversationKey } from "../core/conversation-key.js";
 import { isTextOrCodeFilename } from "../core/media-utils.js";
 import { parseStopSequences } from "../core/stop-sequence-matcher.js";
 import { formatHistoryToolCall } from "../core/tool-bridge.js";
@@ -563,7 +563,7 @@ export function parseChatCompletionsRequest(
     idx -= 1;
   }
 
-  const conversationKey = deriveConversationAffinityKey({
+  const conversationKey = deriveConversationKey({
     headers,
     rawBody: body,
     systemPrompt: systemJoined,
@@ -840,7 +840,7 @@ export function parseResponsesRequest(
     toolNamesSignature: toolSig,
     items
   });
-  const conversationKey = deriveConversationAffinityKey({
+  const conversationKey = deriveConversationKey({
     headers,
     rawBody: body,
     systemPrompt: systemJoined,

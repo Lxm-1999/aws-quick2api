@@ -10,7 +10,7 @@ import {
   type TurnTokenMetrics
 } from "../core/types.js";
 import { computeDialogPrefixHashes, extractFirstUserTurnText, type HashableDialogItem } from "../utils/hash.js";
-import { deriveConversationAffinityKey } from "../core/session-affinity.js";
+import { deriveConversationKey } from "../core/conversation-key.js";
 import { parseStopSequences } from "../core/stop-sequence-matcher.js";
 import { formatHistoryToolCall } from "../core/tool-bridge.js";
 import { resolveKnownModelId, resolveModelSelection } from "../services/model-catalog.js";
@@ -603,7 +603,7 @@ export function parseAnthropicMessagesRequest(
     items
   });
 
-  const conversationKey = deriveConversationAffinityKey({
+  const conversationKey = deriveConversationKey({
     headers,
     rawBody,
     systemPrompt,

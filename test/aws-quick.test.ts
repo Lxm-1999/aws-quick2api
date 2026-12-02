@@ -381,7 +381,7 @@ describe("Credential parser & ClientKeyStore", () => {
     assert.throws(() => auth.setupInitialPassword("another-pass-5678"), /already been completed/i);
   });
 
-  it("verifies round-robin, sticky affinity, auto-disable circuit breaker, and incognito toggle", () => {
+  it("verifies round-robin, traffic-only routing, auto-disable circuit breaker, and incognito toggle", () => {
     const pool = new UpstreamKeyPool({
       quickTokens: ["acct-a-token", "acct-b-token"],
       disabledQuickTokens: [],
@@ -390,14 +390,12 @@ describe("Credential parser & ClientKeyStore", () => {
       keyAutoDisabled: {},
       keyCooldownMs: 30_000,
       lbStrategy: "round-robin",
-      sessionAffinityEnabled: false,
-      sessionAffinityTtlMs: 60_000,
       autoDisableExhaustedKeys: true,
       incognitoMode: true,
       envFilePath: undefined,
     });
 
-    // 1. Round-robin rotates strictly A -> B -> A when affinity is off
+    // 1. Round-robin rotates strictly A -> B -> A
     const l1 = pool.leaseKey("quick-fast");
     const l2 = pool.leaseKey("quick-fast");
     const l3 = pool.leaseKey("quick-fast");
@@ -408,12 +406,9 @@ describe("Credential parser & ClientKeyStore", () => {
     l2.release();
     l3.release();
 
-    // 2. Sticky session affinity locks same conversationKey to one account
-    pool.updateSettings({ sessionAffinityEnabled: true });
+    // 2. Account pinning is retired: the same conversationKey never binds to a fixed account
     const s1 = pool.leaseKey("quick-balanced", undefined, "conv-1");
     const s2 = pool.leaseKey("quick-balanced", undefined, "conv-1");
-    assert.equal(s1.apiKey, s2.apiKey);
-    assert.equal(s2.viaAffinity, true);
     s1.release();
     s2.release();
 
@@ -424,7 +419,6 @@ describe("Credential parser & ClientKeyStore", () => {
     assert.equal(pool.enabledKeyCount(), 1);
     const failover = pool.leaseKey("quick-balanced", new Set([badKey]), "conv-1");
     assert.equal(failover.apiKey, goodKey);
-    assert.equal(failover.viaAffinity, false);
     failover.release();
 
     // 4. Incognito mode toggles cleanly
@@ -817,7 +811,7 @@ describe("Credential parser & ClientKeyStore", () => {
     const normB = normalizeSystemPromptForHash("You are Witan.\nCurrent time: 2026-11-23 23:39:37\nNow: 2026-11-23T15:39:37Z");
     assert.equal(normA, normB);
 
-    // 2. OpenAI Chat (Witan-like): dynamic systemPrompt + multi-turn tool calls maintain sticky conversationKey & warm prefix hit
+    // 2. OpenAI Chat (Witan-like): dynamic systemPrompt + multi-turn tool calls keep a stable conversationKey & warm prefix hit
     const tools = [{ type: "function", function: { name: "read_file", parameters: { type: "object" } } }];
     const t1 = parseChatCompletionsRequest({
       model: "quick-balanced",
@@ -1123,7 +1117,7 @@ describe("Credential parser & ClientKeyStore", () => {
     }
   });
 
-  it("enforces per-slot concurrency cap with bounded soft-wait, brief conn-limit backoff, elastic sticky affinity, and burst-aware quota scoring", async () => {
+  it("enforces per-slot concurrency cap with bounded soft-wait, brief conn-limit backoff, traffic-only routing, and burst-aware quota scoring", async () => {
     const cfg = loadConfigFromEnv({
       QUICK_TOKENS: "ws.example.com|tok_slot_a,ws.example.com|tok_slot_b",
       KEY_COOLDOWN_MS: "30000",
@@ -1167,37 +1161,25 @@ describe("Credential parser & ClientKeyStore", () => {
     );
     for (const l of held) l.release();
 
-    // 2) reportConnLimit uses brief non-escalating backoff (~2.5s) and preserves sticky affinity
+    // 2) reportConnLimit uses brief non-escalating backoff (~2.5s); routing is traffic-only, conversation keys are not bound to accounts
     const multiPool = new UpstreamKeyPool({ ...cfg, maxInflightPerSlot: 4 });
     const kA = "ws.example.com|tok_slot_a";
     const kB = "ws.example.com|tok_slot_b";
-    const stickyInitial = multiPool.leaseKey("quick-smart", undefined, "conv-sticky-1");
-    stickyInitial.release();
+    const initial = multiPool.leaseKey("quick-smart");
+    initial.release();
     for (let i = 0; i < 5; i += 1) {
-      multiPool.reportConnLimit(stickyInitial.apiKey, 1_500);
+      multiPool.reportConnLimit(initial.apiKey, 1_500);
     }
-    const snapAfterConnLimit = multiPool.statusSnapshot().find((s) => s.slotId === stickyInitial.slotId)!;
+    const snapAfterConnLimit = multiPool.statusSnapshot().find((s) => s.slotId === initial.slotId)!;
     assert.ok(snapAfterConnLimit.cooldownRemainingMs > 0 && snapAfterConnLimit.cooldownRemainingMs <= 1_600);
-    assert.equal(snapAfterConnLimit.stickySessions, 1);
 
-    // 3) Elastic sticky affinity: when sticky account reaches maxInflight (4), burst borrows idle account B
+    // 3) Traffic-only routing: concurrent leases spread across accounts by load, never bound to a conversation
     const elasticPool = new UpstreamKeyPool({ ...cfg, maxInflightPerSlot: 4 });
-    const l1 = elasticPool.leaseKey("quick-smart", undefined, "conv-elastic");
-    const l2 = elasticPool.leaseKey("quick-smart", undefined, "conv-elastic");
-    const l3 = elasticPool.leaseKey("quick-smart", undefined, "conv-elastic");
-    const l4 = elasticPool.leaseKey("quick-smart", undefined, "conv-elastic");
-    assert.equal(l1.apiKey, l2.apiKey);
-    assert.equal(l1.apiKey, l3.apiKey);
-    assert.equal(l1.apiKey, l4.apiKey);
-    const l5 = elasticPool.leaseKey("quick-smart", undefined, "conv-elastic");
-    assert.notEqual(l5.apiKey, l1.apiKey); // migrated to idle account!
-    assert.equal(l5.viaAffinity, false);
-    for (const l of [l1, l2, l3, l4, l5]) l.release();
-    // Next turn stays on the migrated account (l5.apiKey) so it hits warm_incremental instead of bouncing back
-    const lNext = elasticPool.leaseKey("quick-smart", undefined, "conv-elastic");
-    assert.equal(lNext.apiKey, l5.apiKey);
-    assert.equal(lNext.viaAffinity, true);
-    lNext.release();
+    const leases = Array.from({ length: 5 }, () => elasticPool.leaseKey("quick-smart", undefined, "conv-elastic"));
+    const usedA = leases.filter((l) => l.apiKey === kA).length;
+    const usedB = leases.filter((l) => l.apiKey === kB).length;
+    assert.ok(usedA > 0 && usedB > 0, "traffic-only routing must spread concurrent leases across both accounts");
+    for (const l of leases) l.release();
 
     // 4) quota-aware considers tighter of (monthly, 5h short-term burst) even for api/claude-* models
     const burstPool = new UpstreamKeyPool({ ...cfg, lbStrategy: "quota-aware", maxInflightPerSlot: 4 });
@@ -1219,18 +1201,18 @@ describe("Credential parser & ClientKeyStore", () => {
     picked.release();
 
     // 5) metadata.user_id is scoped per conversation (firstUserText) so separate windows & subagents rotate
-    const { deriveConversationAffinityKey } = await import("../src/core/session-affinity.js");
-    const convA1 = deriveConversationAffinityKey({
+    const { deriveConversationKey } = await import("../src/core/conversation-key.js");
+    const convA1 = deriveConversationKey({
       headers: {},
       rawBody: { metadata: { user_id: "user_abc_account__session_111" } },
       firstUserText: "Help me refactor the auth middleware in server.ts",
     });
-    const convA2 = deriveConversationAffinityKey({
+    const convA2 = deriveConversationKey({
       headers: {},
       rawBody: { metadata: { user_id: "user_abc_account__session_111" } },
       firstUserText: "Help me refactor the auth middleware in server.ts",
     });
-    const convSubagent = deriveConversationAffinityKey({
+    const convSubagent = deriveConversationKey({
       headers: {},
       rawBody: { metadata: { user_id: "user_abc_account__session_111" } },
       firstUserText: "Explore src/core/key-pool.ts and summarize its methods",
@@ -1239,13 +1221,13 @@ describe("Credential parser & ClientKeyStore", () => {
     assert.notEqual(convA1, convSubagent);
 
     // 6) [P1-3] metadata.user_id ignores volatile systemPrompt on short prompts and strips <system-reminder>
-    const shortSys1 = deriveConversationAffinityKey({
+    const shortSys1 = deriveConversationKey({
       headers: {},
       rawBody: { metadata: { user_id: "user_short_1" } },
       systemPrompt: "Active file: a.ts\nTools: Read",
       firstUserText: "<system-reminder>Dynamic date 12:00</system-reminder>\n继续",
     });
-    const shortSys2 = deriveConversationAffinityKey({
+    const shortSys2 = deriveConversationKey({
       headers: {},
       rawBody: { metadata: { user_id: "user_short_1" } },
       systemPrompt: "Active file: b.ts\nTools: Read, Bash",
@@ -1253,17 +1235,16 @@ describe("Credential parser & ClientKeyStore", () => {
     });
     assert.equal(shortSys1, shortSys2);
 
-    // 7) [P1-2] reportConnLimit migrates sticky affinity to the borrowed idle account when a turn arrives
-    //    during brief cooldown so Turn N+1 hits warm_incremental on the new account (zero double cold-replay)
-    const connStickyPool = new UpstreamKeyPool({ ...cfg, maxInflightPerSlot: 4 });
-    const cs1 = connStickyPool.leaseKey("quick-smart", undefined, "conv-conn-sticky");
+    // 7) Affinity retired: conn-limit failover is traffic-only; no conversation binding is migrated.
+    const connFailoverPool = new UpstreamKeyPool({ ...cfg, maxInflightPerSlot: 4 });
+    const cs1 = connFailoverPool.leaseKey("quick-smart", undefined, "conv-conn-failover");
     cs1.release();
-    connStickyPool.reportConnLimit(cs1.apiKey, 1_500);
-    const duringBackoff = connStickyPool.leaseKey("quick-smart", undefined, "conv-conn-sticky");
+    connFailoverPool.reportConnLimit(cs1.apiKey, 1_500);
+    const duringBackoff = connFailoverPool.leaseKey("quick-smart", undefined, "conv-conn-failover");
     assert.notEqual(duringBackoff.apiKey, cs1.apiKey);
     duringBackoff.release();
-    const migratedSnap = connStickyPool.statusSnapshot().find((s) => s.slotId === duringBackoff.slotId)!;
-    assert.equal(migratedSnap.stickySessions, 1);
+    const failedSnap = connFailoverPool.statusSnapshot().find((s) => s.slotId === cs1.slotId)!;
+    assert.ok(failedSnap.cooldownRemainingMs > 0);
 
     // 8) [P0-5] reportQuotaExhausted on claude-* (api pool) auto-disables even if stale cached sessionPool > 0%
     const { computeKeySlotId } = await import("../src/core/key-pool.js");
@@ -1850,8 +1831,6 @@ describe("Security hardening regressions (SSRF, CBOR/EventStream, wsHost, redact
       keyAutoDisabled: {},
       keyCooldownMs: 1000,
       lbStrategy: "round-robin",
-      sessionAffinityEnabled: false,
-      sessionAffinityTtlMs: 60_000,
       autoDisableExhaustedKeys: false,
       incognitoMode: true,
     });
@@ -1876,32 +1855,28 @@ describe("Security hardening regressions (SSRF, CBOR/EventStream, wsHost, redact
       keyAutoDisabled: {},
       keyCooldownMs: 30_000,
       lbStrategy: "round-robin",
-      sessionAffinityEnabled: true,
-      sessionAffinityTtlMs: 60_000,
       autoDisableExhaustedKeys: false,
       incognitoMode: true,
     });
 
-    const leaseA = pool.leaseKey("quick-smart", undefined, "conv-transient-test");
+    const leaseA = pool.leaseKey("quick-smart");
     leaseA.release();
 
-    // 502/503 transient hiccup: short jittered backoff (<6s), does NOT increment rateLimits or wipe sticky affinity
+    // 502/503 transient hiccup: short jittered backoff (<6s), does NOT increment rateLimitHits
     pool.reportTransientError(leaseA.apiKey, 2_500);
     pool.reportTransientError(leaseA.apiKey, 2_500);
     const snapAfterTransient = pool.statusSnapshot().find((s) => s.slotId === leaseA.slotId)!;
     assert.equal(snapAfterTransient.rateLimitHits, 0);
     assert.ok(snapAfterTransient.cooldownRemainingMs > 0 && snapAfterTransient.cooldownRemainingMs <= 6_000);
-    assert.equal(snapAfterTransient.stickySessions, 1);
 
-    // Real 429 with Retry-After: honors 12s Retry-After, increments rateLimitHits, and evicts sticky sessions
+    // Real 429 with Retry-After: honors 12s Retry-After and increments rateLimitHits
     pool.reportRateLimit(leaseA.apiKey, 12_000);
     const snapAfter429 = pool.statusSnapshot().find((s) => s.slotId === leaseA.slotId)!;
     assert.equal(snapAfter429.rateLimitHits, 1);
     assert.ok(snapAfter429.cooldownRemainingMs >= 10_000 && snapAfter429.cooldownRemainingMs <= 12_500);
-    assert.equal(snapAfter429.stickySessions, 0);
   });
 
-  it("covers P0/P1 audit regressions: domain pinnedHttpGet (Node >=20 all:true), auto/default model gate, quota classifier, >4KB system-reminder affinity, loopback headers, and placeholder regex", async () => {
+  it("covers P0/P1 audit regressions: domain pinnedHttpGet (Node >=20 all:true), auto/default model gate, quota classifier, >4KB system-reminder conversation key, loopback headers, and placeholder regex", async () => {
     // P0-1: pinnedHttpGet works with domain hostnames under Node >=20 autoSelectFamily ({ all: true })
     const imgServer = http.createServer((req, res) => {
       assert.ok(String(req.headers.host || "").startsWith("img.example.test:"));
@@ -1936,15 +1911,15 @@ describe("Security hardening regressions (SSRF, CBOR/EventStream, wsHost, redact
     assert.equal(socksAuth.isProxyOrConnErr, true);
     assert.equal(socksAuth.isAuthErr, false);
 
-    // P1-5: >4KB <system-reminder> prefix is stripped cleanly so parallel subagents get distinct affinity keys
-    const { deriveConversationAffinityKey } = await import("../src/core/session-affinity.js");
+    // P1-5: >4KB <system-reminder> prefix is stripped cleanly so parallel subagents get distinct conversation keys
+    const { deriveConversationKey } = await import("../src/core/conversation-key.js");
     const bigReminder = `<system-reminder>${"CLAUDE.md instruction line.\n".repeat(300)}</system-reminder>\n`;
-    const key1 = deriveConversationAffinityKey({
+    const key1 = deriveConversationKey({
       headers: {},
       rawBody: { metadata: { user_id: "user_123" } },
       firstUserText: `${bigReminder}Subagent task Alpha`,
     });
-    const key2 = deriveConversationAffinityKey({
+    const key2 = deriveConversationKey({
       headers: {},
       rawBody: { metadata: { user_id: "user_123" } },
       firstUserText: `${bigReminder}Subagent task Beta`,
@@ -2323,6 +2298,9 @@ describe("Security hardening regressions (SSRF, CBOR/EventStream, wsHost, redact
       QUICK_TOKENS: mockOAuthKey,
       INCOGNITO: "true",
       AUTO_ENSURE_CODING_AGENT: "false",
+      // This test asserts the raw upstream 400 content_filter reaches the client, so the auxiliary
+      // fallback channel must stay off regardless of the shipped default.
+      AUX_MODEL_ENABLED: "false",
     });
     const pool = new UpstreamKeyPool(cfg);
     const usage = new UsageTracker();
@@ -2416,7 +2394,7 @@ describe("Security hardening regressions (SSRF, CBOR/EventStream, wsHost, redact
     const html = renderDashboardHtml("/dashboard", "test-nonce");
     assert.ok(html.includes("账号分配与防误拦策略"));
     assert.ok(html.includes("多账号分配方式"));
-    assert.ok(html.includes("同一对话固定用同一账号"));
+    assert.ok(html.includes("账号只承担流量"));
     assert.ok(html.includes("在思考过程顶部显示实际模型"));
     assert.ok(html.includes("客户端系统提示词兼容模式"));
     assert.ok(html.includes("sanitizeModeHint"));
@@ -3360,7 +3338,7 @@ describe("Security hardening regressions (SSRF, CBOR/EventStream, wsHost, redact
     }
   });
 
-  it("persists rotated OAuth refresh_token and preserves metadata/affinity across restart, hardens tool-bridge lexer, and fixes OpenAI usage/incomplete status", async () => {
+  it("persists rotated OAuth refresh_token and preserves metadata across restart, hardens tool-bridge lexer, and fixes OpenAI usage/incomplete status", async () => {
     // 1) OAuth refresh_token rotation persistence + Web in-place renewal slotId stability
     const tmpDir = mkdtempSync(path.join(os.tmpdir(), "aq2a-rot-"));
     try {
@@ -3380,7 +3358,7 @@ describe("Security hardening regressions (SSRF, CBOR/EventStream, wsHost, redact
       const pool1 = new UpstreamKeyPool(cfg1);
       const slotBefore = pool1.statusSnapshot()[0]!;
       pool1.updateSlotMeta(slotBefore.slotId, { label: "Prod-US", chatAgentId: "agent-custom-1" });
-      const lease = pool1.leaseKey("quick-smart", undefined, "conv-sticky-1");
+      const lease = pool1.leaseKey("quick-smart", undefined, "conv-anchor-1");
       lease.release();
 
       const rotated = pool1.rotateOAuthRefreshToken("cid_rotate_1", "aor_rot_v2", "aoa_rot_v2", Date.now() + 7_200_000);
@@ -3986,8 +3964,6 @@ describe("Security hardening regressions (SSRF, CBOR/EventStream, wsHost, redact
       keyChatAgentIds: {},
       keyAddedAt: {},
       lbStrategy: "quota-aware",
-      sessionAffinityEnabled: true,
-      sessionAffinityTtlMs: 60_000,
       autoDisableExhaustedKeys: true,
       incognitoMode: true,
       keyCooldownMs: 30_000,
@@ -4018,8 +3994,6 @@ describe("Security hardening regressions (SSRF, CBOR/EventStream, wsHost, redact
       keyChatAgentIds: {},
       keyAddedAt: {},
       lbStrategy: "quota-aware",
-      sessionAffinityEnabled: false,
-      sessionAffinityTtlMs: 60_000,
       autoDisableExhaustedKeys: true,
       incognitoMode: true,
       keyCooldownMs: 30_000,
@@ -6250,7 +6224,7 @@ setInterval(() => {}, 10_000);
       // Cursor (`<user_info>`, `<open_and_recently_viewed_files>`), Codex (`<environment_context>`),
       // Cline/Roo/Kilo (`<environment_details>`), DSH/Windsurf/Antigravity (`<workspace_context>`, `<ADDITIONAL_METADATA>`, timestamps)
       // must keep BOTH `conversationKey` AND `priorPrefixHash` 100% stable across turns while never stripping HTML/code tags
-      const { deriveConversationAffinityKey } = await import("../src/core/session-affinity.js");
+      const { deriveConversationKey } = await import("../src/core/conversation-key.js");
       const ideSamples: Array<[string, string, string]> = [
         [
           "Cursor",
@@ -6269,8 +6243,8 @@ setInterval(() => {}, 10_000);
         ],
       ];
       for (const [ideName, t1User, t2UserMutated] of ideSamples) {
-        const ck1 = deriveConversationAffinityKey({ headers: {}, rawBody: {}, firstUserText: t1User });
-        const ck2 = deriveConversationAffinityKey({ headers: {}, rawBody: {}, firstUserText: t2UserMutated });
+        const ck1 = deriveConversationKey({ headers: {}, rawBody: {}, firstUserText: t1User });
+        const ck2 = deriveConversationKey({ headers: {}, rawBody: {}, firstUserText: t2UserMutated });
         assert.equal(ck2, ck1, `${ideName}: mutating volatile IDE metadata in Turn 1 must keep conversationKey identical`);
         const hT1 = computeDialogPrefixHashes({
           systemPrompt: ideName,
@@ -6293,8 +6267,8 @@ setInterval(() => {}, 10_000);
         );
       }
       // HTML tags in normal user text must NOT be stripped (distinct questions stay distinct)
-      const ckHtmlA = deriveConversationAffinityKey({ headers: {}, rawBody: {}, firstUserText: "Style <div>alpha</div> please" });
-      const ckHtmlB = deriveConversationAffinityKey({ headers: {}, rawBody: {}, firstUserText: "Style <div>beta</div> please" });
+      const ckHtmlA = deriveConversationKey({ headers: {}, rawBody: {}, firstUserText: "Style <div>alpha</div> please" });
+      const ckHtmlB = deriveConversationKey({ headers: {}, rawBody: {}, firstUserText: "Style <div>beta</div> please" });
       assert.notEqual(ckHtmlA, ckHtmlB, "normal HTML tags must never be stripped from conversation hash");
       warmPoolTrim.invalidateAll();
     } finally {
@@ -6444,19 +6418,19 @@ setInterval(() => {}, 10_000);
       }
       assert.deepEqual([...pickedSlots].sort(), [a1.slotId, a2.slotId].sort());
 
-      // Sticky affinity + real-time group move: bind conv-a to a1, then move a1 to team-b -> MUST immediately stop leasing a1
-      const stickyFirst = await pool.leaseKeyWithWait("quick-balanced", new Set(["key_team_a_two_22222"]), "conv-team-a-1", {
+      // Conversation-key lease + real-time group move: lease a1 for conv-a, then move a1 to team-b -> MUST immediately stop leasing a1
+      const anchoredFirst = await pool.leaseKeyWithWait("quick-balanced", new Set(["key_team_a_two_22222"]), "conv-team-a-1", {
         accountGroup: "team-a",
         maxWaitMs: 0,
       });
-      assert.equal(stickyFirst.slotId, a1.slotId);
-      stickyFirst.release();
+      assert.equal(anchoredFirst.slotId, a1.slotId);
+      anchoredFirst.release();
       pool.updateSlotMeta(a1.slotId, { group: "team-b" });
       const afterMove = await pool.leaseKeyWithWait("quick-balanced", undefined, "conv-team-a-1", {
         accountGroup: "team-a",
         maxWaitMs: 0,
       });
-      assert.equal(afterMove.slotId, a2.slotId, "moving a1 out of team-a must immediately evict affinity and stay inside team-a");
+      assert.equal(afterMove.slotId, a2.slotId, "moving a1 out of team-a must immediately evict the conversation-key lease and stay inside team-a");
       afterMove.release();
 
       // When ALL team-a accounts are exhausted/disabled while team-b & global remain healthy -> MUST fail strictly (never fallback!)
@@ -6947,8 +6921,6 @@ setInterval(() => {}, 10_000);
         keyAddedAt: {},
         keyAutoDisabled: {},
         lbStrategy: "quota-aware" as const,
-        sessionAffinityEnabled: true,
-        sessionAffinityTtlMs: 1_800_000,
         autoDisableExhaustedKeys: true,
         incognitoMode: true,
         autoEnsureCodingAgent: true,
@@ -7037,7 +7009,7 @@ setInterval(() => {}, 10_000);
     }
   });
 
-  it("zero-cold-start rotation: classifies Service is busy/529 as brief overload failover, evicts only failed conversation affinity, spreads >=40% healthy slots in quota-aware, and resets non-stream partial thinking on failover", async () => {
+  it("zero-cold-start rotation: classifies Service is busy/529 as brief overload failover, evicts only the failed conversation key, spreads >=40% healthy slots in quota-aware, and resets non-stream partial thinking on failover", async () => {
     const { classifyUpstreamError } = await import("../src/core/upstream-errors.js");
     const { collectTurnEvents } = await import("../src/protocols/common.js");
     const { UsageTracker } = await import("../src/services/usage-tracker.js");
@@ -7056,7 +7028,7 @@ setInterval(() => {}, 10_000);
     }
 
     // 2. quota-aware 3-tier bucketing: brand-new conversations spread evenly across >=40% healthy slots (100/75/50),
-    //    while low-quota slot (10%) is still deprioritized, AND ongoing sticky sessions remain 100% pinned!
+    //    while low-quota slot (10%) is still deprioritized, AND ongoing conversation keys keep warm thread reuse!
     const k1 = "oauth:rot-k1";
     const k2 = "oauth:rot-k2";
     const k3 = "oauth:rot-k3";
@@ -7064,7 +7036,6 @@ setInterval(() => {}, 10_000);
     const baseCfg = loadConfigFromEnv({
       QUICK_TOKENS: `${k1},${k2},${k3},${kLow}`,
       LB_STRATEGY: "quota-aware",
-      SESSION_AFFINITY: "true",
       AUTO_DISABLE_EXHAUSTED_KEYS: "false",
       INCOGNITO: "true",
     });
@@ -7100,8 +7071,7 @@ setInterval(() => {}, 10_000);
       ...loadConfigFromEnv({
         QUICK_TOKENS: [k1, k2, k3, ...disabledKeys].join(","),
         LB_STRATEGY: "quota-aware",
-        SESSION_AFFINITY: "true",
-        AUTO_DISABLE_EXHAUSTED_KEYS: "false",
+          AUTO_DISABLE_EXHAUSTED_KEYS: "false",
         INCOGNITO: "true",
       }),
       dataDir: undefined,
@@ -7124,14 +7094,11 @@ setInterval(() => {}, 10_000);
       [3, 3, 3],
       `disabled trailing slots must not skew quota-aware rotation: ${JSON.stringify([...sparseCounts.entries()])}`,
     );
-    // Existing sticky conversation stays pinned to its warm slot (zero cold starts!)
-    const pinned1 = pool.leaseKey("quick-smart", undefined, "brand-new-conv-0");
-    const pinned1Key = pinned1.apiKey;
-    pinned1.release();
-    const pinned2 = pool.leaseKey("quick-smart", undefined, "brand-new-conv-0");
-    assert.equal(pinned2.apiKey, pinned1Key);
-    assert.equal(pinned2.viaAffinity, true);
-    pinned2.release();
+    // Affinity retired: routing is traffic-only; a conversationKey no longer pins to a warm account.
+    const routed1 = pool.leaseKey("quick-smart", undefined, "brand-new-conv-0");
+    routed1.release();
+    const routed2 = pool.leaseKey("quick-smart", undefined, "brand-new-conv-0");
+    routed2.release();
 
     // Concurrent protection for just-recovered 1% (Tier 0) slot:
     // Even when all healthy >=40% slots have activeInflight >= 1 (up to cap-1) and kLow (1%) is idle (0),
@@ -7161,29 +7128,22 @@ setInterval(() => {}, 10_000);
     pool.dispose();
 
     // 3. Engine failover on Service is busy:
-    //    - Evicts ONLY the failed conversation's affinity (leaves other healthy conversations on Account A untouched!)
-    //    - Non-streaming partial thinking before error emits `{ type: "reset" }` so Account B returns clean output
+    //    - Affinity retired: round-robin may pick either account; one-shot same-slot retry keeps the first attempt.
+    //    - Non-streaming partial thinking before error emits `{ type: "reset" }` so the next account returns clean output
     const kA = "oauth:busy-slot-a";
     const kB = "oauth:busy-slot-b";
     const engCfg = loadConfigFromEnv({
       QUICK_TOKENS: `${kA},${kB}`,
       LB_STRATEGY: "round-robin",
-      SESSION_AFFINITY: "true",
       AUTO_DISABLE_EXHAUSTED_KEYS: "false",
       AUTO_ENSURE_CODING_AGENT: "false",
       INCOGNITO: "true",
     });
     const engPool = new UpstreamKeyPool({ ...engCfg, dataDir: undefined });
-    // Bind both conv-fail and conv-healthy to Account A
-    const lFailSeed = engPool.leaseKey("quick-smart", new Set([kB]), "conv-fail");
-    assert.equal(lFailSeed.apiKey, kA);
-    lFailSeed.release();
-    const lHealthySeed = engPool.leaseKey("quick-smart", new Set([kB]), "conv-healthy");
-    assert.equal(lHealthySeed.apiKey, kA);
-    lHealthySeed.release();
-
+    // Traffic-only routing: whichever slot starts the turn fails, then the engine must fail over to the other account.
     const engine = new QuickExecutionEngine({ config: engCfg, usageTracker: new UsageTracker() });
     const attemptedSlots: string[] = [];
+    const attemptedSlotIds: string[] = [];
     (engine as unknown as {
       executeTurnWithLease: (
         turn: ParsedProtocolTurn,
@@ -7191,12 +7151,13 @@ setInterval(() => {}, 10_000);
       ) => AsyncGenerator<GatewayStreamEvent>;
     }).executeTurnWithLease = async function* (_turn, lease) {
       attemptedSlots.push(lease.apiKey);
-      if (lease.apiKey === kA) {
-        yield { type: "thinking", text: "partial stale thinking from busy A" };
+      attemptedSlotIds.push(lease.slotId);
+      if (attemptedSlots.length === 1) {
+        yield { type: "thinking", text: "partial stale thinking from busy first slot" };
         throw new GatewayError("AWS Quick upstream error: Service is busy", 502, "upstream_error");
       }
-      yield { type: "thinking", text: "clean thinking from B" };
-      yield { type: "text", text: "CLEAN_ANSWER_FROM_B" };
+      yield { type: "thinking", text: "clean thinking from failover slot" };
+      yield { type: "text", text: "CLEAN_ANSWER_FROM_FAILOVER" };
       yield { type: "done", stopReason: "stop" };
     };
 
@@ -7214,17 +7175,16 @@ setInterval(() => {}, 10_000);
     };
 
     const collected = await collectTurnEvents(engine.executeTurnWithPool(nonStreamTurn, engPool));
-    assert.deepEqual(attemptedSlots, [kA, kB], "must fail over from busy Account A to healthy Account B");
-    assert.equal(collected.text, "CLEAN_ANSWER_FROM_B");
-    assert.equal(collected.thinking, "clean thinking from B", "non-streaming reset must discard Account A partial thinking");
+    assert.equal(attemptedSlots.length, 2, "must fail over from the busy first slot to the other enabled account");
+    assert.notEqual(attemptedSlots[1], attemptedSlots[0]);
+    assert.equal(collected.text, "CLEAN_ANSWER_FROM_FAILOVER");
+    assert.equal(collected.thinking, "clean thinking from failover slot", "non-streaming reset must discard first-slot partial thinking");
 
-    // Verify conv-fail moved to B, while conv-healthy stayed 100% warmly pinned to A (zero collateral cold starts!),
-    // AND Account A was NOT escalated to rateLimitHits (no 30-300s avalanche lockout).
-    assert.equal(engPool.affinityTable.lookup("conv-fail", 60_000), kB);
-    assert.equal(engPool.affinityTable.lookup("conv-healthy", 60_000), kA, "other healthy conversations on A must stay pinned");
-    const slotASnap = engPool.statusSnapshot().find((s) => s.slotId === lFailSeed.slotId)!;
-    assert.equal(slotASnap.rateLimitHits, 0, "Service is busy must use brief transient backoff, not escalating 429 lockout");
-    assert.ok(slotASnap.cooldownRemainingMs > 0 && slotASnap.cooldownRemainingMs <= 6_000);
+    // Affinity retired: failover is traffic-only and no conversation binding is tracked.
+    // The failed slot must NOT be escalated to rateLimitHits (no 30-300s avalanche lockout).
+    const failedSnap = engPool.statusSnapshot().find((s) => s.slotId === attemptedSlotIds[0])!;
+    assert.equal(failedSnap.rateLimitHits, 0, "Service is busy must use brief transient backoff, not escalating 429 lockout");
+    assert.ok(failedSnap.cooldownRemainingMs > 0 && failedSnap.cooldownRemainingMs <= 6_000);
     engPool.dispose();
   });
 
@@ -7455,8 +7415,7 @@ setInterval(() => {}, 10_000);
       ...loadConfigFromEnv({
         QUICK_TOKENS: `${k41},${kNull1},${kNull2},${k1}`,
         LB_STRATEGY: "quota-aware",
-        SESSION_AFFINITY: "true",
-        AUTO_DISABLE_EXHAUSTED_KEYS: "false",
+          AUTO_DISABLE_EXHAUSTED_KEYS: "false",
         INCOGNITO: "true",
       }),
       dataDir: undefined,
@@ -7484,7 +7443,6 @@ setInterval(() => {}, 10_000);
       ...loadConfigFromEnv({
         QUICK_TOKENS: `${ga1},${ga2},${gb1},${gb2}`,
         LB_STRATEGY: "quota-aware",
-        SESSION_AFFINITY: "false",
         AUTO_DISABLE_EXHAUSTED_KEYS: "false",
         INCOGNITO: "true",
       }),
@@ -7901,7 +7859,6 @@ setInterval(() => {}, 10_000);
     const singlePool = new UpstreamKeyPool({
       ...loadConfigFromEnv({
         QUICK_TOKENS: singleKey,
-        SESSION_AFFINITY: "false",
         AUTO_DISABLE_EXHAUSTED_KEYS: "false",
         INCOGNITO: "true",
         AUTO_ENSURE_CODING_AGENT: "false",
@@ -8220,7 +8177,6 @@ setInterval(() => {}, 10_000);
     const pool = new UpstreamKeyPool({
       ...loadConfigFromEnv({
         QUICK_TOKENS: `${key1},${key2}`,
-        SESSION_AFFINITY: "false",
         AUTO_DISABLE_EXHAUSTED_KEYS: "false",
         INCOGNITO: "true",
         AUTO_ENSURE_CODING_AGENT: "false",
@@ -8420,7 +8376,7 @@ setInterval(() => {}, 10_000);
     const kA = mkKey("a");
     const kB = mkKey("b");
     const qPool = new UpstreamKeyPool({
-      ...loadConfigFromEnv({ QUICK_TOKENS: `${kA},${kB}`, LB_STRATEGY: "quota-aware", SESSION_AFFINITY: "false" }),
+      ...loadConfigFromEnv({ QUICK_TOKENS: `${kA},${kB}`, LB_STRATEGY: "quota-aware" }),
       dataDir: undefined,
     });
     const [slotA, slotB] = qPool.allManagedKeys();
@@ -8432,7 +8388,7 @@ setInterval(() => {}, 10_000);
     qPool.dispose();
 
     const rrPool = new UpstreamKeyPool({
-      ...loadConfigFromEnv({ QUICK_TOKENS: `${kA},${kB}`, LB_STRATEGY: "round-robin", SESSION_AFFINITY: "false" }),
+      ...loadConfigFromEnv({ QUICK_TOKENS: `${kA},${kB}`, LB_STRATEGY: "round-robin" }),
       dataDir: undefined,
     });
     const [rrA, rrB] = rrPool.allManagedKeys();
@@ -9453,7 +9409,6 @@ setInterval(() => {}, 10_000);
 
   it("defaults warm/parked keepalive to 60m for direct OAuth while auto-capping proxied and non-OAuth sockets to 25m", async () => {
     const defaultCfg = loadConfigFromEnv({});
-    assert.equal(defaultCfg.sessionAffinityTtlMs, 60 * 60 * 1000);
     assert.equal(defaultCfg.warmSessionTtlMs, 60 * 60 * 1000);
     assert.equal(defaultCfg.parkedWsIdleTtlMs, 60 * 60 * 1000);
 
@@ -11690,8 +11645,6 @@ describe("v0.1.25 P0 & P1 audit regression suite", () => {
         keyAutoDisabled: {},
         keyCooldownMs: 30_000,
         lbStrategy: "quota-aware",
-        sessionAffinityEnabled: false,
-        sessionAffinityTtlMs: 60_000,
         autoDisableExhaustedKeys: true,
         incognitoMode: true,
         dataDir: tmpDir,
@@ -11719,8 +11672,6 @@ describe("v0.1.25 P0 & P1 audit regression suite", () => {
         keyAutoDisabled: {},
         keyCooldownMs: 30_000,
         lbStrategy: "quota-aware",
-        sessionAffinityEnabled: false,
-        sessionAffinityTtlMs: 60_000,
         autoDisableExhaustedKeys: true,
         incognitoMode: true,
         dataDir: tmpDir,

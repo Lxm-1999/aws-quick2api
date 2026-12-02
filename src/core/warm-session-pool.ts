@@ -6,7 +6,7 @@ import type { QuickFrameDecoder, QuickFrameEncoder } from "../aws-quick/ws-trans
 const WARM_THREAD_TTL_MS = 60 * 60 * 1000;
 // Official AWS Quick desktop (`sncsWsProxy.js`) keeps a single WS alive indefinitely using 25s pings
 // + `token_refresh` (Gateway IdleStateHandler only reaps at 120s ALL_IDLE). Default parked WS idle TTL
-// to 60m (matching `SESSION_AFFINITY_TTL_MS` and configurable via `PARKED_WS_IDLE_TTL_MS`) for direct OAuth
+// to 60m (configurable via `PARKED_WS_IDLE_TTL_MS`) for direct OAuth
 // accounts, while auto-capping proxied or non-OAuth (`web:` / `local-outpost`) sockets to 25m to avoid
 // residential-proxy TCP churn and stale non-refreshed Web cookies.
 const DEFAULT_PARKED_WS_IDLE_TTL_MS = 60 * 60 * 1000;

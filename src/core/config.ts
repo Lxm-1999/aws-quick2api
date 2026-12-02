@@ -12,7 +12,11 @@ import {
 } from "node:fs";
 import fsPromises from "node:fs/promises";
 import path from "node:path";
+import { defaultAuxChannelSettings, parseAuxChannelSettings, serializeAuxChannelSettings } from "./aux-channel.js";
 import {
+  parseAuxModelEffort,
+  parseAuxModelProtocol,
+  parseAuxModelTrigger,
   parseRoutedModelThinkingMode,
   parseSanitizeClientSystemPromptMode,
   type AutoDisabledState,
@@ -90,8 +94,30 @@ function parseBoolEnv(val: string | undefined, fallback: boolean): boolean {
 
 function splitCsv(raw: string | undefined): string[] {
   if (!raw) return [];
-  return raw
-    .split(",")
+  // A credential may be a JSON object (`{"jwt":...,"wsHost":...,"outpostId":...}`) — imported outpost
+  // tokens are — and those objects contain commas. A plain `split(",")` shredded one credential into
+  // three fragments (observed: enabledKeys=3 for a single token), so every dial failed with
+  // "AWS Quick session unavailable". Split only on commas outside braces/brackets and outside quotes.
+  const out: string[] = [];
+  let depth = 0;
+  let quote = "";
+  let cur = "";
+  for (let i = 0; i < raw.length; i += 1) {
+    const ch = raw[i]!;
+    if (quote) {
+      cur += ch;
+      if (ch === "\\" && i + 1 < raw.length) { cur += raw[++i]!; continue; }
+      if (ch === quote) quote = "";
+      continue;
+    }
+    if (ch === '"' || ch === "'") { quote = ch; cur += ch; continue; }
+    if (ch === "{" || ch === "[") depth += 1;
+    else if (ch === "}" || ch === "]") depth = Math.max(0, depth - 1);
+    if (ch === "," && depth === 0) { out.push(cur); cur = ""; continue; }
+    cur += ch;
+  }
+  out.push(cur);
+  return out
     .map((s) => s.trim())
     .filter(Boolean);
 }
@@ -184,6 +210,50 @@ export function normalizeDashboardPath(raw: string | undefined): string {
   return cleaned;
 }
 
+/** Safely decode AUX_MODEL_SETTINGS_JSON; malformed or non-object values degrade to no override. */
+function parseAuxSettingsJson(raw: string | undefined): Record<string, unknown> | undefined {
+  if (!raw || !raw.trim()) return undefined;
+  try {
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return undefined;
+    // apiKey is runtime-only: never accept it from serialized settings, only from AUX_MODEL_API_KEY.
+    const { apiKey: _apiKey, ...rest } = parsed as Record<string, unknown>;
+    void _apiKey;
+    return rest;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Build the channel object from flat AUX_MODEL_* env vars (defaults) plus the structured
+ * AUX_MODEL_SETTINGS_JSON override. The API key is always taken from AUX_MODEL_API_KEY only.
+ */
+function auxChannelFromEnv(env: NodeJS.ProcessEnv) {
+  const defaults = defaultAuxChannelSettings();
+  return parseAuxChannelSettings(parseAuxSettingsJson(env.AUX_MODEL_SETTINGS_JSON), {
+    // Fallback layer only: env wins when set, otherwise the shipped console defaults apply.
+    enabled: parseBoolEnv(env.AUX_MODEL_ENABLED, defaults.enabled),
+    providerType: "",
+    baseUrl: env.AUX_MODEL_BASE_URL?.trim().replace(/\/+$/, "") || defaults.baseUrl,
+    protocol: parseAuxModelProtocol(env.AUX_MODEL_PROTOCOL),
+    modelId: env.AUX_MODEL_ID?.trim() || defaults.modelId,
+    trigger: parseAuxModelTrigger(env.AUX_MODEL_TRIGGER),
+    timeoutMs: Math.max(1, parseIntEnv(env.AUX_MODEL_TIMEOUT_MS, defaults.timeoutMs) || defaults.timeoutMs),
+    // 0 means "never truncate"; parseIntEnv already accepts 0.
+    maxOutputChars: parseIntEnv(env.AUX_MODEL_MAX_OUTPUT_CHARS, defaults.maxOutputChars),
+    apiKey: env.AUX_MODEL_API_KEY?.trim() || "none",
+  });
+}
+
+/**
+ * Serialize the merged channel to the value persisted in AUX_MODEL_SETTINGS_JSON. The API key is
+ * deliberately excluded by `serializeAuxChannelSettings` — it lives only in AUX_MODEL_API_KEY.
+ */
+export function serializeAuxChannelSettingsFromEnv(env: NodeJS.ProcessEnv = process.env): string {
+  return serializeAuxChannelSettings(auxChannelFromEnv(env));
+}
+
 export function loadConfigFromEnv(
   env: NodeJS.ProcessEnv = process.env,
   envFilePath?: string
@@ -211,6 +281,11 @@ export function loadConfigFromEnv(
 
   const resolvedDataDir = resolveGatewayDataDir(env, envFilePath);
 
+  // Flat AUX_MODEL_* env vars remain the source of truth for the API key and provide defaults for
+  // every other field; AUX_MODEL_SETTINGS_JSON overrides them. The parsed channel derives the flat
+  // GatewayConfig fields below so existing callers (aux-model.ts) keep working unchanged.
+  const auxChannel = auxChannelFromEnv(env);
+
   return {
     host: env.HOST?.trim() || "127.0.0.1",
     port: parseIntEnv(env.PORT, 3456) || 3456,
@@ -226,6 +301,17 @@ export function loadConfigFromEnv(
     keyProxies: parseKeyLabels(env.KEY_PROXIES),
     chatAgentId: env.CHAT_AGENT_ID?.trim() || undefined,
     autoEnsureCodingAgent: parseBoolEnv(env.AUTO_ENSURE_CODING_AGENT, true),
+    outpostLocalToolsEnabled: parseBoolEnv(env.OUTPOST_LOCAL_TOOLS_ENABLED, false),
+    outpostLocalToolsExecute: parseBoolEnv(env.OUTPOST_LOCAL_TOOLS_EXECUTE, false),
+    auxModelEnabled: auxChannel.enabled,
+    auxModelBaseUrl: auxChannel.baseUrl,
+    auxModelApiKey: env.AUX_MODEL_API_KEY?.trim() || "none",
+    auxModelProtocol: auxChannel.protocol,
+    auxModelEffort: parseAuxModelEffort(env.AUX_MODEL_EFFORT),
+    auxModelId: auxChannel.modelId,
+    auxModelTrigger: auxChannel.trigger,
+    auxModelTimeoutMs: auxChannel.timeoutMs,
+    auxModelMaxOutputChars: auxChannel.maxOutputChars,
     customAgentPrompt: env.CUSTOM_AGENT_PROMPT
       ? env.CUSTOM_AGENT_PROMPT.replace(/\\n/g, "\n").trim() || undefined
       : undefined,
@@ -239,8 +325,6 @@ export function loadConfigFromEnv(
     keyAddedAt: parseKeyAddedAt(env.KEY_ADDED_AT),
     keyAutoDisabled: parseKeyAutoDisabled(env.KEY_AUTO_DISABLED),
     lbStrategy: parseLbStrategy(env.LB_STRATEGY),
-    sessionAffinityEnabled: parseBoolEnv(env.SESSION_AFFINITY_ENABLED, true),
-    sessionAffinityTtlMs: parseIntEnv(env.SESSION_AFFINITY_TTL_MS, 60 * 60 * 1000) || 60 * 60 * 1000,
     autoDisableExhaustedKeys: parseBoolEnv(env.AUTO_DISABLE_EXHAUSTED_KEYS, true),
     incognitoMode: parseBoolEnv(env.INCOGNITO, true),
     envFilePath,
@@ -334,11 +418,22 @@ export function buildUpdatedPoolEnvContent(
     keyAddedAt?: Record<string, number>;
     keyAutoDisabled: Record<string, AutoDisabledState>;
     lbStrategy: LbStrategy;
-    sessionAffinityEnabled: boolean;
-    sessionAffinityTtlMs: number;
     autoDisableExhaustedKeys: boolean;
     incognitoMode?: boolean;
     autoEnsureCodingAgent?: boolean;
+    outpostLocalToolsEnabled?: boolean;
+    outpostLocalToolsExecute?: boolean;
+    auxModelEnabled?: boolean;
+    auxModelBaseUrl?: string;
+    auxModelProtocol?: string;
+    auxModelEffort?: string;
+    auxModelId?: string;
+    auxModelTrigger?: string;
+    auxModelTimeoutMs?: number;
+    auxModelMaxOutputChars?: number;
+    auxModelSettingsJson?: string;
+    workspaceSyncEnabled?: boolean;
+    workspaceSyncRootsJson?: string;
     customAgentPrompt?: string;
     sanitizeClientSystemPrompt?: SanitizeClientSystemPromptMode;
     showRoutedModelInThinking?: RoutedModelThinkingMode;
@@ -354,14 +449,52 @@ export function buildUpdatedPoolEnvContent(
     ...(state.keyAddedAt ? { KEY_ADDED_AT: stripEnvNewlines(JSON.stringify(state.keyAddedAt)) } : {}),
     KEY_AUTO_DISABLED: stripEnvNewlines(JSON.stringify(state.keyAutoDisabled)),
     LB_STRATEGY: state.lbStrategy,
-    SESSION_AFFINITY_ENABLED: String(state.sessionAffinityEnabled),
-    SESSION_AFFINITY_TTL_MS: String(state.sessionAffinityTtlMs),
     AUTO_DISABLE_EXHAUSTED_KEYS: String(state.autoDisableExhaustedKeys),
     ...(typeof state.incognitoMode === "boolean"
       ? { INCOGNITO: String(state.incognitoMode) }
       : {}),
     ...(typeof state.autoEnsureCodingAgent === "boolean"
       ? { AUTO_ENSURE_CODING_AGENT: String(state.autoEnsureCodingAgent) }
+      : {}),
+    ...(typeof state.outpostLocalToolsEnabled === "boolean"
+      ? { OUTPOST_LOCAL_TOOLS_ENABLED: String(state.outpostLocalToolsEnabled) }
+      : {}),
+    ...(typeof state.outpostLocalToolsExecute === "boolean"
+      ? { OUTPOST_LOCAL_TOOLS_EXECUTE: String(state.outpostLocalToolsExecute) }
+      : {}),
+    ...(typeof state.auxModelEnabled === "boolean"
+      ? { AUX_MODEL_ENABLED: String(state.auxModelEnabled) }
+      : {}),
+    ...(typeof state.auxModelBaseUrl === "string"
+      ? { AUX_MODEL_BASE_URL: stripEnvNewlines(state.auxModelBaseUrl) }
+      : {}),
+    // AUX_MODEL_API_KEY is deliberately absent here — it is written only by persistEnvKeys.
+    ...(typeof state.auxModelProtocol === "string"
+      ? { AUX_MODEL_PROTOCOL: stripEnvNewlines(state.auxModelProtocol) }
+      : {}),
+    ...(typeof state.auxModelEffort === "string"
+      ? { AUX_MODEL_EFFORT: stripEnvNewlines(state.auxModelEffort) }
+      : {}),
+    ...(typeof state.auxModelId === "string"
+      ? { AUX_MODEL_ID: stripEnvNewlines(state.auxModelId) }
+      : {}),
+    ...(typeof state.auxModelTrigger === "string"
+      ? { AUX_MODEL_TRIGGER: stripEnvNewlines(state.auxModelTrigger) }
+      : {}),
+    ...(typeof state.auxModelTimeoutMs === "number" && Number.isFinite(state.auxModelTimeoutMs)
+      ? { AUX_MODEL_TIMEOUT_MS: String(Math.max(1, Math.floor(state.auxModelTimeoutMs))) }
+      : {}),
+    ...(typeof state.auxModelMaxOutputChars === "number" && Number.isFinite(state.auxModelMaxOutputChars)
+      ? { AUX_MODEL_MAX_OUTPUT_CHARS: String(Math.max(1, Math.floor(state.auxModelMaxOutputChars))) }
+      : {}),
+    ...(typeof state.auxModelSettingsJson === "string"
+      ? { AUX_MODEL_SETTINGS_JSON: stripEnvNewlines(state.auxModelSettingsJson) }
+      : {}),
+    ...(typeof state.workspaceSyncEnabled === "boolean"
+      ? { WORKSPACE_SYNC_ENABLED: String(state.workspaceSyncEnabled) }
+      : {}),
+    ...(typeof state.workspaceSyncRootsJson === "string"
+      ? { WORKSPACE_SYNC_ROOTS_JSON: stripEnvNewlines(state.workspaceSyncRootsJson) }
       : {}),
     ...(typeof state.customAgentPrompt === "string"
       ? { CUSTOM_AGENT_PROMPT: stripEnvNewlines(state.customAgentPrompt.replace(/\r?\n/g, "\\n")) }
@@ -553,4 +686,47 @@ export function persistDisabledModelsToEnvFile(envFilePath: string | undefined, 
   });
   if (!found) lines.push(`DISABLED_MODELS=${serialized}`);
   writeEnvFileAtomic(envFilePath, lines.join("\n").trimEnd() + "\n");
+}
+
+/**
+ * Atomically persist a set of arbitrary env keys (best-effort).
+ *
+ * Used by the admin settings API for feature flags that are not owned by the key pool. Keys with
+ * an `undefined` value are left untouched; existing keys are replaced in place, new keys appended.
+ * A file that is missing or unwritable is silently skipped (runtime `process.env` still applies).
+ */
+export function persistEnvKeys(
+  envFilePath: string | undefined,
+  updates: Record<string, string | undefined>
+): boolean {
+  if (!envFilePath || !existsSync(envFilePath) || !isWritableEnvFileSync(envFilePath)) return false;
+  const entries: Array<[string, string]> = [];
+  for (const [key, val] of Object.entries(updates)) {
+    if (!key || key === "__proto__" || key === "constructor" || key === "prototype") continue;
+    if (typeof val !== "string" || /[\r\n]/.test(val)) continue;
+    entries.push([key, val]);
+  }
+  if (entries.length === 0) return false;
+  const pending = new Map(entries);
+  try {
+    const content = readFileSync(envFilePath, "utf8");
+    const lines = content.split(/\r?\n/).map((line) => {
+      const trimmed = line.trim();
+      if (!trimmed || trimmed.startsWith("#")) return line;
+      const eq = trimmed.indexOf("=");
+      if (eq <= 0) return line;
+      const key = trimmed.slice(0, eq).trim();
+      const value = pending.get(key);
+      if (value === undefined) return line;
+      pending.delete(key);
+      return `${key}=${value}`;
+    });
+    for (const [key, value] of pending) lines.push(`${key}=${value}`);
+    const next = lines.join("\n").trimEnd() + "\n";
+    if (next === content) return true;
+    writeEnvFileAtomic(envFilePath, next);
+    return true;
+  } catch {
+    return false;
+  }
 }

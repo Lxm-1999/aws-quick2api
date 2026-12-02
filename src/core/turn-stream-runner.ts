@@ -608,6 +608,33 @@ export async function* runTurnStream(
     if (!hijackGuardBuf) return false;
     const flushed = hijackGuardBuf;
     hijackGuardBuf = "";
+    // ENVIRONMENT-DEFLECTION RETRY.
+    //
+    // `isLikelySoftRefusal` already contains patterns for this exact failure ("no device is
+    // connected", "I don't have access to a local device/machine/terminal", "I'm actually AWS
+    // Quick"), and `cloudWorkspaceHijacked` is computed from them — but that flag was only ever
+    // used to decide whether to PARK the thread. Nothing acted on it, so a reply that tells the
+    // user to open the AWS Quick desktop app was streamed to the client verbatim. Measured on the
+    // live gateway: 50-70 % of open-ended capability questions ("can you read files on my
+    // computer?") produced exactly that, which is the single most user-visible defect in this
+    // deployment.
+    //
+    // Only fires while nothing has been emitted yet (the buffer exists precisely to make that
+    // possible) and never for a turn that already produced a tool call, so a normal answer is
+    // untouched. The retry re-runs the same account/turn with `isHijackRetry`, which appends the
+    // escalated tool-format reminder — the same recovery path that already fixes cloud-tool hijacks.
+    if (
+      !hasEmittedText &&
+      !hasEmittedToolCall &&
+      turn.tools.length > 0 &&
+      turn.toolChoice !== "none" &&
+      isLikelySoftRefusal(flushed)
+    ) {
+      abortForCloudToolHijack(
+        `AWS Quick ${selection.agentMode} mode answered a tool-capability question by deflecting to cloud/another device instead of using the client tools.`,
+      );
+      return true;
+    }
     flushPendingRoutedThinking();
     return emitAssistantTextChunk(flushed);
   };

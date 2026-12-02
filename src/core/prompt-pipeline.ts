@@ -443,7 +443,11 @@ export function applyTransientFastRetryHint(
   opts: { agentMode: string; hasActiveClientTools: boolean; isInternalHelperCall: boolean; isHijackRetry: boolean },
 ): string {
   if (!basePrompt || !opts.isHijackRetry) return basePrompt;
-  if (opts.agentMode !== "fast" || !opts.hasActiveClientTools || opts.isInternalHelperCall) {
+  // NOTE: this used to be `fast`-only. The same hijack-retry path now also covers environment
+  // deflection on `smart`/`balanced` (see `flushHijackGuardBuffer`), and a retry that carries no
+  // corrective text would just reproduce the same answer. The reminder is appended to the
+  // outbound prompt AFTER prefix hashing, so warm cache hits are unaffected.
+  if (!opts.hasActiveClientTools || opts.isInternalHelperCall) {
     return basePrompt;
   }
   const cleanBase = stripTransientRetryHint(basePrompt);

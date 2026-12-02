@@ -98,7 +98,7 @@ export function computeConversationHash(parts: readonly string[]): string {
  * only — never touches normal HTML/JSX/code tags (`<div>`, `<input>`, `Array<T>`, etc.) or explicit
  * `@file` attachments (`<attached_files>`, `<file_content>`).
  *
- * Used solely for conversation affinity & prefix-hash stability; never mutates outbound upstream prompts.
+ * Used solely for conversation-key derivation & prefix-hash stability; never mutates outbound upstream prompts.
  */
 const VOLATILE_IDE_TAG_NAME_RE =
   /^(?:system[-_]reminder|(?:user|ide|editor|workspace|cursor|client|session|environment|env|runtime|additional|git|tab|open_and_recently_viewed)[-_](?:info|context|details|metadata|status|files?|opened_file|state|reminder|commands?)|current_time|current_date|timestamp|datetime)$/;
@@ -250,7 +250,7 @@ function normalizeVolatileTimestamps(text: string): string {
 }
 
 /**
- * Single source of truth for normalizing a user turn solely for sticky affinity (`conversationKey`)
+ * Single source of truth for normalizing a user turn solely for the conversation key (`conversationKey`)
  * and `warm_incremental` prefix hashing. Strips volatile IDE metadata envelopes and explicit clock
  * header lines while preserving real user content (explicit `@file` attachments, pasted log timestamps/IDs,
  * and HTML/code tags). Falls back to trimmed raw text if nothing else remains.
@@ -265,12 +265,12 @@ export function normalizeUserTurnForHash(input: string): string {
   if (!substantive) return normalizedLf.trim();
   // NOTE: the system-prompt path runs `normalizeVolatileTimestamps`; this user-turn path did not, so a
   // client that prefixes its first message with a timestamp got a different `conversationKey` on
-  // every turn and lost sticky account affinity. Observed shapes:
+  // every turn and broke the local replay anchor. Observed shapes:
   //   `[Context: 2026-12-01 08:40:33]`, `时间：2026-12-01 08:40`, `(2026-12-01T08:40:33Z)`
   //
   // Replacing the timestamp with a placeholder is NOT enough here: `"<prompt>"` and
   // `"<prompt> [Context: <ISO_TS>]"` would still hash differently, which is exactly the split this
-  // is meant to remove. For affinity purposes the clock prefix carries no identity, so drop any line
+  // is meant to remove. For conversation-key purposes the clock prefix carries no identity, so drop any line
   // that becomes empty/placeholder-only, leaving the stable user text.
   const timestamped = normalizeVolatileTimestamps(stripped);
   // A line whose ONLY remaining content is a clock placeholder plus punctuation/labels carries no

@@ -10,7 +10,14 @@ import {
   serializeOAuthCredential,
   startOAuthPkceFlow,
 } from "../aws-quick/oauth-client.js";
-import { parseQuickCredential, withSharedOutpostLock } from "../aws-quick/outpost-singleton.js";
+import {
+  allowOutpostFolder,
+  getOutpostAllowedFolders,
+  getOutpostLocalToolDefinitions,
+  invokeOutpostLocalTool,
+  parseQuickCredential,
+  withSharedOutpostLock,
+} from "../aws-quick/outpost-singleton.js";
 import { listWebCloudSessions } from "../aws-quick/web-client.js";
 import type { SDKModel } from "../aws-quick/types.js";
 import {
@@ -18,15 +25,35 @@ import {
   type QuickExecutionEngine,
 } from "../core/engine.js";
 import { normalizeAccountGroup, type PoolRoutingSettings, type UpstreamKeyPool } from "../core/key-pool.js";
+import { persistEnvKeys } from "../core/config.js";
+import { deriveProjectId } from "../core/project-scope.js";
+import { testAuxiliaryModel, type AuxFetcher, type AuxModelTestResult } from "../core/aux-model.js";
+import {
+  parseAuxChannelSettings,
+  redactUrlCredentials,
+  serializeAuxChannelSettings,
+  toPublicAuxChannelSettings,
+  type AuxChannelSettings,
+} from "../core/aux-channel.js";
 import {
   GatewayError,
+  parseAuxModelEffort,
+  parseAuxModelProtocol,
+  parseAuxModelTrigger,
   parseRoutedModelThinkingMode,
   parseSanitizeClientSystemPromptMode,
+  type AuxModelEffort,
+  type AuxModelProtocol,
   type GatewayConfig,
   type GatewayStreamEvent,
 } from "../core/types.js";
 import { isRecord } from "../protocols/common.js";
 import { openAiChatAdapter } from "../protocols/openai.js";
+import {
+  parseWorkspaceSyncRoots,
+  scheduleWorkspaceSyncForAccounts,
+  workspaceSyncHookEnabled,
+} from "../core/workspace-sync-hook.js";
 import type { ClientGatewayKeyManager } from "../services/client-keys.js";
 import type { ModelAccessController } from "../services/model-access.js";
 import { listLiveModels, resolveKnownModelId } from "../services/model-catalog.js";
@@ -91,6 +118,185 @@ const RECHECK_AUTH_REJECTION_RE =
 function isUpstreamRecheckAuthRejection(errText: string | undefined): boolean {
   if (!errText) return false;
   return RECHECK_AUTH_REJECTION_RE.test(errText) || isPermanentOAuthRevocationError(errText);
+}
+
+/**
+ * Read-only feature flags shared by `/v1/usage`, `/v1/quota` and `/v1/admin/settings`.
+ * Deliberately excludes `AUX_MODEL_API_KEY` and any token/credential.
+ */
+
+/**
+ * Resolve the persisted aux channel object. `AUX_MODEL_SETTINGS_JSON` is authoritative; flat
+ * GatewayConfig values are the fallback so legacy deployments keep working. The runtime API key
+ * comes only from `AUX_MODEL_API_KEY` and is never read from the JSON blob.
+ */
+export function loadAuxChannelSettings(config: GatewayConfig): AuxChannelSettings {
+  const fallback: Partial<AuxChannelSettings> = {
+    enabled: config.auxModelEnabled === true,
+    baseUrl: config.auxModelBaseUrl || "",
+    apiKey: config.auxModelApiKey || "none",
+    protocol: config.auxModelProtocol,
+    modelId: config.auxModelId || "aux-local",
+    models: [{ id: config.auxModelId || "aux-local", enabled: true }],
+    trigger: config.auxModelTrigger,
+    timeoutMs: config.auxModelTimeoutMs,
+    maxOutputChars: config.auxModelMaxOutputChars,
+  };
+  let raw: unknown;
+  const rawJson = process.env.AUX_MODEL_SETTINGS_JSON;
+  if (typeof rawJson === "string" && rawJson.trim()) {
+    try {
+      raw = JSON.parse(rawJson);
+    } catch {
+      raw = undefined;
+    }
+  }
+  return parseAuxChannelSettings(raw, fallback);
+}
+
+/**
+ * Compute the persistable env updates for an aux channel. Returns the serialized channel JSON
+ * (without any key) plus the flat env mirrors. `apiKey` is intentionally read only from the
+ * separate `newApiKey` argument; a nested key is ignored entirely.
+ */
+export function buildAuxChannelEnvUpdates(
+  settings: AuxChannelSettings,
+  effort: AuxModelEffort,
+  newApiKey: string | undefined,
+): Record<string, string> {
+  const updates: Record<string, string> = {
+    AUX_MODEL_SETTINGS_JSON: serializeAuxChannelSettings(settings),
+    AUX_MODEL_ENABLED: String(settings.enabled),
+    AUX_MODEL_BASE_URL: settings.baseUrl,
+    AUX_MODEL_PROTOCOL: settings.protocol,
+    AUX_MODEL_EFFORT: effort,
+    AUX_MODEL_ID: settings.modelId,
+    AUX_MODEL_TRIGGER: settings.trigger,
+    AUX_MODEL_TIMEOUT_MS: String(settings.timeoutMs),
+    AUX_MODEL_MAX_OUTPUT_CHARS: String(settings.maxOutputChars),
+  };
+  if (typeof newApiKey === "string" && newApiKey.trim()) {
+    updates.AUX_MODEL_API_KEY = newApiKey.trim();
+  }
+  return updates;
+}
+
+/** Sync flat GatewayConfig fields from a resolved channel (and the runtime key). */
+export function applyAuxChannelToConfig(
+  config: GatewayConfig,
+  settings: AuxChannelSettings,
+  effort: AuxModelEffort,
+  newApiKey: string | undefined,
+): void {
+  config.auxModelEnabled = settings.enabled;
+  config.auxModelBaseUrl = settings.baseUrl;
+  config.auxModelProtocol = settings.protocol;
+  config.auxModelEffort = effort;
+  config.auxModelId = settings.modelId;
+  config.auxModelTrigger = settings.trigger;
+  config.auxModelTimeoutMs = settings.timeoutMs;
+  config.auxModelMaxOutputChars = settings.maxOutputChars;
+  if (typeof newApiKey === "string" && newApiKey.trim()) {
+    config.auxModelApiKey = newApiKey.trim();
+  }
+}
+
+/**
+ * Test one or more model ids. With no array this returns the legacy flat result; with an array it
+ * probes each id in turn and returns only public fields (no endpoint/key/headers/request body).
+ */
+export async function runAuxModelTests(
+  base: GatewayConfig,
+  modelIds: string[] | undefined,
+  fetcher?: AuxFetcher,
+): Promise<{ ok: boolean; results?: Array<{ model: string } & AuxModelTestResult>; flat?: AuxModelTestResult }> {
+  if (!modelIds) {
+    const flat = await testAuxiliaryModel(base, fetcher);
+    return { ok: flat.ok, flat };
+  }
+  const results: Array<{ model: string } & AuxModelTestResult> = [];
+  for (const modelId of modelIds) {
+    const probe: GatewayConfig = { ...base, auxModelId: modelId };
+    const result = await testAuxiliaryModel(probe, fetcher);
+    results.push({ model: modelId, ...result });
+  }
+  return { ok: results.some((r) => r.ok), results };
+}
+
+/** Accept either an array of `{label,absPath}` or a JSON string; invalid entries are dropped. */
+function parseWorkspaceSyncRootsInput(raw: unknown): Array<{ label: string; absPath: string }> {
+  let parsed: unknown = raw;
+  if (typeof raw === "string") {
+    if (!raw.trim()) return [];
+    try {
+      parsed = JSON.parse(raw);
+    } catch {
+      return [];
+    }
+  }
+  if (!Array.isArray(parsed)) return [];
+  const out: Array<{ label: string; absPath: string }> = [];
+  const seen = new Set<string>();
+  for (const item of parsed) {
+    if (!item || typeof item !== "object") continue;
+    const rec = item as { label?: unknown; absPath?: unknown };
+    const label = typeof rec.label === "string" ? rec.label.trim() : "";
+    const absPath = typeof rec.absPath === "string" ? rec.absPath.trim() : "";
+    if (!label || !absPath) continue;
+    const normalized = absPath.replace(/\\/g, "/");
+    if (normalized.startsWith("\\") || /^\/{2,}/.test(normalized) || normalized === "/") continue;
+    if (/^[A-Za-z]:\/?$/.test(normalized)) continue;
+    if (!/^[A-Za-z]:\//.test(normalized) && !normalized.startsWith("/")) continue;
+    const key = `${label}\u0000${absPath}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push({ label, absPath });
+  }
+  return out;
+}
+
+export function adminFeatureSettings(config: GatewayConfig) {
+  const rootsRaw = process.env.WORKSPACE_SYNC_ROOTS_JSON;
+  let roots: Array<{ label: string; absPath: string }> = [];
+  if (typeof rootsRaw === "string" && rootsRaw.trim()) {
+    try {
+      const parsed: unknown = JSON.parse(rootsRaw);
+      if (Array.isArray(parsed)) {
+        roots = parsed
+          .filter((r): r is { label: string; absPath: string } =>
+            !!r && typeof r === "object" &&
+            typeof (r as { label?: unknown }).label === "string" &&
+            typeof (r as { absPath?: unknown }).absPath === "string")
+          .map((r) => ({ label: r.label, absPath: r.absPath }));
+      }
+    } catch {
+      // Ignore malformed roots; UI shows an empty list rather than a broken config.
+    }
+  }
+  const enabledRaw = (process.env.WORKSPACE_SYNC_ENABLED || "").trim().toLowerCase();
+  return {
+    outpostLocalToolsEnabled: config.outpostLocalToolsEnabled === true,
+    outpostLocalToolsExecute: config.outpostLocalToolsExecute === true,
+    auxModelEnabled: config.auxModelEnabled === true,
+    auxModelBaseUrlConfigured: Boolean(config.auxModelBaseUrl?.trim()),
+    // Whether a key exists at all. The value itself is never returned to any client.
+    auxModelApiKeyConfigured: Boolean(config.auxModelApiKey?.trim() && config.auxModelApiKey !== "none"),
+    auxModelBaseUrl: redactUrlCredentials(config.auxModelBaseUrl || ""),
+    auxModelSettings: toPublicAuxChannelSettings(loadAuxChannelSettings(config)),
+    auxModelProtocol: config.auxModelProtocol || "openai-chat",
+    auxModelEffort: config.auxModelEffort || "medium",
+    auxModelId: config.auxModelId || "aux-local",
+    auxModelTrigger: config.auxModelTrigger || "errors",
+    auxModelTimeoutMs: config.auxModelTimeoutMs,
+    auxModelMaxOutputChars: config.auxModelMaxOutputChars,
+    workspaceSyncEnabled: enabledRaw === "true" || enabledRaw === "1" || enabledRaw === "yes",
+    workspaceSyncRoots: roots,
+    workspaceSyncProjects: roots.map((root) => ({
+      label: root.label,
+      absPath: root.absPath,
+      projectId: deriveProjectId(root),
+    })),
+  };
 }
 
 /**
@@ -274,11 +480,11 @@ export async function tryHandleWebAdminRoute(
       settings: {
         ...keyPool.getSettings(),
         defaultCustomAgentPrompt: DEFAULT_CODING_AGENT_INSTRUCTIONS,
+        features: adminFeatureSettings(config),
       },
       runtime: engine.runtimeStats(),
       groups: keyPool.listGroupSummaries(clientKeys.countByAccountGroup()),
-      keyPool: keyPool.statusSnapshot(),
-      affinities: keyPool.affinitySnapshot()
+      keyPool: keyPool.statusSnapshot()
     });
     return true;
   }
@@ -308,11 +514,11 @@ export async function tryHandleWebAdminRoute(
       settings: {
         ...keyPool.getSettings(),
         defaultCustomAgentPrompt: DEFAULT_CODING_AGENT_INSTRUCTIONS,
+        features: adminFeatureSettings(config),
       },
       runtime: engine.runtimeStats(),
       groups: keyPool.listGroupSummaries(clientKeys.countByAccountGroup()),
       keyPool: keyPool.statusSnapshot(),
-      affinities: keyPool.affinitySnapshot(),
       gatewaySessionUsage: usageTracker.snapshot()
     });
     return true;
@@ -325,6 +531,211 @@ export async function tryHandleWebAdminRoute(
   // All `/v1/admin/*` routes below require Admin Auth
   adminAuth.requireAdminAuth(req, extractClientCredential(req));
 
+  // Gateway-local memory: list/add/delete user facts. Facts never contain credentials; only
+  // user-authored memory text is surfaced here (NO API keys, tokens or upstream IDs).
+  if (route === "/v1/admin/memory" && req.method === "GET") {
+    const enabled = engine.memoryEnabled();
+    const scopeFilter = new URL(req.url || "/", "http://localhost").searchParams.get("scope")?.trim();
+    const facts = enabled ? engine.listMemoryFacts(scopeFilter || undefined) : [];
+    const counts = new Map<string, number>();
+    for (const f of facts) counts.set(f.scope, (counts.get(f.scope) ?? 0) + 1);
+    const scopes = [...counts.entries()]
+      .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+      .map(([scope, count]) => ({ scope, count }));
+    sendJson(res, 200, {
+      object: "gateway.memory",
+      enabled,
+      stats: enabled ? engine.memoryStats() : { facts: 0, scopes: 0, totalBytes: 0 },
+      facts,
+      scopes,
+    });
+    return true;
+  }
+
+  if (route === "/v1/admin/memory/facts" && req.method === "POST") {
+    const body = await readJsonBody(req, config.maxBodyBytes);
+    if (!isRecord(body)) throw new GatewayError("JSON object expected.", 400, "invalid_request_error");
+    const text = typeof body.text === "string" ? body.text.trim() : "";
+    if (!text) throw new GatewayError("`text` must be a non-empty string.", 400, "invalid_request_error");
+    let scope = typeof body.scope === "string" ? body.scope.trim() : "";
+    if (!scope && (typeof body.projectRoot === "string" || typeof body.projectLabel === "string")) {
+      const root = {
+        label: typeof body.projectLabel === "string" ? body.projectLabel.trim() : "",
+        absPath: typeof body.projectRoot === "string" ? body.projectRoot.trim() : "",
+      };
+      if (!root.label || !root.absPath) {
+        throw new GatewayError("`projectLabel` and `projectRoot` are required together.", 400, "invalid_request_error");
+      }
+      scope = `master:${deriveProjectId(root)}`;
+    }
+    if (!scope) scope = "master";
+    const fact = engine.addMemoryFact(scope, text, "admin");
+    if (!fact) {
+      throw new GatewayError(
+        engine.memoryEnabled() ? "Memory fact was rejected (empty text)." : "Memory store is disabled.",
+        400,
+        "invalid_request_error",
+      );
+    }
+    sendJson(res, 200, { ok: true, fact });
+    return true;
+  }
+
+  const memoryDeleteMatch = /^\/v1\/admin\/memory\/facts\/([a-f0-9]+)$/.exec(route);
+  if (memoryDeleteMatch && req.method === "DELETE") {
+    const id = decodeURIComponent(memoryDeleteMatch[1]!);
+    const deleted = engine.deleteMemoryFact(id);
+    if (!deleted) {
+      throw new GatewayError("Memory fact not found.", 404, "not_found");
+    }
+    sendJson(res, 200, { ok: true, deleted: true });
+    return true;
+  }
+
+  // Local outpost tools. Errors from the outpost are sanitized before being surfaced so that
+  // no instance token / JWT / credential-bearing URL can leak through the admin API.
+  const localOutpostError = (action: string, err: unknown): GatewayError => {
+    const raw = err instanceof Error ? err.message : typeof err === "string" ? err : "";
+    // The outpost client never puts its instance token in error messages, but redact
+    // credential-shaped values (Bearer tokens and key=value secrets) defensively.
+    const detail = raw
+      .replace(/Bearer\s+[A-Za-z0-9._~+/=-]+/gi, "Bearer [redacted]")
+      .replace(/\b(token|jwt|secret|password|authorization)\s*[:=]\s*\S+/gi, "$1=[redacted]")
+      .trim();
+    const safeDetail = detail.length > 300 ? `${detail.slice(0, 300)}…` : detail;
+    return new GatewayError(
+      `Outpost ${action} failed${safeDetail ? `: ${safeDetail}` : "."}`,
+      502,
+      "outpost_unavailable",
+    );
+  };
+
+  if (route === "/v1/admin/outpost/local-tools" && req.method === "GET") {
+    let tools;
+    try {
+      tools = await getOutpostLocalToolDefinitions();
+    } catch (err) {
+      throw localOutpostError("local tool listing", err);
+    }
+    sendJson(res, 200, { enabled: true, tools });
+    return true;
+  }
+
+  if (route === "/v1/admin/outpost/invoke" && req.method === "POST") {
+    const body = await readJsonBody(req, config.maxBodyBytes);
+    if (!isRecord(body)) throw new GatewayError("JSON object expected.", 400, "invalid_request_error");
+    const toolName = typeof body.tool_name === "string" ? body.tool_name.trim() : "";
+    if (!toolName) throw new GatewayError("`tool_name` must be a non-empty string.", 400, "invalid_request_error");
+    if (!isRecord(body.arguments)) {
+      throw new GatewayError("`arguments` must be a JSON object.", 400, "invalid_request_error");
+    }
+    let result: unknown;
+    try {
+      result = await invokeOutpostLocalTool(toolName, body.arguments);
+    } catch (err) {
+      throw localOutpostError(`local tool '${toolName}' invocation`, err);
+    }
+    sendJson(res, 200, { success: true, result });
+    return true;
+  }
+
+  if (route === "/v1/admin/outpost/allowed-folders" && req.method === "GET") {
+    let result: unknown;
+    try {
+      result = await getOutpostAllowedFolders();
+    } catch (err) {
+      throw localOutpostError("allowed folder listing", err);
+    }
+    sendJson(res, 200, result);
+    return true;
+  }
+
+  if (route === "/v1/admin/outpost/allowed-folders" && req.method === "POST") {
+    const body = await readJsonBody(req, config.maxBodyBytes);
+    if (!isRecord(body)) throw new GatewayError("JSON object expected.", 400, "invalid_request_error");
+    const folderPath = typeof body.path === "string" ? body.path.trim() : "";
+    if (!folderPath) throw new GatewayError("`path` must be a non-empty string.", 400, "invalid_request_error");
+    // Never whitelist a whole drive / filesystem root. Mirrors parseWorkspaceSyncRootsInput's guard:
+    // allowing `C:\` or `\\` would hand the outpost unrestricted filesystem access.
+    const normalized = folderPath.replace(/\\/g, "/");
+    if (
+      normalized === "/" ||
+      /^\/{2,}/.test(normalized) ||
+      /^[A-Za-z]:\/?$/.test(normalized) ||
+      (!/^[A-Za-z]:\//.test(normalized) && !normalized.startsWith("/"))
+    ) {
+      throw new GatewayError("`path` must be a concrete directory, not a drive or filesystem root.", 400, "invalid_request_error");
+    }
+    let result: unknown;
+    try {
+      result = await allowOutpostFolder(folderPath);
+    } catch (err) {
+      throw localOutpostError("allow folder", err);
+    }
+    sendJson(res, 200, { success: true, result });
+    return true;
+  }
+
+  // 4b. Auxiliary model connection test (uses the supplied aux settings, never persists them).
+  if (route === "/v1/admin/settings/aux-model/test" && req.method === "POST") {
+    const body = await readJsonBody(req, config.maxBodyBytes);
+    if (!isRecord(body)) throw new GatewayError("JSON object expected.", 400, "invalid_request_error");
+    const probe: GatewayConfig = { ...config };
+    if (typeof body.auxModelBaseUrl === "string") {
+      probe.auxModelBaseUrl = body.auxModelBaseUrl.trim().replace(/\/+$/, "");
+    }
+    if (typeof body.auxModelApiKey === "string" && body.auxModelApiKey.trim()) {
+      probe.auxModelApiKey = body.auxModelApiKey.trim();
+    }
+    if (typeof body.auxModelId === "string" && body.auxModelId.trim()) {
+      probe.auxModelId = body.auxModelId.trim();
+    }
+    if (body.auxModelProtocol !== undefined) {
+      const raw = typeof body.auxModelProtocol === "string" ? body.auxModelProtocol.trim().toLowerCase() : "";
+      if (raw !== "openai-chat" && raw !== "openai-responses" && raw !== "anthropic-messages") {
+        throw new GatewayError(
+          "`auxModelProtocol` must be 'openai-chat', 'openai-responses', or 'anthropic-messages'.",
+          400,
+          "invalid_request_error",
+        );
+      }
+      probe.auxModelProtocol = parseAuxModelProtocol(raw);
+    }
+    if (body.auxModelEffort !== undefined) {
+      const raw = typeof body.auxModelEffort === "string" ? body.auxModelEffort.trim().toLowerCase() : "";
+      if (raw !== "off" && raw !== "low" && raw !== "medium" && raw !== "high" && raw !== "xhigh" && raw !== "max") {
+        throw new GatewayError(
+          "`auxModelEffort` must be 'off', 'low', 'medium', 'high', 'xhigh', or 'max'.",
+          400,
+          "invalid_request_error",
+        );
+      }
+      probe.auxModelEffort = parseAuxModelEffort(raw);
+    }
+    if (body.auxModelTimeoutMs !== undefined) {
+      if (typeof body.auxModelTimeoutMs !== "number" || !Number.isFinite(body.auxModelTimeoutMs) || body.auxModelTimeoutMs <= 0) {
+        throw new GatewayError("`auxModelTimeoutMs` must be a positive number.", 400, "invalid_request_error");
+      }
+      probe.auxModelTimeoutMs = Math.floor(body.auxModelTimeoutMs);
+    }
+    const rawModelIds = body.models !== undefined ? body.models : body.modelIds;
+    if (rawModelIds !== undefined && !Array.isArray(rawModelIds)) {
+      throw new GatewayError("`models` / `modelIds` must be an array of model ids.", 400, "invalid_request_error");
+    }
+    const modelIds = Array.isArray(rawModelIds)
+      ? rawModelIds.filter((id): id is string => typeof id === "string" && id.trim().length > 0).map((id) => id.trim())
+      : undefined;
+    if (modelIds) {
+      const outcome = await runAuxModelTests(probe, modelIds);
+      const payload = { ok: outcome.ok === true, results: outcome.results ?? [] };
+      sendJson(res, payload.ok ? 200 : 502, payload);
+      return true;
+    }
+    const result = await testAuxiliaryModel(probe);
+    sendJson(res, result.ok ? 200 : 502, result);
+    return true;
+  }
+
   // 5. Routing & Password Settings
   if (route === "/v1/admin/settings" && req.method === "POST") {
     const body = await readJsonBody(req, config.maxBodyBytes);
@@ -333,8 +744,6 @@ export async function tryHandleWebAdminRoute(
     if (body.lbStrategy === "quota-aware" || body.lbStrategy === "least-busy" || body.lbStrategy === "round-robin") {
       patch.lbStrategy = body.lbStrategy;
     }
-    if (typeof body.sessionAffinityEnabled === "boolean") patch.sessionAffinityEnabled = body.sessionAffinityEnabled;
-    if (typeof body.sessionAffinityTtlSeconds === "number") patch.sessionAffinityTtlSeconds = body.sessionAffinityTtlSeconds;
     if (typeof body.autoDisableExhaustedKeys === "boolean") patch.autoDisableExhaustedKeys = body.autoDisableExhaustedKeys;
     if (typeof body.incognitoMode === "boolean") {
       patch.incognitoMode = body.incognitoMode;
@@ -405,6 +814,122 @@ export async function tryHandleWebAdminRoute(
     if (typeof body.chatAgentId === "string") {
       patch.chatAgentId = body.chatAgentId;
     }
+
+    // Feature flags: local tools, auxiliary fallback model and workspace sync.
+    // These live in process.env / the .env file rather than the key pool settings.
+    const envUpdates: Record<string, string | undefined> = {};
+    if (typeof body.outpostLocalToolsEnabled === "boolean") {
+      config.outpostLocalToolsEnabled = body.outpostLocalToolsEnabled;
+      process.env.OUTPOST_LOCAL_TOOLS_ENABLED = String(body.outpostLocalToolsEnabled);
+      envUpdates.OUTPOST_LOCAL_TOOLS_ENABLED = String(body.outpostLocalToolsEnabled);
+    }
+    if (typeof body.outpostLocalToolsExecute === "boolean") {
+      config.outpostLocalToolsExecute = body.outpostLocalToolsExecute;
+      process.env.OUTPOST_LOCAL_TOOLS_EXECUTE = String(body.outpostLocalToolsExecute);
+      envUpdates.OUTPOST_LOCAL_TOOLS_EXECUTE = String(body.outpostLocalToolsExecute);
+    }
+    if (typeof body.auxModelEnabled === "boolean") {
+      config.auxModelEnabled = body.auxModelEnabled;
+      process.env.AUX_MODEL_ENABLED = String(body.auxModelEnabled);
+      envUpdates.AUX_MODEL_ENABLED = String(body.auxModelEnabled);
+    }
+    if (typeof body.auxModelBaseUrl === "string") {
+      const baseUrl = body.auxModelBaseUrl.trim().replace(/\/+$/, "");
+      config.auxModelBaseUrl = baseUrl;
+      process.env.AUX_MODEL_BASE_URL = baseUrl;
+      envUpdates.AUX_MODEL_BASE_URL = baseUrl;
+    }
+    // Empty/absent apiKey means "keep current value" — never echo it back.
+    if (typeof body.auxModelApiKey === "string" && body.auxModelApiKey.trim()) {
+      const apiKey = body.auxModelApiKey.trim();
+      config.auxModelApiKey = apiKey;
+      process.env.AUX_MODEL_API_KEY = apiKey;
+      envUpdates.AUX_MODEL_API_KEY = apiKey;
+    }
+    if (body.auxModelProtocol !== undefined) {
+      const raw = typeof body.auxModelProtocol === "string" ? body.auxModelProtocol.trim().toLowerCase() : "";
+      if (raw !== "openai-chat" && raw !== "openai-responses" && raw !== "anthropic-messages") {
+        throw new GatewayError(
+          "`auxModelProtocol` must be 'openai-chat', 'openai-responses', or 'anthropic-messages'.",
+          400,
+          "invalid_request_error",
+        );
+      }
+      const protocol: AuxModelProtocol = parseAuxModelProtocol(raw);
+      config.auxModelProtocol = protocol;
+      process.env.AUX_MODEL_PROTOCOL = protocol;
+      envUpdates.AUX_MODEL_PROTOCOL = protocol;
+    }
+    if (body.auxModelEffort !== undefined) {
+      const raw = typeof body.auxModelEffort === "string" ? body.auxModelEffort.trim().toLowerCase() : "";
+      if (raw !== "off" && raw !== "low" && raw !== "medium" && raw !== "high" && raw !== "xhigh" && raw !== "max") {
+        throw new GatewayError(
+          "`auxModelEffort` must be 'off', 'low', 'medium', 'high', 'xhigh', or 'max'.",
+          400,
+          "invalid_request_error",
+        );
+      }
+      const effort: AuxModelEffort = parseAuxModelEffort(raw);
+      config.auxModelEffort = effort;
+      process.env.AUX_MODEL_EFFORT = effort;
+      envUpdates.AUX_MODEL_EFFORT = effort;
+    }
+    if (typeof body.auxModelId === "string" && body.auxModelId.trim()) {
+      const id = body.auxModelId.trim();
+      config.auxModelId = id;
+      process.env.AUX_MODEL_ID = id;
+      envUpdates.AUX_MODEL_ID = id;
+    }
+    if (body.auxModelTrigger === "errors" || body.auxModelTrigger === "always") {
+      config.auxModelTrigger = body.auxModelTrigger;
+      process.env.AUX_MODEL_TRIGGER = body.auxModelTrigger;
+      envUpdates.AUX_MODEL_TRIGGER = body.auxModelTrigger;
+    } else if (body.auxModelTrigger !== undefined) {
+      throw new GatewayError("`auxModelTrigger` must be 'errors' or 'always'.", 400, "invalid_request_error");
+    }
+    if (typeof body.auxModelTimeoutMs === "number" && Number.isFinite(body.auxModelTimeoutMs) && body.auxModelTimeoutMs > 0) {
+      const ms = Math.floor(body.auxModelTimeoutMs);
+      config.auxModelTimeoutMs = ms;
+      process.env.AUX_MODEL_TIMEOUT_MS = String(ms);
+      envUpdates.AUX_MODEL_TIMEOUT_MS = String(ms);
+    } else if (body.auxModelTimeoutMs !== undefined) {
+      throw new GatewayError("`auxModelTimeoutMs` must be a positive number.", 400, "invalid_request_error");
+    }
+    // 0 is meaningful here: it disables truncation of the fallback reply.
+    if (typeof body.auxModelMaxOutputChars === "number" && Number.isFinite(body.auxModelMaxOutputChars) && body.auxModelMaxOutputChars >= 0) {
+      const chars = Math.floor(body.auxModelMaxOutputChars);
+      config.auxModelMaxOutputChars = chars;
+      process.env.AUX_MODEL_MAX_OUTPUT_CHARS = String(chars);
+      envUpdates.AUX_MODEL_MAX_OUTPUT_CHARS = String(chars);
+    } else if (body.auxModelMaxOutputChars !== undefined) {
+      throw new GatewayError("`auxModelMaxOutputChars` must be zero (no limit) or a positive number.", 400, "invalid_request_error");
+    }
+
+    // Structured aux channel: merge nested settings over the resolved current channel. A nested
+    // `apiKey` is never trusted; only the flat `auxModelApiKey` (handled above) can set a new key.
+    if (isRecord(body.auxModelSettings)) {
+      const current = loadAuxChannelSettings(config);
+      const next = parseAuxChannelSettings(body.auxModelSettings as Partial<AuxChannelSettings>, current);
+      const channelUpdates = buildAuxChannelEnvUpdates(next, config.auxModelEffort, undefined);
+      Object.assign(envUpdates, channelUpdates);
+      for (const [key, value] of Object.entries(channelUpdates)) {
+        process.env[key] = value;
+      }
+      applyAuxChannelToConfig(config, next, config.auxModelEffort, undefined);
+    }
+
+    if (typeof body.workspaceSyncEnabled === "boolean") {
+      process.env.WORKSPACE_SYNC_ENABLED = String(body.workspaceSyncEnabled);
+      envUpdates.WORKSPACE_SYNC_ENABLED = String(body.workspaceSyncEnabled);
+    }
+    if (body.workspaceSyncRoots !== undefined) {
+      const parsedRoots = parseWorkspaceSyncRootsInput(body.workspaceSyncRoots);
+      const rootsJson = JSON.stringify(parsedRoots);
+      process.env.WORKSPACE_SYNC_ROOTS_JSON = rootsJson;
+      envUpdates.WORKSPACE_SYNC_ROOTS_JSON = rootsJson;
+    }
+    persistEnvKeys(config.envFilePath, envUpdates);
+
     const prevSettings = keyPool.getSettings();
     keyPool.updateSettings(patch);
     const nextSettings = keyPool.getSettings();
@@ -427,14 +952,9 @@ export async function tryHandleWebAdminRoute(
       settings: {
         ...keyPool.getSettings(),
         defaultCustomAgentPrompt: DEFAULT_CODING_AGENT_INSTRUCTIONS,
+        features: adminFeatureSettings(config),
       },
     });
-    return true;
-  }
-
-  if (route === "/v1/admin/affinity/clear" && req.method === "POST") {
-    keyPool.clearAffinity();
-    sendJson(res, 200, { ok: true });
     return true;
   }
 
@@ -776,6 +1296,35 @@ export async function tryHandleWebAdminRoute(
     }
   };
 
+  // Fire-and-forget: never block / never change the account-add response shape.
+  const scheduleWorkspaceSync = (rawSlotIds: string[]): void => {
+    const roots = parseWorkspaceSyncRoots(process.env.WORKSPACE_SYNC_ROOTS_JSON);
+    if (!workspaceSyncHookEnabled(process.env) || roots.length === 0 || rawSlotIds.length === 0) return;
+    const accountIds = Array.from(new Set(rawSlotIds.map((id) => keyPool.resolveSlotId(id)).filter(Boolean)));
+    if (accountIds.length === 0) return;
+    void scheduleWorkspaceSyncForAccounts({
+      enabled: true,
+      roots,
+      dataDir: config.dataDir,
+      accountIds,
+      getRawKeyByAccountId: (id) => keyPool.allManagedKeys().find((k) => k.slotId === id)?.rawKey,
+      getProxyUrlByAccountId: (id) => keyPool.allManagedKeys().find((k) => k.slotId === id)?.proxyUrl,
+      signal: abortSignal,
+      logger: (ev) => {
+        // Emit only aggregate counters / reason codes — never paths or credentials.
+        const event = typeof ev?.event === "string" ? ev.event : "workspace-sync";
+        const summary = {
+          event,
+          accounts: ev?.accounts,
+          skippedAccounts: ev?.skippedAccounts,
+          reason: ev?.reason,
+          error: typeof ev?.error === "string" ? ev.error : undefined,
+        };
+        console.error("[workspace-sync]", JSON.stringify(summary));
+      },
+    }).catch(() => undefined);
+  };
+
   if (route === "/v1/admin/keys" && req.method === "POST") {
     const body = await readJsonBody(req, config.maxBodyBytes);
     if (!isRecord(body) || typeof body.apiKey !== "string") {
@@ -791,6 +1340,7 @@ export async function tryHandleWebAdminRoute(
       await ctx.syncKeyQuotas({ includeDisabled: false }).catch(() => undefined);
       scheduleEagerEnsureAgents([keyPool.resolveSlotId(slot.slotId)]);
     }
+    scheduleWorkspaceSync([slot.slotId]);
     sendJson(res, 200, {
       ok: true,
       slot,
@@ -888,21 +1438,22 @@ export async function tryHandleWebAdminRoute(
       );
     }
     await ctx.syncKeyQuotas({ includeDisabled: false }).catch(() => undefined);
+    let finalSlotIds = Array.from(new Set(allImportedSlotIds.map((id) => keyPool.resolveSlotId(id))));
     if (newlyAddedSlotIds.length > 0) {
       const dedup = keyPool.dedupeImportedOAuthSlots(newlyAddedSlotIds);
       if (dedup.mergedCount > 0) {
         updatedCount += dedup.mergedCount;
         addedCount = Math.max(0, addedCount - dedup.mergedCount);
+        finalSlotIds = Array.from(new Set(finalSlotIds.map((id) => keyPool.resolveSlotId(id))));
       }
     }
     const postSlots = keyPool.statusSnapshot();
-    const eagerAgentIds = Array.from(new Set(allImportedSlotIds.map((id) => keyPool.resolveSlotId(id)))).filter(
-      (id) => {
-        const s = postSlots.find((x) => x.slotId === id);
-        return Boolean(s && s.enabled && !s.chatAgentId);
-      },
-    );
+    const eagerAgentIds = finalSlotIds.filter((id) => {
+      const s = postSlots.find((x) => x.slotId === id);
+      return Boolean(s && s.enabled && !s.chatAgentId);
+    });
     scheduleEagerEnsureAgents(eagerAgentIds);
+    scheduleWorkspaceSync(finalSlotIds);
     sendJson(res, 200, {
       ok: true,
       imported,
@@ -1134,6 +1685,7 @@ export async function tryHandleWebAdminRoute(
           const added = keyPool.addKey(serializeOAuthCredential(oauthCred), true, autoLabel);
           void ctx.syncKeyQuotas({ includeDisabled: false }).catch(() => undefined);
           scheduleEagerEnsureAgents([added.slotId]);
+          scheduleWorkspaceSync([added.slotId]);
         } catch { }
       },
     });
@@ -1188,6 +1740,7 @@ export async function tryHandleWebAdminRoute(
           );
           if (enabled) void ctx.syncKeyQuotas({ includeDisabled: false }).catch(() => undefined);
           scheduleEagerEnsureAgents([added.slotId]);
+          scheduleWorkspaceSync([added.slotId]);
         } catch { }
       },
     });
@@ -1235,6 +1788,7 @@ export async function tryHandleWebAdminRoute(
     );
     if (enabled) await ctx.syncKeyQuotas({ includeDisabled: false }).catch(() => undefined);
     scheduleEagerEnsureAgents([keyPool.resolveSlotId(slot.slotId)]);
+    scheduleWorkspaceSync([slot.slotId]);
     sendJson(res, 200, { ok: true, slot, keyPool: keyPool.statusSnapshot() });
     return true;
   }

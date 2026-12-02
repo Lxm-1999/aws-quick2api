@@ -53,7 +53,7 @@ export interface LedgerTurn {
 }
 
 export interface LedgerConversation {
-  /** Stable key derived from the client conversation (see `deriveConversationAffinityKey`). */
+  /** Stable conversation key / local replay anchor derived from the client conversation (see `deriveConversationKey`). */
   key: string;
   createdAt: number;
   updatedAt: number;
@@ -157,7 +157,9 @@ export class SessionLedger {
         ? opts.maxTurnsPerConversation
         : DEFAULT_MAX_TURNS;
     this.flushDelayMs =
-      opts.flushDelayMs && opts.flushDelayMs >= 0 ? opts.flushDelayMs : DEFAULT_FLUSH_DELAY_MS;
+      typeof opts.flushDelayMs === "number" && opts.flushDelayMs >= 0
+        ? opts.flushDelayMs
+        : DEFAULT_FLUSH_DELAY_MS;
     this.maxTotalChars =
       typeof opts.maxTotalChars === "number" && opts.maxTotalChars >= 0
         ? opts.maxTotalChars
@@ -396,19 +398,35 @@ export class SessionLedger {
    * most recent turns appear verbatim in the incoming transcript, and accept the best match only if
    * it is unambiguous. Returns the matched key, or undefined when nothing overlaps.
    */
-  findKeyByContent(clientTranscript: string, opts?: { excludeKey?: string }): string | undefined {
+  findKeyByContent(
+    clientTranscript: string,
+    opts?: { excludeKey?: string; maxAgeMs?: number },
+  ): string | undefined {
     if (!clientTranscript || this.conversations.size === 0) return undefined;
     let bestKey: string | undefined;
     let bestScore = 0;
     let bestRunnerUp = 0;
+    // FRESHNESS GUARD. Scoring alone picked the WRONG conversation in production: an old test
+    // conversation with 14 turns scored higher than the live one because a long history has more
+    // text that can coincidentally appear in the incoming transcript, and the model then recalled a
+    // codeword from a completely different session. Prefer recently-updated conversations and skip
+    // stale ones entirely — a restart/account move continues a conversation that was active minutes
+    // ago, not one from hours earlier.
+    const maxAgeMs = opts?.maxAgeMs ?? 6 * 60 * 60 * 1000;
+    const now = Date.now();
     for (const conv of this.conversations.values()) {
       if (conv.key === opts?.excludeKey) continue;
       if (conv.turns.length === 0) continue;
+      if (now - conv.updatedAt > maxAgeMs) continue;
       // Score on the newest turns only: they are the ones a trimming client still has, and matching
       // old turns would favour long conversations purely by size.
       const recent = conv.turns.slice(-8);
       let score = 0;
       for (const t of recent) {
+        // Only USER turns are replay anchors. An assistant answer can be quoted/translated/corrected
+        // in an unrelated new conversation ("translate this: <old answer>"); matching it here picked
+        // the wrong conversation and mergeForReplay then swallowed the real instruction.
+        if (t.role !== "user") continue;
         const needle = t.text.trim();
         if (needle.length < 8) continue;
         if (clientTranscript.includes(needle)) score += needle.length;
@@ -421,11 +439,58 @@ export class SessionLedger {
         bestRunnerUp = score;
       }
     }
-    // Require real overlap, and require the winner to be clearly ahead: two conversations that share
-    // a boilerplate opening must not be silently merged into one.
-    if (!bestKey || bestScore < 24) return undefined;
+    // Require the overlap to be a REAL share of what the client sent, not just a large absolute
+    // number. A long stored conversation can contain plenty of generic text that happens to appear in
+    // any transcript, and absolute scoring therefore picks it over the actually-matching short one
+    // (measured: a 14-turn test conversation beat the live 2-turn one, and the model answered with a
+    // codeword from the wrong session). Proportion-of-client-text removes that size bias.
+    const clientLen = Math.max(1, clientTranscript.length);
+    const minOverlap = Math.max(8, Math.floor(clientLen * 0.15));
+    if (!bestKey || bestScore < minOverlap) return undefined;
     if (bestRunnerUp > 0 && bestScore < bestRunnerUp * 1.5) return undefined;
     return bestKey;
+  }
+
+  /**
+   * Match a conversation by its STABLE client prefix, used when content overlap yields nothing.
+   *
+   * WHY CONTENT MATCHING IS NOT ENOUGH (measured live, 2026-12-02)
+   * -------------------------------------------------------------
+   * A `conversationKey` has the shape `<clientKey>:<sessionHash>`, e.g.
+   * `gk_f96854e921b124be:hdr_c7d87825485b6156`. `clientKey` is derived from the gateway API key and
+   * never changes for a given CLI install; only the `sessionHash` follows `x-session-id`.
+   *
+   * After an account swap — or any client restart that starts a new session id — ZCode sends just its
+   * newest question ("暗号是什么？"). That text does not appear anywhere in the ledger, whose stored
+   * turns are the older exchange ("记住暗号 SWP-YCN0B"). `findKeyByContent` therefore scores 0 and
+   * gives up, and the conversation looks lost even though every turn is on disk.
+   *
+   * So fall back to the stable prefix: within one clientKey, a turn that arrives on a *new* session
+   * with no ledger history can only plausibly continue the most recently updated conversation for that
+   * same client. We return it only when it is unambiguous — exactly one recent candidate, and recent
+   * enough that it is plausibly the same working session rather than a different project.
+   */
+  findKeyByClientPrefix(conversationKey: string, opts?: { excludeKey?: string; maxAgeMs?: number }): string | undefined {
+    const clientKey = conversationKey.split(":")[0];
+    if (!clientKey) return undefined;
+    const maxAgeMs = opts?.maxAgeMs ?? 12 * 60 * 60 * 1000; // 12h: same working session, not last week
+    const now = Date.now();
+    const candidates = [...this.conversations.values()]
+      .filter((conv) => {
+        if (conv.key === opts?.excludeKey) return false;
+        if (conv.key === conversationKey) return false;
+        if (conv.key.split(":")[0] !== clientKey) return false;
+        if (conv.turns.length === 0) return false;
+        return now - conv.updatedAt <= maxAgeMs;
+      })
+      .sort((a, b) => b.updatedAt - a.updatedAt);
+    if (candidates.length === 0) return undefined;
+    // Ambiguity guard: if the two most recent candidates were touched within a minute of each other the
+    // client is likely running several conversations in parallel, and guessing would cross their wires.
+    if (candidates.length > 1 && candidates[0]!.updatedAt - candidates[1]!.updatedAt < 60_000) {
+      return undefined;
+    }
+    return candidates[0]!.key;
   }
 
   /**
@@ -474,7 +539,23 @@ export class SessionLedger {
       const merged = `${prefix}\n\n${clientTranscript.slice(blockStart)}`;
       return merged.length > clientTranscript.length ? merged : clientTranscript;
     }
-    return clientTranscript;
+    // NO ANCHOR FOUND: the client sent only its newest turn (nothing it kept appears in our record).
+    //
+    // This is the exact shape of a conversation that moved to another account, survived a gateway
+    // restart, or was resumed by a client that replays just the last question. The previous code
+    // returned the client's text untouched here, which meant the ledger was silently ignored in
+    // precisely the situation it exists for — verified live: turn 1 planted a codeword, turn 2 sent
+    // only "暗号是什么？", and the model answered "我不知道" with the codeword sitting on disk.
+    //
+    // Prepending the whole stored transcript is safe: the client's view contributes nothing older
+    // (that is what "no anchor" means), so there is no duplication. The newest client turn stays last,
+    // which is all the model needs to answer.
+    const fullPrefix = conv.turns
+      .map((t) => `[${t.role === "user" ? "USER" : "ASSISTANT"}]:\n${t.text}`)
+      .join("\n\n");
+    if (!fullPrefix) return clientTranscript;
+    const mergedNoAnchor = `${fullPrefix}\n\n${clientTranscript}`;
+    return mergedNoAnchor.length > clientTranscript.length ? mergedNoAnchor : clientTranscript;
   }
 
   /**

@@ -42,8 +42,6 @@ export interface PersistedPoolState {
   keyAddedAt: Record<string, number>;
   keyAutoDisabled: Record<string, AutoDisabledState>;
   lbStrategy: LbStrategy;
-  sessionAffinityEnabled: boolean;
-  sessionAffinityTtlMs: number;
   autoDisableExhaustedKeys: boolean;
   incognitoMode: boolean;
   autoEnsureCodingAgent: boolean;
@@ -151,11 +149,6 @@ export function loadPoolStateFromDisk(stateFilePath: string): PersistedPoolState
       keyAddedAt: sanitizeNumberRecord(parsed.keyAddedAt),
       keyAutoDisabled: sanitizeAutoDisabledRecord(parsed.keyAutoDisabled),
       lbStrategy,
-      sessionAffinityEnabled: typeof parsed.sessionAffinityEnabled === "boolean" ? parsed.sessionAffinityEnabled : true,
-      sessionAffinityTtlMs:
-        typeof parsed.sessionAffinityTtlMs === "number" && Number.isFinite(parsed.sessionAffinityTtlMs) && parsed.sessionAffinityTtlMs > 0
-          ? Math.floor(parsed.sessionAffinityTtlMs)
-          : 60 * 60 * 1000,
       autoDisableExhaustedKeys:
         typeof parsed.autoDisableExhaustedKeys === "boolean" ? parsed.autoDisableExhaustedKeys : true,
       incognitoMode: typeof parsed.incognitoMode === "boolean" ? parsed.incognitoMode : true,

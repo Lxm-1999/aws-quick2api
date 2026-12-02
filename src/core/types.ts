@@ -29,6 +29,41 @@ export function parseRoutedModelThinkingMode(raw: unknown): RoutedModelThinkingM
   return "true";
 }
 
+/** When the configurable auxiliary (OpenAI-compatible) model is used as a fallback. */
+export type AuxModelTrigger = "errors" | "always";
+
+export function parseAuxModelTrigger(raw: unknown): AuxModelTrigger {
+  const val = typeof raw === "string" ? raw.trim().toLowerCase() : "";
+  return val === "always" ? "always" : "errors";
+}
+
+/** Wire protocol used when calling the configured auxiliary model. */
+export type AuxModelProtocol = "openai-chat" | "openai-responses" | "anthropic-messages";
+
+export function parseAuxModelProtocol(raw: unknown): AuxModelProtocol {
+  const val = typeof raw === "string" ? raw.trim().toLowerCase() : "";
+  if (val === "openai-responses" || val === "responses") return "openai-responses";
+  if (val === "anthropic-messages" || val === "anthropic" || val === "messages") return "anthropic-messages";
+  return "openai-chat";
+}
+
+/** Reasoning level requested from the auxiliary model (`off` disables thinking entirely). */
+export type AuxModelEffort = "off" | "low" | "medium" | "high" | "xhigh" | "max";
+
+/**
+ * Parse a reasoning level. Unset or unrecognized input means `off`: the fallback channel answers
+ * when the primary path already failed, so it must not spend thinking budget unless asked to.
+ */
+export function parseAuxModelEffort(raw: unknown): AuxModelEffort {
+  const val = typeof raw === "string" ? raw.trim().toLowerCase() : "";
+  if (val === "low" || val === "minimal") return "low";
+  if (val === "medium") return "medium";
+  if (val === "high") return "high";
+  if (val === "xhigh") return "xhigh";
+  if (val === "max") return "max";
+  return "off";
+}
+
 export type SanitizeClientSystemPromptMode = "false" | "true" | "whitelist" | "strip";
 
 export function parseSanitizeClientSystemPromptMode(raw: unknown): SanitizeClientSystemPromptMode {
@@ -96,7 +131,7 @@ export type ToolChoiceMode =
 export interface ParsedProtocolTurn {
   requestedModel: string;
   rawBody: Record<string, unknown>;
-  /** Deterministic or header-derived conversation key for sticky session affinity. */
+  /** Deterministic or header-derived conversation key for local session ledger and replay. */
   conversationKey?: string;
   systemPrompt?: string;
   /** Gateway-generated JSON/JSON-Schema constraint bridged from `response_format` / `text.format` / `output_config.format` (preserved even when `SANITIZE_CLIENT_SYSTEM_PROMPT=strip`). */
@@ -215,6 +250,28 @@ export interface GatewayConfig {
   chatAgentId?: string;
   /** Automatically discover or create & bind a minimal coding agent per account (`AUTO_ENSURE_CODING_AGENT`, default true). */
   autoEnsureCodingAgent?: boolean;
+  /** Merge discovered headless-outpost local tool schemas into the tool-bridge prompt and streaming whitelist (`OUTPOST_LOCAL_TOOLS_ENABLED`, default false). */
+  outpostLocalToolsEnabled: boolean;
+  /** Gateway-side execution of model-emitted outpost tool calls with result feedback (`OUTPOST_LOCAL_TOOLS_EXECUTE`, default false). Requires `outpostLocalToolsEnabled`; outpost tools are never handed to ZCode. */
+  outpostLocalToolsExecute: boolean;
+  /** Optional auxiliary OpenAI-compatible model fallback for plain text / local tool calls when upstream accounts are unavailable. Default off (`AUX_MODEL_ENABLED`). */
+  auxModelEnabled: boolean;
+  /** OpenAI-compatible chat/completions base URL of the auxiliary model (`AUX_MODEL_BASE_URL`). */
+  auxModelBaseUrl: string;
+  /** API key for the auxiliary model; env-only, never logged or returned to clients (`AUX_MODEL_API_KEY`, default `none`). */
+  auxModelApiKey: string;
+  /** Auxiliary endpoint protocol (`AUX_MODEL_PROTOCOL`, default `openai-chat`). */
+  auxModelProtocol: AuxModelProtocol;
+  /** Reasoning effort for the auxiliary model (`AUX_MODEL_EFFORT`, default `medium`; `off` disables thinking). */
+  auxModelEffort: AuxModelEffort;
+  /** Model id sent to the auxiliary endpoint (`AUX_MODEL_ID`, default `aux-local`). */
+  auxModelId: string;
+  /** When the auxiliary model may answer (`AUX_MODEL_TRIGGER`): `errors` (default) or `always`. */
+  auxModelTrigger: AuxModelTrigger;
+  /** Request timeout in ms (`AUX_MODEL_TIMEOUT_MS`, default 60000). */
+  auxModelTimeoutMs: number;
+  /** Max characters of auxiliary text emitted to the client (`AUX_MODEL_MAX_OUTPUT_CHARS`, default 12000). */
+  auxModelMaxOutputChars: number;
   /** Optional default instructions template used when auto-creating custom agents (`CUSTOM_AGENT_PROMPT`). */
   customAgentPrompt?: string;
   /** Optional client `systemPrompt` handling (`SANITIZE_CLIENT_SYSTEM_PROMPT`, default `"false"`): `"false"` = verbatim passthrough on plain chat + minimal conflicting CLI/IDE identity removal on tool turns, `"true"` = soften IDE anti-bypass wrappers & fold high-risk skill descriptions while preserving rules, `"whitelist"` = extract ONLY workspace env (`cwd`/platform) + user project rules (`CLAUDE.md`/`AGENTS.md`/`.cursor/rules`) + `ToolSearch` index from heavy coding IDE/CLI wrappers while keeping custom business API prompts intact, `"strip"` = drop client system prompt keeping only tool schemas & JSON constraints. */
@@ -228,9 +285,6 @@ export interface GatewayConfig {
   /** Persisted auto-disable state per slot (`KEY_AUTO_DISABLED`), so recovery survives restarts. */
   keyAutoDisabled?: Record<string, AutoDisabledState>;
   lbStrategy: LbStrategy;
-  /** Sticky session affinity so multi-turn conversations stay on the same account. */
-  sessionAffinityEnabled: boolean;
-  sessionAffinityTtlMs: number;
   /** Automatically disable/trip accounts that run out of quota or return 401/402. */
   autoDisableExhaustedKeys: boolean;
   /** Privacy mode: when true, enables native AWS Quick incognito mode (default true). */

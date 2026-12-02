@@ -12,9 +12,12 @@ import {
   loadConfigFromEnv,
   loadDotEnv,
 } from "./core/config.js";
+import { getOutpostLocalToolDefinitions, invokeOutpostLocalTool } from "./aws-quick/outpost-singleton.js";
 import { QuickExecutionEngine, mapSdkError, type AgentFactory } from "./core/engine.js";
 import { UpstreamKeyPool } from "./core/key-pool.js";
-import { GatewayError, type GatewayConfig, type GatewayStreamEvent } from "./core/types.js";
+import { wrapWithLocalToolLoop } from "./core/local-tool-loop.js";
+import { parseWorkspaceProjectRoots, resolveProjectScope } from "./core/project-scope.js";
+import { GatewayError, type GatewayConfig, type GatewayStreamEvent, type ParsedProtocolTurn } from "./core/types.js";
 import {
   anthropicMessagesAdapter,
   estimateAnthropicTokens,
@@ -446,6 +449,7 @@ async function pipeSseStream(
 
 export function createGatewayServer(options: GatewayServerOptions): GatewayServerInstance {
   const { config } = options;
+  const workspaceProjectRoots = parseWorkspaceProjectRoots(process.env.WORKSPACE_SYNC_ROOTS_JSON);
   const adminAuth = new AdminAuthManager(config);
   const clientKeys = new ClientGatewayKeyManager(config);
   const protocolAuthThrottle = new AuthFailureThrottle();
@@ -985,7 +989,16 @@ export function createGatewayServer(options: GatewayServerOptions): GatewayServe
         // session id but carry unrelated prompts; keep them out of the session ledger.
         if (isSideCallUserAgent(sanitizeUserAgent(req.headers["user-agent"]))) turn.sideCall = true;
         const clientKeyId = clientAuth.kind === "gateway_key" ? clientAuth.keyId : undefined;
-        turn.scope = clientKeyId ?? "master";
+        const baseScope = clientKeyId ?? "master";
+        turn.scope = resolveProjectScope({
+          roots: workspaceProjectRoots,
+          baseScope,
+          systemPrompt: turn.systemPrompt,
+          fullTranscriptText: turn.fullTranscriptText,
+          rawBody: body && typeof body === "object" && !Array.isArray(body)
+            ? (body as Record<string, unknown>)
+            : undefined,
+        });
         if (turn.conversationKey) turn.conversationKey = `${turn.scope}:${turn.conversationKey}`;
         const concurrencyLimit = clientKeyId ? clientKeys.concurrencyLimitFor(clientKeyId, config.clientKeyMaxConcurrent) : 0;
         const perIpConcurrencyLimit = clientKeyId ? clientKeys.perIpConcurrencyLimitFor(clientKeyId) : 0;
@@ -1124,44 +1137,75 @@ export function createGatewayServer(options: GatewayServerOptions): GatewayServe
               };
             },
           };
-          const rawEvents = engine.executeTurnWithPool(
-            turn,
-            keyPool,
-            (meta) => {
-              traceLogger.bindExecutionMeta(traceId, meta);
-              traceLogger.recordCompaction(traceId, turn);
-              ledgerMeta.account = meta.accountLabel || meta.maskedKey;
-              ledgerMeta.execMode = meta.execMode;
-              ledgerMeta.usedProxy = Boolean(meta.usedProxy);
-              if (meta.agentMode) routingHeadersState.mode = meta.agentMode;
-              if (meta.thinkingEffort) routingHeadersState.effort = meta.thinkingEffort;
-              if (meta.flushEarlyReady === false) {
-                routingHeadersState.routedModel = undefined;
+          // Every local-tool round must re-enter the engine with the SAME trace / ledger /
+          // onExecMeta / routingHeaders wrappers so account selection, headers and usage stay
+          // consistent across rounds. The loop owns how many times this factory is called.
+          const createEvents = (turnForRound: ParsedProtocolTurn): AsyncGenerator<GatewayStreamEvent, void, unknown> =>
+            tapStreamWithLedger(
+              tapStreamWithTrace(
+                engine.executeTurnWithPool(
+                  turnForRound,
+                  keyPool,
+                  (meta) => {
+                    traceLogger.bindExecutionMeta(traceId, meta);
+                    traceLogger.recordCompaction(traceId, turnForRound);
+                    ledgerMeta.account = meta.accountLabel || meta.maskedKey;
+                    ledgerMeta.execMode = meta.execMode;
+                    ledgerMeta.usedProxy = Boolean(meta.usedProxy);
+                    if (meta.agentMode) routingHeadersState.mode = meta.agentMode;
+                    if (meta.thinkingEffort) routingHeadersState.effort = meta.thinkingEffort;
+                    if (meta.flushEarlyReady === false) {
+                      routingHeadersState.routedModel = undefined;
+                    }
+                    if (meta.resolvedModel) {
+                      routingHeadersState.routedModel = meta.resolvedModel;
+                    } else if (!routingHeadersState.routedModel && meta.agentMode) {
+                      const hinted = engine.getObservedModelHint(meta.slotId || "", meta.agentMode);
+                      if (hinted) routingHeadersState.routedModel = hinted;
+                    }
+                    if (meta.flushEarlyReady !== undefined) {
+                      setFlushEarlyArmed(meta.flushEarlyReady !== false);
+                    }
+                  },
+                  { accountGroup: clientAuth.accountGroup },
+                ),
+                traceId,
+                clientKeyId,
+              ),
+              {
+                model: turnForRound.requestedModel,
+                key: clientAuth.keyName || "master",
+                ip: recordedIp,
+                ua,
+                protocol: protocolEntry.tag,
+                stream: Boolean(turnForRound.stream),
+                meta: ledgerMeta
               }
-              if (meta.resolvedModel) {
-                routingHeadersState.routedModel = meta.resolvedModel;
-              } else if (!routingHeadersState.routedModel && meta.agentMode) {
-                const hinted = engine.getObservedModelHint(meta.slotId || "", meta.agentMode);
-                if (hinted) routingHeadersState.routedModel = hinted;
+            );
+          const localToolLoopEnabled =
+            config.outpostLocalToolsEnabled === true && config.outpostLocalToolsExecute === true;
+          // Resolved at most once per request; discovery is lazy (no probe when disabled).
+          const outpostToolNames = new Set<string>();
+          if (localToolLoopEnabled) {
+            try {
+              for (const def of await getOutpostLocalToolDefinitions()) {
+                if (def.name?.trim()) outpostToolNames.add(def.name.trim());
               }
-              if (meta.flushEarlyReady !== undefined) {
-                setFlushEarlyArmed(meta.flushEarlyReady !== false);
-              }
-            },
-            { accountGroup: clientAuth.accountGroup },
-          );
-          const events = tapStreamWithLedger(
-            tapStreamWithTrace(rawEvents, traceId, clientKeyId),
-            {
-              model: turn.requestedModel,
-              key: clientAuth.keyName || "master",
-              ip: recordedIp,
-              ua,
-              protocol: protocolEntry.tag,
-              stream: Boolean(turn.stream),
-              meta: ledgerMeta
+            } catch (err) {
+              console.warn(
+                JSON.stringify({
+                  event: "outpost_local_tools_execute_discovery_failed",
+                  message: redactSecrets(err instanceof Error ? err.message : String(err)).slice(0, 200),
+                }),
+              );
             }
-          );
+          }
+          const events = wrapWithLocalToolLoop(turn, {
+            enabled: localToolLoopEnabled && outpostToolNames.size > 0,
+            isOutpostTool: (name) => outpostToolNames.has(name),
+            execute: async (call) => invokeOutpostLocalTool(call.name, call.argsObject),
+            createEvents,
+          });
 
           if (turn.stream) {
             let flushEarly = false;

@@ -7,13 +7,13 @@ const pad = (s: string, n: number): string => (s + " ").repeat(n);
 const ZCODE_PROMPT = [
   "# Harness\n" + pad("Text you output outside of tool use is displayed to the user as Github-flavored markdown in a terminal.", 12),
   "# Session-specific guidance\n" + pad("When the user types a slash command, invoke it via Skill.", 8),
-  "# Memory\nYou have a persistent file-based memory at C:/Users/x/.zcode/cli/memories/projects/p/memory/. Add a one-line pointer in MEMORY.md.\n" +
+  "# Memory\nYou have a persistent file-based memory at C:/__HOME__/x/.zcode/cli/memories/projects/p/memory/. Add a one-line pointer in MEMORY.md.\n" +
     pad("Each memory is one file holding one fact, with frontmatter.", 6),
   "# Context management\n" + pad("When the conversation grows long, some of the context is summarized.", 10),
   "# Finishing work\n" + pad("Ending your turn means your work stops there until asked to continue.", 14),
   "# Memory, notes and feedback\n" + pad("Save only what is applicable and durable.", 16),
   "# Project Rules\nAlways answer in Chinese. Never edit .env without asking.\n",
-  "Primary working directory: C:/Users/x/proj\nPlatform: win32",
+  "Primary working directory: C:/__HOME__/x/proj\nPlatform: win32",
   "Deferred tools are loaded via LocalToolSearch and invoked with DeferredToolCall.\n<available-deferred-tools>\nWebFetch\nWebSearch\n</available-deferred-tools>",
 ].join("\n\n");
 

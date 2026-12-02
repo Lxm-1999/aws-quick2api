@@ -36,6 +36,11 @@ import { redactSecrets } from "../utils/hash.js";
 import { resolveEffectiveProxyUrl } from "../utils/proxy-agent.js";
 import type { UpstreamKeyPool } from "./key-pool.js";
 import {
+  buildAuxiliaryToolSchemas,
+  callAuxiliaryModel,
+  shouldUseAuxModel,
+} from "./aux-model.js";
+import {
   assertSafeRemoteImageUrl,
   buildOutOfBandContextPrompt,
   buildQuickImageAttachments,
@@ -61,6 +66,7 @@ import {
   buildToolBridgePrompt,
   deepSanitizeClientSystemPrompt,
   extractWhitelistClientSystemPrompt,
+  resolveBridgeTools,
   StreamingToolCallFilter,
 } from "./tool-bridge.js";
 import {
@@ -79,9 +85,11 @@ import {
   parseSanitizeClientSystemPromptMode,
   type GatewayConfig,
   type GatewayStreamEvent,
+  type NormalizedTool,
   type ParsedProtocolTurn,
 } from "./types.js";
 import { SessionLedger } from "./session-ledger.js";
+import { MemoryStore, MEMORY_BLOCK_OPEN, latestUserTextFromBody, type MemoryFact } from "./memory-store.js";
 import { compactFullTranscript } from "./context-compactor.js";
 import { StreamingUiTagSanitizer } from "./ui-tag-sanitizer.js";
 import {
@@ -140,6 +148,8 @@ const STANDBY_DIAL_FAILURE_BACKOFF_MS = [30_000, 120_000, 300_000, 900_000] as c
 export class QuickExecutionEngine {
   private readonly config: GatewayConfig;
   private readonly ledger?: SessionLedger;
+  /** Cross-conversation fact store (gateway-local counterpart of the upstream cloud memory). */
+  private readonly memory?: MemoryStore;
   private readonly usageTracker: UsageTracker;
   private readonly modelListFetcher?: (apiKey: string) => Promise<SDKModel[]>;
   private readonly webSocketFactory?: QuickWebSocketFactory;
@@ -149,6 +159,7 @@ export class QuickExecutionEngine {
   private readonly autoEnsureCodingAgent: boolean;
   private readonly showRoutedModelInThinking: RoutedModelThinkingMode;
   private readonly webSearchEnabled: boolean;
+  private readonly localToolsProvider: () => Promise<NormalizedTool[]>;
   private readonly workingSessionIds = new Map<string, string>();
   private readonly observedModelBySlotMode = new Map<string, string>();
   private readonly observedModelByMode = new Map<string, string>();
@@ -173,6 +184,10 @@ export class QuickExecutionEngine {
     standbyReplenishDelayMs?: number;
     /** Injectable for tests; defaults to SessionLedger under config.dataDir. */
     ledger?: SessionLedger;
+    /** Injectable for tests; defaults to MemoryStore under config.dataDir (off with MEMORY_STORE_ENABLED=false). */
+    memory?: MemoryStore;
+    /** Injectable local tool schema provider; defaults to lazy outpost discovery when OUTPOST_LOCAL_TOOLS_ENABLED=true. */
+    localToolsProvider?: () => Promise<NormalizedTool[]>;
   }) {
     this.config = options.config;
     // NOTE: only attach a ledger when a real `dataDir` is configured. Falling back to
@@ -181,6 +196,12 @@ export class QuickExecutionEngine {
     const ledgerDir = options.config.dataDir?.trim() || process.env.DATA_DIR?.trim();
     this.ledger =
       options.ledger ?? (ledgerDir ? new SessionLedger({ dataDir: ledgerDir }) : undefined);
+    // Same rule as the ledger: no real dataDir, no store (keeps unit tests from sharing facts).
+    this.memory =
+      options.memory ??
+      (ledgerDir && process.env.MEMORY_STORE_ENABLED !== "false"
+        ? new MemoryStore({ dataDir: ledgerDir })
+        : undefined);
 
     this.usageTracker = options.usageTracker;
     this.modelListFetcher = options.modelListFetcher;
@@ -206,6 +227,24 @@ export class QuickExecutionEngine {
       options.config.showRoutedModelInThinking ??
       parseRoutedModelThinkingMode(process.env.SHOW_ROUTED_MODEL_IN_THINKING);
     this.webSearchEnabled = process.env.WEB_SEARCH_ENABLED !== "false";
+    this.localToolsProvider =
+      options.localToolsProvider ??
+      (async () => {
+        // Lazy: never probe the local agent on ordinary requests; enabled flag gates discovery.
+        if (this.config.outpostLocalToolsEnabled !== true) return [];
+        try {
+          const { getOutpostLocalToolDefinitions } = await import("../aws-quick/outpost-singleton.js");
+          return await getOutpostLocalToolDefinitions();
+        } catch (err) {
+          console.warn(
+            JSON.stringify({
+              event: "outpost_local_tools_discovery_failed",
+              message: redactSecrets(err instanceof Error ? err.message : String(err)).slice(0, 200),
+            }),
+          );
+          return [];
+        }
+      });
   }
 
   /** Records the real upstream `resolved_model_id` observed from `routing_decision` or `turn_usage`. */
@@ -241,8 +280,47 @@ export class QuickExecutionEngine {
       warmIncrementalSessions,
       warmIdleSessions,
       standbyWs,
-      memoryStore: { blobs: 0, totalBytes: 0 },
+      memoryStore: (() => {
+        const s = this.memory?.stats();
+        return { blobs: s?.facts ?? 0, totalBytes: s?.totalBytes ?? 0 };
+      })(),
     };
+  }
+
+  /** Whether gateway-side cross-conversation memory is available in this process. */
+  memoryEnabled(): boolean {
+    return Boolean(this.memory);
+  }
+
+  /** All stored facts (newest first), or a single scope. Returns a defensive copy. */
+  listMemoryFacts(scope?: string): MemoryFact[] {
+    if (!this.memory) return [];
+    if (typeof scope === "string" && scope.trim()) return this.memory.list(scope.trim());
+    // The store owns the live facts; read a copy from its private map so edits are visible immediately.
+    const realStore = this.memory as unknown as { facts?: Map<string, MemoryFact> };
+    return [...(realStore.facts?.values() ?? [])]
+      .map((f) => ({ ...f }))
+      .sort((a, b) => b.updatedAt - a.updatedAt);
+  }
+
+  /** Store one fact through the same dedupe/limit rules as conversation ingestion. */
+  addMemoryFact(scope: string, text: string, source?: string): MemoryFact | undefined {
+    if (!this.memory) return undefined;
+    const cleanScope = typeof scope === "string" ? scope.trim() : "";
+    if (!cleanScope) return undefined;
+    return this.memory.add(cleanScope, text, source);
+  }
+
+  /** Delete a fact by id; returns false when memory is off or the id does not exist. */
+  deleteMemoryFact(id: string): boolean {
+    if (!this.memory || !id) return false;
+    return this.memory.remove(id);
+  }
+
+  /** Aggregate counters for admin diagnostics (no facts, no paths). */
+  memoryStats(): { facts: number; scopes: number; totalBytes: number } {
+    const s = this.memory?.stats();
+    return { facts: s?.facts ?? 0, scopes: s?.scopes ?? 0, totalBytes: s?.totalBytes ?? 0 };
   }
 
   async sweepStaleAssets(): Promise<void> {
@@ -255,6 +333,11 @@ export class QuickExecutionEngine {
     // `appendTurn` only schedules a debounced async write, and `close()` is the synchronous
     // variant). Without this the last turns of a session are lost on every restart; measured:
     // an abrupt exit right after appendTurn leaves no file at all.
+    try {
+      this.memory?.close();
+    } catch {
+      // best effort; the ledger flush below matters more
+    }
     try {
       this.ledger?.close();
     } catch (err) {
@@ -1045,6 +1128,27 @@ export class QuickExecutionEngine {
       }
     }
 
+    // Gateway memory write: only an explicit "记住 …" / "remember …" in the user's NEWEST message is
+    // stored. Accounts only supply traffic, so this store (not any upstream thread) is what survives an
+    // account swap, a restart and a brand-new conversation. Side calls never write.
+    if (this.memory && turn.scope && !turn.sideCall) {
+      try {
+        // `incrementalUserText` is only set for turn index > 0, so the body is the primary source.
+        const latest =
+          latestUserTextFromBody(turn.rawBody) || turn.incrementalUserText || turn.trailingUserText || "";
+        if (latest) {
+          const stored = this.memory.ingestUserText(turn.scope, latest, turn.conversationKey?.slice(0, 16));
+          if (stored > 0) {
+            console.warn(JSON.stringify({ event: "gateway_memory_stored", scope: turn.scope, facts: stored }));
+          }
+        }
+      } catch (memErr) {
+        console.warn(
+          JSON.stringify({ event: "gateway_memory_ingest_failed", message: memErr instanceof Error ? memErr.message : String(memErr) }),
+        );
+      }
+    }
+
     // KEY MISS RECOVERY — must run BEFORE the warm/cold decision, and independently of it.
     //
     // `conversationKey` is anchored on the client's FIRST user message, so a client that trimmed
@@ -1057,6 +1161,12 @@ export class QuickExecutionEngine {
     // new message as the "increment", so gating recovery on cold replay left the exact case broken.
     // Adopting the matched key here means the warm lookup, the replay merge, and the end-of-turn
     // append all operate on the same conversation instead of forking a fresh one.
+    // Prefix-based recovery was attempted here and REMOVED: it picked the most recently updated
+    // conversation under the same clientKey, which after the first recovery was always the same old
+    // conversation — so every later turn was written into it and the mistake renewed itself. Verified
+    // on the live gateway: a fresh session planting a codeword had the write land in an unrelated
+    // 16-turn conversation. Content matching below is safe because it requires real text overlap.
+
     if (turn.conversationKey && !turn.sideCall && (this.ledger?.turns(turn.conversationKey).length ?? 0) === 0) {
       const matched = this.ledger?.findKeyByContent(turn.fullTranscriptText);
       if (matched) {
@@ -1076,7 +1186,6 @@ export class QuickExecutionEngine {
         if (recoveredTurns > 0) ledgerKeyRecovered = true;
       }
     }
-
     // Cold-replay history: when the ledger knows this conversation, it — not the client — supplies
     // the record of what was already said. Two cases need this:
     //   · the conversation just moved to another account (server history does not follow it), and
@@ -1088,7 +1197,33 @@ export class QuickExecutionEngine {
     // `ledgerKeyRecovered` re-enters this branch for a trimmed client: it DID send an incremental
     // line, but its history is a strict subset of ours, so the merge is still what has to happen —
     // and it appends the client's own new turn, so nothing is lost either way.
-    if (turn.conversationKey && !turn.sideCall && (turn.incrementalUserText === undefined || ledgerKeyRecovered)) {
+    // NOTE (the "换号 / 重启后失忆" fix): the ledger replay used to be gated on
+    // `incrementalUserText === undefined`, i.e. it only ran when the client sent NO incremental line.
+    // But a client that lost its history — after an account swap, a gateway restart, or a ZCode
+    // `--resume` that only replays a trimmed tail — still sends exactly ONE user message, and
+    // `computeDialogPrefixHashes` classifies that single message AS the incremental line. The gate
+    // then skipped the ledger entirely and the turn went upstream with one message.
+    //
+    // Reproduced end-to-end through the live gateway: turn 1 planted a codeword, turn 2 with full
+    // history recalled it, turn 3 sending only the last question answered "我不知道" even though the
+    // ledger held the codeword on disk.
+    //
+    // New rule: merge whenever the client's transcript is materially shorter than the ledger. That is
+    // independent of how the client labelled its turn, and `mergeForReplay` is idempotent — it returns
+    // its input unchanged when there is nothing older to restore — so a genuine warm continuation is
+    // unaffected (its transcript is not shorter than the ledger).
+    const ledgerCharsForReplay = this.ledger?.charCount(turn.conversationKey ?? "") ?? 0;
+    const clientCharsForReplay = turn.fullTranscriptText.length;
+    // Any older history we hold is worth restoring — the first turn of a conversation can be only a
+    // few dozen chars, so a percentage- or absolute-slack threshold silently skipped exactly the
+    // short conversations this fix exists for. `mergeForReplay` already returns its input unchanged
+    // when there is nothing older than the client's anchor, so being permissive costs nothing.
+    const clientLooksTrimmed = ledgerCharsForReplay > clientCharsForReplay;
+    if (
+      turn.conversationKey &&
+      !turn.sideCall &&
+      (turn.incrementalUserText === undefined || ledgerKeyRecovered || clientLooksTrimmed)
+    ) {
       const ledgerTurns = this.ledger?.turns(turn.conversationKey) ?? [];
       if (ledgerTurns.length > 0) {
         const clientChars = turn.fullTranscriptText.length;
@@ -1147,6 +1282,8 @@ export class QuickExecutionEngine {
     let remainingWaitBudgetMs = 18_000;
     let retriedSameSlotConnLimit = false;
     let retriedTransientSameSlot = false;
+    // One-shot hint: re-lease the account that was just used (refresh retry / same-slot retry) without affinity.
+    let preferSlotId: string | undefined;
     let yieldedOutput = false;
     let hasEmittedClientText = false;
     let hasEmittedThinking = false;
@@ -1190,8 +1327,10 @@ export class QuickExecutionEngine {
             signal: turn.signal,
             maxWaitMs: Math.max(0, Math.min(15_000, remainingWaitBudgetMs)),
             ...(requiredAccountGroup ? { accountGroup: requiredAccountGroup } : {}),
+            ...(preferSlotId ? { preferSlotId } : {}),
           },
         );
+        preferSlotId = undefined;
         remainingWaitBudgetMs = Math.max(0, remainingWaitBudgetMs - (Date.now() - waitStartedAt));
         // Capture warm-session generation BEFORE reading chatAgentId / awaiting async ops so any
         // concurrent hot-switch during ensure/resolveModel/rephrase prevents stale WS parking.
@@ -1525,6 +1664,7 @@ export class QuickExecutionEngine {
               totalAuthRefreshRetries += 1;
               try {
                 await resolveOAuthAccessToken(parsedCred.oauth, true, lease.proxyUrl);
+                preferSlotId = lease.slotId;
                 if (!turn.stream && yieldedOutput) {
                   yield resetBufferedNonStreamState();
                 }
@@ -1590,11 +1730,6 @@ export class QuickExecutionEngine {
             keyPool.reportRateLimit(lease.apiKey, retryAfterMs);
           } else if (isProxyOrConnErr) {
             keyPool.reportTransientError(lease.apiKey);
-            // Evict ONLY this failed conversation's sticky binding (leaving all other healthy
-            // conversations on this account untouched) so retries never stay stuck on a busy/broken slot.
-            if (turn.conversationKey && !turn.sideCall) {
-              keyPool.affinityTable.evictConversation(turn.conversationKey);
-            }
           } else if (isAuthErr) {
             keyPool.reportAuthFailure(lease.apiKey, msg, { softCooldownFirst: true });
           }
@@ -1642,6 +1777,7 @@ export class QuickExecutionEngine {
           ) {
             retriedTransientSameSlot = true;
             excluded.delete(lease.apiKey);
+            preferSlotId = lease.slotId;
             const waitMs = 400 + Math.floor(Math.random() * 250);
             await new Promise<void>((resolve) => {
               const onAbort = () => {
@@ -1692,6 +1828,22 @@ export class QuickExecutionEngine {
           lease.release();
         }
       }
+    } catch (finalErr) {
+      // Configurable auxiliary-model fallback: upstream accounts are pure traffic. Once every
+      // account has failed (or the lease stage found none usable), an enabled auxiliary model may
+      // still complete a plain-text reply or a local tool call. It NEVER replaces a successful
+      // upstream turn and stays dormant unless AUX_MODEL_ENABLED=true.
+      if (!shouldUseAuxModel(finalErr, this.config)) throw finalErr;
+      if (yieldedOutput && !turn.stream) yield resetBufferedNonStreamState();
+      // Only expose outpost tools to the auxiliary model when the gateway can actually close the
+      // loop (OUTPOST_LOCAL_TOOLS_EXECUTE). Otherwise aux may emit a tool_use for a tool the client
+      // never declared, and nobody executes it — the client errors out on an unknown tool name.
+      const tools = await buildAuxiliaryToolSchemas(
+        turn.tools,
+        this.config.outpostLocalToolsExecute === true,
+        this.localToolsProvider,
+      );
+      yield* callAuxiliaryModel({ cfg: this.config, turn, tools, error: finalErr });
     } finally {
       unsubscribeGroupRename?.();
     }
@@ -1781,7 +1933,14 @@ export class QuickExecutionEngine {
       // prompts never starve medium/large toolsets down to bare tool names; PromptPipeline compacts the rest.
       return Math.min(rawWire, 22_000);
     })();
-    const toolBridgePrompt = buildToolBridgePrompt(turn.tools, turn.toolChoice, {
+    // Outpost local tools are bridge-only: merged into the custom_prompt schema block and the
+    // streaming whitelist below, but `turn.tools` / protocol output stay untouched.
+    const bridgeTools = await resolveBridgeTools(
+      this.config.outpostLocalToolsEnabled,
+      turn.tools,
+      this.localToolsProvider,
+    );
+    const toolBridgePrompt = buildToolBridgePrompt(bridgeTools, turn.toolChoice, {
       compactForCustomAgent: hasCustomAgent,
       preferClientToolsOverWorkspace: true,
       preferLocalToolsStrictly: true,
@@ -1881,6 +2040,17 @@ export class QuickExecutionEngine {
             ? recompacted.text
             : merged;
         }
+      }
+    }
+
+    // Gateway memory read: a cold turn (new conversation, account swap, restart) has no upstream
+    // thread that already knows the user's standing facts, so put them in front of the transcript.
+    // The ledger records `originalTranscriptText`, so this block is never persisted as history.
+    if (!isWarmIncremental && this.memory && turn.scope && !turn.sideCall) {
+      const block = this.memory.buildBlock(turn.scope);
+      if (block && !turn.fullTranscriptText.startsWith(MEMORY_BLOCK_OPEN)) {
+        turn.fullTranscriptText = block + turn.fullTranscriptText;
+        console.warn(JSON.stringify({ event: "gateway_memory_injected", scope: turn.scope, chars: block.length }));
       }
     }
 
@@ -2488,7 +2658,10 @@ export class QuickExecutionEngine {
     const allDeclaredToolNames = new Set<string>();
     const allowedToolNames = new Set<string>();
     const customToolNames = new Set<string>();
-    for (const t of turn.tools) {
+    // Use `bridgeTools` (turn tools + merged outpost tools) for the whitelist. The existing
+    // `isToolChoiceNone` / `forcedToolName` guards still apply, so outpost tools never override
+    // an explicit `tool_choice: "none"` or a specific forced tool.
+    for (const t of bridgeTools) {
       if (t.name) allDeclaredToolNames.add(t.name);
       if (t.wireName) allDeclaredToolNames.add(t.wireName);
       if (!isToolChoiceNone) {
@@ -2716,7 +2889,16 @@ export class QuickExecutionEngine {
       suppressRoutedHeader: turnOpts?.suppressRoutedHeader,
       prependThinkingRetrySeparator: turnOpts?.prependThinkingRetrySeparator,
       guardFastCloudToolHijack:
-        selection.agentMode === "fast" &&
+        // Holds the first ~600 chars so a bad opening (a cloud-tool invocation OR an
+        // environment-deflection answer) can still be retried before the client sees it. Kept on all
+        // tiers so the deflection retry has something to act on; the buffer is flushed unchanged
+        // whenever nothing matches, so a normal answer is byte-identical.
+        //
+        // HONEST STATUS: enabling this made the retry FIRE (verified in the log: ~7
+        // "deflecting to cloud/another device" retries in 32 probes), but it did NOT measurably lower
+        // the deflection rate — A/B on the same 24-probe battery gave 12/24 with the retry vs 13/24
+        // without. The model simply answers the same way when asked again. Left enabled because it
+        // is the correct hook for any future correction that does work, and because it costs nothing.
         hasActiveClientTools &&
         attachments.length === 0 &&
         !hasThreadAttachments &&

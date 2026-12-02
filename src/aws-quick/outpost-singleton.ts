@@ -1,6 +1,11 @@
 import net from "node:net";
 import { parseOAuthCredential, type OAuthCredential } from "./oauth-client.js";
-import { OutpostHandle } from "./outpost-client.js";
+import {
+  normalizeOutpostToolDefinitions,
+  OutpostHandle,
+  type OutpostLocalToolsResponse,
+} from "./outpost-client.js";
+import type { NormalizedTool } from "../core/types.js";
 import { parseWebCurlOrCredential, type WebCookieCredential } from "./web-client.js";
 
 let sharedOutpost: OutpostHandle | null = null;
@@ -62,6 +67,32 @@ export async function withSharedOutpostLock<T>(fn: (outpost: OutpostHandle) => P
   } finally {
     release();
   }
+}
+
+/** Normalized local tool definitions exposed by the shared outpost agent. */
+export async function getOutpostLocalToolDefinitions(): Promise<NormalizedTool[]> {
+  return withSharedOutpostLock(async (outpost) => {
+    const response: OutpostLocalToolsResponse = await outpost.listLocalTools();
+    return normalizeOutpostToolDefinitions(response.tools);
+  });
+}
+
+/** Invokes a local tool through the shared outpost agent. */
+export async function invokeOutpostLocalTool(
+  toolName: string,
+  args: Record<string, unknown>,
+): Promise<unknown> {
+  return withSharedOutpostLock((outpost) => outpost.invokeLocalTool(toolName, args));
+}
+
+/** Returns the folders the shared outpost agent is allowed to access. */
+export async function getOutpostAllowedFolders(): Promise<unknown> {
+  return withSharedOutpostLock((outpost) => outpost.getAllowedFolders());
+}
+
+/** Allows a local folder on the shared outpost agent. */
+export async function allowOutpostFolder(folderPath: string): Promise<unknown> {
+  return withSharedOutpostLock((outpost) => outpost.allowLocalFolder(folderPath));
 }
 
 export function stopSharedOutpost(): void {

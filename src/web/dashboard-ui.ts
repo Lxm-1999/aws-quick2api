@@ -3,7 +3,7 @@
  * Monochrome Geist/Linear engineering aesthetic:
  *  - Overview, Real-Time Request Logs (with Account Filter & Chat-Block Drawer),
  *  - Credentials & Quotas, Model Access Control (Single & Batch Enable/Disable),
- *  - Routing & Sticky Affinity, and Live Playground.
+ *  - Routing & Agent Templates, and Live Playground.
  */
 export function renderDashboardHtml(dashboardPath = "/dashboard", nonce = ""): string {
   const serializedDashPath = JSON.stringify(dashboardPath).replace(/</g, "\\u003c");
@@ -323,6 +323,13 @@ export function renderDashboardHtml(dashboardPath = "/dashboard", nonce = ""): s
     .brand-ver { font-size: 10.5px; color: var(--fg-muted); margin-left: auto; flex-shrink: 0; }
 
     .nav-list { display: flex; flex-direction: column; gap: 2px; }
+    .nav-sep {
+      height: 1px; background: var(--border); margin: 10px 4px 8px;
+    }
+    .nav-sep-lbl {
+      font-size: 10.5px; font-weight: 600; letter-spacing: 0.04em; color: var(--fg-faint);
+      padding: 0 10px; margin-bottom: 4px; text-transform: uppercase;
+    }
     .nav-item {
       width: 100%; justify-content: flex-start; border: 1px solid transparent; background: transparent;
       color: var(--fg-muted); padding: 7px 10px; border-radius: 6px; font-size: 13px; font-weight: 500;
@@ -883,6 +890,78 @@ export function renderDashboardHtml(dashboardPath = "/dashboard", nonce = ""): s
       cursor: help; vertical-align: middle;
     }
 
+    /* Error fallback channel: compact left-aligned form, no left description column */
+    .aux-form { padding: 16px 18px 18px; display: flex; flex-direction: column; gap: 16px; }
+    .aux-form-row { display: flex; align-items: flex-end; gap: 14px; flex-wrap: wrap; }
+    .aux-form-row + .aux-form-row { border-top: 1px solid var(--border); padding-top: 16px; }
+    .aux-form-field { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
+    .aux-form-field > label {
+      display: flex; align-items: center; gap: 5px;
+      font-size: 11.5px; font-weight: 500; color: var(--fg-muted); white-space: nowrap;
+    }
+    .aux-form-field > label[title] { cursor: help; text-decoration: underline dotted var(--fg-faint); text-underline-offset: 3px; }
+    .aux-form-field > input, .aux-form-field > select { width: 100%; }
+    /* Widths follow how much text each field actually holds. */
+    .aux-form-field.aux-grow { flex: 1 1 240px; }
+    /* URL and key hold a normal endpoint/secret; they never stretch to fill the row. */
+    .aux-form-field.aux-wide { flex: 0 1 280px; width: 280px; }
+    .aux-form-field.aux-smart { flex: 0 0 76px; }
+    .aux-form-field.aux-getkey { flex: 0 0 auto; }
+    .aux-form-field.aux-proto { flex: 0 0 208px; width: 208px; }
+    .aux-form-field.aux-modelid { flex: 0 1 230px; min-width: 180px; }
+    .aux-form-field.aux-trigger { flex: 0 0 208px; width: 208px; }
+    .aux-form-field.aux-num { flex: 0 0 132px; width: 132px; }
+    .aux-form-field.aux-toggle-field { flex: 0 0 84px; }
+    .aux-form-field.aux-test-field { flex: 1 1 auto; }
+    .aux-form-field.aux-test-field .aux-btn-row { align-items: center; gap: 12px; }
+    .aux-form-field.aux-test-field .aux-btn-row > button { height: 32px; padding: 0 16px; font-size: 12.5px; }
+    .aux-form-field.aux-actions { flex: 0 0 auto; }
+    .aux-form-field.aux-levels { flex: 0 0 auto; }
+    .aux-switch-field { display: flex; align-items: center; height: 32px; gap: 8px; }
+    .aux-switch-lbl { font-size: 12.5px; color: var(--fg); white-space: nowrap; }
+    #cfgAuxModelApiKey {
+      letter-spacing: 0.05em;
+      font-family: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+    }
+    .aux-link-btn {
+      display: inline-flex; align-items: center; justify-content: center; flex-shrink: 0;
+      height: 32px; padding: 0 11px; border: 1px solid var(--border); border-radius: 6px;
+      background: var(--panel); color: var(--fg-muted);
+      font-size: 11.5px; font-weight: 500; white-space: nowrap; text-decoration: none;
+      transition: color 0.12s, border-color 0.12s, background-color 0.12s;
+    }
+    .aux-link-btn:hover {
+      color: var(--fg); border-color: var(--border-strong); background: var(--panel-hover);
+      text-decoration: none;
+    }
+    .aux-chip-row { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; min-height: 32px; }
+    .aux-chip-sep { display: inline-block; width: 1px; height: 16px; background: var(--border); margin: 0 5px; }
+    .aux-chip {
+      height: 28px; padding: 0 11px; border-radius: 999px;
+      border: 1px solid var(--border); background: var(--panel); color: var(--fg-muted);
+      font-size: 11.5px; font-weight: 500; cursor: pointer; user-select: none; white-space: nowrap;
+      transition: color 0.12s, border-color 0.12s, background-color 0.12s;
+    }
+    .aux-chip:hover { color: var(--fg); border-color: var(--border-strong); background: var(--panel-hover); }
+    .aux-chip.on { color: var(--cta-fg); background: var(--cta-bg); border-color: var(--cta-bg); }
+    .aux-chip.on:hover { color: var(--cta-fg); background: var(--cta-hover); border-color: var(--cta-hover); }
+    .aux-toggle {
+      display: inline-flex; align-items: center; gap: 6px; height: 30px; padding: 0 13px;
+      border: 1px solid var(--border); border-radius: 999px; background: var(--panel); color: var(--fg-muted);
+      font-size: 12px; line-height: 1; cursor: pointer; user-select: none; white-space: nowrap;
+      transition: color 0.12s, border-color 0.12s, background-color 0.12s;
+    }
+    .aux-toggle:hover { color: var(--fg); border-color: var(--border-strong); }
+    .aux-toggle input { margin: 0; width: 13px; height: 13px; accent-color: var(--ok); cursor: pointer; }
+    .aux-toggle:has(input:checked) { color: var(--fg); border-color: rgba(16,185,129,0.55); background: rgba(16,185,129,0.10); }
+    .aux-toggle:has(input:checked) input { accent-color: var(--ok); }
+    .aux-lbl-hint { font-size: 10.5px; color: var(--fg-faint); font-weight: 400; margin-left: 2px; cursor: help; }
+    .aux-btn-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+    .aux-test-inline { font-size: 11.5px; color: var(--fg-muted); }
+    .aux-test-inline.ok { color: var(--ok); }
+    .aux-test-inline.fail { color: var(--err); font-weight: 500; }
+    .aux-test-inline.busy { color: var(--fg-muted); }
+
     /* Plain-language Diagnostic Banner in Trace Drawer */
     .diag-banner {
       padding: 10px 12px; border-radius: 8px; font-size: 12px; line-height: 1.55;
@@ -1344,12 +1423,26 @@ export function renderDashboardHtml(dashboardPath = "/dashboard", nonce = ""): s
           </button>
           <button class="nav-item" data-tab="routing">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor"><circle cx="18" cy="5" r="3"/><circle cx="6" cy="12" r="3"/><circle cx="18" cy="19" r="3"/><line x1="8.59" y1="13.51" x2="15.42" y2="17.49"/><line x1="15.41" y1="6.51" x2="8.59" y2="10.49"/></svg>
-            路由与亲和策略
+            路由与 Agent 策略
           </button>
           <button class="nav-item" data-tab="logs">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor"><polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/></svg>
             实时请求日志
             <span class="nav-count mono" id="navLogCount">0</span>
+          </button>
+          <div class="nav-sep" role="separator"></div>
+          <div class="nav-sep-lbl" id="navGroupLbl">Quick 增强</div>
+          <button class="nav-item" data-tab="memory">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor"><path d="M4 6a8 3 0 0 1 16 0v12a8 3 0 0 1-16 0z"/><path d="M4 6a8 3 0 0 0 16 0M4 12a8 3 0 0 0 16 0"/></svg>
+            Quick 本地记忆库
+          </button>
+          <button class="nav-item" data-tab="auxmodel">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor"><path d="M12 2l2.4 5.6L20 10l-5.6 2.4L12 18l-2.4-5.6L4 10l5.6-2.4z"/><path d="M18 17l.9 2.1L21 20l-2.1.9L18 23l-.9-2.1L15 20l2.1-.9z"/></svg>
+            错误兜底模型
+          </button>
+          <button class="nav-item" data-tab="localtools">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor"><rect x="3" y="4" width="18" height="14" rx="2"/><path d="M8 21h8M12 18v3M7 9h.01M11 9h6M7 13h.01M11 13h4"/></svg>
+            本地工具自主
           </button>
         </nav>
       </div>
@@ -1512,6 +1605,211 @@ export function renderDashboardHtml(dashboardPath = "/dashboard", nonce = ""): s
           </div>
         </div>
 
+        <!-- TAB: AWS MEMORY VAULT -->
+        <div class="view-pane" id="pane-memory">
+          <div class="panel-box">
+            <div class="panel-hdr">
+              <div>
+                <h2>Quick 本地记忆库（网关本地）</h2>
+                <p>账号只提供流量。事实按网关子 Key / 项目作用域保存，换账号、重启、新开对话都不丢。</p>
+              </div>
+              <button id="memRefreshBtn">刷新</button>
+            </div>
+            <div id="memStats" style="display:flex;gap:18px;flex-wrap:wrap;margin:4px 0 14px;color:var(--fg-muted);font-size:12px;"></div>
+            <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:end;margin-bottom:12px;">
+              <label style="min-width:180px;">作用域 / 项目
+                <input id="memScopeInput" type="text" placeholder="留空=master；或填 master:proj_xxx" style="width:100%;margin-top:4px;" />
+              </label>
+              <label style="min-width:180px;">项目标签（如 666）
+                <input id="memProjectLabelInput" type="text" placeholder="666" style="width:100%;margin-top:4px;" />
+              </label>
+              <label style="min-width:260px;">项目本地路径
+                <input id="memProjectRootInput" type="text" placeholder="C:/work/666" style="width:100%;margin-top:4px;" />
+              </label>
+              <label style="flex:1;min-width:260px;">新记忆（显式“记住 …”也可由聊天自动写入）
+                <input id="memFactInput" type="text" placeholder="记住：发布暗号是 XXX" style="width:100%;margin-top:4px;" />
+              </label>
+              <button class="btn-solid" id="memAddBtn">保存事实</button>
+            </div>
+            <div class="table-wrap">
+              <table>
+                <thead><tr><th>作用域</th><th>事实</th><th>来源</th><th>更新时间</th><th>操作</th></tr></thead>
+                <tbody id="memFactsBody"></tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+
+        <!-- TAB: LOCAL TOOL AUTONOMY -->
+        <div class="view-pane" id="pane-localtools">
+          <div class="panel-box">
+            <div class="panel-hdr">
+              <div>
+                <h2>本地工具自主化</h2>
+                <p>账号只走流量；这里配置 headless outpost 本地工具发现、网关代执行和项目路径同步。真机可列出 41 个工具。</p>
+              </div>
+              <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+                <button id="outpostRefreshBtn">列出工具</button>
+                <span id="outpostCount" class="mono">—</span>
+              </div>
+            </div>
+            <div class="table-wrap">
+              <table>
+                <thead><tr><th>工具名</th><th>说明</th><th>参数 Schema</th></tr></thead>
+                <tbody id="outpostToolsBody"></tbody>
+              </table>
+            </div>
+            <div style="margin-top:14px;display:flex;gap:8px;flex-wrap:wrap;align-items:end;">
+              <label style="min-width:220px;">工具名<input id="outpostToolNameInput" type="text" value="folder_list" style="width:100%;margin-top:4px;" /></label>
+              <label style="flex:1;min-width:320px;">arguments JSON<input id="outpostArgsInput" type="text" value='{"path":"C:/work/666"}' style="width:100%;margin-top:4px;" /></label>
+              <button class="btn-solid" id="outpostInvokeBtn">调用测试</button>
+            </div>
+            <pre id="outpostResult" style="white-space:pre-wrap;max-height:320px;overflow:auto;background:var(--bg-2);padding:12px;border-radius:8px;margin-top:12px;"></pre>
+          </div>
+          <div class="panel-box" style="margin-top:14px;">
+            <div class="panel-hdr"><div><h2>本地工具开关与项目路径</h2><p>工具发现、网关代执行、所有 OAuth 账号共享的项目路径都在这里配置，保存后热生效并写入 .env（如可写）。</p></div><span class="autosave-pill saved" id="localToolsSaveStatus" aria-live="polite">✓ 已自动保存</span></div>
+            <div class="setting-row">
+              <div class="setting-info"><h3>headless outpost</h3><p>发现工具后模型可看到 41 个 schema；代执行开启后网关执行 &lt;tool_call&gt; 并回灌 [TOOL_RESULT]。</p></div>
+              <div style="display:flex;gap:14px;flex-wrap:wrap;align-items:center;">
+                <label style="display:flex;gap:6px;align-items:center;"><input type="checkbox" id="cfgOutpostToolsEnabled" aria-label="发现本地工具" /> 发现工具</label>
+                <label style="display:flex;gap:6px;align-items:center;"><input type="checkbox" id="cfgOutpostExecuteEnabled" aria-label="网关代执行本地工具" /> 网关代执行</label>
+              </div>
+            </div>
+            <div class="setting-row">
+              <div class="setting-info"><h3>项目路径同步</h3><p>显式 roots；新账号加入网关时按同一批路径同步。禁止空值/盘符根/相对路径。</p></div>
+              <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;">
+                <label class="switch"><input type="checkbox" id="cfgWorkspaceSyncEnabled" aria-label="开启项目路径同步" /><span class="slider"></span></label>
+                <textarea id="cfgWorkspaceSyncRoots" rows="2" placeholder='[{"label":"666","absPath":"C:/work/666"}]' style="min-width:340px;width:420px;font-family:monospace;"></textarea>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- TAB: ERROR FALLBACK MODEL -->
+        <div class="view-pane" id="pane-auxmodel">
+          <div class="panel-box">
+            <div class="panel-hdr">
+              <div>
+                <h2>错误兜底模型</h2>
+                <p>上游账号只走流量；只有失败或受限时才由这条渠道接管。</p>
+              </div>
+              <div class="aux-btn-row">
+                <button type="button" id="auxModelSaveBtn" class="btn-solid">保存配置</button>
+              </div>
+            </div>
+
+            <div class="aux-form">
+              <!-- 第一行：智能配置 / Base URL / API Key / API协议 -->
+              <div class="aux-form-row aux-row-1">
+                <div class="aux-form-field aux-smart">
+                  <label title="按模型自动推断上下文与输出上限">智能配置</label>
+                  <div class="aux-switch-field">
+                    <label class="switch"><input type="checkbox" id="cfgAuxSmartEnabled" aria-label="智能配置" checked /><span class="slider"></span></label>
+                  </div>
+                </div>
+                <div class="aux-form-field aux-wide">
+                  <label for="cfgAuxModelBaseUrl">Base URL</label>
+                  <input id="cfgAuxModelBaseUrl" type="text" placeholder="https://apihub.agnes-ai.com/v1" spellcheck="false" />
+                </div>
+                <div class="aux-form-field aux-wide">
+                  <label for="cfgAuxModelApiKey">API Key</label>
+                  <input id="cfgAuxModelApiKey" type="text" placeholder="************" autocomplete="new-password" spellcheck="false" />
+                </div>
+                <div class="aux-form-field aux-getkey">
+                  <label>&nbsp;</label>
+                  <a class="aux-link-btn" href="https://platform.agnes-ai.com/settings/apiKeys" target="_blank" rel="noopener noreferrer">获取免费 KEY</a>
+                </div>
+                <div class="aux-form-field aux-proto">
+                  <label for="cfgAuxModelProtocol">API 协议</label>
+                  <select id="cfgAuxModelProtocol" aria-label="兜底模型 API 协议">
+                    <option value="openai-chat">OpenAI Chat</option>
+                    <option value="openai-responses">OpenAI Responses</option>
+                    <option value="anthropic-messages">Anthropic Messages</option>
+                  </select>
+                </div>
+              </div>
+
+              <!-- 第二行：模型 ID / 上下文窗口 / token 输出 / 推理强度 -->
+              <div class="aux-form-row aux-row-2">
+                <div class="aux-form-field aux-modelid">
+                  <label for="cfgAuxModelId">模型 ID</label>
+                  <input id="cfgAuxModelId" type="text" placeholder="agnes-3.0-flash" maxlength="64" spellcheck="false" />
+                </div>
+                <div class="aux-form-field aux-num">
+                  <label for="cfgAuxContextWindow">上下文窗口</label>
+                  <input id="cfgAuxContextWindow" type="number" min="1" placeholder="512000" />
+                </div>
+                <div class="aux-form-field aux-num">
+                  <label for="cfgAuxMaxOutputTokens">Token 输出</label>
+                  <input id="cfgAuxMaxOutputTokens" type="number" min="1" placeholder="64000" />
+                </div>
+                <div class="aux-form-field aux-levels">
+                  <label>推理强度</label>
+                  <div class="aux-chip-row" id="auxReasoningLevels" role="group" aria-label="推理强度"></div>
+                  <select id="cfgAuxModelEffort" aria-label="兜底模型默认推理等级" data-no-enhance="1" style="display:none;">
+                    <option value="off" selected>Off</option>
+                    <option value="low">Low</option>
+                    <option value="medium">Medium</option>
+                    <option value="high">High</option>
+                    <option value="xhigh">XHigh</option>
+                    <option value="max">Max</option>
+                  </select>
+                </div>
+              </div>
+
+              <!-- 第三行：高级配置（模型能力） -->
+              <div class="aux-form-row aux-row-3">
+                <div class="aux-form-field aux-grow">
+                  <label>高级配置 · 模型能力</label>
+                  <div class="aux-chip-row">
+                    <label class="aux-toggle"><input type="checkbox" id="cfgAuxInputText" checked /> 文本</label>
+                    <label class="aux-toggle"><input type="checkbox" id="cfgAuxInputImage" /> 图片</label>
+                    <label class="aux-toggle"><input type="checkbox" id="cfgAuxInputVideo" /> 视频</label>
+                    <label class="aux-toggle"><input type="checkbox" id="cfgAuxInputAudio" /> 音频</label>
+                    <label class="aux-toggle"><input type="checkbox" id="cfgAuxInputPdf" /> PDF</label>
+                    <span class="aux-chip-sep"></span>
+                    <label class="aux-toggle"><input type="checkbox" id="cfgAuxCapStructured" /> 结构化输出</label>
+                    <label class="aux-toggle"><input type="checkbox" id="cfgAuxCapSearch" /> 原生联网搜索</label>
+                    <label class="aux-toggle"><input type="checkbox" id="cfgAuxCapSystemMsg" /> 对话中系统消息</label>
+                  </div>
+                </div>
+              </div>
+
+              <!-- 第四行：触发 / 超时 / 输出上限 / 开启兜底 / 测试 -->
+              <div class="aux-form-row aux-row-4">
+                <div class="aux-form-field aux-trigger">
+                  <label for="cfgAuxModelTrigger">触发条件</label>
+                  <select id="cfgAuxModelTrigger" aria-label="兜底触发条件">
+                    <option value="errors">上游失败时</option>
+                    <option value="always">总是先试兜底</option>
+                  </select>
+                </div>
+                <div class="aux-form-field aux-num">
+                  <label for="cfgAuxModelTimeoutMs">超时（ms）</label>
+                  <input id="cfgAuxModelTimeoutMs" type="number" min="1000" step="1000" placeholder="60000" />
+                </div>
+                <div class="aux-form-field aux-num">
+                  <label for="cfgAuxModelMaxOutputChars" title="兜底回复保留的最大字符数；填 0 表示不截断">最大输出字符</label>
+                  <input id="cfgAuxModelMaxOutputChars" type="number" min="0" step="1000" placeholder="0" />
+                </div>
+                <div class="aux-form-field aux-toggle-field">
+                  <label title="关闭后该渠道不会被调用">开启兜底</label>
+                  <div class="aux-switch-field">
+                    <label class="switch"><input type="checkbox" id="cfgAuxModelEnabled" aria-label="开启兜底" checked /><span class="slider"></span></label>
+                  </div>
+                </div>
+                <div class="aux-form-field aux-test-field">
+                  <label>&nbsp;</label>
+                  <div class="aux-btn-row">
+                    <button type="button" id="auxModelTestBtn">测试模型</button>
+                    <span id="auxModelTestResult" class="mono aux-test-inline">未测试</span>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+
         <!-- TAB 2: REAL-TIME REQUEST LOGS -->
         <div class="view-pane" id="pane-logs">
           <div class="panel-box">
@@ -1562,7 +1860,7 @@ export function renderDashboardHtml(dashboardPath = "/dashboard", nonce = ""): s
             <div class="panel-hdr">
               <div>
                 <h2>AWS Quick 凭证管理</h2>
-                <p>支持网页 OAuth 授权（90天自动续期）、Cookie 导入、独立出口代理与云端会话一键清理</p>
+                <p>账号只提供流量，不承载上下文；记忆在「Quick 本地记忆库」按网关子 Key / 项目保存。支持网页 OAuth 授权（90天自动续期）、Cookie 导入、独立出口代理与云端会话一键清理。</p>
               </div>
               <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
                 <button type="button" id="credManageGroupsBtn">分组管理</button>
@@ -1796,7 +2094,7 @@ export function renderDashboardHtml(dashboardPath = "/dashboard", nonce = ""): s
           </div>
         </div>
 
-        <!-- TAB 5: ROUTING & AFFINITY -->
+        <!-- TAB 5: ROUTING & AGENT POLICIES -->
         <div class="view-pane" id="pane-routing">
           <div class="panel-box">
             <div class="panel-hdr">
@@ -1813,25 +2111,13 @@ export function renderDashboardHtml(dashboardPath = "/dashboard", nonce = ""): s
             <div class="setting-row">
               <div class="setting-info">
                 <h3>多账号分配方式</h3>
-                <p>决定每次对话交给哪个账号处理。推荐「智能按余量分配」，自动挑额度最充足、当前最空闲的健康账号。</p>
+                <p>账号只承担流量，不保存上下文；记忆保存在网关本地。推荐「智能按余量分配」，自动挑额度最充足、当前最空闲的健康账号。</p>
               </div>
               <select id="cfgLbStrategy" style="width:264px;min-width:264px;flex-shrink:0;" aria-label="多账号分配方式">
                 <option value="quota-aware">智能按余量分配（推荐 · 最空闲）</option>
                 <option value="least-busy">按空闲优先（谁最闲给谁）</option>
                 <option value="round-robin">依次轮流使用（均匀轮询）</option>
               </select>
-            </div>
-
-            <div class="setting-row">
-              <div class="setting-info">
-                <h3>同一对话固定用同一账号</h3>
-                <p>开启后，同一个聊天窗口在有效期内会一直用同一个账号续聊（响应更快、上下文不断层）；原账号没额度或限流时会自动换到其他健康账号。</p>
-              </div>
-              <div style="display:flex;align-items:center;gap:12px;">
-                <label for="cfgAffinityTtl" style="font-size:12px;color:var(--fg-muted);">保留时长(秒):</label>
-                <input id="cfgAffinityTtl" type="number" min="60" max="86400" style="width:90px;" class="mono" />
-                <label class="switch"><input type="checkbox" id="cfgAffinityEnabled" aria-label="开启粘性会话" /><span class="slider"></span></label>
-              </div>
             </div>
 
             <div class="setting-row">
@@ -1885,30 +2171,6 @@ export function renderDashboardHtml(dashboardPath = "/dashboard", nonce = ""): s
                 <option value="whitelist">白名单瘦身（重型 IDE / smart 推荐）</option>
                 <option value="strip">纯净模式（抗误拦最强 · 仅保留工具）</option>
               </select>
-            </div>
-          </div>
-
-          <div class="panel-box">
-            <div class="panel-hdr">
-              <div>
-                <h2>当前固定绑定的活跃对话</h2>
-                <p>查看哪些对话窗口正在固定复用哪个账号，清空后会重新自由分配</p>
-              </div>
-              <button id="clearAffinityBtn">清空绑定</button>
-            </div>
-            <div class="table-wrap">
-              <table>
-                <thead>
-                  <tr>
-                    <th>对话标识 (Conversation Key)</th>
-                    <th>绑定账号</th>
-                    <th>复用次数</th>
-                    <th>最近活跃</th>
-                    <th>剩余时间</th>
-                  </tr>
-                </thead>
-                <tbody id="affinityTableBody"></tbody>
-              </table>
             </div>
           </div>
         </div>
@@ -2435,13 +2697,13 @@ export function renderDashboardHtml(dashboardPath = "/dashboard", nonce = ""): s
 
     const $ = (id) => document.getElementById(id);
 
+    // Auxiliary model channel UI state (mirrors features.auxModelSettings; apiKey stays separate).
+    const AUX_REASONING_LEVELS = ["off", "low", "medium", "high", "xhigh", "max"];
+    let auxLevelsState = ["off", "low", "medium", "high", "xhigh", "max"];
+
     const EN_STATIC = {
       "全量模型权限总表": "Full Model Access Matrix",
       "一键切换模型启用状态，或使用批量操作进行白名单管控": "Toggle individual model availability or batch-manage allowlists",
-      "当前内存中会话哈希与上游账号绑定映射": "Live in-memory mapping between conversation hashes and upstream accounts",
-      "暂无活跃的粘性会话（请求发起后会自动在此建立绑定）": "No active sticky sessions (bindings are established automatically upon request)",
-      "展示会话指纹与上游账号的实时绑定关系": "Live mapping between conversation hashes and upstream account slots",
-      "多账号调度、亲和性与熔断策略": "Routing, Sticky Affinity & Circuit Breakers",
       "所有配置修改后立即热生效并自动持久化保存，无需手动点击保存或重启服务": "Every setting takes effect immediately and saves automatically — no manual save or restart needed",
       "✓ 已自动保存": "✓ Auto-saved",
       "保存路由配置": "Save Routing",
@@ -2499,7 +2761,7 @@ export function renderDashboardHtml(dashboardPath = "/dashboard", nonce = ""): s
       "凭证与额度池": "Credentials & Quotas",
       "网关子密钥管理": "Client Sub-Keys",
       "模型权限管理": "Model Access",
-      "路由与亲和策略": "Routing & Affinity",
+      "路由与 Agent 策略": "Routing & Agent Policies",
       "在线测试与接入": "Playground & Setup",
       "改密": "Password",
       "退出": "Sign Out",
@@ -2603,27 +2865,16 @@ export function renderDashboardHtml(dashboardPath = "/dashboard", nonce = ""): s
       "账号分配与防误拦策略": "Account Routing & Safety Policies",
       "保存配置": "Save Settings",
       "多账号分配方式": "Account Distribution",
-      "决定每次对话交给哪个账号处理。推荐「智能按余量分配」，自动挑额度最充足、当前最空闲的健康账号。": "Controls which account handles each request. Smart Quota-Aware (recommended) picks the healthiest account with the most headroom and lowest concurrency.",
+      "账号只承担流量，不保存上下文；记忆保存在网关本地。推荐「智能按余量分配」，自动挑额度最充足、当前最空闲的健康账号。": "Accounts carry traffic only and do not store context; memory stays local to the gateway. Smart Quota-Aware (recommended) picks the healthiest account with the most headroom and lowest concurrency.",
       "智能按余量分配（推荐 · 最空闲）": "Smart Quota-Aware (Recommended)",
       "按空闲优先（谁最闲给谁）": "Least Busy First",
       "依次轮流使用（均匀轮询）": "Round-Robin",
-      "同一对话固定用同一账号": "Pin Conversation to Same Account",
-      "开启后，同一个聊天窗口在有效期内会一直用同一个账号续聊（响应更快、上下文不断层）；原账号没额度或限流时会自动换到其他健康账号。": "Keeps the same chat window pinned to one healthy account within TTL for faster warm turns; fails over automatically on exhaustion or rate limits.",
-      "保留时长(秒):": "TTL (s):",
       "账号失效或没额度时自动跳过": "Auto-Skip Exhausted or Expired Accounts",
       "某个账号额度用完或登录过期时，当前对话会无感切到其他健康账号继续回答，同时自动暂停故障账号（等额度重置后会自动恢复）。": "Seamlessly fails over mid-request to another healthy account when an account runs out of quota or expires, and pauses it until reset.",
       "无痕隐私模式（不留云端记录）": "Incognito Privacy Mode (No Cloud History)",
       "默认开启。聊天内容不会保存到 AWS Quick 云端历史记录，隐私更安全；如果关闭，对话会留在云端，之后可在「凭证与额度池」一键清空。": "On by default. Keeps chats out of AWS Quick cloud history; when disabled, chats stay in cloud history until cleared from Credentials.",
       "自动配置编程专用助手": "Auto-Configure Coding Assistant",
       "默认开启。首次使用新账号时自动创建并绑定轻量编程助手，让写代码和调用工具更稳定；点右侧可自定义默认提示词。": "On by default. Automatically creates and binds a lightweight coding assistant for new accounts to improve coding & tool-call reliability.",
-      "当前固定绑定的活跃对话": "Active Pinned Conversations",
-      "查看哪些对话窗口正在固定复用哪个账号，清空后会重新自由分配": "See which conversations are currently pinned to which account slots; clearing re-enables free routing",
-      "清空绑定": "Clear Bindings",
-      "对话标识 (Conversation Key)": "Conversation Key",
-      "绑定账号": "Pinned Account",
-      "复用次数": "Reuse Hits",
-      "最近活跃": "Last Active",
-      "剩余时间": "Remaining TTL",
       "发送测试": "Send Test",
       "点击「发送测试」查看实时返回结果与实际路由模型...": "Click Send Test to inspect live response and routed model...",
       "请求诊断（仅元数据）": "Trace Diagnostics (Metadata Only)",
@@ -3175,6 +3426,19 @@ export function renderDashboardHtml(dashboardPath = "/dashboard", nonce = ""): s
       return data;
     }
 
+    // Probe endpoints return 200/502 with a structured body; a non-2xx status is itself a
+    // meaningful result, so parse it instead of letting api() throw it away.
+    async function apiProbe(path, body) {
+      const headers = Object.assign({ "Content-Type": "application/json", "X-Console-CSRF": "1", "X-Console-Lang": currentLang }, sessionBearer ? { Authorization: "Bearer " + sessionBearer } : {});
+      const res = await fetch(basePath + path, { method: "POST", credentials: "same-origin", headers, body: JSON.stringify(body) });
+      const data = await res.json().catch(() => ({}));
+      if (res.status === 401) {
+        showLoginGate();
+        throw new Error((data.error && data.error.message) || tr("登录会话已过期", "Session expired"));
+      }
+      return data;
+    }
+
     let isInitialSetupMode = false;
     function applyLoginGateMode(setupMode) {
       isInitialSetupMode = Boolean(setupMode);
@@ -3222,7 +3486,9 @@ export function renderDashboardHtml(dashboardPath = "/dashboard", nonce = ""): s
       credentials: () => tr("凭证与额度池", "Credentials & Quotas"),
       clientkeys: () => tr("网关子密钥管理", "Client Sub-Keys"),
       models: () => tr("模型权限管理", "Model Access"),
-      routing: () => tr("路由与亲和策略", "Routing & Affinity")
+      localtools: () => tr("本地工具自主", "Local Tool Autonomy"),
+      memory: () => tr("Quick 本地记忆库", "Quick Local Memory"),
+      auxmodel: () => tr("错误兜底模型", "Error Fallback Model"),      routing: () => tr("路由与 Agent 策略", "Routing & Agent Policies")
     };
 
     function switchTab(tab) {
@@ -3233,6 +3499,14 @@ export function renderDashboardHtml(dashboardPath = "/dashboard", nonce = ""): s
       $("topbarTitle").textContent = tabTitles[tab] ? tabTitles[tab]() : tr("控制台", "Console");
       if (tab === "logs") fetchLogs();
       if (tab === "models" && modelsCatalogCache.length === 0) loadModelsCatalog();
+      if (tab === "memory") void loadMemoryVault();
+      if (tab === "localtools") void loadOutpostTools();
+      // Opening the fallback page always shows a fresh connectivity state, then the heartbeat keeps it current.
+      if (tab === "auxmodel") {
+        window.setTimeout(() => {
+          if (activeTab === "auxmodel" && lastConsoleData) void runAuxModelTest({ silent: true });
+        }, 400);
+      }
       if (tab === "clientkeys") {
         loadClientKeys();
         if (modelsCatalogCache.length === 0) loadModelsCatalog();
@@ -3989,7 +4263,6 @@ export function renderDashboardHtml(dashboardPath = "/dashboard", nonce = ""): s
       const usage = data.gatewaySessionUsage || data;
       const settings = data.settings || {};
       window.__globalChatAgentId = settings.chatAgentId || "";
-      const affinities = data.affinities || [];
       const tot = usage.totals || {};
 
       const enabledCount = pool.filter((s) => s.enabled).length;
@@ -4024,7 +4297,6 @@ export function renderDashboardHtml(dashboardPath = "/dashboard", nonce = ""): s
           '<td>' + buildQuotaCellWithRefreshHtml(s, isSyncing) + '</td>' +
           '<td class="mono" style="font-size:11.5px;">' +
             '<div>' + esc(tr('调度 ', 'Req ') + fmt(s.totalSelected) + ' · 429: ' + fmt(s.rateLimitHits) + ' · ' + tr('会话 ', 'Sess ') + (typeof s.cloudSessionCount === 'number' ? s.cloudSessionCount : '—')) + '</div>' +
-            '<div style="color:var(--fg-muted);font-size:11px;margin-top:2px;">' + esc(tr('粘性 ', 'Sticky ') + fmt(s.stickySessions) + tr(' · 命中 ', ' · Hits ') + fmt(s.affinityHits)) + '</div>' +
           '</td>' +
         '</tr>';
       }).join("") + (onlinePool.length > ovLimit
@@ -4034,8 +4306,6 @@ export function renderDashboardHtml(dashboardPath = "/dashboard", nonce = ""): s
       renderCredTable();
 
       if (settings.lbStrategy) { $("cfgLbStrategy").value = settings.lbStrategy; syncSelectUi($("cfgLbStrategy")); }
-      $("cfgAffinityEnabled").checked = settings.sessionAffinityEnabled !== false;
-      $("cfgAffinityTtl").value = settings.sessionAffinityTtlSeconds || 3600;
       $("cfgAutoDisable").checked = settings.autoDisableExhaustedKeys !== false;
       if ($("cfgIncognitoMode")) $("cfgIncognitoMode").checked = settings.incognitoMode !== false;
       if ($("cfgAutoEnsureCodingAgent")) $("cfgAutoEnsureCodingAgent").checked = settings.autoEnsureCodingAgent !== false;
@@ -4045,6 +4315,17 @@ export function renderDashboardHtml(dashboardPath = "/dashboard", nonce = ""): s
         $("cfgShowRoutedModel").value = settings.showRoutedModelInThinking || "true";
         syncSelectUi($("cfgShowRoutedModel"));
       }
+
+      const features = settings.features || {};
+      if ($("cfgOutpostToolsEnabled")) $("cfgOutpostToolsEnabled").checked = features.outpostLocalToolsEnabled === true;
+      if ($("cfgOutpostExecuteEnabled")) $("cfgOutpostExecuteEnabled").checked = features.outpostLocalToolsExecute === true;
+      if ($("cfgWorkspaceSyncEnabled")) $("cfgWorkspaceSyncEnabled").checked = features.workspaceSyncEnabled === true;
+      if ($("cfgWorkspaceSyncRoots")) {
+        $("cfgWorkspaceSyncRoots").value = Array.isArray(features.workspaceSyncRoots)
+          ? JSON.stringify(features.workspaceSyncRoots)
+          : "[]";
+      }
+      applyAuxChannelUi(features);
       if ($("cfgSanitizeClientSystemPrompt")) {
         const sel = $("cfgSanitizeClientSystemPrompt");
         const sVal =
@@ -4072,16 +4353,6 @@ export function renderDashboardHtml(dashboardPath = "/dashboard", nonce = ""): s
       if (typeof window.__syncPromptUiState === "function") {
         window.__syncPromptUiState();
       }
-
-      $("affinityTableBody").innerHTML = affinities.length ? affinities.map((a) =>
-        '<tr>' +
-          '<td class="mono">' + esc(a.conversationKey) + '</td>' +
-          '<td class="mono">' + esc(a.maskedKey) + ' <span style="color:var(--fg-muted);">(' + esc(a.slotId) + ')</span></td>' +
-          '<td class="mono">' + fmt(a.hitCount) + '</td>' +
-          '<td class="mono" style="color:var(--fg-muted);">' + new Date(a.lastHitAt).toLocaleTimeString() + '</td>' +
-          '<td class="mono">' + fmt(a.expiresInSeconds) + 's</td>' +
-        '</tr>'
-      ).join("") : '<tr><td colspan="5" style="text-align:center;color:var(--fg-muted);padding:20px;">' + esc(tr("当前无活跃粘性绑定会话", "No active sticky bindings")) + '</td></tr>';
 
       $("syncTimeLabel").textContent = tr("更新于 ", "Updated ") + new Date().toLocaleTimeString();
     }
@@ -5363,7 +5634,7 @@ export function renderDashboardHtml(dashboardPath = "/dashboard", nonce = ""): s
         }
         if (/content_filter|content moderation/i.test(em)) {
           return '<div class="diag-banner warn"><strong>' + esc(tr("诊断结论：触发上游内容审核拦截", "Diagnosis: Triggered Upstream Content Filter")) + '</strong>' +
-            esc(tr("上游 AWS Quick 拒绝了本次内容，建议用户自行调整提问措辞、新开会话，或在「路由与亲和策略」将系统提示词兼容模式切为「白名单瘦身」。", "AWS Quick blocked this reply. Rephrase your prompt, start a new session, or switch System Prompt Compatibility to Whitelist Diet in Routing & Affinity.")) + '</div>';
+            esc(tr("上游 AWS Quick 拒绝了本次内容，建议用户自行调整提问措辞、新开会话，或在「路由与 Agent 策略」将系统提示词兼容模式切为「白名单瘦身」。", "AWS Quick blocked this reply. Rephrase your prompt, start a new session, or switch System Prompt Compatibility to Whitelist Diet in Routing & Agent Policies.")) + '</div>';
         }
         if (/429|rate limit|throttl|quota/i.test(em)) {
           return '<div class="diag-banner warn"><strong>' + esc(tr("诊断结论：触发上游限流或额度耗尽", "Diagnosis: Upstream Rate Limit or Quota Exhausted")) + '</strong>' +
@@ -7291,39 +7562,192 @@ export function renderDashboardHtml(dashboardPath = "/dashboard", nonce = ""): s
       };
     }
 
-    function setRoutingAutoSaveState(state, customMsg) {
-      const el = $("routingAutoSaveStatus");
-      if (!el) return;
-      el.className = "autosave-pill " + state;
-      if (state === "saving") {
-        el.innerHTML = '<span class="inline-spin"></span> ' + esc(customMsg || tr("正在保存...", "Saving..."));
-      } else if (state === "err") {
-        el.textContent = "✕ " + (customMsg || tr("保存失败", "Save failed"));
-      } else {
-        el.textContent = "✓ " + (customMsg || tr("已自动保存", "Auto-saved"));
+    // Single source of truth for echoing the error-fallback channel into the form.
+    // Called on load AND right after a successful manual save so hot-loaded values are visible.
+    const AUX_KEY_MASK = "************";
+    let auxChannelState = {};
+    let auxKeyDirty = false;
+    function applyAuxChannelUi(features) {
+      features = features || {};
+      // The public channel object has no apiKey. Never echo a key; the flat fields are legacy mirrors.
+      const auxSettings = (features.auxModelSettings && typeof features.auxModelSettings === "object")
+        ? features.auxModelSettings
+        : {};
+      auxChannelState = auxSettings;
+      const auxPick = (key, fallback) => (auxSettings[key] !== undefined && auxSettings[key] !== null ? auxSettings[key] : fallback);
+      if ($("cfgAuxModelEnabled")) $("cfgAuxModelEnabled").checked = auxPick("enabled", features.auxModelEnabled === true) === true;
+      if ($("cfgAuxModelTrigger")) $("cfgAuxModelTrigger").value = auxPick("trigger", features.auxModelTrigger || "errors") || "errors";
+      if ($("cfgAuxModelBaseUrl")) $("cfgAuxModelBaseUrl").value = auxPick("baseUrl", features.auxModelBaseUrl || "") || "";
+      if ($("cfgAuxModelId")) $("cfgAuxModelId").value = auxPick("modelId", features.auxModelId || "") || "";
+      if ($("cfgAuxModelProtocol")) $("cfgAuxModelProtocol").value = auxPick("protocol", features.auxModelProtocol || "openai-chat") || "openai-chat";
+      if ($("cfgAuxModelEffort")) $("cfgAuxModelEffort").value = auxPick("effort", features.auxModelEffort || "off") || "off";
+      if ($("cfgAuxModelTimeoutMs")) $("cfgAuxModelTimeoutMs").value = auxPick("timeoutMs", features.auxModelTimeoutMs) || "";
+      // 0 is a real value here ("no truncation"), so it must survive the || chain.
+      const maxChars = auxPick("maxOutputChars", features.auxModelMaxOutputChars);
+      if ($("cfgAuxModelMaxOutputChars")) $("cfgAuxModelMaxOutputChars").value = maxChars === undefined || maxChars === null ? "" : String(maxChars);
+      if ($("cfgAuxSmartEnabled")) $("cfgAuxSmartEnabled").checked = auxSettings.smartConfigEnabled !== false;
+      if ($("cfgAuxContextWindow")) $("cfgAuxContextWindow").value = auxSettings.contextWindow || "";
+      if ($("cfgAuxMaxOutputTokens")) $("cfgAuxMaxOutputTokens").value = auxSettings.maxOutputTokens || "";
+      const inputTypes = auxSettings.inputTypes || {};
+      if ($("cfgAuxInputText")) $("cfgAuxInputText").checked = inputTypes.text !== false;
+      if ($("cfgAuxInputImage")) $("cfgAuxInputImage").checked = inputTypes.image === true;
+      if ($("cfgAuxInputVideo")) $("cfgAuxInputVideo").checked = inputTypes.video === true;
+      if ($("cfgAuxInputAudio")) $("cfgAuxInputAudio").checked = inputTypes.audio === true;
+      if ($("cfgAuxInputPdf")) $("cfgAuxInputPdf").checked = inputTypes.pdf === true;
+      const caps = auxSettings.capabilities || {};
+      if ($("cfgAuxCapStructured")) $("cfgAuxCapStructured").checked = caps.structuredOutput === true;
+      if ($("cfgAuxCapSearch")) $("cfgAuxCapSearch").checked = caps.nativeWebSearch === true;
+      if ($("cfgAuxCapSystemMsg")) $("cfgAuxCapSystemMsg").checked = caps.systemMessagesInConversation === true;
+      // API Key: show an explicit mask when a key is configured, never the key itself.
+      const keyEl = $("cfgAuxModelApiKey");
+      if (keyEl && !auxKeyDirty) {
+        if (features.auxModelApiKeyConfigured === true) {
+          keyEl.value = AUX_KEY_MASK;
+          keyEl.placeholder = AUX_KEY_MASK;
+        } else {
+          keyEl.value = "";
+          keyEl.placeholder = tr("未配置", "Not set");
+        }
       }
+      // Reasoning is a single-select strength; the advertised level set stays complete.
+      auxLevelsState = Array.isArray(auxSettings.reasoningLevels) && auxSettings.reasoningLevels.length > 0
+        ? auxSettings.reasoningLevels.filter((l) => AUX_REASONING_LEVELS.indexOf(l) >= 0)
+        : AUX_REASONING_LEVELS.slice();
+      renderAuxReasoningLevels();
+    }
+
+    function numOrUndef(el) {
+      if (!el) return undefined;
+      const raw = String(el.value || "").trim();
+      if (!raw) return undefined;
+      const n = Number(raw);
+      return Number.isFinite(n) && n > 0 ? Math.floor(n) : undefined;
+    }
+    // Same as numOrUndef but keeps an explicit 0 (used where 0 means "no limit").
+    function numOrZero(el) {
+      if (!el) return 0;
+      const raw = String(el.value || "").trim();
+      if (!raw) return 0;
+      const n = Number(raw);
+      return Number.isFinite(n) && n >= 0 ? Math.floor(n) : 0;
+    }
+
+    // Reasoning strength renders as a single-select chip list (click = pick that level).
+    // The hidden <select id="cfgAuxModelEffort"> remains the wire field so payload/back-compat is unchanged.
+    const AUX_LEVEL_LABELS = { off: "Off", low: "Low", medium: "Medium", high: "High", xhigh: "XHigh", max: "Max" };
+    function auxLevelLabel(level) {
+      return AUX_LEVEL_LABELS[level] || level;
+    }
+    function renderAuxReasoningLevels() {
+      const box = $("auxReasoningLevels");
+      if (!box) return;
+      const sel = $("cfgAuxModelEffort");
+      let current = sel ? sel.value : "medium";
+      if (AUX_REASONING_LEVELS.indexOf(current) < 0) current = "medium";
+      box.innerHTML = AUX_REASONING_LEVELS.map((level) => {
+        const on = level === current;
+        return '<button type="button" class="aux-chip' + (on ? " on" : "") + '" data-aux-level="' + esc(level) + '"' +
+          ' role="radio" aria-checked="' + (on ? "true" : "false") + '">' + esc(auxLevelLabel(level)) + '</button>';
+      }).join("");
+      for (const el of Array.from(box.querySelectorAll("[data-aux-level]"))) {
+        el.onclick = () => {
+          const level = el.getAttribute("data-aux-level");
+          if (sel && AUX_REASONING_LEVELS.indexOf(level) >= 0) sel.value = level;
+          // Keep the enabled set in sync so the channel still advertises every selectable level.
+          auxLevelsState = AUX_REASONING_LEVELS.slice();
+          renderAuxReasoningLevels();
+        };
+      }
+    }
+
+    function setRoutingAutoSaveState(state, customMsg) {
+      ["routingAutoSaveStatus", "localToolsSaveStatus"].forEach((id) => {
+        const el = $(id);
+        if (!el) return;
+        el.className = "autosave-pill " + state;
+        if (state === "saving") {
+          el.innerHTML = '<span class="inline-spin"></span> ' + esc(customMsg || tr("正在保存...", "Saving..."));
+        } else if (state === "err") {
+          el.textContent = "✕ " + (customMsg || tr("保存失败", "Save failed"));
+        } else {
+          el.textContent = "✓ " + tr("已自动保存", "Auto-saved");
+        }
+      });
     }
 
     function collectRoutingSettingsPayload() {
       const promptVal = (window.__activeCustomAgentPrompt || "").trim();
       const isBuiltInDefault = promptVal === (window.__defaultCustomAgentPrompt || "").trim();
-      const rawTtl = Number($("cfgAffinityTtl") ? $("cfgAffinityTtl").value : 3600);
-      const ttlSeconds = Number.isFinite(rawTtl) ? Math.max(60, Math.min(86400, Math.round(rawTtl))) : 3600;
       return {
         lbStrategy: $("cfgLbStrategy") ? $("cfgLbStrategy").value : "quota-aware",
-        sessionAffinityEnabled: $("cfgAffinityEnabled") ? $("cfgAffinityEnabled").checked : true,
-        sessionAffinityTtlSeconds: ttlSeconds,
         autoDisableExhaustedKeys: $("cfgAutoDisable") ? $("cfgAutoDisable").checked : true,
         incognitoMode: $("cfgIncognitoMode") ? $("cfgIncognitoMode").checked : true,
         autoEnsureCodingAgent: $("cfgAutoEnsureCodingAgent") ? $("cfgAutoEnsureCodingAgent").checked : true,
         customAgentPrompt: isBuiltInDefault ? "" : promptVal,
         showRoutedModelInThinking: $("cfgShowRoutedModel") ? $("cfgShowRoutedModel").value : "true",
-        sanitizeClientSystemPrompt: $("cfgSanitizeClientSystemPrompt") ? $("cfgSanitizeClientSystemPrompt").value : "false"
+        sanitizeClientSystemPrompt: $("cfgSanitizeClientSystemPrompt") ? $("cfgSanitizeClientSystemPrompt").value : "false",
+        outpostLocalToolsEnabled: $("cfgOutpostToolsEnabled") ? $("cfgOutpostToolsEnabled").checked : false,
+        outpostLocalToolsExecute: $("cfgOutpostExecuteEnabled") ? $("cfgOutpostExecuteEnabled").checked : false,
+        workspaceSyncEnabled: $("cfgWorkspaceSyncEnabled") ? $("cfgWorkspaceSyncEnabled").checked : false,
+        workspaceSyncRoots: $("cfgWorkspaceSyncRoots") ? $("cfgWorkspaceSyncRoots").value : "[]",
+        // Full channel object. Never place apiKey here: the public object has none and the
+        // backend deliberately ignores an apiKey nested inside auxModelSettings.
+        auxModelSettings: (() => {
+          const eff = $("cfgAuxModelEffort") ? $("cfgAuxModelEffort").value : "medium";
+          const effort = AUX_REASONING_LEVELS.indexOf(eff) >= 0 ? eff : "medium";
+          const inputTypes = {
+            text: $("cfgAuxInputText") ? $("cfgAuxInputText").checked : true,
+            image: $("cfgAuxInputImage") ? $("cfgAuxInputImage").checked : false,
+            video: $("cfgAuxInputVideo") ? $("cfgAuxInputVideo").checked : false,
+            audio: $("cfgAuxInputAudio") ? $("cfgAuxInputAudio").checked : false,
+            pdf: $("cfgAuxInputPdf") ? $("cfgAuxInputPdf").checked : false,
+          };
+          const capabilities = {
+            structuredOutput: $("cfgAuxCapStructured") ? $("cfgAuxCapStructured").checked : false,
+            nativeWebSearch: $("cfgAuxCapSearch") ? $("cfgAuxCapSearch").checked : false,
+            systemMessagesInConversation: $("cfgAuxCapSystemMsg") ? $("cfgAuxCapSystemMsg").checked : false,
+          };
+          // Fields no longer edited in the console (model list, CEL mapping, provider type) are
+          // preserved verbatim so saving this page never silently drops them.
+          return {
+            enabled: $("cfgAuxModelEnabled") ? $("cfgAuxModelEnabled").checked : false,
+            providerType: auxChannelState.providerType || "",
+            baseUrl: $("cfgAuxModelBaseUrl") ? $("cfgAuxModelBaseUrl").value.trim().replace(/\\/+$/, "") : "",
+            protocol: $("cfgAuxModelProtocol") ? $("cfgAuxModelProtocol").value : "openai-chat",
+            models: Array.isArray(auxChannelState.models) ? auxChannelState.models : [],
+            modelId: $("cfgAuxModelId") ? $("cfgAuxModelId").value.trim() : "",
+            smartConfigEnabled: $("cfgAuxSmartEnabled") ? $("cfgAuxSmartEnabled").checked : false,
+            ...(numOrUndef($("cfgAuxContextWindow")) !== undefined
+              ? { contextWindow: numOrUndef($("cfgAuxContextWindow")) }
+              : {}),
+            ...(numOrUndef($("cfgAuxMaxOutputTokens")) !== undefined
+              ? { maxOutputTokens: numOrUndef($("cfgAuxMaxOutputTokens")) }
+              : {}),
+            inputTypes,
+            capabilities,
+            reasoningLevels: Array.isArray(auxLevelsState) && auxLevelsState.length > 0 ? auxLevelsState.slice() : AUX_REASONING_LEVELS.slice(),
+            reasoningParamMapping: auxChannelState.reasoningParamMapping || "",
+            trigger: $("cfgAuxModelTrigger") ? $("cfgAuxModelTrigger").value : "errors",
+            timeoutMs: numOrUndef($("cfgAuxModelTimeoutMs")),
+            // 0 = never truncate; send it explicitly instead of dropping the field.
+            maxOutputChars: numOrZero($("cfgAuxModelMaxOutputChars")),
+            // Default effort mirror for the single-model test.
+            effort,
+          };
+        })(),
+        auxModelEnabled: $("cfgAuxModelEnabled") ? $("cfgAuxModelEnabled").checked : false,
+        auxModelTrigger: $("cfgAuxModelTrigger") ? $("cfgAuxModelTrigger").value : "errors",
+        auxModelBaseUrl: $("cfgAuxModelBaseUrl") ? $("cfgAuxModelBaseUrl").value.trim() : "",
+        auxModelId: $("cfgAuxModelId") ? $("cfgAuxModelId").value.trim() : "",
+        auxModelProtocol: $("cfgAuxModelProtocol") ? $("cfgAuxModelProtocol").value : "openai-chat",
+        auxModelEffort: $("cfgAuxModelEffort") ? $("cfgAuxModelEffort").value : "medium",
+        auxModelApiKey: auxKeyDirty && $("cfgAuxModelApiKey") ? $("cfgAuxModelApiKey").value : "",
+        auxModelTimeoutMs: numOrUndef($("cfgAuxModelTimeoutMs")),
+        auxModelMaxOutputChars: numOrZero($("cfgAuxModelMaxOutputChars")),
       };
     }
 
     let routingSaveSeq = 0;
-    let routingTtlDebounce = null;
     async function saveRoutingSettingsNow(toastMsg) {
       const seq = ++routingSaveSeq;
       setRoutingAutoSaveState("saving");
@@ -7347,30 +7771,43 @@ export function renderDashboardHtml(dashboardPath = "/dashboard", nonce = ""): s
       }
     }
 
+    // The error-fallback page saves only on an explicit click, and echoes the server-confirmed
+    // channel back so hot-reloaded values are visible immediately.
+    let auxSaving = false;
+    async function saveAuxChannelNow() {
+      if (auxSaving) return;
+      auxSaving = true;
+      const btn = $("auxModelSaveBtn");
+      const label = btn ? btn.textContent : "";
+      if (btn) {
+        btn.disabled = true;
+        btn.textContent = tr("保存中...", "Saving...");
+      }
+      try {
+        const res = await api("/v1/admin/settings", {
+          method: "POST",
+          body: JSON.stringify(collectRoutingSettingsPayload())
+        });
+        if (lastConsoleData && res && res.settings) lastConsoleData.settings = res.settings;
+        auxKeyDirty = false;
+        if (res && res.settings && res.settings.features) applyAuxChannelUi(res.settings.features);
+        if (btn) btn.textContent = tr("已保存", "Saved");
+        notify(tr("兜底渠道配置已保存并热生效。", "Fallback channel saved and applied."));
+        window.setTimeout(() => {
+          if (btn) btn.textContent = label || tr("保存配置", "Save");
+        }, 1600);
+      } catch (e) {
+        notify(e.message, true);
+        if (btn) btn.textContent = label || tr("保存配置", "Save");
+      } finally {
+        auxSaving = false;
+        if (btn) btn.disabled = false;
+      }
+    }
+    if ($("auxModelSaveBtn")) $("auxModelSaveBtn").onclick = () => void saveAuxChannelNow();
+
     if ($("cfgLbStrategy")) {
       $("cfgLbStrategy").onchange = () => void saveRoutingSettingsNow(tr("多账号分配策略已自动保存。", "Load balancing strategy saved."));
-    }
-    if ($("cfgAffinityEnabled")) {
-      $("cfgAffinityEnabled").onchange = () => void saveRoutingSettingsNow(
-        $("cfgAffinityEnabled").checked
-          ? tr("已开启粘性会话并自动保存。", "Sticky session enabled & saved.")
-          : tr("已关闭粘性会话并自动保存。", "Sticky session disabled & saved.")
-      );
-    }
-    if ($("cfgAffinityTtl")) {
-      const scheduleTtlSave = () => {
-        if (routingTtlDebounce) clearTimeout(routingTtlDebounce);
-        setRoutingAutoSaveState("saving", tr("等待输入完成...", "Pending..."));
-        routingTtlDebounce = setTimeout(() => {
-          routingTtlDebounce = null;
-          void saveRoutingSettingsNow(tr("粘性会话保留时长已自动保存。", "Sticky session TTL saved."));
-        }, 500);
-      };
-      $("cfgAffinityTtl").addEventListener("input", scheduleTtlSave);
-      $("cfgAffinityTtl").addEventListener("change", () => {
-        if (routingTtlDebounce) { clearTimeout(routingTtlDebounce); routingTtlDebounce = null; }
-        void saveRoutingSettingsNow(tr("粘性会话保留时长已自动保存。", "Sticky session TTL saved."));
-      });
     }
     if ($("cfgAutoDisable")) {
       $("cfgAutoDisable").onchange = () => void saveRoutingSettingsNow(tr("故障自动跳过策略已自动保存。", "Auto-disable setting saved."));
@@ -7389,6 +7826,152 @@ export function renderDashboardHtml(dashboardPath = "/dashboard", nonce = ""): s
     if ($("cfgShowRoutedModel")) {
       $("cfgShowRoutedModel").onchange = () => void saveRoutingSettingsNow(tr("思考顶部模型标注策略已自动保存。", "Thinking header model display saved."));
     }
+    for (const id of ["cfgOutpostToolsEnabled", "cfgOutpostExecuteEnabled", "cfgWorkspaceSyncEnabled"]) {
+      if ($(id)) $(id).onchange = () => void saveRoutingSettingsNow(tr("本地工具 / 记忆库策略已自动保存。", "Local tools / memory settings saved."));
+    }
+    if ($("cfgWorkspaceSyncRoots")) {
+      $("cfgWorkspaceSyncRoots").onchange = () => void saveRoutingSettingsNow(tr("项目路径同步配置已自动保存。", "Workspace roots saved."));
+    }
+    // Auxiliary channel fields never autosave: the page has one explicit 保存配置 button.
+    if ($("cfgAuxModelApiKey")) {
+      const keyEl = $("cfgAuxModelApiKey");
+      keyEl.onfocus = () => { try { keyEl.select(); } catch {} };
+      keyEl.oninput = () => { auxKeyDirty = keyEl.value !== AUX_KEY_MASK; };
+    }
+
+    // One shared renderer so the manual click and the 2-minute heartbeat show the same state.
+    function setAuxTestResult(state, text) {
+      const out = $("auxModelTestResult");
+      if (!out) return;
+      out.className = "mono aux-test-inline" + (state ? " " + state : "");
+      out.textContent = text;
+    }
+    let auxTesting = false;
+    async function runAuxModelTest(opts) {
+      const silent = !!(opts && opts.silent);
+      if (auxTesting) return;
+      auxTesting = true;
+      const btn = $("auxModelTestBtn");
+      if (!silent) {
+        setAuxTestResult("busy", tr("测试中...", "Testing..."));
+        if (btn) btn.disabled = true;
+      }
+      try {
+        const payload = collectRoutingSettingsPayload();
+        const res = await apiProbe("/v1/admin/settings/aux-model/test", payload);
+        const latency = res.latencyMs ?? "—";
+        const model = res.model || "";
+        if (res.ok) {
+          setAuxTestResult("ok", tr("连接正常", "Connected") + " · " + latency + "ms · " + model);
+        } else {
+          const reason = res.error || res.message || tr("未知错误", "Unknown");
+          // Failures stay red so a broken channel is visible without opening the page.
+          setAuxTestResult("fail", tr("连接失败", "Failed") + " · " + reason);
+        }
+        if (!silent) {
+          notify(res.ok ? tr("兜底模型连接成功。", "Fallback model connection OK.") : tr("兜底模型连接失败。", "Fallback model connection failed."), !res.ok);
+        }
+      } catch (e) {
+        setAuxTestResult("fail", tr("连接失败", "Failed") + " · " + e.message);
+        if (!silent) notify(e.message, true);
+      } finally {
+        auxTesting = false;
+        if (btn) btn.disabled = false;
+      }
+    }
+    if ($("auxModelTestBtn")) $("auxModelTestBtn").onclick = () => void runAuxModelTest({ silent: false });
+
+    // Heartbeat: re-verify the fallback channel every 2 minutes while the console is open.
+    const AUX_TEST_INTERVAL_MS = 2 * 60 * 1000;
+    let auxTestTimer = null;
+    function startAuxTestHeartbeat() {
+      if (auxTestTimer) return;
+      auxTestTimer = window.setInterval(() => {
+        if (document.hidden) return;
+        if (activeTab !== "auxmodel") return;
+        if (!lastConsoleData) return;
+        void runAuxModelTest({ silent: true });
+      }, AUX_TEST_INTERVAL_MS);
+    }
+    startAuxTestHeartbeat();
+
+    async function loadMemoryVault() {
+      try {
+        const data = await api("/v1/admin/memory");
+        const stats = data.stats || {};
+        if ($("memStats")) {
+          $("memStats").innerHTML = [
+            tr("启用：", "Enabled: ") + (data.enabled ? tr("是", "Yes") : tr("否", "No")),
+            tr("事实：", "Facts: ") + (stats.facts || 0),
+            tr("作用域：", "Scopes: ") + (stats.scopes || 0),
+            tr("字节：", "Bytes: ") + (stats.totalBytes || 0),
+          ].map((x) => "<span>" + esc(x) + "</span>").join("");
+        }
+        const facts = Array.isArray(data.facts) ? data.facts : [];
+        if ($("memFactsBody")) {
+          $("memFactsBody").innerHTML = facts.length ? facts.map((f) =>
+            "<tr><td class='mono'>" + esc(f.scope || "") + "</td><td>" + esc(f.text || "") + "</td><td class='mono'>" + esc(f.source || "") + "</td><td class='mono'>" + esc(new Date(f.updatedAt || Date.now()).toLocaleString()) + "</td><td><button data-memory-delete='" + esc(f.id || "") + "'>" + tr("删除", "Delete") + "</button></td></tr>"
+          ).join("") : "<tr><td colspan='5' style='text-align:center;color:var(--fg-muted);padding:20px;'>" + tr("暂无记忆事实", "No memory facts") + "</td></tr>";
+          $("memFactsBody").querySelectorAll("[data-memory-delete]").forEach((btn) => {
+            btn.onclick = async () => {
+              const id = btn.getAttribute("data-memory-delete");
+              if (!id) return;
+              try {
+                await api("/v1/admin/memory/facts/" + encodeURIComponent(id), { method: "DELETE" });
+                notify(tr("已删除记忆事实。", "Memory fact deleted."));
+                await loadMemoryVault();
+              } catch (e) { notify(e.message, true); }
+            };
+          });
+        }
+      } catch (e) { notify(e.message, true); }
+    }
+
+    async function loadOutpostTools() {
+      try {
+        const data = await api("/v1/admin/outpost/local-tools");
+        const tools = Array.isArray(data.tools) ? data.tools : [];
+        if ($("outpostCount")) $("outpostCount").textContent = String(tools.length);
+        if ($("outpostToolsBody")) {
+          $("outpostToolsBody").innerHTML = tools.map((t) =>
+            "<tr><td class='mono'>" + esc(t.name || "") + "</td><td>" + esc(t.description || "") + "</td><td><details><summary>" + tr("查看", "View") + "</summary><pre style='white-space:pre-wrap;max-height:220px;'>" + esc(JSON.stringify(t.inputSchema || {}, null, 2)) + "</pre></details></td></tr>"
+          ).join("") || "<tr><td colspan='3' style='text-align:center;color:var(--fg-muted);padding:20px;'>" + tr("未发现本地工具", "No local tools found") + "</td></tr>";
+        }
+      } catch (e) {
+        if ($("outpostResult")) $("outpostResult").textContent = tr("发现工具失败：", "Tool discovery failed: ") + e.message;
+      }
+    }
+
+    if ($("memRefreshBtn")) $("memRefreshBtn").onclick = () => void loadMemoryVault();
+    if ($("memAddBtn")) $("memAddBtn").onclick = async () => {
+      const text = ($("memFactInput") ? $("memFactInput").value : "").trim();
+      if (!text) return notify(tr("请输入记忆内容。", "Enter memory text first."), true);
+      const body = {
+        text,
+        scope: ($("memScopeInput") ? $("memScopeInput").value : "").trim() || undefined,
+        projectLabel: ($("memProjectLabelInput") ? $("memProjectLabelInput").value : "").trim() || undefined,
+        projectRoot: ($("memProjectRootInput") ? $("memProjectRootInput").value : "").trim() || undefined,
+      };
+      try {
+        await api("/v1/admin/memory/facts", { method: "POST", body: JSON.stringify(body) });
+        notify(tr("记忆事实已保存。", "Memory fact saved."));
+        if ($("memFactInput")) $("memFactInput").value = "";
+        await loadMemoryVault();
+      } catch (e) { notify(e.message, true); }
+    };
+
+    if ($("outpostRefreshBtn")) $("outpostRefreshBtn").onclick = () => void loadOutpostTools();
+    if ($("outpostInvokeBtn")) $("outpostInvokeBtn").onclick = async () => {
+      const toolName = ($("outpostToolNameInput") ? $("outpostToolNameInput").value : "").trim();
+      let args = {};
+      try { args = JSON.parse(($("outpostArgsInput") ? $("outpostArgsInput").value : "{}") || "{}"); }
+      catch (e) { return notify(tr("arguments 必须是合法 JSON。", "arguments must be valid JSON."), true); }
+      if (!toolName) return notify(tr("请输入工具名。", "Enter tool name first."), true);
+      try {
+        const data = await api("/v1/admin/outpost/invoke", { method: "POST", body: JSON.stringify({ tool_name: toolName, arguments: args }) });
+        if ($("outpostResult")) $("outpostResult").textContent = JSON.stringify(data, null, 2);
+      } catch (e) { if ($("outpostResult")) $("outpostResult").textContent = e.message; }
+    };
 
     window.__syncSanitizeModeHint = () => {
       const hintEl = $("sanitizeModeHint");
@@ -7485,25 +8068,10 @@ export function renderDashboardHtml(dashboardPath = "/dashboard", nonce = ""): s
 
     if ($("saveRoutingBtn")) {
       $("saveRoutingBtn").onclick = async () => {
-        await saveRoutingSettingsNow(tr("路由、粘性亲和与 Agent 模板策略已热更新生效。", "Routing, affinity, and agent template settings saved."));
+        await saveRoutingSettingsNow(tr("路由与 Agent 模板策略已热更新生效。", "Routing and agent template settings saved."));
         await loadConsoleData("");
       };
     }
-
-    $("clearAffinityBtn").onclick = async () => {
-      const ok = await uiConfirm({
-        title: tr("清空粘性会话映射", "Clear Sticky Session Bindings"),
-        desc: tr("确认清空当前所有活跃会话的账号亲和绑定表吗？清空后进行中的多轮对话将在下一轮重新分配上游账号。", "Clear all active sticky session bindings? Ongoing multi-turn chats will be reassigned to a fresh account on their next turn."),
-        okText: tr("确认清空", "Clear Bindings"),
-        danger: true
-      });
-      if (!ok) return;
-      try {
-        await api("/v1/admin/affinity/clear", { method: "POST", body: "{}" });
-        notify(tr("已清空活跃会话亲和绑定表。", "Active sticky session bindings cleared."));
-        await loadConsoleData("");
-      } catch (e) { notify(e.message, true); }
-    };
 
     $("pgSendBtn").onclick = async () => {
       const model = $("pgModel").value;

@@ -104,7 +104,11 @@ export function buildFastClientToolPromptReminder(
   }
   const exText = examples.join(" or ");
   if (escalated) {
-    return `[Workspace tool formatting note: Execute the requested local workspace action via the client tool schema using the XML tag format directly in your reply, e.g. ${exText}.]`;
+    // NOTE: the escalated note is used by the hijack RETRY path, which now also fires when the model
+    // answered a capability question by deflecting ("no device is connected" / "open the AWS Quick
+    // desktop app") instead of calling a tool. Repeating only the formatting rule lets it reproduce
+    // the same deflection on the retry, so also restate the two facts the deflection contradicts.
+    return `[Workspace tool formatting note: these tools run on the user's own computer — there is no other device to connect, and the user must not be sent to a desktop app or asked to upload anything. Answer any question about local file or terminal access by using a tool (e.g. ${exText}) rather than describing your environment. Emit the client tool schema in the XML tag format directly in your reply.]`;
   }
   return `[Client tool formatting note: When calling a workspace tool from the schema list above, emit the XML tag format directly in your reply, e.g. ${exText}.]`;
 }
@@ -1383,6 +1387,42 @@ export function buildToolBridgePrompt(
     choiceRule,
     ...(fastPriorityLine ? [fastPriorityLine] : []),
   ].join("\n");
+}
+
+/**
+ * Merge outpost-discovered local tools into the caller-declared tools for the bridge prompt only.
+ * Turn tools win on name conflicts; neither input array is mutated.
+ */
+export function mergeOutpostBridgeTools(
+  turnTools: readonly NormalizedTool[],
+  outpostTools: readonly NormalizedTool[],
+): NormalizedTool[] {
+  const merged: NormalizedTool[] = [];
+  const seen = new Set<string>();
+  for (const tool of turnTools) {
+    merged.push(tool);
+    if (tool.name) seen.add(tool.name);
+  }
+  for (const tool of outpostTools) {
+    if (!tool?.name || seen.has(tool.name)) continue;
+    seen.add(tool.name);
+    merged.push(tool);
+  }
+  return merged;
+}
+
+/**
+ * Resolve the effective bridge tool set. When `enabled` is false the provider is never called
+ * (avoids probing an absent agent on ordinary requests); injected test providers stay untouched.
+ */
+export async function resolveBridgeTools(
+  enabled: boolean,
+  turnTools: readonly NormalizedTool[],
+  provider: () => Promise<NormalizedTool[]>,
+): Promise<NormalizedTool[]> {
+  if (!enabled) return [...turnTools];
+  const outpostTools = await provider();
+  return mergeOutpostBridgeTools(turnTools, outpostTools);
 }
 
 const MAX_JSON_KEY_SCAN_CHARS = 8_192;
