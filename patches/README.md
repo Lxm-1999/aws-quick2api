@@ -38,8 +38,20 @@ node scripts/apply-local-patches.mjs --verify  # 只跑验证命令
 | 04 | 动态提示上限 | 44KB→57KB 按需放宽。**三处都要改**：入口判定、二次收紧、stage 闸门。只改入口会被二次收紧压回 44KB |
 | 05 | schema 12KB 下限 | 上游是 4KB，大 system prompt 会把工具压成裸名字，模型拒调 |
 | 06 | 错误码分类 | session_stale 可恢复、IDLE_TIMEOUT 归轮次超时、同槽优先重试 |
-| 07 | hash 时间戳清洗 | 首条消息带时间戳会导致每轮 key 不同、丢失账号粘性 |
+| 07 | hash 时间戳清洗 | 首条消息带时间戳会导致每轮 key 不同、本地会话账本失去重放锚点 |
 | 08 | .gitignore | **上游升级会覆盖它**，漏了会把对话全文暴露给 git |
+| 09-10 | trace 压缩记录 / system-reminder 去重 | 让压缩可观测；ZCode 每步注入的 `<total_tokens>` 提醒不吞掉中段真规则 |
+| 12 | 换号重启记忆修复 | `mergeForReplay` 无锚点时前置账本历史；`splitCsv` 不切碎 JSON 凭据 |
+| 13-14 | 本地记忆库 + engine 接线 | `memory-store.json` 保存显式事实，按 `turn.scope` 隔离，冷启动/换号注入 |
+| 15 | conversation key | 只保留本地账本/重放锚点派生，删除账号亲和绑定表 |
+| 16 | outpost 本地工具闭环 | 网关代执行 `<tool_call>` 并回灌 `[TOOL_RESULT]`，未知工具名不下发给 ZCode；混合轮按工具名分派：outpost 工具网关执行并文本回灌、客户端工具原样转发，互不拖累；含真机回归探针 `scripts/verify-mixed-tool-loop.mjs` |
+| 17 | 工作区同步核心 | 显式 roots、敏感文件黑名单、逐账号上传与重试，绝不默认扫 C 盘 |
+| 18 | 项目级记忆作用域 | 命中 `666` 这类显式项目 root 时切到独立 memory scope |
+| 19 | 换账号记忆回归测试 | 验证持久化事实 + scope 隔离 + slot rekey 不改变记忆 |
+| 20 | 工作区同步接线 | 新账号加入网关时按同一批 roots 自动同步；OAuth-only、摘要去重、脱敏日志 |
+| 21 | 辅助模型兜底 | OpenAI-compatible 失败兜底，默认关闭，API key 仅 env，不替代成功的上游回复；xhigh 推理等级 + modelId 覆盖 |
+| 22 | 控制台三页导航回归测试 | Quick 本地记忆库 / 错误兜底模型 / 本地工具自主三页关键控件、导航顺序与已删控件的反向断言 |
+| 23 | 错误兜底渠道对象 | `AUX_MODEL_SETTINGS_JSON` 结构化渠道（模型列表/能力/上下文/推理等级/CEL 只存不执行）；API Key 只在 env、嵌套 key 一律忽略，页面只显示掩码与 `auxModelApiKeyConfigured`，手动保存 |
 
 ## 每次升级后必查
 

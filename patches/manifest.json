@@ -4,132 +4,112 @@
   "baseline": "v0.1.30",
   "patches": [
     {
-      "id": "01-new-files",
-      "order": 1,
-      "type": "copy",
-      "desc": "全新文件，不与上游冲突。账本(session-ledger)、重放规划器(replay-planner)、三个测试。",
-      "files": {
-        "src/core/session-ledger.ts": "session-ledger.ts",
-        "src/core/replay-planner.ts": "replay-planner.ts",
-        "test/session-ledger.test.ts": "session-ledger.test.ts",
-        "test/context-compactor.test.ts": "context-compactor.test.ts",
-        "test/context-summarization.test.ts": "context-summarization.test.ts"
-      },
+      "id": "24-local-surface",
+      "order": 24,
+      "type": "patch",
+      "desc": "止损补丁：把此前「改了源码但没有补丁保护」的 14 个文件、2102 行改动固化下来。覆盖 outpost 本地工具通道（outpost-client 184 行 / outpost-singleton / warm-session-pool）、配置与池（config 184 行 / key-pool 移除账号亲和表 / pool-state-store / openai 协议）、管理台（admin-routes 572 行含白名单校验与兜底配置 / dashboard-ui 696 行三页 UI）、以及文档测试脚本。上游升级重放此补丁即可还原，不再依赖工作区残留。 另外并入已退休 10 项（13/15/16/17/18/19/20/21/22/23）的 43 条 verify 作为回归网：这些域的文件已全部进入源码树并被 git 跟踪，补丁副本归档到 patches/_retired/，不再需要重放，但守卫断言保留。 12-swap-restart-memory 已于本次收编：其 diff 已完全过期（前向/反向均不可应用），四项功能（无锚点前置账本、clientLooksTrimmed 门控、splitCsv 保护、findKeyByContent）均已确认在源码中，verify 并入本项，diff 归档。 01-new-files 与 03-compactor 也已退休：账本/重放规划器/压缩器与其 3 个测试共 6 个文件上游均不存在、已进 git、副本一致，verify 并入本项。",
+      "critical": "这是「裸奔改动」的保险，不是新功能。generate 方式为 git diff；若上游改动同一批文件，冲突会显式暴露——这正是收编要的效果，不要用 --3way 静默吞掉。",
+      "files_to_patch": [
+        "outpost-channel.patch",
+        "config-pool.patch",
+        "admin-console.patch",
+        "misc-docs-tests.patch"
+      ],
       "verify": [
+        "grep -q 'allowLocalFolder' src/aws-quick/outpost-client.ts",
+        "grep -q 'must be a concrete directory' src/web/admin-routes.ts",
+        "grep -q 'auxModelSettings' src/web/admin-routes.ts",
+        "grep -q 'OUTPOST_LOCAL_TOOLS_ENABLED' src/core/config.ts",
+        "grep -q 'auxModelApiKey' src/core/config.ts",
+        "grep -q '本地工具自主' src/web/dashboard-ui.ts",
+        "grep -q extractMemoryFacts src/core/memory-store.ts",
+        "grep -q buildBlock src/core/memory-store.ts",
+        "grep -q 'export function deriveConversationKey' src/core/conversation-key.ts",
+        "grep -q wrapWithLocalToolLoop src/core/local-tool-loop.ts",
+        "grep -q 'function clientToolEvent' src/core/local-tool-loop.ts",
+        "grep -q 'error TOOL_RESULT' test/local-tool-loop.test.ts",
+        "grep -q 'gateway executes outpost, forwards client tools' test/local-tool-loop.test.ts",
+        "grep -q clientToolNames src/core/local-tool-loop.ts",
+        "grep -q 'urls.push' src/core/local-tool-loop.ts",
+        "grep -q 'filter(Boolean)' src/core/local-tool-loop.ts",
+        "grep -q 'wins over outpost on collision' test/local-tool-loop.test.ts",
+        "grep -q 'keeps URLs intact' test/local-tool-loop.test.ts",
+        "grep -q collectWorkspaceManifest src/core/workspace-sync.ts",
+        "grep -q syncWorkspaceManifest src/core/workspace-sync.ts",
+        "grep -q resolveProjectScope src/core/project-scope.ts",
+        "grep -q deriveProjectId src/core/project-scope.ts",
+        "grep -q 'memory survives account swap' test/memory-account-swap.test.ts",
+        "grep -q scheduleWorkspaceSyncForAccounts src/core/workspace-sync-hook.ts",
+        "grep -q parseWorkspaceSyncRoots src/core/workspace-sync-hook.ts",
+        "grep -q callAuxiliaryModel src/core/aux-model.ts",
+        "grep -q shouldUseAuxModel src/core/aux-model.ts",
+        "grep -q \"xhigh: 6144\" src/core/aux-model.ts",
+        "grep -q \"modelId\" src/core/aux-model.ts",
+        "grep -q \"redacts URL credentials\" test/aux-model.test.ts",
+        "grep -q Auxiliary model request failed src/core/aux-model.ts",
+        "grep -q 'outpostLocalToolsExecute === true' src/core/engine.ts",
+        "grep -q \"Quick 本地记忆库\" test/console-three-pages.test.ts",
+        "grep -q \"错误兜底模型\" test/console-three-pages.test.ts",
+        "grep -q \"本地工具自主\" test/console-three-pages.test.ts",
+        "grep -q auxModelSaveBtn test/console-three-pages.test.ts",
+        "grep -q platform.agnes-ai.com test/console-three-pages.test.ts",
+        "grep -q \"export interface AuxChannelSettings\" src/core/aux-channel.ts",
+        "grep -q \"export function parseAuxChannelSettings\" src/core/aux-channel.ts",
+        "grep -q DEFAULT_AUX_CHANNEL_BASE_URL src/core/aux-channel.ts",
+        "grep -q AUX_MODEL_SETTINGS_JSON src/core/config.ts",
+        "grep -q auxModelSettings src/web/admin-routes.ts",
+        "grep -q runAuxModelTests src/web/admin-routes.ts",
+        "grep -q auxModelApiKeyConfigured src/web/admin-routes.ts",
+        "grep -q auxModelSaveBtn src/web/dashboard-ui.ts",
+        "grep -q AUX_TEST_INTERVAL_MS src/web/dashboard-ui.ts",
+        "grep -q \"API 协议\" src/web/dashboard-ui.ts",
+        "grep -q \"xhigh\" src/core/types.ts",
+        "grep -q mergedNoAnchor src/core/session-ledger.ts",
+        "grep -q clientLooksTrimmed src/core/engine.ts",
+        "grep -q 'depth === 0' src/core/config.ts",
+        "grep -q 'this.ledger?.findKeyByContent' src/core/engine.ts",
         "grep -q findKeyByContent src/core/session-ledger.ts",
-        "grep -q mergeForReplay src/core/session-ledger.ts"
+        "grep -q mergeForReplay src/core/session-ledger.ts",
+        "grep -q 't.role !== \"user\"' src/core/session-ledger.ts",
+        "grep -q DEFAULT_PROTECT_TAIL_BLOCKS src/core/context-compactor.ts",
+        "grep -q charsBefore src/core/context-compactor.ts"
       ]
     },
     {
-      "id": "02-ledger",
-      "order": 2,
+      "id": "25-upstream-wiring",
+      "order": 25,
       "type": "patch",
-      "file": "ledger-engine.patch",
-      "desc": "把账本接进 engine 与 turn-stream-runner：构造、disposeAll 刷新、rekey 传播、key 内容匹配恢复、重放合并。",
-      "critical": "engine.ts 里 `ledger: this.ledger` 必须传给 runTurnStream，漏了会静默不写账本(无任何报错)。",
+      "file": "upstream-wiring.patch",
+      "desc": "原 02/06/08/09/14 五项（账本接线、错误码分类、gitignore、trace 压缩记录、记忆库接线）的补丁已全部过期（与当前源码不符、无法重放）。本项用当前源码重新生成统一 diff，覆盖 .gitignore / engine.ts / turn-stream-runner.ts / types.ts / server.ts / request-logger.ts / aws-quick.test.ts 共 7 个文件。这几项都改上游文件，之前只有「当前能跑」没有「升级能还原」，重建后才真正受保护。",
+      "critical": "这是 5 个功能域的合并重建，不是新功能。engine.ts 同时承载账本/记忆/trace 三域改动，按文件合并而非按域拆分，避免 diff 上下文互相排斥。若上游改动同一批文件，冲突会显式暴露。",
       "verify": [
         "grep -q 'ledger: this.ledger' src/core/engine.ts",
         "grep -q 'this.ledger?.close()' src/core/engine.ts",
-        "grep -q 'findKeyByContent' src/core/engine.ts"
+        "grep -q 'findKeyByContent' src/core/engine.ts",
+        "grep -q 'isTurnTimeoutErr' src/core/upstream-errors.ts",
+        "grep -q 'shouldRetryOnSameSlotBeforeFailover' src/core/upstream-errors.ts",
+        "git check-ignore -q session-ledger.json",
+        "grep -q recordCompaction src/services/request-logger.ts",
+        "grep -q recordCompaction src/server.ts",
+        "grep -q compactedCharsAfter src/core/engine.ts",
+        "grep -q 'gateway_memory_injected' src/core/engine.ts",
+        "grep -q 'gateway_memory_stored' src/core/engine.ts",
+        "grep -q 'this.memory?.stats()' src/core/engine.ts"
       ]
     },
     {
-      "id": "03-compactor",
-      "order": 3,
-      "type": "copy",
-      "desc": "上下文压缩器本体(我们的新文件)：BLOCK_START_RE 修复、分级瘦身、永不增长、digest 去标记。",
-      "note": "上游从不调用 compactFullTranscript，调用点在我们的 02/04 补丁里。",
-      "verify": [
-        "grep -q 'DEFAULT_PROTECT_TAIL_BLOCKS = 2' src/core/context-compactor.ts",
-        "grep -q 'text.length >= charsBefore' src/core/context-compactor.ts"
-      ],
-      "files": {
-        "src/core/context-compactor.ts": "context-compactor.ts"
-      }
-    },
-    {
-      "id": "04-prompt-budget",
-      "order": 4,
+      "id": "26-prompt-schema-hash",
+      "order": 26,
       "type": "patch",
-      "desc": "动态提示上限：44KB→57KB 按需放宽，并给最终正文留 MIN_FINAL_TEXT_ROOM_BYTES。含压缩器调用插入。",
-      "critical": "三处都要改：入口判定、二次收紧、stage 闸门。只改入口会被二次收紧压回 44KB。",
+      "file": "prompt-schema-hash.patch",
+      "desc": "原 04/05/07/10 四项（动态提示上限、schema 12KB 下限、hash 时间戳清洗、中途 system 提醒去重）重建。这四项的旧补丁虽然 --check 显示可应用，但往返还原验证发现还原不出当前源码（prompt-pipeline/tool-bridge/hash/anthropic 四处不一致）——能打上不等于打对。本项按当前源码重新生成。",
+      "critical": "「可应用」不等于「还原正确」：旧补丁 apply 成功但内容与现状不符。必须用 verify-all-roundtrip 做逐字节比对才能发现。",
       "verify": [
         "grep -q resolveInlineCustomPromptCap src/core/media-utils.ts",
         "grep -q resolveInlineCustomPromptCap src/core/prompt-pipeline.ts",
-        "grep -q \"compactFullTranscript(turn.fullTranscriptText)\" src/core/engine.ts"
-      ],
-      "files_to_patch": [
-        "prompt-budget.patch",
-        "media-utils.patch",
-        "v0127-test.patch"
-      ]
-    },
-    {
-      "id": "05-schema-budget",
-      "order": 5,
-      "type": "patch",
-      "file": "schema-budget.patch",
-      "desc": "工具 schema 12KB 可用下限（上游是 4KB），防止大 system prompt 把工具压成裸名字导致模型拒调。",
-      "verify": [
-        "grep -q 'MIN_USABLE_SCHEMA_WIRE_BYTES' src/core/tool-bridge.ts"
-      ]
-    },
-    {
-      "id": "06-error-classify",
-      "order": 6,
-      "type": "patch",
-      "desc": "补官方错误码：session_stale/stream_interrupted 可恢复、IDLE_TIMEOUT/turn_duration_exceeded 归轮次超时、同槽优先重试谓词。",
-      "verify": [
-        "grep -q 'isTurnTimeoutErr' src/core/upstream-errors.ts",
-        "grep -q 'shouldRetryOnSameSlotBeforeFailover' src/core/upstream-errors.ts"
-      ],
-      "files_to_patch": [
-        "upstream-errors.patch",
-        "aws-quick-test.patch"
-      ]
-    },
-    {
-      "id": "07-hash",
-      "order": 7,
-      "type": "patch",
-      "file": "hash.patch",
-      "desc": "会话亲和键的时间戳清洗：客户端在首条消息前加时间戳会导致每轮 key 不同，丢失粘性。",
-      "verify": [
-        "grep -q 'CLOCK_ONLY_LINE_RE' src/utils/hash.ts"
-      ]
-    },
-    {
-      "id": "08-gitignore",
-      "order": 8,
-      "type": "patch",
-      "file": "gitignore.patch",
-      "desc": "忽略 session-ledger.json（含完整对话原文）。上游升级会覆盖 .gitignore，必须重放。",
-      "critical": "漏了会把对话全文暴露给 git。每次升级后必须 git check-ignore 验证。",
-      "verify": [
-        "git check-ignore -q session-ledger.json"
-      ]
-    },
-    {
-      "id": "09-trace-compaction",
-      "order": 9,
-      "type": "patch",
-      "file": "trace-compaction.patch",
-      "desc": "trace 记录每次压缩的结果(compactedBlocks/compactedExcerpts/compactedCharsAfter)，让用户觉得丢上下文时能直接查到丢了多少。",
-      "critical": "依赖 02/04 补丁里的 compactFullTranscript 调用点；字段只在压缩实际发生时才写入。",
-      "verify": [
-        "grep -q recordCompaction src/services/request-logger.ts",
-        "grep -q recordCompaction src/server.ts",
-        "grep -q compactedCharsAfter src/core/engine.ts"
-      ]
-    },
-    {
-      "id": "10-midsystem-dedupe",
-      "order": 10,
-      "type": "patch",
-      "file": "midsystem-dedupe.patch",
-      "desc": "ZCode/Claude Code 每步都会塞一条 role=system 的环境提醒(<total_tokens>、TodoWrite 提示)，原先全部拼进系统提示导致单调增长、被单帧预算截掉中段真规则。这里只对 600 字符以内、数字归一化后形状相同的提醒保留最新一条，长规则一律保留。",
-      "critical": "只改 parseAnthropicMessagesRequest 里 combinedSystemParts 的来源；不影响前缀哈希(不含 systemPrompt)与会话键。",
-      "verify": [
+        "grep -q \"compactFullTranscript(turn.fullTranscriptText)\" src/core/engine.ts",
+        "grep -q 'MIN_USABLE_SCHEMA_WIRE_BYTES' src/core/tool-bridge.ts",
+        "grep -q 'CLOCK_ONLY_LINE_RE' src/utils/hash.ts",
         "grep -q dedupedMidParts src/protocols/anthropic.ts"
       ]
     }

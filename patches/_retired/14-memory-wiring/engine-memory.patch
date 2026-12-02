@@ -1,0 +1,112 @@
+diff --git a/src/core/engine.ts b/src/core/engine.ts
+--- a/src/core/engine.ts
++++ b/src/core/engine.ts
+@@ -82,6 +82,7 @@
+   type ParsedProtocolTurn,
+ } from "./types.js";
+ import { SessionLedger } from "./session-ledger.js";
++import { MemoryStore, MEMORY_BLOCK_OPEN, latestUserTextFromBody } from "./memory-store.js";
+ import { compactFullTranscript } from "./context-compactor.js";
+ import { StreamingUiTagSanitizer } from "./ui-tag-sanitizer.js";
+ import {
+@@ -140,6 +141,8 @@
+ export class QuickExecutionEngine {
+   private readonly config: GatewayConfig;
+   private readonly ledger?: SessionLedger;
++  /** Cross-conversation fact store (gateway-local counterpart of the upstream cloud memory). */
++  private readonly memory?: MemoryStore;
+   private readonly usageTracker: UsageTracker;
+   private readonly modelListFetcher?: (apiKey: string) => Promise<SDKModel[]>;
+   private readonly webSocketFactory?: QuickWebSocketFactory;
+@@ -173,6 +176,8 @@
+     standbyReplenishDelayMs?: number;
+     /** Injectable for tests; defaults to SessionLedger under config.dataDir. */
+     ledger?: SessionLedger;
++    /** Injectable for tests; defaults to MemoryStore under config.dataDir (off with MEMORY_STORE_ENABLED=false). */
++    memory?: MemoryStore;
+   }) {
+     this.config = options.config;
+     // NOTE: only attach a ledger when a real `dataDir` is configured. Falling back to
+@@ -181,6 +186,12 @@
+     const ledgerDir = options.config.dataDir?.trim() || process.env.DATA_DIR?.trim();
+     this.ledger =
+       options.ledger ?? (ledgerDir ? new SessionLedger({ dataDir: ledgerDir }) : undefined);
++    // Same rule as the ledger: no real dataDir, no store (keeps unit tests from sharing facts).
++    this.memory =
++      options.memory ??
++      (ledgerDir && process.env.MEMORY_STORE_ENABLED !== "false"
++        ? new MemoryStore({ dataDir: ledgerDir })
++        : undefined);
+ 
+     this.usageTracker = options.usageTracker;
+     this.modelListFetcher = options.modelListFetcher;
+@@ -241,7 +252,10 @@
+       warmIncrementalSessions,
+       warmIdleSessions,
+       standbyWs,
+-      memoryStore: { blobs: 0, totalBytes: 0 },
++      memoryStore: (() => {
++        const s = this.memory?.stats();
++        return { blobs: s?.facts ?? 0, totalBytes: s?.totalBytes ?? 0 };
++      })(),
+     };
+   }
+ 
+@@ -256,6 +270,11 @@
+     // variant). Without this the last turns of a session are lost on every restart; measured:
+     // an abrupt exit right after appendTurn leaves no file at all.
+     try {
++      this.memory?.close();
++    } catch {
++      // best effort; the ledger flush below matters more
++    }
++    try {
+       this.ledger?.close();
+     } catch (err) {
+       console.warn(
+@@ -1045,6 +1064,27 @@
+       }
+     }
+ 
++    // Gateway memory write: only an explicit "记住 …" / "remember …" in the user's NEWEST message is
++    // stored. Accounts only supply traffic, so this store (not any upstream thread) is what survives an
++    // account swap, a restart and a brand-new conversation. Side calls never write.
++    if (this.memory && turn.scope && !turn.sideCall) {
++      try {
++        // `incrementalUserText` is only set for turn index > 0, so the body is the primary source.
++        const latest =
++          latestUserTextFromBody(turn.rawBody) || turn.incrementalUserText || turn.trailingUserText || "";
++        if (latest) {
++          const stored = this.memory.ingestUserText(turn.scope, latest, turn.conversationKey?.slice(0, 16));
++          if (stored > 0) {
++            console.warn(JSON.stringify({ event: "gateway_memory_stored", scope: turn.scope, facts: stored }));
++          }
++        }
++      } catch (memErr) {
++        console.warn(
++          JSON.stringify({ event: "gateway_memory_ingest_failed", message: memErr instanceof Error ? memErr.message : String(memErr) }),
++        );
++      }
++    }
++
+     // KEY MISS RECOVERY — must run BEFORE the warm/cold decision, and independently of it.
+     //
+     // `conversationKey` is anchored on the client's FIRST user message, so a client that trimmed
+@@ -1915,6 +1955,17 @@
+       }
+     }
+ 
++    // Gateway memory read: a cold turn (new conversation, account swap, restart) has no upstream
++    // thread that already knows the user's standing facts, so put them in front of the transcript.
++    // The ledger records `originalTranscriptText`, so this block is never persisted as history.
++    if (!isWarmIncremental && this.memory && turn.scope && !turn.sideCall) {
++      const block = this.memory.buildBlock(turn.scope);
++      if (block && !turn.fullTranscriptText.startsWith(MEMORY_BLOCK_OPEN)) {
++        turn.fullTranscriptText = block + turn.fullTranscriptText;
++        console.warn(JSON.stringify({ event: "gateway_memory_injected", scope: turn.scope, chars: block.length }));
++      }
++    }
++
+     let tempReusedDead = false;
+     let reusedWsTrackedActive = false;
+     const onTempReusedDead = () => {

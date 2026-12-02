@@ -10,12 +10,12 @@ index 25d10fa..5211f52 100644
 +  if (!substantive) return normalizedLf.trim();
 +  // NOTE: the system-prompt path runs `normalizeVolatileTimestamps`; this user-turn path did not, so a
 +  // client that prefixes its first message with a timestamp got a different `conversationKey` on
-+  // every turn and lost sticky account affinity. Observed shapes:
++  // every turn and broke the local replay anchor. Observed shapes:
 +  //   `[Context: 2026-12-01 08:40:33]`, `时间：2026-12-01 08:40`, `(2026-12-01T08:40:33Z)`
 +  //
 +  // Replacing the timestamp with a placeholder is NOT enough here: `"<prompt>"` and
 +  // `"<prompt> [Context: <ISO_TS>]"` would still hash differently, which is exactly the split this
-+  // is meant to remove. For affinity purposes the clock prefix carries no identity, so drop any line
++  // is meant to remove. For conversation-key purposes the clock prefix carries no identity, so drop any line
 +  // that becomes empty/placeholder-only, leaving the stable user text.
 +  const timestamped = normalizeVolatileTimestamps(stripped);
 +  // A line whose ONLY remaining content is a clock placeholder plus punctuation/labels carries no

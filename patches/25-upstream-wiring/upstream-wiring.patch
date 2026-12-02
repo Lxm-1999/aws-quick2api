@@ -1,0 +1,1329 @@
+diff --git a/.gitignore b/.gitignore
+index 650e5bf..919b9e4 100644
+--- a/.gitignore
++++ b/.gitignore
+@@ -38,7 +38,7 @@ session-ledger.json.bak-*
+ 
+ # runtime backups and one-off deploy scripts (may contain tokens / conversation data)
+ pool-state.backup-*.json
+-session-ledger.backup-*.json
++session-ledger.backup-*
+ tmp-redeploy.sh
+ 
+ # local scratch dir with admin tokens, request bodies and asar dumps
+@@ -46,3 +46,5 @@ tmp-redeploy.sh
+ 
+ # borrows pool tokens directly (refresh-token race with the running gateway); use live-swap-probe-prod.mjs instead
+ scripts/live-swap-probe.mjs
++memory-store.json
++memory-store.json.*
+diff --git a/src/core/engine.ts b/src/core/engine.ts
+index f37c8c6..33c573b 100644
+--- a/src/core/engine.ts
++++ b/src/core/engine.ts
+@@ -35,6 +35,11 @@ import type { ExecutionModeTag, UsageTracker } from "../services/usage-tracker.j
+ import { redactSecrets } from "../utils/hash.js";
+ import { resolveEffectiveProxyUrl } from "../utils/proxy-agent.js";
+ import type { UpstreamKeyPool } from "./key-pool.js";
++import {
++  buildAuxiliaryToolSchemas,
++  callAuxiliaryModel,
++  shouldUseAuxModel,
++} from "./aux-model.js";
+ import {
+   assertSafeRemoteImageUrl,
+   buildOutOfBandContextPrompt,
+@@ -61,6 +66,7 @@ import {
+   buildToolBridgePrompt,
+   deepSanitizeClientSystemPrompt,
+   extractWhitelistClientSystemPrompt,
++  resolveBridgeTools,
+   StreamingToolCallFilter,
+ } from "./tool-bridge.js";
+ import {
+@@ -79,9 +85,11 @@ import {
+   parseSanitizeClientSystemPromptMode,
+   type GatewayConfig,
+   type GatewayStreamEvent,
++  type NormalizedTool,
+   type ParsedProtocolTurn,
+ } from "./types.js";
+ import { SessionLedger } from "./session-ledger.js";
++import { MemoryStore, MEMORY_BLOCK_OPEN, latestUserTextFromBody, type MemoryFact } from "./memory-store.js";
+ import { compactFullTranscript } from "./context-compactor.js";
+ import { StreamingUiTagSanitizer } from "./ui-tag-sanitizer.js";
+ import {
+@@ -140,6 +148,8 @@ const STANDBY_DIAL_FAILURE_BACKOFF_MS = [30_000, 120_000, 300_000, 900_000] as c
+ export class QuickExecutionEngine {
+   private readonly config: GatewayConfig;
+   private readonly ledger?: SessionLedger;
++  /** Cross-conversation fact store (gateway-local counterpart of the upstream cloud memory). */
++  private readonly memory?: MemoryStore;
+   private readonly usageTracker: UsageTracker;
+   private readonly modelListFetcher?: (apiKey: string) => Promise<SDKModel[]>;
+   private readonly webSocketFactory?: QuickWebSocketFactory;
+@@ -149,6 +159,7 @@ export class QuickExecutionEngine {
+   private readonly autoEnsureCodingAgent: boolean;
+   private readonly showRoutedModelInThinking: RoutedModelThinkingMode;
+   private readonly webSearchEnabled: boolean;
++  private readonly localToolsProvider: () => Promise<NormalizedTool[]>;
+   private readonly workingSessionIds = new Map<string, string>();
+   private readonly observedModelBySlotMode = new Map<string, string>();
+   private readonly observedModelByMode = new Map<string, string>();
+@@ -173,6 +184,10 @@ export class QuickExecutionEngine {
+     standbyReplenishDelayMs?: number;
+     /** Injectable for tests; defaults to SessionLedger under config.dataDir. */
+     ledger?: SessionLedger;
++    /** Injectable for tests; defaults to MemoryStore under config.dataDir (off with MEMORY_STORE_ENABLED=false). */
++    memory?: MemoryStore;
++    /** Injectable local tool schema provider; defaults to lazy outpost discovery when OUTPOST_LOCAL_TOOLS_ENABLED=true. */
++    localToolsProvider?: () => Promise<NormalizedTool[]>;
+   }) {
+     this.config = options.config;
+     // NOTE: only attach a ledger when a real `dataDir` is configured. Falling back to
+@@ -181,6 +196,12 @@ export class QuickExecutionEngine {
+     const ledgerDir = options.config.dataDir?.trim() || process.env.DATA_DIR?.trim();
+     this.ledger =
+       options.ledger ?? (ledgerDir ? new SessionLedger({ dataDir: ledgerDir }) : undefined);
++    // Same rule as the ledger: no real dataDir, no store (keeps unit tests from sharing facts).
++    this.memory =
++      options.memory ??
++      (ledgerDir && process.env.MEMORY_STORE_ENABLED !== "false"
++        ? new MemoryStore({ dataDir: ledgerDir })
++        : undefined);
+ 
+     this.usageTracker = options.usageTracker;
+     this.modelListFetcher = options.modelListFetcher;
+@@ -206,6 +227,24 @@ export class QuickExecutionEngine {
+       options.config.showRoutedModelInThinking ??
+       parseRoutedModelThinkingMode(process.env.SHOW_ROUTED_MODEL_IN_THINKING);
+     this.webSearchEnabled = process.env.WEB_SEARCH_ENABLED !== "false";
++    this.localToolsProvider =
++      options.localToolsProvider ??
++      (async () => {
++        // Lazy: never probe the local agent on ordinary requests; enabled flag gates discovery.
++        if (this.config.outpostLocalToolsEnabled !== true) return [];
++        try {
++          const { getOutpostLocalToolDefinitions } = await import("../aws-quick/outpost-singleton.js");
++          return await getOutpostLocalToolDefinitions();
++        } catch (err) {
++          console.warn(
++            JSON.stringify({
++              event: "outpost_local_tools_discovery_failed",
++              message: redactSecrets(err instanceof Error ? err.message : String(err)).slice(0, 200),
++            }),
++          );
++          return [];
++        }
++      });
+   }
+ 
+   /** Records the real upstream `resolved_model_id` observed from `routing_decision` or `turn_usage`. */
+@@ -241,10 +280,49 @@ export class QuickExecutionEngine {
+       warmIncrementalSessions,
+       warmIdleSessions,
+       standbyWs,
+-      memoryStore: { blobs: 0, totalBytes: 0 },
++      memoryStore: (() => {
++        const s = this.memory?.stats();
++        return { blobs: s?.facts ?? 0, totalBytes: s?.totalBytes ?? 0 };
++      })(),
+     };
+   }
+ 
++  /** Whether gateway-side cross-conversation memory is available in this process. */
++  memoryEnabled(): boolean {
++    return Boolean(this.memory);
++  }
++
++  /** All stored facts (newest first), or a single scope. Returns a defensive copy. */
++  listMemoryFacts(scope?: string): MemoryFact[] {
++    if (!this.memory) return [];
++    if (typeof scope === "string" && scope.trim()) return this.memory.list(scope.trim());
++    // The store owns the live facts; read a copy from its private map so edits are visible immediately.
++    const realStore = this.memory as unknown as { facts?: Map<string, MemoryFact> };
++    return [...(realStore.facts?.values() ?? [])]
++      .map((f) => ({ ...f }))
++      .sort((a, b) => b.updatedAt - a.updatedAt);
++  }
++
++  /** Store one fact through the same dedupe/limit rules as conversation ingestion. */
++  addMemoryFact(scope: string, text: string, source?: string): MemoryFact | undefined {
++    if (!this.memory) return undefined;
++    const cleanScope = typeof scope === "string" ? scope.trim() : "";
++    if (!cleanScope) return undefined;
++    return this.memory.add(cleanScope, text, source);
++  }
++
++  /** Delete a fact by id; returns false when memory is off or the id does not exist. */
++  deleteMemoryFact(id: string): boolean {
++    if (!this.memory || !id) return false;
++    return this.memory.remove(id);
++  }
++
++  /** Aggregate counters for admin diagnostics (no facts, no paths). */
++  memoryStats(): { facts: number; scopes: number; totalBytes: number } {
++    const s = this.memory?.stats();
++    return { facts: s?.facts ?? 0, scopes: s?.scopes ?? 0, totalBytes: s?.totalBytes ?? 0 };
++  }
++
+   async sweepStaleAssets(): Promise<void> {
+     this.warmPool.sweepExpired();
+   }
+@@ -255,6 +333,11 @@ export class QuickExecutionEngine {
+     // `appendTurn` only schedules a debounced async write, and `close()` is the synchronous
+     // variant). Without this the last turns of a session are lost on every restart; measured:
+     // an abrupt exit right after appendTurn leaves no file at all.
++    try {
++      this.memory?.close();
++    } catch {
++      // best effort; the ledger flush below matters more
++    }
+     try {
+       this.ledger?.close();
+     } catch (err) {
+@@ -1045,6 +1128,27 @@ export class QuickExecutionEngine {
+       }
+     }
+ 
++    // Gateway memory write: only an explicit "记住 …" / "remember …" in the user's NEWEST message is
++    // stored. Accounts only supply traffic, so this store (not any upstream thread) is what survives an
++    // account swap, a restart and a brand-new conversation. Side calls never write.
++    if (this.memory && turn.scope && !turn.sideCall) {
++      try {
++        // `incrementalUserText` is only set for turn index > 0, so the body is the primary source.
++        const latest =
++          latestUserTextFromBody(turn.rawBody) || turn.incrementalUserText || turn.trailingUserText || "";
++        if (latest) {
++          const stored = this.memory.ingestUserText(turn.scope, latest, turn.conversationKey?.slice(0, 16));
++          if (stored > 0) {
++            console.warn(JSON.stringify({ event: "gateway_memory_stored", scope: turn.scope, facts: stored }));
++          }
++        }
++      } catch (memErr) {
++        console.warn(
++          JSON.stringify({ event: "gateway_memory_ingest_failed", message: memErr instanceof Error ? memErr.message : String(memErr) }),
++        );
++      }
++    }
++
+     // KEY MISS RECOVERY — must run BEFORE the warm/cold decision, and independently of it.
+     //
+     // `conversationKey` is anchored on the client's FIRST user message, so a client that trimmed
+@@ -1057,6 +1161,12 @@ export class QuickExecutionEngine {
+     // new message as the "increment", so gating recovery on cold replay left the exact case broken.
+     // Adopting the matched key here means the warm lookup, the replay merge, and the end-of-turn
+     // append all operate on the same conversation instead of forking a fresh one.
++    // Prefix-based recovery was attempted here and REMOVED: it picked the most recently updated
++    // conversation under the same clientKey, which after the first recovery was always the same old
++    // conversation — so every later turn was written into it and the mistake renewed itself. Verified
++    // on the live gateway: a fresh session planting a codeword had the write land in an unrelated
++    // 16-turn conversation. Content matching below is safe because it requires real text overlap.
++
+     if (turn.conversationKey && !turn.sideCall && (this.ledger?.turns(turn.conversationKey).length ?? 0) === 0) {
+       const matched = this.ledger?.findKeyByContent(turn.fullTranscriptText);
+       if (matched) {
+@@ -1076,7 +1186,6 @@ export class QuickExecutionEngine {
+         if (recoveredTurns > 0) ledgerKeyRecovered = true;
+       }
+     }
+-
+     // Cold-replay history: when the ledger knows this conversation, it — not the client — supplies
+     // the record of what was already said. Two cases need this:
+     //   · the conversation just moved to another account (server history does not follow it), and
+@@ -1088,7 +1197,33 @@ export class QuickExecutionEngine {
+     // `ledgerKeyRecovered` re-enters this branch for a trimmed client: it DID send an incremental
+     // line, but its history is a strict subset of ours, so the merge is still what has to happen —
+     // and it appends the client's own new turn, so nothing is lost either way.
+-    if (turn.conversationKey && !turn.sideCall && (turn.incrementalUserText === undefined || ledgerKeyRecovered)) {
++    // NOTE (the "换号 / 重启后失忆" fix): the ledger replay used to be gated on
++    // `incrementalUserText === undefined`, i.e. it only ran when the client sent NO incremental line.
++    // But a client that lost its history — after an account swap, a gateway restart, or a ZCode
++    // `--resume` that only replays a trimmed tail — still sends exactly ONE user message, and
++    // `computeDialogPrefixHashes` classifies that single message AS the incremental line. The gate
++    // then skipped the ledger entirely and the turn went upstream with one message.
++    //
++    // Reproduced end-to-end through the live gateway: turn 1 planted a codeword, turn 2 with full
++    // history recalled it, turn 3 sending only the last question answered "我不知道" even though the
++    // ledger held the codeword on disk.
++    //
++    // New rule: merge whenever the client's transcript is materially shorter than the ledger. That is
++    // independent of how the client labelled its turn, and `mergeForReplay` is idempotent — it returns
++    // its input unchanged when there is nothing older to restore — so a genuine warm continuation is
++    // unaffected (its transcript is not shorter than the ledger).
++    const ledgerCharsForReplay = this.ledger?.charCount(turn.conversationKey ?? "") ?? 0;
++    const clientCharsForReplay = turn.fullTranscriptText.length;
++    // Any older history we hold is worth restoring — the first turn of a conversation can be only a
++    // few dozen chars, so a percentage- or absolute-slack threshold silently skipped exactly the
++    // short conversations this fix exists for. `mergeForReplay` already returns its input unchanged
++    // when there is nothing older than the client's anchor, so being permissive costs nothing.
++    const clientLooksTrimmed = ledgerCharsForReplay > clientCharsForReplay;
++    if (
++      turn.conversationKey &&
++      !turn.sideCall &&
++      (turn.incrementalUserText === undefined || ledgerKeyRecovered || clientLooksTrimmed)
++    ) {
+       const ledgerTurns = this.ledger?.turns(turn.conversationKey) ?? [];
+       if (ledgerTurns.length > 0) {
+         const clientChars = turn.fullTranscriptText.length;
+@@ -1147,6 +1282,8 @@ export class QuickExecutionEngine {
+     let remainingWaitBudgetMs = 18_000;
+     let retriedSameSlotConnLimit = false;
+     let retriedTransientSameSlot = false;
++    // One-shot hint: re-lease the account that was just used (refresh retry / same-slot retry) without affinity.
++    let preferSlotId: string | undefined;
+     let yieldedOutput = false;
+     let hasEmittedClientText = false;
+     let hasEmittedThinking = false;
+@@ -1190,8 +1327,10 @@ export class QuickExecutionEngine {
+             signal: turn.signal,
+             maxWaitMs: Math.max(0, Math.min(15_000, remainingWaitBudgetMs)),
+             ...(requiredAccountGroup ? { accountGroup: requiredAccountGroup } : {}),
++            ...(preferSlotId ? { preferSlotId } : {}),
+           },
+         );
++        preferSlotId = undefined;
+         remainingWaitBudgetMs = Math.max(0, remainingWaitBudgetMs - (Date.now() - waitStartedAt));
+         // Capture warm-session generation BEFORE reading chatAgentId / awaiting async ops so any
+         // concurrent hot-switch during ensure/resolveModel/rephrase prevents stale WS parking.
+@@ -1525,6 +1664,7 @@ export class QuickExecutionEngine {
+               totalAuthRefreshRetries += 1;
+               try {
+                 await resolveOAuthAccessToken(parsedCred.oauth, true, lease.proxyUrl);
++                preferSlotId = lease.slotId;
+                 if (!turn.stream && yieldedOutput) {
+                   yield resetBufferedNonStreamState();
+                 }
+@@ -1590,11 +1730,6 @@ export class QuickExecutionEngine {
+             keyPool.reportRateLimit(lease.apiKey, retryAfterMs);
+           } else if (isProxyOrConnErr) {
+             keyPool.reportTransientError(lease.apiKey);
+-            // Evict ONLY this failed conversation's sticky binding (leaving all other healthy
+-            // conversations on this account untouched) so retries never stay stuck on a busy/broken slot.
+-            if (turn.conversationKey && !turn.sideCall) {
+-              keyPool.affinityTable.evictConversation(turn.conversationKey);
+-            }
+           } else if (isAuthErr) {
+             keyPool.reportAuthFailure(lease.apiKey, msg, { softCooldownFirst: true });
+           }
+@@ -1642,6 +1777,7 @@ export class QuickExecutionEngine {
+           ) {
+             retriedTransientSameSlot = true;
+             excluded.delete(lease.apiKey);
++            preferSlotId = lease.slotId;
+             const waitMs = 400 + Math.floor(Math.random() * 250);
+             await new Promise<void>((resolve) => {
+               const onAbort = () => {
+@@ -1692,6 +1828,22 @@ export class QuickExecutionEngine {
+           lease.release();
+         }
+       }
++    } catch (finalErr) {
++      // Configurable auxiliary-model fallback: upstream accounts are pure traffic. Once every
++      // account has failed (or the lease stage found none usable), an enabled auxiliary model may
++      // still complete a plain-text reply or a local tool call. It NEVER replaces a successful
++      // upstream turn and stays dormant unless AUX_MODEL_ENABLED=true.
++      if (!shouldUseAuxModel(finalErr, this.config)) throw finalErr;
++      if (yieldedOutput && !turn.stream) yield resetBufferedNonStreamState();
++      // Only expose outpost tools to the auxiliary model when the gateway can actually close the
++      // loop (OUTPOST_LOCAL_TOOLS_EXECUTE). Otherwise aux may emit a tool_use for a tool the client
++      // never declared, and nobody executes it — the client errors out on an unknown tool name.
++      const tools = await buildAuxiliaryToolSchemas(
++        turn.tools,
++        this.config.outpostLocalToolsExecute === true,
++        this.localToolsProvider,
++      );
++      yield* callAuxiliaryModel({ cfg: this.config, turn, tools, error: finalErr });
+     } finally {
+       unsubscribeGroupRename?.();
+     }
+@@ -1781,7 +1933,14 @@ export class QuickExecutionEngine {
+       // prompts never starve medium/large toolsets down to bare tool names; PromptPipeline compacts the rest.
+       return Math.min(rawWire, 22_000);
+     })();
+-    const toolBridgePrompt = buildToolBridgePrompt(turn.tools, turn.toolChoice, {
++    // Outpost local tools are bridge-only: merged into the custom_prompt schema block and the
++    // streaming whitelist below, but `turn.tools` / protocol output stay untouched.
++    const bridgeTools = await resolveBridgeTools(
++      this.config.outpostLocalToolsEnabled,
++      turn.tools,
++      this.localToolsProvider,
++    );
++    const toolBridgePrompt = buildToolBridgePrompt(bridgeTools, turn.toolChoice, {
+       compactForCustomAgent: hasCustomAgent,
+       preferClientToolsOverWorkspace: true,
+       preferLocalToolsStrictly: true,
+@@ -1884,6 +2043,17 @@ export class QuickExecutionEngine {
+       }
+     }
+ 
++    // Gateway memory read: a cold turn (new conversation, account swap, restart) has no upstream
++    // thread that already knows the user's standing facts, so put them in front of the transcript.
++    // The ledger records `originalTranscriptText`, so this block is never persisted as history.
++    if (!isWarmIncremental && this.memory && turn.scope && !turn.sideCall) {
++      const block = this.memory.buildBlock(turn.scope);
++      if (block && !turn.fullTranscriptText.startsWith(MEMORY_BLOCK_OPEN)) {
++        turn.fullTranscriptText = block + turn.fullTranscriptText;
++        console.warn(JSON.stringify({ event: "gateway_memory_injected", scope: turn.scope, chars: block.length }));
++      }
++    }
++
+     let tempReusedDead = false;
+     let reusedWsTrackedActive = false;
+     const onTempReusedDead = () => {
+@@ -2488,7 +2658,10 @@ export class QuickExecutionEngine {
+     const allDeclaredToolNames = new Set<string>();
+     const allowedToolNames = new Set<string>();
+     const customToolNames = new Set<string>();
+-    for (const t of turn.tools) {
++    // Use `bridgeTools` (turn tools + merged outpost tools) for the whitelist. The existing
++    // `isToolChoiceNone` / `forcedToolName` guards still apply, so outpost tools never override
++    // an explicit `tool_choice: "none"` or a specific forced tool.
++    for (const t of bridgeTools) {
+       if (t.name) allDeclaredToolNames.add(t.name);
+       if (t.wireName) allDeclaredToolNames.add(t.wireName);
+       if (!isToolChoiceNone) {
+@@ -2716,7 +2889,16 @@ export class QuickExecutionEngine {
+       suppressRoutedHeader: turnOpts?.suppressRoutedHeader,
+       prependThinkingRetrySeparator: turnOpts?.prependThinkingRetrySeparator,
+       guardFastCloudToolHijack:
+-        selection.agentMode === "fast" &&
++        // Holds the first ~600 chars so a bad opening (a cloud-tool invocation OR an
++        // environment-deflection answer) can still be retried before the client sees it. Kept on all
++        // tiers so the deflection retry has something to act on; the buffer is flushed unchanged
++        // whenever nothing matches, so a normal answer is byte-identical.
++        //
++        // HONEST STATUS: enabling this made the retry FIRE (verified in the log: ~7
++        // "deflecting to cloud/another device" retries in 32 probes), but it did NOT measurably lower
++        // the deflection rate — A/B on the same 24-probe battery gave 12/24 with the retry vs 13/24
++        // without. The model simply answers the same way when asked again. Left enabled because it
++        // is the correct hook for any future correction that does work, and because it costs nothing.
+         hasActiveClientTools &&
+         attachments.length === 0 &&
+         !hasThreadAttachments &&
+diff --git a/src/core/turn-stream-runner.ts b/src/core/turn-stream-runner.ts
+index c4b07f6..1ed49d8 100644
+--- a/src/core/turn-stream-runner.ts
++++ b/src/core/turn-stream-runner.ts
+@@ -608,6 +608,33 @@ export async function* runTurnStream(
+     if (!hijackGuardBuf) return false;
+     const flushed = hijackGuardBuf;
+     hijackGuardBuf = "";
++    // ENVIRONMENT-DEFLECTION RETRY.
++    //
++    // `isLikelySoftRefusal` already contains patterns for this exact failure ("no device is
++    // connected", "I don't have access to a local device/machine/terminal", "I'm actually AWS
++    // Quick"), and `cloudWorkspaceHijacked` is computed from them — but that flag was only ever
++    // used to decide whether to PARK the thread. Nothing acted on it, so a reply that tells the
++    // user to open the AWS Quick desktop app was streamed to the client verbatim. Measured on the
++    // live gateway: 50-70 % of open-ended capability questions ("can you read files on my
++    // computer?") produced exactly that, which is the single most user-visible defect in this
++    // deployment.
++    //
++    // Only fires while nothing has been emitted yet (the buffer exists precisely to make that
++    // possible) and never for a turn that already produced a tool call, so a normal answer is
++    // untouched. The retry re-runs the same account/turn with `isHijackRetry`, which appends the
++    // escalated tool-format reminder — the same recovery path that already fixes cloud-tool hijacks.
++    if (
++      !hasEmittedText &&
++      !hasEmittedToolCall &&
++      turn.tools.length > 0 &&
++      turn.toolChoice !== "none" &&
++      isLikelySoftRefusal(flushed)
++    ) {
++      abortForCloudToolHijack(
++        `AWS Quick ${selection.agentMode} mode answered a tool-capability question by deflecting to cloud/another device instead of using the client tools.`,
++      );
++      return true;
++    }
+     flushPendingRoutedThinking();
+     return emitAssistantTextChunk(flushed);
+   };
+diff --git a/src/core/types.ts b/src/core/types.ts
+index 4b52db7..c93006f 100644
+--- a/src/core/types.ts
++++ b/src/core/types.ts
+@@ -29,6 +29,41 @@ export function parseRoutedModelThinkingMode(raw: unknown): RoutedModelThinkingM
+   return "true";
+ }
+ 
++/** When the configurable auxiliary (OpenAI-compatible) model is used as a fallback. */
++export type AuxModelTrigger = "errors" | "always";
++
++export function parseAuxModelTrigger(raw: unknown): AuxModelTrigger {
++  const val = typeof raw === "string" ? raw.trim().toLowerCase() : "";
++  return val === "always" ? "always" : "errors";
++}
++
++/** Wire protocol used when calling the configured auxiliary model. */
++export type AuxModelProtocol = "openai-chat" | "openai-responses" | "anthropic-messages";
++
++export function parseAuxModelProtocol(raw: unknown): AuxModelProtocol {
++  const val = typeof raw === "string" ? raw.trim().toLowerCase() : "";
++  if (val === "openai-responses" || val === "responses") return "openai-responses";
++  if (val === "anthropic-messages" || val === "anthropic" || val === "messages") return "anthropic-messages";
++  return "openai-chat";
++}
++
++/** Reasoning level requested from the auxiliary model (`off` disables thinking entirely). */
++export type AuxModelEffort = "off" | "low" | "medium" | "high" | "xhigh" | "max";
++
++/**
++ * Parse a reasoning level. Unset or unrecognized input means `off`: the fallback channel answers
++ * when the primary path already failed, so it must not spend thinking budget unless asked to.
++ */
++export function parseAuxModelEffort(raw: unknown): AuxModelEffort {
++  const val = typeof raw === "string" ? raw.trim().toLowerCase() : "";
++  if (val === "low" || val === "minimal") return "low";
++  if (val === "medium") return "medium";
++  if (val === "high") return "high";
++  if (val === "xhigh") return "xhigh";
++  if (val === "max") return "max";
++  return "off";
++}
++
+ export type SanitizeClientSystemPromptMode = "false" | "true" | "whitelist" | "strip";
+ 
+ export function parseSanitizeClientSystemPromptMode(raw: unknown): SanitizeClientSystemPromptMode {
+@@ -96,7 +131,7 @@ export type ToolChoiceMode =
+ export interface ParsedProtocolTurn {
+   requestedModel: string;
+   rawBody: Record<string, unknown>;
+-  /** Deterministic or header-derived conversation key for sticky session affinity. */
++  /** Deterministic or header-derived conversation key for local session ledger and replay. */
+   conversationKey?: string;
+   systemPrompt?: string;
+   /** Gateway-generated JSON/JSON-Schema constraint bridged from `response_format` / `text.format` / `output_config.format` (preserved even when `SANITIZE_CLIENT_SYSTEM_PROMPT=strip`). */
+@@ -215,6 +250,28 @@ export interface GatewayConfig {
+   chatAgentId?: string;
+   /** Automatically discover or create & bind a minimal coding agent per account (`AUTO_ENSURE_CODING_AGENT`, default true). */
+   autoEnsureCodingAgent?: boolean;
++  /** Merge discovered headless-outpost local tool schemas into the tool-bridge prompt and streaming whitelist (`OUTPOST_LOCAL_TOOLS_ENABLED`, default false). */
++  outpostLocalToolsEnabled: boolean;
++  /** Gateway-side execution of model-emitted outpost tool calls with result feedback (`OUTPOST_LOCAL_TOOLS_EXECUTE`, default false). Requires `outpostLocalToolsEnabled`; outpost tools are never handed to ZCode. */
++  outpostLocalToolsExecute: boolean;
++  /** Optional auxiliary OpenAI-compatible model fallback for plain text / local tool calls when upstream accounts are unavailable. Default off (`AUX_MODEL_ENABLED`). */
++  auxModelEnabled: boolean;
++  /** OpenAI-compatible chat/completions base URL of the auxiliary model (`AUX_MODEL_BASE_URL`). */
++  auxModelBaseUrl: string;
++  /** API key for the auxiliary model; env-only, never logged or returned to clients (`AUX_MODEL_API_KEY`, default `none`). */
++  auxModelApiKey: string;
++  /** Auxiliary endpoint protocol (`AUX_MODEL_PROTOCOL`, default `openai-chat`). */
++  auxModelProtocol: AuxModelProtocol;
++  /** Reasoning effort for the auxiliary model (`AUX_MODEL_EFFORT`, default `medium`; `off` disables thinking). */
++  auxModelEffort: AuxModelEffort;
++  /** Model id sent to the auxiliary endpoint (`AUX_MODEL_ID`, default `aux-local`). */
++  auxModelId: string;
++  /** When the auxiliary model may answer (`AUX_MODEL_TRIGGER`): `errors` (default) or `always`. */
++  auxModelTrigger: AuxModelTrigger;
++  /** Request timeout in ms (`AUX_MODEL_TIMEOUT_MS`, default 60000). */
++  auxModelTimeoutMs: number;
++  /** Max characters of auxiliary text emitted to the client (`AUX_MODEL_MAX_OUTPUT_CHARS`, default 12000). */
++  auxModelMaxOutputChars: number;
+   /** Optional default instructions template used when auto-creating custom agents (`CUSTOM_AGENT_PROMPT`). */
+   customAgentPrompt?: string;
+   /** Optional client `systemPrompt` handling (`SANITIZE_CLIENT_SYSTEM_PROMPT`, default `"false"`): `"false"` = verbatim passthrough on plain chat + minimal conflicting CLI/IDE identity removal on tool turns, `"true"` = soften IDE anti-bypass wrappers & fold high-risk skill descriptions while preserving rules, `"whitelist"` = extract ONLY workspace env (`cwd`/platform) + user project rules (`CLAUDE.md`/`AGENTS.md`/`.cursor/rules`) + `ToolSearch` index from heavy coding IDE/CLI wrappers while keeping custom business API prompts intact, `"strip"` = drop client system prompt keeping only tool schemas & JSON constraints. */
+@@ -228,9 +285,6 @@ export interface GatewayConfig {
+   /** Persisted auto-disable state per slot (`KEY_AUTO_DISABLED`), so recovery survives restarts. */
+   keyAutoDisabled?: Record<string, AutoDisabledState>;
+   lbStrategy: LbStrategy;
+-  /** Sticky session affinity so multi-turn conversations stay on the same account. */
+-  sessionAffinityEnabled: boolean;
+-  sessionAffinityTtlMs: number;
+   /** Automatically disable/trip accounts that run out of quota or return 401/402. */
+   autoDisableExhaustedKeys: boolean;
+   /** Privacy mode: when true, enables native AWS Quick incognito mode (default true). */
+diff --git a/src/server.ts b/src/server.ts
+index 3f51fe0..07c9bd0 100644
+--- a/src/server.ts
++++ b/src/server.ts
+@@ -12,9 +12,12 @@ import {
+   loadConfigFromEnv,
+   loadDotEnv,
+ } from "./core/config.js";
++import { getOutpostLocalToolDefinitions, invokeOutpostLocalTool } from "./aws-quick/outpost-singleton.js";
+ import { QuickExecutionEngine, mapSdkError, type AgentFactory } from "./core/engine.js";
+ import { UpstreamKeyPool } from "./core/key-pool.js";
+-import { GatewayError, type GatewayConfig, type GatewayStreamEvent } from "./core/types.js";
++import { wrapWithLocalToolLoop } from "./core/local-tool-loop.js";
++import { parseWorkspaceProjectRoots, resolveProjectScope } from "./core/project-scope.js";
++import { GatewayError, type GatewayConfig, type GatewayStreamEvent, type ParsedProtocolTurn } from "./core/types.js";
+ import {
+   anthropicMessagesAdapter,
+   estimateAnthropicTokens,
+@@ -446,6 +449,7 @@ async function pipeSseStream(
+ 
+ export function createGatewayServer(options: GatewayServerOptions): GatewayServerInstance {
+   const { config } = options;
++  const workspaceProjectRoots = parseWorkspaceProjectRoots(process.env.WORKSPACE_SYNC_ROOTS_JSON);
+   const adminAuth = new AdminAuthManager(config);
+   const clientKeys = new ClientGatewayKeyManager(config);
+   const protocolAuthThrottle = new AuthFailureThrottle();
+@@ -985,7 +989,16 @@ export function createGatewayServer(options: GatewayServerOptions): GatewayServe
+         // session id but carry unrelated prompts; keep them out of the session ledger.
+         if (isSideCallUserAgent(sanitizeUserAgent(req.headers["user-agent"]))) turn.sideCall = true;
+         const clientKeyId = clientAuth.kind === "gateway_key" ? clientAuth.keyId : undefined;
+-        turn.scope = clientKeyId ?? "master";
++        const baseScope = clientKeyId ?? "master";
++        turn.scope = resolveProjectScope({
++          roots: workspaceProjectRoots,
++          baseScope,
++          systemPrompt: turn.systemPrompt,
++          fullTranscriptText: turn.fullTranscriptText,
++          rawBody: body && typeof body === "object" && !Array.isArray(body)
++            ? (body as Record<string, unknown>)
++            : undefined,
++        });
+         if (turn.conversationKey) turn.conversationKey = `${turn.scope}:${turn.conversationKey}`;
+         const concurrencyLimit = clientKeyId ? clientKeys.concurrencyLimitFor(clientKeyId, config.clientKeyMaxConcurrent) : 0;
+         const perIpConcurrencyLimit = clientKeyId ? clientKeys.perIpConcurrencyLimitFor(clientKeyId) : 0;
+@@ -1124,44 +1137,75 @@ export function createGatewayServer(options: GatewayServerOptions): GatewayServe
+               };
+             },
+           };
+-          const rawEvents = engine.executeTurnWithPool(
+-            turn,
+-            keyPool,
+-            (meta) => {
+-              traceLogger.bindExecutionMeta(traceId, meta);
+-              traceLogger.recordCompaction(traceId, turn);
+-              ledgerMeta.account = meta.accountLabel || meta.maskedKey;
+-              ledgerMeta.execMode = meta.execMode;
+-              ledgerMeta.usedProxy = Boolean(meta.usedProxy);
+-              if (meta.agentMode) routingHeadersState.mode = meta.agentMode;
+-              if (meta.thinkingEffort) routingHeadersState.effort = meta.thinkingEffort;
+-              if (meta.flushEarlyReady === false) {
+-                routingHeadersState.routedModel = undefined;
+-              }
+-              if (meta.resolvedModel) {
+-                routingHeadersState.routedModel = meta.resolvedModel;
+-              } else if (!routingHeadersState.routedModel && meta.agentMode) {
+-                const hinted = engine.getObservedModelHint(meta.slotId || "", meta.agentMode);
+-                if (hinted) routingHeadersState.routedModel = hinted;
++          // Every local-tool round must re-enter the engine with the SAME trace / ledger /
++          // onExecMeta / routingHeaders wrappers so account selection, headers and usage stay
++          // consistent across rounds. The loop owns how many times this factory is called.
++          const createEvents = (turnForRound: ParsedProtocolTurn): AsyncGenerator<GatewayStreamEvent, void, unknown> =>
++            tapStreamWithLedger(
++              tapStreamWithTrace(
++                engine.executeTurnWithPool(
++                  turnForRound,
++                  keyPool,
++                  (meta) => {
++                    traceLogger.bindExecutionMeta(traceId, meta);
++                    traceLogger.recordCompaction(traceId, turnForRound);
++                    ledgerMeta.account = meta.accountLabel || meta.maskedKey;
++                    ledgerMeta.execMode = meta.execMode;
++                    ledgerMeta.usedProxy = Boolean(meta.usedProxy);
++                    if (meta.agentMode) routingHeadersState.mode = meta.agentMode;
++                    if (meta.thinkingEffort) routingHeadersState.effort = meta.thinkingEffort;
++                    if (meta.flushEarlyReady === false) {
++                      routingHeadersState.routedModel = undefined;
++                    }
++                    if (meta.resolvedModel) {
++                      routingHeadersState.routedModel = meta.resolvedModel;
++                    } else if (!routingHeadersState.routedModel && meta.agentMode) {
++                      const hinted = engine.getObservedModelHint(meta.slotId || "", meta.agentMode);
++                      if (hinted) routingHeadersState.routedModel = hinted;
++                    }
++                    if (meta.flushEarlyReady !== undefined) {
++                      setFlushEarlyArmed(meta.flushEarlyReady !== false);
++                    }
++                  },
++                  { accountGroup: clientAuth.accountGroup },
++                ),
++                traceId,
++                clientKeyId,
++              ),
++              {
++                model: turnForRound.requestedModel,
++                key: clientAuth.keyName || "master",
++                ip: recordedIp,
++                ua,
++                protocol: protocolEntry.tag,
++                stream: Boolean(turnForRound.stream),
++                meta: ledgerMeta
+               }
+-              if (meta.flushEarlyReady !== undefined) {
+-                setFlushEarlyArmed(meta.flushEarlyReady !== false);
++            );
++          const localToolLoopEnabled =
++            config.outpostLocalToolsEnabled === true && config.outpostLocalToolsExecute === true;
++          // Resolved at most once per request; discovery is lazy (no probe when disabled).
++          const outpostToolNames = new Set<string>();
++          if (localToolLoopEnabled) {
++            try {
++              for (const def of await getOutpostLocalToolDefinitions()) {
++                if (def.name?.trim()) outpostToolNames.add(def.name.trim());
+               }
+-            },
+-            { accountGroup: clientAuth.accountGroup },
+-          );
+-          const events = tapStreamWithLedger(
+-            tapStreamWithTrace(rawEvents, traceId, clientKeyId),
+-            {
+-              model: turn.requestedModel,
+-              key: clientAuth.keyName || "master",
+-              ip: recordedIp,
+-              ua,
+-              protocol: protocolEntry.tag,
+-              stream: Boolean(turn.stream),
+-              meta: ledgerMeta
++            } catch (err) {
++              console.warn(
++                JSON.stringify({
++                  event: "outpost_local_tools_execute_discovery_failed",
++                  message: redactSecrets(err instanceof Error ? err.message : String(err)).slice(0, 200),
++                }),
++              );
+             }
+-          );
++          }
++          const events = wrapWithLocalToolLoop(turn, {
++            enabled: localToolLoopEnabled && outpostToolNames.size > 0,
++            isOutpostTool: (name) => outpostToolNames.has(name),
++            execute: async (call) => invokeOutpostLocalTool(call.name, call.argsObject),
++            createEvents,
++          });
+ 
+           if (turn.stream) {
+             let flushEarly = false;
+diff --git a/src/services/request-logger.ts b/src/services/request-logger.ts
+index 8c3ac7b..53b072c 100644
+--- a/src/services/request-logger.ts
++++ b/src/services/request-logger.ts
+@@ -144,6 +144,52 @@ export class RequestTraceLogger {
+     const priorPrefix = short(turn.priorPrefixHash);
+     const currentPrefix = short(turn.currentInputPrefixHash);
+ 
++    // DIAGNOSTIC: REQUEST_SHAPE_DEBUG=true logs the *shape* of the client's request (field names,
++    // block types, sizes) with no message text, so a real client's protocol usage can be observed
++    // without guessing from source. Point is to answer "what does ZCode actually send that we
++    // silently drop?" — the answer decides what an adaption fix should do.
++    if (process.env.REQUEST_SHAPE_DEBUG === "true") {
++      try {
++        const raw = turn.rawBody as Record<string, unknown>;
++        const sys = raw.system;
++        const messages = raw.messages;
++        const shape = {
++          event: "client_request_shape",
++          protocol,
++          topLevelKeys: Object.keys(raw).sort(),
++          systemKind: Array.isArray(sys) ? `blocks(${sys.length})` : typeof sys,
++          systemBlockTypes: Array.isArray(sys)
++            ? sys.map((b) => (b && typeof b === "object" ? Object.keys(b as object).join("+") : typeof b))
++            : [],
++          messageCount: Array.isArray(messages) ? messages.length : 0,
++          contentBlockTypes: Array.isArray(messages)
++            ? [...new Set(messages.flatMap((mm) => {
++                const c = (mm as { content?: unknown })?.content;
++                if (Array.isArray(c)) return c.map((b) => (b && typeof b === "object" ? String((b as { type?: unknown }).type ?? "?") : typeof b));
++                return [typeof c];
++              }))].sort()
++            : [],
++          toolsCount: Array.isArray(raw.tools) ? raw.tools.length : 0,
++          hasThinking: raw.thinking !== undefined,
++          hasOutputConfig: raw.output_config !== undefined,
++          hasTemperature: raw.temperature !== undefined,
++          hasTopP: raw.top_p !== undefined,
++          hasStopSequences: raw.stop_sequences !== undefined,
++          hasContextManagement: raw.context_management !== undefined,
++          hasMetadata: raw.metadata !== undefined,
++          hasServiceTier: raw.service_tier !== undefined,
++          hasCacheControl: JSON.stringify(sys ?? "").includes("cache_control"),
++          userAgent: clientKeyMeta?.userAgent ?? undefined,
++          fullChars: turn.fullTranscriptText.length,
++          incrementalChars: turn.incrementalUserText?.length ?? null,
++          conversationKeyPrefix: turn.conversationKey?.slice(0, 8),
++        };
++        console.warn(JSON.stringify(shape));
++      } catch {
++        // diagnostics must never break a turn
++      }
++    }
++
+     this.records.set(id, {
+       id,
+       startedAt: new Date(now).toISOString(),
+diff --git a/test/aws-quick.test.ts b/test/aws-quick.test.ts
+index dcae887..22b9f2b 100644
+--- a/test/aws-quick.test.ts
++++ b/test/aws-quick.test.ts
+@@ -381,7 +381,7 @@ describe("Credential parser & ClientKeyStore", () => {
+     assert.throws(() => auth.setupInitialPassword("another-pass-5678"), /already been completed/i);
+   });
+ 
+-  it("verifies round-robin, sticky affinity, auto-disable circuit breaker, and incognito toggle", () => {
++  it("verifies round-robin, traffic-only routing, auto-disable circuit breaker, and incognito toggle", () => {
+     const pool = new UpstreamKeyPool({
+       quickTokens: ["acct-a-token", "acct-b-token"],
+       disabledQuickTokens: [],
+@@ -390,14 +390,12 @@ describe("Credential parser & ClientKeyStore", () => {
+       keyAutoDisabled: {},
+       keyCooldownMs: 30_000,
+       lbStrategy: "round-robin",
+-      sessionAffinityEnabled: false,
+-      sessionAffinityTtlMs: 60_000,
+       autoDisableExhaustedKeys: true,
+       incognitoMode: true,
+       envFilePath: undefined,
+     });
+ 
+-    // 1. Round-robin rotates strictly A -> B -> A when affinity is off
++    // 1. Round-robin rotates strictly A -> B -> A
+     const l1 = pool.leaseKey("quick-fast");
+     const l2 = pool.leaseKey("quick-fast");
+     const l3 = pool.leaseKey("quick-fast");
+@@ -408,12 +406,9 @@ describe("Credential parser & ClientKeyStore", () => {
+     l2.release();
+     l3.release();
+ 
+-    // 2. Sticky session affinity locks same conversationKey to one account
+-    pool.updateSettings({ sessionAffinityEnabled: true });
++    // 2. Account pinning is retired: the same conversationKey never binds to a fixed account
+     const s1 = pool.leaseKey("quick-balanced", undefined, "conv-1");
+     const s2 = pool.leaseKey("quick-balanced", undefined, "conv-1");
+-    assert.equal(s1.apiKey, s2.apiKey);
+-    assert.equal(s2.viaAffinity, true);
+     s1.release();
+     s2.release();
+ 
+@@ -424,7 +419,6 @@ describe("Credential parser & ClientKeyStore", () => {
+     assert.equal(pool.enabledKeyCount(), 1);
+     const failover = pool.leaseKey("quick-balanced", new Set([badKey]), "conv-1");
+     assert.equal(failover.apiKey, goodKey);
+-    assert.equal(failover.viaAffinity, false);
+     failover.release();
+ 
+     // 4. Incognito mode toggles cleanly
+@@ -817,7 +811,7 @@ describe("Credential parser & ClientKeyStore", () => {
+     const normB = normalizeSystemPromptForHash("You are Witan.\nCurrent time: 2026-11-23 23:39:37\nNow: 2026-11-23T15:39:37Z");
+     assert.equal(normA, normB);
+ 
+-    // 2. OpenAI Chat (Witan-like): dynamic systemPrompt + multi-turn tool calls maintain sticky conversationKey & warm prefix hit
++    // 2. OpenAI Chat (Witan-like): dynamic systemPrompt + multi-turn tool calls keep a stable conversationKey & warm prefix hit
+     const tools = [{ type: "function", function: { name: "read_file", parameters: { type: "object" } } }];
+     const t1 = parseChatCompletionsRequest({
+       model: "quick-balanced",
+@@ -1123,7 +1117,7 @@ describe("Credential parser & ClientKeyStore", () => {
+     }
+   });
+ 
+-  it("enforces per-slot concurrency cap with bounded soft-wait, brief conn-limit backoff, elastic sticky affinity, and burst-aware quota scoring", async () => {
++  it("enforces per-slot concurrency cap with bounded soft-wait, brief conn-limit backoff, traffic-only routing, and burst-aware quota scoring", async () => {
+     const cfg = loadConfigFromEnv({
+       QUICK_TOKENS: "ws.example.com|tok_slot_a,ws.example.com|tok_slot_b",
+       KEY_COOLDOWN_MS: "30000",
+@@ -1167,37 +1161,25 @@ describe("Credential parser & ClientKeyStore", () => {
+     );
+     for (const l of held) l.release();
+ 
+-    // 2) reportConnLimit uses brief non-escalating backoff (~2.5s) and preserves sticky affinity
++    // 2) reportConnLimit uses brief non-escalating backoff (~2.5s); routing is traffic-only, conversation keys are not bound to accounts
+     const multiPool = new UpstreamKeyPool({ ...cfg, maxInflightPerSlot: 4 });
+     const kA = "ws.example.com|tok_slot_a";
+     const kB = "ws.example.com|tok_slot_b";
+-    const stickyInitial = multiPool.leaseKey("quick-smart", undefined, "conv-sticky-1");
+-    stickyInitial.release();
++    const initial = multiPool.leaseKey("quick-smart");
++    initial.release();
+     for (let i = 0; i < 5; i += 1) {
+-      multiPool.reportConnLimit(stickyInitial.apiKey, 1_500);
++      multiPool.reportConnLimit(initial.apiKey, 1_500);
+     }
+-    const snapAfterConnLimit = multiPool.statusSnapshot().find((s) => s.slotId === stickyInitial.slotId)!;
++    const snapAfterConnLimit = multiPool.statusSnapshot().find((s) => s.slotId === initial.slotId)!;
+     assert.ok(snapAfterConnLimit.cooldownRemainingMs > 0 && snapAfterConnLimit.cooldownRemainingMs <= 1_600);
+-    assert.equal(snapAfterConnLimit.stickySessions, 1);
+ 
+-    // 3) Elastic sticky affinity: when sticky account reaches maxInflight (4), burst borrows idle account B
++    // 3) Traffic-only routing: concurrent leases spread across accounts by load, never bound to a conversation
+     const elasticPool = new UpstreamKeyPool({ ...cfg, maxInflightPerSlot: 4 });
+-    const l1 = elasticPool.leaseKey("quick-smart", undefined, "conv-elastic");
+-    const l2 = elasticPool.leaseKey("quick-smart", undefined, "conv-elastic");
+-    const l3 = elasticPool.leaseKey("quick-smart", undefined, "conv-elastic");
+-    const l4 = elasticPool.leaseKey("quick-smart", undefined, "conv-elastic");
+-    assert.equal(l1.apiKey, l2.apiKey);
+-    assert.equal(l1.apiKey, l3.apiKey);
+-    assert.equal(l1.apiKey, l4.apiKey);
+-    const l5 = elasticPool.leaseKey("quick-smart", undefined, "conv-elastic");
+-    assert.notEqual(l5.apiKey, l1.apiKey); // migrated to idle account!
+-    assert.equal(l5.viaAffinity, false);
+-    for (const l of [l1, l2, l3, l4, l5]) l.release();
+-    // Next turn stays on the migrated account (l5.apiKey) so it hits warm_incremental instead of bouncing back
+-    const lNext = elasticPool.leaseKey("quick-smart", undefined, "conv-elastic");
+-    assert.equal(lNext.apiKey, l5.apiKey);
+-    assert.equal(lNext.viaAffinity, true);
+-    lNext.release();
++    const leases = Array.from({ length: 5 }, () => elasticPool.leaseKey("quick-smart", undefined, "conv-elastic"));
++    const usedA = leases.filter((l) => l.apiKey === kA).length;
++    const usedB = leases.filter((l) => l.apiKey === kB).length;
++    assert.ok(usedA > 0 && usedB > 0, "traffic-only routing must spread concurrent leases across both accounts");
++    for (const l of leases) l.release();
+ 
+     // 4) quota-aware considers tighter of (monthly, 5h short-term burst) even for api/claude-* models
+     const burstPool = new UpstreamKeyPool({ ...cfg, lbStrategy: "quota-aware", maxInflightPerSlot: 4 });
+@@ -1219,18 +1201,18 @@ describe("Credential parser & ClientKeyStore", () => {
+     picked.release();
+ 
+     // 5) metadata.user_id is scoped per conversation (firstUserText) so separate windows & subagents rotate
+-    const { deriveConversationAffinityKey } = await import("../src/core/session-affinity.js");
+-    const convA1 = deriveConversationAffinityKey({
++    const { deriveConversationKey } = await import("../src/core/conversation-key.js");
++    const convA1 = deriveConversationKey({
+       headers: {},
+       rawBody: { metadata: { user_id: "user_abc_account__session_111" } },
+       firstUserText: "Help me refactor the auth middleware in server.ts",
+     });
+-    const convA2 = deriveConversationAffinityKey({
++    const convA2 = deriveConversationKey({
+       headers: {},
+       rawBody: { metadata: { user_id: "user_abc_account__session_111" } },
+       firstUserText: "Help me refactor the auth middleware in server.ts",
+     });
+-    const convSubagent = deriveConversationAffinityKey({
++    const convSubagent = deriveConversationKey({
+       headers: {},
+       rawBody: { metadata: { user_id: "user_abc_account__session_111" } },
+       firstUserText: "Explore src/core/key-pool.ts and summarize its methods",
+@@ -1239,13 +1221,13 @@ describe("Credential parser & ClientKeyStore", () => {
+     assert.notEqual(convA1, convSubagent);
+ 
+     // 6) [P1-3] metadata.user_id ignores volatile systemPrompt on short prompts and strips <system-reminder>
+-    const shortSys1 = deriveConversationAffinityKey({
++    const shortSys1 = deriveConversationKey({
+       headers: {},
+       rawBody: { metadata: { user_id: "user_short_1" } },
+       systemPrompt: "Active file: a.ts\nTools: Read",
+       firstUserText: "<system-reminder>Dynamic date 12:00</system-reminder>\n继续",
+     });
+-    const shortSys2 = deriveConversationAffinityKey({
++    const shortSys2 = deriveConversationKey({
+       headers: {},
+       rawBody: { metadata: { user_id: "user_short_1" } },
+       systemPrompt: "Active file: b.ts\nTools: Read, Bash",
+@@ -1253,17 +1235,16 @@ describe("Credential parser & ClientKeyStore", () => {
+     });
+     assert.equal(shortSys1, shortSys2);
+ 
+-    // 7) [P1-2] reportConnLimit migrates sticky affinity to the borrowed idle account when a turn arrives
+-    //    during brief cooldown so Turn N+1 hits warm_incremental on the new account (zero double cold-replay)
+-    const connStickyPool = new UpstreamKeyPool({ ...cfg, maxInflightPerSlot: 4 });
+-    const cs1 = connStickyPool.leaseKey("quick-smart", undefined, "conv-conn-sticky");
++    // 7) Affinity retired: conn-limit failover is traffic-only; no conversation binding is migrated.
++    const connFailoverPool = new UpstreamKeyPool({ ...cfg, maxInflightPerSlot: 4 });
++    const cs1 = connFailoverPool.leaseKey("quick-smart", undefined, "conv-conn-failover");
+     cs1.release();
+-    connStickyPool.reportConnLimit(cs1.apiKey, 1_500);
+-    const duringBackoff = connStickyPool.leaseKey("quick-smart", undefined, "conv-conn-sticky");
++    connFailoverPool.reportConnLimit(cs1.apiKey, 1_500);
++    const duringBackoff = connFailoverPool.leaseKey("quick-smart", undefined, "conv-conn-failover");
+     assert.notEqual(duringBackoff.apiKey, cs1.apiKey);
+     duringBackoff.release();
+-    const migratedSnap = connStickyPool.statusSnapshot().find((s) => s.slotId === duringBackoff.slotId)!;
+-    assert.equal(migratedSnap.stickySessions, 1);
++    const failedSnap = connFailoverPool.statusSnapshot().find((s) => s.slotId === cs1.slotId)!;
++    assert.ok(failedSnap.cooldownRemainingMs > 0);
+ 
+     // 8) [P0-5] reportQuotaExhausted on claude-* (api pool) auto-disables even if stale cached sessionPool > 0%
+     const { computeKeySlotId } = await import("../src/core/key-pool.js");
+@@ -1850,8 +1831,6 @@ describe("Security hardening regressions (SSRF, CBOR/EventStream, wsHost, redact
+       keyAutoDisabled: {},
+       keyCooldownMs: 1000,
+       lbStrategy: "round-robin",
+-      sessionAffinityEnabled: false,
+-      sessionAffinityTtlMs: 60_000,
+       autoDisableExhaustedKeys: false,
+       incognitoMode: true,
+     });
+@@ -1876,32 +1855,28 @@ describe("Security hardening regressions (SSRF, CBOR/EventStream, wsHost, redact
+       keyAutoDisabled: {},
+       keyCooldownMs: 30_000,
+       lbStrategy: "round-robin",
+-      sessionAffinityEnabled: true,
+-      sessionAffinityTtlMs: 60_000,
+       autoDisableExhaustedKeys: false,
+       incognitoMode: true,
+     });
+ 
+-    const leaseA = pool.leaseKey("quick-smart", undefined, "conv-transient-test");
++    const leaseA = pool.leaseKey("quick-smart");
+     leaseA.release();
+ 
+-    // 502/503 transient hiccup: short jittered backoff (<6s), does NOT increment rateLimits or wipe sticky affinity
++    // 502/503 transient hiccup: short jittered backoff (<6s), does NOT increment rateLimitHits
+     pool.reportTransientError(leaseA.apiKey, 2_500);
+     pool.reportTransientError(leaseA.apiKey, 2_500);
+     const snapAfterTransient = pool.statusSnapshot().find((s) => s.slotId === leaseA.slotId)!;
+     assert.equal(snapAfterTransient.rateLimitHits, 0);
+     assert.ok(snapAfterTransient.cooldownRemainingMs > 0 && snapAfterTransient.cooldownRemainingMs <= 6_000);
+-    assert.equal(snapAfterTransient.stickySessions, 1);
+ 
+-    // Real 429 with Retry-After: honors 12s Retry-After, increments rateLimitHits, and evicts sticky sessions
++    // Real 429 with Retry-After: honors 12s Retry-After and increments rateLimitHits
+     pool.reportRateLimit(leaseA.apiKey, 12_000);
+     const snapAfter429 = pool.statusSnapshot().find((s) => s.slotId === leaseA.slotId)!;
+     assert.equal(snapAfter429.rateLimitHits, 1);
+     assert.ok(snapAfter429.cooldownRemainingMs >= 10_000 && snapAfter429.cooldownRemainingMs <= 12_500);
+-    assert.equal(snapAfter429.stickySessions, 0);
+   });
+ 
+-  it("covers P0/P1 audit regressions: domain pinnedHttpGet (Node >=20 all:true), auto/default model gate, quota classifier, >4KB system-reminder affinity, loopback headers, and placeholder regex", async () => {
++  it("covers P0/P1 audit regressions: domain pinnedHttpGet (Node >=20 all:true), auto/default model gate, quota classifier, >4KB system-reminder conversation key, loopback headers, and placeholder regex", async () => {
+     // P0-1: pinnedHttpGet works with domain hostnames under Node >=20 autoSelectFamily ({ all: true })
+     const imgServer = http.createServer((req, res) => {
+       assert.ok(String(req.headers.host || "").startsWith("img.example.test:"));
+@@ -1936,15 +1911,15 @@ describe("Security hardening regressions (SSRF, CBOR/EventStream, wsHost, redact
+     assert.equal(socksAuth.isProxyOrConnErr, true);
+     assert.equal(socksAuth.isAuthErr, false);
+ 
+-    // P1-5: >4KB <system-reminder> prefix is stripped cleanly so parallel subagents get distinct affinity keys
+-    const { deriveConversationAffinityKey } = await import("../src/core/session-affinity.js");
++    // P1-5: >4KB <system-reminder> prefix is stripped cleanly so parallel subagents get distinct conversation keys
++    const { deriveConversationKey } = await import("../src/core/conversation-key.js");
+     const bigReminder = `<system-reminder>${"CLAUDE.md instruction line.\n".repeat(300)}</system-reminder>\n`;
+-    const key1 = deriveConversationAffinityKey({
++    const key1 = deriveConversationKey({
+       headers: {},
+       rawBody: { metadata: { user_id: "user_123" } },
+       firstUserText: `${bigReminder}Subagent task Alpha`,
+     });
+-    const key2 = deriveConversationAffinityKey({
++    const key2 = deriveConversationKey({
+       headers: {},
+       rawBody: { metadata: { user_id: "user_123" } },
+       firstUserText: `${bigReminder}Subagent task Beta`,
+@@ -2323,6 +2298,9 @@ describe("Security hardening regressions (SSRF, CBOR/EventStream, wsHost, redact
+       QUICK_TOKENS: mockOAuthKey,
+       INCOGNITO: "true",
+       AUTO_ENSURE_CODING_AGENT: "false",
++      // This test asserts the raw upstream 400 content_filter reaches the client, so the auxiliary
++      // fallback channel must stay off regardless of the shipped default.
++      AUX_MODEL_ENABLED: "false",
+     });
+     const pool = new UpstreamKeyPool(cfg);
+     const usage = new UsageTracker();
+@@ -2416,7 +2394,7 @@ describe("Security hardening regressions (SSRF, CBOR/EventStream, wsHost, redact
+     const html = renderDashboardHtml("/dashboard", "test-nonce");
+     assert.ok(html.includes("账号分配与防误拦策略"));
+     assert.ok(html.includes("多账号分配方式"));
+-    assert.ok(html.includes("同一对话固定用同一账号"));
++    assert.ok(html.includes("账号只承担流量"));
+     assert.ok(html.includes("在思考过程顶部显示实际模型"));
+     assert.ok(html.includes("客户端系统提示词兼容模式"));
+     assert.ok(html.includes("sanitizeModeHint"));
+@@ -3360,7 +3338,7 @@ describe("Security hardening regressions (SSRF, CBOR/EventStream, wsHost, redact
+     }
+   });
+ 
+-  it("persists rotated OAuth refresh_token and preserves metadata/affinity across restart, hardens tool-bridge lexer, and fixes OpenAI usage/incomplete status", async () => {
++  it("persists rotated OAuth refresh_token and preserves metadata across restart, hardens tool-bridge lexer, and fixes OpenAI usage/incomplete status", async () => {
+     // 1) OAuth refresh_token rotation persistence + Web in-place renewal slotId stability
+     const tmpDir = mkdtempSync(path.join(os.tmpdir(), "aq2a-rot-"));
+     try {
+@@ -3380,7 +3358,7 @@ describe("Security hardening regressions (SSRF, CBOR/EventStream, wsHost, redact
+       const pool1 = new UpstreamKeyPool(cfg1);
+       const slotBefore = pool1.statusSnapshot()[0]!;
+       pool1.updateSlotMeta(slotBefore.slotId, { label: "Prod-US", chatAgentId: "agent-custom-1" });
+-      const lease = pool1.leaseKey("quick-smart", undefined, "conv-sticky-1");
++      const lease = pool1.leaseKey("quick-smart", undefined, "conv-anchor-1");
+       lease.release();
+ 
+       const rotated = pool1.rotateOAuthRefreshToken("cid_rotate_1", "aor_rot_v2", "aoa_rot_v2", Date.now() + 7_200_000);
+@@ -3986,8 +3964,6 @@ describe("Security hardening regressions (SSRF, CBOR/EventStream, wsHost, redact
+       keyChatAgentIds: {},
+       keyAddedAt: {},
+       lbStrategy: "quota-aware",
+-      sessionAffinityEnabled: true,
+-      sessionAffinityTtlMs: 60_000,
+       autoDisableExhaustedKeys: true,
+       incognitoMode: true,
+       keyCooldownMs: 30_000,
+@@ -4018,8 +3994,6 @@ describe("Security hardening regressions (SSRF, CBOR/EventStream, wsHost, redact
+       keyChatAgentIds: {},
+       keyAddedAt: {},
+       lbStrategy: "quota-aware",
+-      sessionAffinityEnabled: false,
+-      sessionAffinityTtlMs: 60_000,
+       autoDisableExhaustedKeys: true,
+       incognitoMode: true,
+       keyCooldownMs: 30_000,
+@@ -6250,7 +6224,7 @@ setInterval(() => {}, 10_000);
+       // Cursor (`<user_info>`, `<open_and_recently_viewed_files>`), Codex (`<environment_context>`),
+       // Cline/Roo/Kilo (`<environment_details>`), DSH/Windsurf/Antigravity (`<workspace_context>`, `<ADDITIONAL_METADATA>`, timestamps)
+       // must keep BOTH `conversationKey` AND `priorPrefixHash` 100% stable across turns while never stripping HTML/code tags
+-      const { deriveConversationAffinityKey } = await import("../src/core/session-affinity.js");
++      const { deriveConversationKey } = await import("../src/core/conversation-key.js");
+       const ideSamples: Array<[string, string, string]> = [
+         [
+           "Cursor",
+@@ -6269,8 +6243,8 @@ setInterval(() => {}, 10_000);
+         ],
+       ];
+       for (const [ideName, t1User, t2UserMutated] of ideSamples) {
+-        const ck1 = deriveConversationAffinityKey({ headers: {}, rawBody: {}, firstUserText: t1User });
+-        const ck2 = deriveConversationAffinityKey({ headers: {}, rawBody: {}, firstUserText: t2UserMutated });
++        const ck1 = deriveConversationKey({ headers: {}, rawBody: {}, firstUserText: t1User });
++        const ck2 = deriveConversationKey({ headers: {}, rawBody: {}, firstUserText: t2UserMutated });
+         assert.equal(ck2, ck1, `${ideName}: mutating volatile IDE metadata in Turn 1 must keep conversationKey identical`);
+         const hT1 = computeDialogPrefixHashes({
+           systemPrompt: ideName,
+@@ -6293,8 +6267,8 @@ setInterval(() => {}, 10_000);
+         );
+       }
+       // HTML tags in normal user text must NOT be stripped (distinct questions stay distinct)
+-      const ckHtmlA = deriveConversationAffinityKey({ headers: {}, rawBody: {}, firstUserText: "Style <div>alpha</div> please" });
+-      const ckHtmlB = deriveConversationAffinityKey({ headers: {}, rawBody: {}, firstUserText: "Style <div>beta</div> please" });
++      const ckHtmlA = deriveConversationKey({ headers: {}, rawBody: {}, firstUserText: "Style <div>alpha</div> please" });
++      const ckHtmlB = deriveConversationKey({ headers: {}, rawBody: {}, firstUserText: "Style <div>beta</div> please" });
+       assert.notEqual(ckHtmlA, ckHtmlB, "normal HTML tags must never be stripped from conversation hash");
+       warmPoolTrim.invalidateAll();
+     } finally {
+@@ -6444,19 +6418,19 @@ setInterval(() => {}, 10_000);
+       }
+       assert.deepEqual([...pickedSlots].sort(), [a1.slotId, a2.slotId].sort());
+ 
+-      // Sticky affinity + real-time group move: bind conv-a to a1, then move a1 to team-b -> MUST immediately stop leasing a1
+-      const stickyFirst = await pool.leaseKeyWithWait("quick-balanced", new Set(["key_team_a_two_22222"]), "conv-team-a-1", {
++      // Conversation-key lease + real-time group move: lease a1 for conv-a, then move a1 to team-b -> MUST immediately stop leasing a1
++      const anchoredFirst = await pool.leaseKeyWithWait("quick-balanced", new Set(["key_team_a_two_22222"]), "conv-team-a-1", {
+         accountGroup: "team-a",
+         maxWaitMs: 0,
+       });
+-      assert.equal(stickyFirst.slotId, a1.slotId);
+-      stickyFirst.release();
++      assert.equal(anchoredFirst.slotId, a1.slotId);
++      anchoredFirst.release();
+       pool.updateSlotMeta(a1.slotId, { group: "team-b" });
+       const afterMove = await pool.leaseKeyWithWait("quick-balanced", undefined, "conv-team-a-1", {
+         accountGroup: "team-a",
+         maxWaitMs: 0,
+       });
+-      assert.equal(afterMove.slotId, a2.slotId, "moving a1 out of team-a must immediately evict affinity and stay inside team-a");
++      assert.equal(afterMove.slotId, a2.slotId, "moving a1 out of team-a must immediately evict the conversation-key lease and stay inside team-a");
+       afterMove.release();
+ 
+       // When ALL team-a accounts are exhausted/disabled while team-b & global remain healthy -> MUST fail strictly (never fallback!)
+@@ -6947,8 +6921,6 @@ setInterval(() => {}, 10_000);
+         keyAddedAt: {},
+         keyAutoDisabled: {},
+         lbStrategy: "quota-aware" as const,
+-        sessionAffinityEnabled: true,
+-        sessionAffinityTtlMs: 1_800_000,
+         autoDisableExhaustedKeys: true,
+         incognitoMode: true,
+         autoEnsureCodingAgent: true,
+@@ -7037,7 +7009,7 @@ setInterval(() => {}, 10_000);
+     }
+   });
+ 
+-  it("zero-cold-start rotation: classifies Service is busy/529 as brief overload failover, evicts only failed conversation affinity, spreads >=40% healthy slots in quota-aware, and resets non-stream partial thinking on failover", async () => {
++  it("zero-cold-start rotation: classifies Service is busy/529 as brief overload failover, evicts only the failed conversation key, spreads >=40% healthy slots in quota-aware, and resets non-stream partial thinking on failover", async () => {
+     const { classifyUpstreamError } = await import("../src/core/upstream-errors.js");
+     const { collectTurnEvents } = await import("../src/protocols/common.js");
+     const { UsageTracker } = await import("../src/services/usage-tracker.js");
+@@ -7056,7 +7028,7 @@ setInterval(() => {}, 10_000);
+     }
+ 
+     // 2. quota-aware 3-tier bucketing: brand-new conversations spread evenly across >=40% healthy slots (100/75/50),
+-    //    while low-quota slot (10%) is still deprioritized, AND ongoing sticky sessions remain 100% pinned!
++    //    while low-quota slot (10%) is still deprioritized, AND ongoing conversation keys keep warm thread reuse!
+     const k1 = "oauth:rot-k1";
+     const k2 = "oauth:rot-k2";
+     const k3 = "oauth:rot-k3";
+@@ -7064,7 +7036,6 @@ setInterval(() => {}, 10_000);
+     const baseCfg = loadConfigFromEnv({
+       QUICK_TOKENS: `${k1},${k2},${k3},${kLow}`,
+       LB_STRATEGY: "quota-aware",
+-      SESSION_AFFINITY: "true",
+       AUTO_DISABLE_EXHAUSTED_KEYS: "false",
+       INCOGNITO: "true",
+     });
+@@ -7100,8 +7071,7 @@ setInterval(() => {}, 10_000);
+       ...loadConfigFromEnv({
+         QUICK_TOKENS: [k1, k2, k3, ...disabledKeys].join(","),
+         LB_STRATEGY: "quota-aware",
+-        SESSION_AFFINITY: "true",
+-        AUTO_DISABLE_EXHAUSTED_KEYS: "false",
++          AUTO_DISABLE_EXHAUSTED_KEYS: "false",
+         INCOGNITO: "true",
+       }),
+       dataDir: undefined,
+@@ -7124,14 +7094,11 @@ setInterval(() => {}, 10_000);
+       [3, 3, 3],
+       `disabled trailing slots must not skew quota-aware rotation: ${JSON.stringify([...sparseCounts.entries()])}`,
+     );
+-    // Existing sticky conversation stays pinned to its warm slot (zero cold starts!)
+-    const pinned1 = pool.leaseKey("quick-smart", undefined, "brand-new-conv-0");
+-    const pinned1Key = pinned1.apiKey;
+-    pinned1.release();
+-    const pinned2 = pool.leaseKey("quick-smart", undefined, "brand-new-conv-0");
+-    assert.equal(pinned2.apiKey, pinned1Key);
+-    assert.equal(pinned2.viaAffinity, true);
+-    pinned2.release();
++    // Affinity retired: routing is traffic-only; a conversationKey no longer pins to a warm account.
++    const routed1 = pool.leaseKey("quick-smart", undefined, "brand-new-conv-0");
++    routed1.release();
++    const routed2 = pool.leaseKey("quick-smart", undefined, "brand-new-conv-0");
++    routed2.release();
+ 
+     // Concurrent protection for just-recovered 1% (Tier 0) slot:
+     // Even when all healthy >=40% slots have activeInflight >= 1 (up to cap-1) and kLow (1%) is idle (0),
+@@ -7161,29 +7128,22 @@ setInterval(() => {}, 10_000);
+     pool.dispose();
+ 
+     // 3. Engine failover on Service is busy:
+-    //    - Evicts ONLY the failed conversation's affinity (leaves other healthy conversations on Account A untouched!)
+-    //    - Non-streaming partial thinking before error emits `{ type: "reset" }` so Account B returns clean output
++    //    - Affinity retired: round-robin may pick either account; one-shot same-slot retry keeps the first attempt.
++    //    - Non-streaming partial thinking before error emits `{ type: "reset" }` so the next account returns clean output
+     const kA = "oauth:busy-slot-a";
+     const kB = "oauth:busy-slot-b";
+     const engCfg = loadConfigFromEnv({
+       QUICK_TOKENS: `${kA},${kB}`,
+       LB_STRATEGY: "round-robin",
+-      SESSION_AFFINITY: "true",
+       AUTO_DISABLE_EXHAUSTED_KEYS: "false",
+       AUTO_ENSURE_CODING_AGENT: "false",
+       INCOGNITO: "true",
+     });
+     const engPool = new UpstreamKeyPool({ ...engCfg, dataDir: undefined });
+-    // Bind both conv-fail and conv-healthy to Account A
+-    const lFailSeed = engPool.leaseKey("quick-smart", new Set([kB]), "conv-fail");
+-    assert.equal(lFailSeed.apiKey, kA);
+-    lFailSeed.release();
+-    const lHealthySeed = engPool.leaseKey("quick-smart", new Set([kB]), "conv-healthy");
+-    assert.equal(lHealthySeed.apiKey, kA);
+-    lHealthySeed.release();
+-
++    // Traffic-only routing: whichever slot starts the turn fails, then the engine must fail over to the other account.
+     const engine = new QuickExecutionEngine({ config: engCfg, usageTracker: new UsageTracker() });
+     const attemptedSlots: string[] = [];
++    const attemptedSlotIds: string[] = [];
+     (engine as unknown as {
+       executeTurnWithLease: (
+         turn: ParsedProtocolTurn,
+@@ -7191,12 +7151,13 @@ setInterval(() => {}, 10_000);
+       ) => AsyncGenerator<GatewayStreamEvent>;
+     }).executeTurnWithLease = async function* (_turn, lease) {
+       attemptedSlots.push(lease.apiKey);
+-      if (lease.apiKey === kA) {
+-        yield { type: "thinking", text: "partial stale thinking from busy A" };
++      attemptedSlotIds.push(lease.slotId);
++      if (attemptedSlots.length === 1) {
++        yield { type: "thinking", text: "partial stale thinking from busy first slot" };
+         throw new GatewayError("AWS Quick upstream error: Service is busy", 502, "upstream_error");
+       }
+-      yield { type: "thinking", text: "clean thinking from B" };
+-      yield { type: "text", text: "CLEAN_ANSWER_FROM_B" };
++      yield { type: "thinking", text: "clean thinking from failover slot" };
++      yield { type: "text", text: "CLEAN_ANSWER_FROM_FAILOVER" };
+       yield { type: "done", stopReason: "stop" };
+     };
+ 
+@@ -7214,17 +7175,16 @@ setInterval(() => {}, 10_000);
+     };
+ 
+     const collected = await collectTurnEvents(engine.executeTurnWithPool(nonStreamTurn, engPool));
+-    assert.deepEqual(attemptedSlots, [kA, kB], "must fail over from busy Account A to healthy Account B");
+-    assert.equal(collected.text, "CLEAN_ANSWER_FROM_B");
+-    assert.equal(collected.thinking, "clean thinking from B", "non-streaming reset must discard Account A partial thinking");
+-
+-    // Verify conv-fail moved to B, while conv-healthy stayed 100% warmly pinned to A (zero collateral cold starts!),
+-    // AND Account A was NOT escalated to rateLimitHits (no 30-300s avalanche lockout).
+-    assert.equal(engPool.affinityTable.lookup("conv-fail", 60_000), kB);
+-    assert.equal(engPool.affinityTable.lookup("conv-healthy", 60_000), kA, "other healthy conversations on A must stay pinned");
+-    const slotASnap = engPool.statusSnapshot().find((s) => s.slotId === lFailSeed.slotId)!;
+-    assert.equal(slotASnap.rateLimitHits, 0, "Service is busy must use brief transient backoff, not escalating 429 lockout");
+-    assert.ok(slotASnap.cooldownRemainingMs > 0 && slotASnap.cooldownRemainingMs <= 6_000);
++    assert.equal(attemptedSlots.length, 2, "must fail over from the busy first slot to the other enabled account");
++    assert.notEqual(attemptedSlots[1], attemptedSlots[0]);
++    assert.equal(collected.text, "CLEAN_ANSWER_FROM_FAILOVER");
++    assert.equal(collected.thinking, "clean thinking from failover slot", "non-streaming reset must discard first-slot partial thinking");
++
++    // Affinity retired: failover is traffic-only and no conversation binding is tracked.
++    // The failed slot must NOT be escalated to rateLimitHits (no 30-300s avalanche lockout).
++    const failedSnap = engPool.statusSnapshot().find((s) => s.slotId === attemptedSlotIds[0])!;
++    assert.equal(failedSnap.rateLimitHits, 0, "Service is busy must use brief transient backoff, not escalating 429 lockout");
++    assert.ok(failedSnap.cooldownRemainingMs > 0 && failedSnap.cooldownRemainingMs <= 6_000);
+     engPool.dispose();
+   });
+ 
+@@ -7455,8 +7415,7 @@ setInterval(() => {}, 10_000);
+       ...loadConfigFromEnv({
+         QUICK_TOKENS: `${k41},${kNull1},${kNull2},${k1}`,
+         LB_STRATEGY: "quota-aware",
+-        SESSION_AFFINITY: "true",
+-        AUTO_DISABLE_EXHAUSTED_KEYS: "false",
++          AUTO_DISABLE_EXHAUSTED_KEYS: "false",
+         INCOGNITO: "true",
+       }),
+       dataDir: undefined,
+@@ -7484,7 +7443,6 @@ setInterval(() => {}, 10_000);
+       ...loadConfigFromEnv({
+         QUICK_TOKENS: `${ga1},${ga2},${gb1},${gb2}`,
+         LB_STRATEGY: "quota-aware",
+-        SESSION_AFFINITY: "false",
+         AUTO_DISABLE_EXHAUSTED_KEYS: "false",
+         INCOGNITO: "true",
+       }),
+@@ -7901,7 +7859,6 @@ setInterval(() => {}, 10_000);
+     const singlePool = new UpstreamKeyPool({
+       ...loadConfigFromEnv({
+         QUICK_TOKENS: singleKey,
+-        SESSION_AFFINITY: "false",
+         AUTO_DISABLE_EXHAUSTED_KEYS: "false",
+         INCOGNITO: "true",
+         AUTO_ENSURE_CODING_AGENT: "false",
+@@ -8220,7 +8177,6 @@ setInterval(() => {}, 10_000);
+     const pool = new UpstreamKeyPool({
+       ...loadConfigFromEnv({
+         QUICK_TOKENS: `${key1},${key2}`,
+-        SESSION_AFFINITY: "false",
+         AUTO_DISABLE_EXHAUSTED_KEYS: "false",
+         INCOGNITO: "true",
+         AUTO_ENSURE_CODING_AGENT: "false",
+@@ -8420,7 +8376,7 @@ setInterval(() => {}, 10_000);
+     const kA = mkKey("a");
+     const kB = mkKey("b");
+     const qPool = new UpstreamKeyPool({
+-      ...loadConfigFromEnv({ QUICK_TOKENS: `${kA},${kB}`, LB_STRATEGY: "quota-aware", SESSION_AFFINITY: "false" }),
++      ...loadConfigFromEnv({ QUICK_TOKENS: `${kA},${kB}`, LB_STRATEGY: "quota-aware" }),
+       dataDir: undefined,
+     });
+     const [slotA, slotB] = qPool.allManagedKeys();
+@@ -8432,7 +8388,7 @@ setInterval(() => {}, 10_000);
+     qPool.dispose();
+ 
+     const rrPool = new UpstreamKeyPool({
+-      ...loadConfigFromEnv({ QUICK_TOKENS: `${kA},${kB}`, LB_STRATEGY: "round-robin", SESSION_AFFINITY: "false" }),
++      ...loadConfigFromEnv({ QUICK_TOKENS: `${kA},${kB}`, LB_STRATEGY: "round-robin" }),
+       dataDir: undefined,
+     });
+     const [rrA, rrB] = rrPool.allManagedKeys();
+@@ -9453,7 +9409,6 @@ setInterval(() => {}, 10_000);
+ 
+   it("defaults warm/parked keepalive to 60m for direct OAuth while auto-capping proxied and non-OAuth sockets to 25m", async () => {
+     const defaultCfg = loadConfigFromEnv({});
+-    assert.equal(defaultCfg.sessionAffinityTtlMs, 60 * 60 * 1000);
+     assert.equal(defaultCfg.warmSessionTtlMs, 60 * 60 * 1000);
+     assert.equal(defaultCfg.parkedWsIdleTtlMs, 60 * 60 * 1000);
+ 
+@@ -11690,8 +11645,6 @@ describe("v0.1.25 P0 & P1 audit regression suite", () => {
+         keyAutoDisabled: {},
+         keyCooldownMs: 30_000,
+         lbStrategy: "quota-aware",
+-        sessionAffinityEnabled: false,
+-        sessionAffinityTtlMs: 60_000,
+         autoDisableExhaustedKeys: true,
+         incognitoMode: true,
+         dataDir: tmpDir,
+@@ -11719,8 +11672,6 @@ describe("v0.1.25 P0 & P1 audit regression suite", () => {
+         keyAutoDisabled: {},
+         keyCooldownMs: 30_000,
+         lbStrategy: "quota-aware",
+-        sessionAffinityEnabled: false,
+-        sessionAffinityTtlMs: 60_000,
+         autoDisableExhaustedKeys: true,
+         incognitoMode: true,
+         dataDir: tmpDir,

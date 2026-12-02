@@ -283,6 +283,25 @@ describe("SessionLedger.findKeyByContent", () => {
     l.close();
     fs.rmSync(dir, { recursive: true, force: true });
   });
+
+  it("does NOT match a quoted assistant answer (P0: cross-topic conversation hijack)", () => {
+    // Review repro: a new conversation quoted an old assistant answer ("Saved. The answer is ...")
+    // to translate it. Content matching picked the old session and mergeForReplay swallowed the
+    // real instruction, leaving only the quoted line. Only USER turns are valid replay anchors.
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ledger-content4-"));
+    const l = new SessionLedger({ dataDir: dir, flushDelayMs: 0 });
+    l.appendTurn("gk:old", { role: "user", text: "记住暗号 SWP-YCN0B。" });
+    l.appendTurn("gk:old", { role: "assistant", text: "Saved. The answer is SWP-YCN0B." });
+
+    const quoting = "[USER]:\nPlease translate this to French: Saved. The answer is SWP-YCN0B.";
+    assert.equal(
+      l.findKeyByContent(quoting),
+      undefined,
+      "quoting an old assistant answer must not hijack that conversation",
+    );
+    l.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
 });
 
 describe("SessionLedger.rekeySlot", () => {
