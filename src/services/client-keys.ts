@@ -27,6 +27,22 @@ export interface ClientKeyStats {
   lastUsedAt?: string;
 }
 
+/**
+ * Rolling-window token budget. `reserved` is the sum of in-flight estimates; `used` is the
+ * settled actual consumption. A request is admitted only when `used + reserved + estimate <= max`.
+ */
+interface TokenBudgetState {
+  windowStartMs: number;
+  used: number;
+  reserved: number;
+}
+
+export const TOKEN_BUDGET_WINDOW_MS = 24 * 60 * 60 * 1000;
+/** Rough chars-per-token ratio used when the upstream reports no real token count. */
+export const ESTIMATED_CHARS_PER_TOKEN = 4;
+/** Assumed reply size added to the input estimate so concurrent requests cannot collectively overrun. */
+export const ESTIMATED_OUTPUT_TOKENS = 1024;
+
 export interface ClientGatewayKeyView {
   id: string;
   name: string;
@@ -38,6 +54,12 @@ export interface ClientGatewayKeyView {
   accountGroup: string | null;
   /** Maximum total requests allowed; `null` = unlimited. */
   maxRequests: number | null;
+  /** Maximum estimated tokens per 24h rolling window; `null` = unlimited. */
+  maxTokenBudget: number | null;
+  /** Settled tokens in the current rolling window. */
+  tokenBudgetUsed: number;
+  /** Tokens reserved by in-flight requests in the current window. */
+  tokenBudgetReserved: number;
   /** Max simultaneous in-flight requests for this key; `null` = use the gateway default (unlimited unless configured). */
   maxConcurrent: number | null;
   /** Max simultaneous in-flight inference requests per client IP for this key; `null` = unlimited. */
@@ -66,6 +88,9 @@ interface InternalClientKey {
   createdAt: string;
   source: ClientKeySource;
   stats: ClientKeyStats;
+  /** Per-key rolling token budget; null = unlimited. Runtime state, persisted next to stats. */
+  tokenBudget?: TokenBudgetState;
+  maxTokenBudget: number | null;
 }
 
 export type AuthenticatedClientIdentity =
@@ -88,9 +113,16 @@ function maskGatewayToken(tok: string): string {
 }
 
 function normalizeMaxRequests(val: unknown): number | null {
-  if (val === null || val === undefined || val === "" || val === 0) return null;
-  const n = typeof val === "number" ? Math.floor(val) : Number.parseInt(String(val), 10);
-  return Number.isFinite(n) && n > 0 ? n : null;
+  // null / undefined mean unlimited; explicit zero or invalid input must never silently remove a
+  // quota. Otherwise a typo such as "5abc" or a negative number disables the control entirely.
+  if (val === null || val === undefined || val === "") return null;
+  const n = typeof val === "number"
+    ? val
+    : typeof val === "string" && /^\d+$/.test(val.trim()) ? Number(val) : Number.NaN;
+  if (!Number.isSafeInteger(n) || n < 0) {
+    throw new GatewayError("Request/concurrency limits must be non-negative safe integers.", 400, "invalid_limit");
+  }
+  return n;
 }
 
 function normalizeExpiresAt(val: unknown): string | null {
@@ -113,6 +145,9 @@ export class ClientGatewayKeyManager {
   private persistWriteChain: Promise<void> = Promise.resolve();
   private persistEpoch = 0;
   private persistTmpSeq = 0;
+  /** In-flight token reservations keyed by request id, so each request settles its own estimate. */
+  private readonly tokenReservations = new Map<string, { keyId: string; tokens: number }>();
+  private reservationSeq = 0;
   /** Notable startup reconciliation events (pruned / suppressed env keys) for the caller to log. */
   readonly startupEvents: Array<{ event: string; id: string; name: string }> = [];
 
@@ -207,6 +242,16 @@ export class ClientGatewayKeyManager {
               expiresAt,
               createdAt: typeof rec.createdAt === "string" ? rec.createdAt : new Date().toISOString(),
               source,
+              maxTokenBudget: normalizeMaxRequests(rec.maxTokenBudget),
+              tokenBudget: typeof rec.tokenBudget === "object" && rec.tokenBudget !== null
+                ? {
+                    windowStartMs: typeof (rec.tokenBudget as Record<string, unknown>).windowStartMs === "number"
+                      ? (rec.tokenBudget as Record<string, number>).windowStartMs : Date.now(),
+                    used: typeof (rec.tokenBudget as Record<string, unknown>).used === "number"
+                      ? (rec.tokenBudget as Record<string, number>).used : 0,
+                    reserved: 0,
+                  }
+                : undefined,
               stats: {
                 requests: typeof st.requests === "number" ? st.requests : 0,
                 inputTokens: typeof st.inputTokens === "number" ? st.inputTokens : 0,
@@ -214,6 +259,7 @@ export class ClientGatewayKeyManager {
                 ...(typeof st.lastUsedAt === "string" ? { lastUsedAt: st.lastUsedAt } : {})
               }
             });
+            changed = true;
           }
         }
       } catch {
@@ -266,6 +312,7 @@ export class ClientGatewayKeyManager {
         expiresAt: null,
         createdAt: new Date().toISOString(),
         source: "env",
+        maxTokenBudget: null,
         stats: { requests: 0, inputTokens: 0, outputTokens: 0 }
       });
       changed = true;
@@ -287,6 +334,13 @@ export class ClientGatewayKeyManager {
       maxRequests: k.maxRequests,
       maxConcurrent: k.maxConcurrent,
       perIpMaxConcurrent: k.perIpMaxConcurrent,
+      maxTokenBudget: k.maxTokenBudget,
+      tokenBudget: k.maxTokenBudget !== null
+        ? {
+            windowStartMs: k.tokenBudget?.windowStartMs ?? Date.now(),
+            used: k.tokenBudget?.used ?? 0,
+          }
+        : undefined,
       expiresAt: k.expiresAt,
       createdAt: k.createdAt,
       source: k.source,
@@ -453,16 +507,39 @@ export class ClientGatewayKeyManager {
     }
   }
 
-  tryReserveRequest(keyId: string | undefined): void {
-    if (!keyId) return;
+  tryReserveRequest(keyId: string | undefined, estimatedTokens?: number): string | undefined {
+    if (!keyId) return undefined;
     const found = this.keys.find((k) => k.id === keyId);
-    if (!found) return;
+    if (!found) return undefined;
     if (found.maxRequests !== null && found.stats.requests >= found.maxRequests) {
       throw new GatewayError(
         `Gateway API key '${found.name}' has reached its maximum request limit (${found.stats.requests}/${found.maxRequests}).`,
         429,
         "api_key_quota_exceeded"
       );
+    }
+    // Token budget: reserve the estimated cost before admitting the request. Rolling window resets
+    // lazily on access, so a long-lived gateway cannot accumulate stale reservations forever.
+    let reservationId: string | undefined;
+    if (found.maxTokenBudget !== null) {
+      const now = Date.now();
+      if (!found.tokenBudget || now - found.tokenBudget.windowStartMs >= TOKEN_BUDGET_WINDOW_MS) {
+        found.tokenBudget = { windowStartMs: now, used: 0, reserved: 0 };
+      }
+      const estimate = Math.max(1, Math.floor(estimatedTokens ?? ESTIMATED_OUTPUT_TOKENS));
+      if (found.tokenBudget.used + found.tokenBudget.reserved + estimate > found.maxTokenBudget) {
+        throw Object.assign(
+          new GatewayError(
+            `Gateway API key '${found.name}' has reached its token budget (${found.maxTokenBudget} tokens per 24h).`,
+            429,
+            "api_key_token_budget_exceeded"
+          ),
+          { retryAfter: 60 },
+        );
+      }
+      found.tokenBudget.reserved += estimate;
+      reservationId = `res_${++this.reservationSeq}`;
+      this.tokenReservations.set(reservationId, { keyId, tokens: estimate });
     }
     found.stats.requests += 1;
     found.stats.lastUsedAt = new Date().toISOString();
@@ -475,6 +552,7 @@ export class ClientGatewayKeyManager {
     } else {
       this.schedulePersist();
     }
+    return reservationId;
   }
 
   recordUsage(keyId: string | undefined, inputTokens: number, outputTokens: number): void {
@@ -484,7 +562,34 @@ export class ClientGatewayKeyManager {
     found.stats.inputTokens += inputTokens;
     found.stats.outputTokens += outputTokens;
     found.stats.lastUsedAt = new Date().toISOString();
+    this.addTokenBudgetUsage(found, inputTokens + outputTokens);
     this.schedulePersist();
+  }
+
+  /**
+   * Release a request's reservation when it finishes (success or failure). Called from the request
+   * `finally` block so a failed/aborted upstream turn never leaves a permanent phantom reservation.
+   */
+  releaseTokenBudget(reservationId: string | undefined): void {
+    if (!reservationId) return;
+    const res = this.tokenReservations.get(reservationId);
+    if (!res) return;
+    this.tokenReservations.delete(reservationId);
+    const found = this.keys.find((k) => k.id === res.keyId);
+    if (found?.tokenBudget) {
+      found.tokenBudget.reserved = Math.max(0, found.tokenBudget.reserved - res.tokens);
+      this.schedulePersist();
+    }
+  }
+
+  /** Accumulate REAL upstream token usage into the settled total (a request may emit several usage events). */
+  private addTokenBudgetUsage(key: InternalClientKey, actualTokens: number): void {
+    if (!key.tokenBudget || key.maxTokenBudget === null) return;
+    const now = Date.now();
+    if (now - key.tokenBudget.windowStartMs >= TOKEN_BUDGET_WINDOW_MS) {
+      key.tokenBudget = { windowStartMs: now, used: 0, reserved: 0 };
+    }
+    key.tokenBudget.used += Math.max(0, Math.floor(actualTokens));
   }
 
   flushStatsToDisk(): void {
@@ -515,6 +620,7 @@ export class ClientGatewayKeyManager {
     maxRequests?: unknown;
     maxConcurrent?: unknown;
     perIpMaxConcurrent?: unknown;
+    maxTokenBudget?: unknown;
     expiresAt?: unknown;
   }): { view: ClientGatewayKeyView; rawToken: string } {
     const name = params.name.trim() || "New Sub-Key";
@@ -549,6 +655,7 @@ export class ClientGatewayKeyManager {
       expiresAt: normalizeExpiresAt(params.expiresAt),
       createdAt: new Date().toISOString(),
       source: "dashboard",
+      maxTokenBudget: normalizeMaxRequests(params.maxTokenBudget),
       stats: { requests: 0, inputTokens: 0, outputTokens: 0 }
     };
 
@@ -572,6 +679,7 @@ export class ClientGatewayKeyManager {
       maxRequests?: unknown;
       maxConcurrent?: unknown;
       perIpMaxConcurrent?: unknown;
+      maxTokenBudget?: unknown;
       expiresAt?: unknown;
       resetRequests?: boolean;
     }
@@ -599,6 +707,8 @@ export class ClientGatewayKeyManager {
       patch.perIpMaxConcurrent !== undefined ? normalizeMaxRequests(patch.perIpMaxConcurrent) : entry.perIpMaxConcurrent;
     const nextExpiresAt =
       patch.expiresAt !== undefined ? normalizeExpiresAt(patch.expiresAt) : entry.expiresAt;
+    const nextMaxTokenBudget =
+      patch.maxTokenBudget !== undefined ? normalizeMaxRequests(patch.maxTokenBudget) : entry.maxTokenBudget;
 
     entry.name = nextName;
     entry.enabled = nextEnabled;
@@ -609,8 +719,11 @@ export class ClientGatewayKeyManager {
     entry.maxConcurrent = nextMaxConcurrent;
     entry.perIpMaxConcurrent = nextPerIpMaxConcurrent;
     entry.expiresAt = nextExpiresAt;
+    entry.maxTokenBudget = nextMaxTokenBudget;
+    if (nextMaxTokenBudget === null) entry.tokenBudget = undefined;
     if (patch.resetRequests === true) {
       entry.stats.requests = 0;
+      entry.tokenBudget = undefined;
     }
 
     this.persist();
@@ -687,11 +800,17 @@ export class ClientGatewayKeyManager {
       allowedModels: [...k.allowedModels].sort(),
       accountGroup: k.accountGroup,
       maxRequests: k.maxRequests,
+      maxTokenBudget: k.maxTokenBudget,
+      tokenBudgetUsed: k.tokenBudget?.used ?? 0,
+      tokenBudgetReserved: k.tokenBudget?.reserved ?? 0,
       maxConcurrent: k.maxConcurrent,
       perIpMaxConcurrent: k.perIpMaxConcurrent,
       expiresAt: k.expiresAt,
       isExpired,
-      isQuotaExhausted,
+      isQuotaExhausted:
+        isQuotaExhausted ||
+        (k.maxTokenBudget !== null &&
+          (k.tokenBudget?.used ?? 0) + (k.tokenBudget?.reserved ?? 0) >= k.maxTokenBudget),
       createdAt: k.createdAt,
       source: k.source,
       stats: { ...k.stats }

@@ -1,5 +1,5 @@
 /**
- * Live regression probe for patch 16 (per-name tool dispatch on mixed rounds).
+ * Live regression probe for per-name tool dispatch on mixed rounds.
  *
  * Fires one request that forces the model to emit an outpost tool call AND a client tool call in
  * the same round, then asserts the gateway:

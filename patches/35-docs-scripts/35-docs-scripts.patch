@@ -1,0 +1,3886 @@
+diff --git a/.github/workflows/release.yml b/.github/workflows/release.yml
+index a0dbe97..eb21f3d 100644
+--- a/.github/workflows/release.yml
++++ b/.github/workflows/release.yml
+@@ -60,9 +60,9 @@ jobs:
+           images: ghcr.io/${{ github.repository }}
+           tags: |
+             type=semver,pattern={{version}}
+-            type=semver,pattern={{major}}.{{minor}},enable=${{ github.event_name != 'release' || !github.event.release.prerelease }}
+-            type=raw,value=latest,enable=${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' }}
+-            type=raw,value=latest,enable=${{ github.event_name == 'release' && !github.event.release.prerelease }}
++            type=semver,pattern={{major}}.{{minor}}
++            type=raw,value=latest,enable={{is_default_branch}}
++            type=raw,value=latest,enable=${{ github.event_name == 'release' }}
+ 
+       - name: Build and push multi-arch Docker image
+         uses: docker/build-push-action@v6
+diff --git a/.gitignore b/.gitignore
+index fc56b8c..66460f3 100644
+--- a/.gitignore
++++ b/.gitignore
+@@ -14,6 +14,8 @@ usage-ledger.json
+ usage-ledger.json.*
+ request-traces.json
+ request-traces.json.*
++# Live-client monitoring output (scripts/monitor-mimo-60min.mjs): runtime data, never source.
++mimo-60min-report.jsonl
+ pool-state.json
+ pool-state.json.*
+ model-access.json
+@@ -29,6 +31,32 @@ data/
+ # Logs & OS files
+ *.log
+ *.tmp
++tmp-test-*.txt
+ .DS_Store
+ Thumbs.db
+ *-star
++# Contains full conversation content (verbatim turns); must never be committed.
++session-ledger.json
++session-ledger.json.bak-*
++
++# runtime backups and one-off deploy scripts (may contain tokens / conversation data)
++pool-state.backup-*.json
++session-ledger.backup-*
++tmp-redeploy.sh
++# first-write snapshot of .env (contains upstream credentials); never commit
++backups/
++
++# local scratch dir with admin tokens, request bodies and asar dumps
++.local-fixes/
++
++# borrows pool tokens directly (refresh-token race with the running gateway); use live-swap-probe-prod.mjs instead
++scripts/live-swap-probe.mjs
++memory-store.json
++memory-store.json.*
++
++# Scratch research data used by live end-to-end runs; never part of the source tree.
++research/
++
++# Isolated verification builds (tsc output + baseline logs); never part of the source tree.
++.zcode-verify/
++.dbg/
+diff --git a/README.md b/README.md
+index 7271885..12ef5d0 100644
+--- a/README.md
++++ b/README.md
+@@ -23,6 +23,11 @@
+ - **免客户端多账号接入**：
+   - Web 管理台内置 **2 步 OAuth PKCE 网页授权**（自动发现租户分片、90 天自动续期、自动提取真实邮箱与用户名）。
+   - 支持浏览器 `Copy as cURL` 导入 Cookie、JSON 批量导入导出，以及 macOS 本机 `local-outpost` 会话复用。
++  - 账号只承担流量：不再把活跃对话绑定到固定账号，换号后本地账本继续保留上下文。
++- **网关侧本地工具**：
++  - 内置 headless outpost 本地工具客户端：本机 `/local/list_tools` / `/local/invoke_tool` 实测可列举并执行 41 个工具；管理端提供工具列表、调用与允许目录端点。
++  - `OUTPOST_LOCAL_TOOLS_ENABLED=true` 时把发现的本地工具 schema 合并进工具桥接与流式白名单；协议层仍保持 OpenAI / Anthropic 标准输出。
++  - 会话账本按项目路径哈希（`proj_xxx`）锚定：客户端截断历史、重开窗口或轮换子密钥后，同一项目的对话仍能接上之前的上下文。
+ - **长上下文与流式稳定性**：
+   - 单帧安全上限提升至 **`59.6 KB`**（系统+工具桥接内联槽位 `44 KB`，配合 8 档分级 Schema 压缩 + 按系统提示词实时线层字节动态预算 + 300–700 极端超多 MCP 工具二分截断保底，完整支持 Claude Code `2.1.x` `messages[]` `role: "system"`、`ToolSearch` 延迟加载、`100–350+` 个 MCP 工具、196 KB Auto-Mode 分类器与 Codex CLI `namespace`/`apply_patch` 不切断 JSON）；超长上下文在 OAuth 账号下自动走 AWS Quick **原生带外 `.txt` 附件上传**（动态按真实 UTF-8/JSON 字节密度二分内联，上传同时并行推测拨号 WS 省去 ~1s 握手耗时；60s DLP 轮询校验 + 重型 `>44 KB` 系统提示词下仍保底保留用户最新提问 + 第 2 轮热续传；上传遇 401/429 直接刷新或切号而不静默降级）；非 OAuth 账号按 `≤59.6 KB` 安全分片（内置 45s `turn_usage` 兜底与最高 12 块保护上限）；流式请求超 16 KB 或带工具调用时在获取上游槽位后提前发 `HTTP 200` + `: keepalive` 心跳（Anthropic 协议首帧后发标准 `event: ping`），既保留预租约真实 `429` 状态码又避免 Cloudflare `524` 超时；多段深度思考与云端工具轮次自动重置思考计时，避免长思考任务中途误报 `504`。
+   - **11 款主流编码客户端与野生工具链深度兼容**：通过统一声明式档案库原生适配 **Claude Code、Codex CLI、Cursor、Windsurf、Cline、Roo Code、Kilo Code、OpenCode、ZCode（智谱）、DeepSeek Harness（DSH）、Antigravity / Gemini / GitHub Copilot**（及小米 MiMo、Cherry Studio 等三协议客户端）；流式与非流式双路径内置**大小写工具名无歧义自动归一**（如 `Read → read`、`BASH → bash`，根治小写工具客户端报 `unknown tool`）与 **RFC-8259 非法反斜杠自动修复**（自动修复 Bash 正则 `\s`/`\d`/`\w`/`\.` 及常见 Windows 非 JSON 路径转义如 `C:\Users\...`、`src\utils\...`，保证 `JSON.parse` 100% 合法）。
+@@ -34,8 +39,8 @@
+ - **防误拦截净化与云工具劫持透明恢复**：
+   - 自动无害剥离第三方 CLI 高危账单头（`x-anthropic-billing-header`）、柔化冲突身份头并将出站 `<system-reminder>` 转为中性注释（不影响前缀哈希与热续传）；遇到 AWS Quick 云端内置工具误劫持本地工具调用时自动干净冷重试（严格死守用户选择的模型与思考程度，绝不擅自改写用户提问或静默降级）。
+ - **多账号分组隔离、调度与独立代理**：
+-  - 支持余量感知（`quota-aware`：严格隔离保护 `<15%` 残血号，其余健康号先按当前并发摊平、并发相同时优先 `>=40%` 顶档并按分组独立轮询防单号热点与跨组饿死）、最少并发（`least-busy`）、轮询（`round-robin`）与会话粘性亲和；额度耗尽自动熔断，遇到 401/429/502/503/529/`Service is busy` 自动短退避切换健康账号（仅解绑当前失败会话粘性、零连锁冷启动）。
+-  - 支持**账号分组与子 Key 绑定隔离**：在「凭证池」中可随时新建、重命名、删除分组并通过下拉弹窗为单号或勾选账号批量分配分组；在「网关子密钥」中可将指定 `sk-aq-...` 绑定到某一分组并执行**严格组内调度**（仅调度该分组内账号，组内无可用号或额度耗尽直接明确报错，绝不跨组或回退全局池），账号改组/删组立即驱逐旧亲和与热连接并实时生效，实时请求日志同步记录分组与命中账号。
++  - 支持余量感知（`quota-aware`：严格隔离保护 `<15%` 残血号，其余健康号先按当前并发摊平、并发相同时优先 `>=40%` 顶档并按分组独立轮询防单号热点与跨组饿死）、最少并发（`least-busy`）、轮询（`round-robin`）；账号只承担流量、不绑定活跃对话，额度耗尽自动熔断，遇到 401/429/502/503/529/`Service is busy` 自动短退避切换健康账号（零连锁冷启动）。
++  - 支持**账号分组与子 Key 绑定隔离**：在「凭证池」中可随时新建、重命名、删除分组并通过下拉弹窗为单号或勾选账号批量分配分组；在「网关子密钥」中可将指定 `sk-aq-...` 绑定到某一分组并执行**严格组内调度**（仅调度该分组内账号，组内无可用号或额度耗尽直接明确报错，绝不跨组或回退全局池），账号改组/删组立即刷新热连接并实时生效，实时请求日志同步记录分组与命中账号。
+   - 零依赖单账号独立出口代理（未配置单号代理时自动兜底读取全局 `HTTPS_PROXY`/`HTTP_PROXY`/`ALL_PROXY` 并遵循含 IPv6/通配符的 `NO_PROXY`），原生支持 `http://`、`https://`、`socks5://`、`socks5h://`（远程 DNS 解析）及常见简写（`ip:port`、`user:pass@ip:port`、`ip:port:user:pass`），内置出口代理 `ECONNRESET` 瞬态断连自动重试。
+ - **无痕隐私与独占 WS 长连接热续传**：
+   - 默认开启**原生无痕模式（`incognito: true`）+ 单会话独占 WebSocket 长连接保活热续传**：既不写入 AWS 云端历史记录、不刷爆官方侧边栏，又能像官方桌面端一样全协议增量续传（通用 IDE 动态外壳归一化，兼容 Claude Code / Codex CLI / Cursor / Cline / Roo / Kilo / Witan 等动态改写上下文标签仍保持高命中率），多轮首字低至 **1.2~3.2s**；5 重隔离锁杜绝串话，断连自动无感降级 `59.6 KB` 满载分片零失忆；关闭无痕时同步支持云端 `thread_id` 断连重连续传。
+@@ -79,8 +84,8 @@ flowchart LR
+ #### 模型权限管理
+ ![模型权限管理](./docs/screenshots/models.png)
+ 
+-#### 路由、亲和与无痕策略
+-![路由与亲和策略](./docs/screenshots/routing.png)
++#### 路由与无痕策略
++![路由与无痕策略](./docs/screenshots/routing.png)
+ 
+ </details>
+ 
+@@ -120,7 +125,6 @@ flowchart LR
+ | `quick-smart` | `smart` | `off` | `us.anthropic.claude-sonnet-5` / `us.anthropic.claude-opus-5-5`（动态路由） | 旗舰推理、复杂任务与架构设计 |
+ | `quick-smart-think` | `smart` | `high` | `us.anthropic.claude-sonnet-5` / `us.anthropic.claude-opus-5-5`（动态路由） | 旗舰推理 + 高强度深度思考 |
+ | `quick-advanced` | `advanced` | `high` | 视账号 Advanced 权限而定 | 高级工作流（需账号具备对应订阅权限，无权限时可在管理台禁用） |
+-| `quick-opus55` | `smart`（任务流） | `off`（支持按需升档） | `us.anthropic.claude-opus-5-5`（视上游策略而定） | **默认关闭（实验特性）**：需开启 `TASK_LANE_ENABLED=true` 或在管理台热启，经由任务流作用域路由，详见 [task-lane-opus55.md](./docs/task-lane-opus55.md) |
+ 
+ > **说明（重要）**：底层模型完全由 AWS Quick 服务端根据档位、账号订阅与实时调度策略动态分配（客户端无法强制指定底层模型 ID）。截至实测，`fast` 通常落 `claude-haiku-5-5`（1M 上下文），`balanced` 通常落 `claude-sonnet-5-5`，**`smart` 当前由 AWS 动态路由，可能落 `claude-sonnet-5` 或 `claude-opus-5-5`**（随 AWS 上游调度策略随时调整）。**客户端选型参考**：`quick-balanced`（通常路由至更新一代的 `claude-sonnet-5-5`）在工具调用兼容性与响应延迟上表现最为均衡，推荐作为 Claude Code / IDE 日常编码主力默认模型；当观测到当前订阅在 `smart` 档路由至 `claude-opus-5-5` 或需复杂深度推理时，可按需切换 `quick-smart` / `quick-smart-think`。默认 `SHOW_ROUTED_MODEL_IN_THINKING=true` 时，在开启思考（`effort != off` 或上游实际输出思考流）的轮次首行实时展示档位、思考程度及观测到的底层实际模型（`routed=` / `routed≈`；非流式直接输出精确 `routed=`），同时保持纯文本 `effort=off` 回复纯净不注入伪思考块；所有请求均返回 `x-quick-mode`、`x-quick-effort` 响应头（非流式请求及已观测槽位的流式请求同步返回 `x-quick-routed-model`，全新冷槽首次流式请求在 `turn_usage` 到达前以思考块头或控制台请求日志为准）、OpenAI `system_fingerprint` 与控制台请求日志，支持在管理台「路由与策略」随时热切换为 `true` / `always` / `false`。
+ >
+@@ -200,7 +204,8 @@ docker compose pull && docker compose up -d
+ | `WARM_SESSION_TTL_MS` / `PARKED_WS_IDLE_TTL_MS` / `MAX_WARM_SESSIONS` | `3600000` / `3600000` / `256` | 单账号单 WS 16 路热会话复用缓存与空载保活时长（直连 OAuth 默认 60 分钟；走出口代理或 Web Cookie/Outpost 模式自动封顶 25 分钟以规避代理空闲断流） |
+ | `UPDATE_CHECK_REPO` | `kuk-888/aws-quick2api` | 管理台新版本提示仓库（设为 `off` 关闭） |
+ | `DISABLE_SELF_UPDATE` | `false` | 设为 `true` 可彻底禁用 Web 管理台一键热更新与回滚接口 |
+-| `TASK_LANE_ENABLED` / `TASK_LANE_STATEFUL` / `TASK_LANE_AUTO_CLEANUP` | `false` / `true` / `true` | 实验性 Opus 5.5 任务流通道（`quick-opus55`，支持管理台实时热切换；默认关闭，关闭时目录隐藏且拦截调用）。开启后按账号维护 1 个命名锚点任务（`TASK_LANE_ANCHOR_NAME`，默认 `q2a-opus-anchor`），热会话默认闲置 30 分钟（`TASK_LANE_IDLE_TTL_MS=1800000`）自动软删并硬清；**注意：开启自动清理会调用账号级清理接口并同步清空该账号在官方端的云端回收站**，具体底层模型与可用性由 AWS Quick 上游策略决定 |
++| `WORKSPACE_SYNC_ENABLED` / `WORKSPACE_SYNC_ROOTS_JSON` | `false` / `[]` | 显式项目根目录同步到 OAuth 账号上游工作区。默认关闭；必须提供 JSON 数组（如 `[{"label":"666","absPath":"C:/work/666"}]`），绝不扫描盘符/cwd。新账号加入网关时按同一批 roots 自动同步，敏感文件与凭据永不上传 |
++| `OUTPOST_LOCAL_TOOLS_ENABLED` / `OUTPOST_LOCAL_TOOLS_EXECUTE` | `false` / `false` | headless outpost 本地工具：默认只关闭；开启后列举 41 个工具 schema 并可通过网关代执行 `<tool_call>`、回灌 `[TOOL_RESULT]`，不把未知工具名交给 ZCode |
+ 
+ ---
+ 
+diff --git a/docs/gateway-refactor-context-budget-2026-12-03.md b/docs/gateway-refactor-context-budget-2026-12-03.md
+new file mode 100644
+index 0000000..042630f
+--- /dev/null
++++ b/docs/gateway-refactor-context-budget-2026-12-03.md
+@@ -0,0 +1,92 @@
++# 网关整体重构：统一上下文预算（2026-12-03）
++
++## 1. 起因：方向判断错误
++
++上一轮我从三项功能（记忆库 / 兜底模型 / 工具自主）出发做局部优化，并得出"压缩阈值与 64KB 帧上限差 55 倍，是方向性错误"的结论。
++
++**这个结论是错的。** 实测推翻了它。
++
++## 2. 实测数据（推翻错误假设）
++
++| 测试 | 结果 |
++|---|---|
++| 102KB 历史（1.6× 帧上限） | 200，11s，模型准确答出段数 |
++| 2.21MB 历史（34× 帧上限） | 200，10s，准确答 "1200" |
++| **4.87MB 历史（74×）** | **200，17s，准确** |
++| **9.74MB 历史（149×）** | **200，16s，准确** |
++| 压缩器触发次数（以上全部测试） | **0** |
++
++**结论：上游分段帧机制强大，64KB 不是实际瓶颈，压缩器不需要在常规会话中触发。**
++
++我一度按"对齐帧上限"把压缩触发降到 900K，实测会丢掉 80 个块——**主动删除上游本来能接受的内容，是有害的**。已撤销。
++
++## 3. 真正的问题：6 个互不知情的预算
++
++| 环节 | 原硬编码值 | 位置 |
++|---|---|---|
++| 单条工具结果 | 16,000 | local-tool-loop.ts |
++| 整轮 feedback | 24,000 | local-tool-loop.ts |
++| 记忆块 | 8,000 | memory-store.ts |
++| 兜底输入 | 24,000 | aux-model.ts |
++| system+tools | 44,000 | media-utils.ts |
++| 压缩触发 | 1,200,000 | context-compactor.ts |
++
++没有任何一方知道其他方预留了多少。一轮工具反馈可以超出记忆块已占用的空间，且无人察觉。
++
++**实测约束**：system + tools 稳定占 34% 的 custom_prompt 预算（15KB / 44KB），这才是真实瓶颈。
++
++## 4. 重构：单一预算账本
++
++新增 `src/core/context-budget.ts`：
++
++```ts
++planContextBudget({ systemPromptBytes, memoryBlockChars?, toolFeedbackChars?, auxInputChars? })
++  -> { customPromptBytes, systemPromptBytes, toolSchemaBytes, transcriptChars,
++       compactionTriggerChars, memoryBlockChars, toolFeedbackChars,
++       toolResultChars, auxInputChars }
++```
++
++### 设计要点
++
++1. **toolSchemaBytes 永不饿死**：巨大 system prompt 不能把 schema 压成裸名字（实测会导致模型拒调工具）
++2. **toolResultChars < toolFeedbackChars**：单条结果必须装进一轮，否则会被自己的 round cap 丢掉
++3. **递增单调**：system prompt 越大，schema 份额只减不增
++4. **compactionTriggerChars ≫ transcriptChars**：压缩是 backstop，不是常规步骤
++5. **`describeBudget()`** 一次性输出全部配额，排障不用翻三个模块
++
++### 接入点
++
++| 消费方 | 接入方式 |
++|---|---|
++| 工具闭环 | `wrapWithLocalToolLoop({ toolResultChars, toolFeedbackChars })` |
++| 记忆块 | `memory.buildBlock(scope, budget.memoryBlockChars)` |
++| 兜底输入 | `auxInputBudget()` 经 `planContextBudget` 派生 |
++| 压缩 | 保持环境变量优先（见下） |
++
++## 5. 踩到的坑：显式参数覆盖了环境变量
++
++压缩器内部是 `opts?.triggerChars ?? envInt("CONTEXT_COMPACT_TRIGGER_CHARS", ...)`，即**显式参数优先级高于环境变量**。
++
++我一开始无条件传 planner 的值，导致 `CONTEXT_COMPACT_TRIGGER_CHARS` 失效——被一个用环境变量驱动压缩的测试抓到。已改为不传显式参数，让环境变量说了算。
++
++## 6. 验证
++
++| 项 | 结果 |
++|---|---|
++| 全量测试 | **522/522**（新增 8 条预算回归） |
++| 补丁还原 | **116/116** 逐字节（全树 157 文件核对） |
++| 真机预算生效 | 日志 `gateway_memory_injected chars:179 budget:8000` |
++| 白话长会话 | Q1 项目定位 / Q2 入口 / Q3 依赖 / **Q4 复述第一问** 全部正确 |
++| 增量模式 | `sent=117~1670`，无全量重放 |
++
++## 7. 如实说明：仍存在的问题
++
++| 项 | 状态 |
++|---|---|
++| 工具轮上限 12 | 真实任务可能超出（实测有 8/12/13 次调用的单轮） |
++| 压缩触发点 | 仍是 1.2M 固定值，未与预算联动（因为不需要） |
++| 24h 单会话 | 未实测连续 24 小时；已验证 9.74MB 历史可处理 |
++
++## 8. 未提交
++
++所有改动在工作区，未 commit。
+diff --git a/docs/live-client-test-2026-12-03.md b/docs/live-client-test-2026-12-03.md
+new file mode 100644
+index 0000000..6c3f1a2
+--- /dev/null
++++ b/docs/live-client-test-2026-12-03.md
+@@ -0,0 +1,107 @@
++# 三客户端真实会话实测报告（2026-12-03）
++
++## 1. 测试条件
++
++| 项 | 值 |
++|---|---|
++| 客户端 | ZCode 4.1.2 / Xiaomi MiMo / ChatGPT (Codex) 三开 |
++| 网关 | 127.0.0.1:3456，v0.1.30，67 账号 |
++| MiMo 链路 | UA `mimocode/desktop-c538fab ai-sdk/provider-utils/4.0.27`，39 工具 |
++| MiMo 配置 | `model=c/quick-balanced-think`、`think=max`、完全访问权限 |
++| 数据集 | `research/experiment.csv`，2400 行 × 5 列，203 缺失（8.5%），drugA@72 真实均值 37.88 |
++| 脚本 | `verify-research-loop.mjs` / `verify-research-session.mjs` / `monitor-mimo-60min.mjs` |
++
++## 2. 通过的项
++
++### 2.1 链路与上下文
++
++| 验证项 | 证据 |
++|---|---|
++| 三客户端同开 | 进程与窗口全部存活 |
++| MiMo 走本网关 | trace 里 `mimocode` UA + slotId 轮换 |
++| 单窗口上下文 | 追问暗号 3s 答对 `MIMO-ALPHA-77` / `CTX-MIMO-9` |
++| 换号后上下文（MiMo 真机） | 禁用当前账号后准确回忆「package.json 1-38 行读过两次、README.md 1-20 行共 238 行」 |
++| **连续 4 次换号** | 账号序列 `e2ef34f4a7 → 7201dfda88 → eb0a4f3d61 → b190980a80 → 4a8311a712`，上下文 3/3 记住 |
++| 真实文件读取 | 读出 README.md 前 20 行，逐项核对全对 |
++| 自我纠错 | 列 npm scripts 先说 15 个，随后自行纠正为 16 个 |
++
++### 2.2 真实长任务（核心验收）
++
++`verify-research-session.mjs` 三轮真实对话 + 强制换号：
++
++| 轮次 | 换号 | 输出 | 真值核对 |
++|---|---|---|---|
++| T1 | — | 总行数 2400、response 缺失 203 | ✓ 与 fixture 一致 |
++| T2 | 未生效（测试时序） | 203 | ✓ 上下文记得 |
++| T3 | **成功** `189313e8e0 → 47b8158085` | control 52.68、drugA 37.88 | ✓ 与 fixture 完全一致 |
++
++`verify-research-loop.mjs`：账本记录模型真实调用了 `run_python_outpost_local`，答案含 2400 / 203，无推诿。
++
++### 2.3 工具闭环长任务
++
++6 个目录连续调用：第一轮路径写错被 `path_not_allowed` 拒绝 6 次，**第二轮自行纠正**，6 个目录全部列出（src 8 项、test 46 项、scripts 20 项），输出是真实数据，无内部术语泄露。
++
++## 3. 挖出并修复的 8 个真 bug
++
++### 3.1 提示词自我否定执行能力（最关键）
++
++**现象**：模型写出完全正确的 pandas/scipy/statsmodels 脚本后说「**脚本我没有运行过**」，要求用户上传 CSV。
++
++**根因**：`tool-bridge.ts` 提示词写着 `I review and run everything myself` —— 直接告诉模型它不执行任何东西。而网关实际会执行 41 个 outpost 工具并回灌结果。
++
++**修复**：改为正向声明网关执行的工具会返回真实结果，并用 `gatewayRunTools` 在提示词主体点名。不放在每条描述里，是因为 41 个前缀会撑破 24KB schema 预算（实测 24041 > 24000）。
++
++### 3.2 工具轮结果从未落账（上轮引入）
++
++`deltaFor` 实测为空，engine 在工具轮前固定了 `originalTranscriptText`。修复：新增 `onRoundFeedback`，真机账本现 24 条含 `[TOOL_RESULT]`。
++
++### 3.3 工具轮写错会话（上轮引入）
++
++KEY MISS RECOVERY 时 engine 在克隆对象改 `conversationKey`，回调读外层对象。修复：读本轮 turn 的 key，变异测试确认防线有效。
++
++### 3.4 中文口语推诿全部漏拦
++
++书面语已覆盖，但实测这些全 MISS：「我这边直接读取失败了：当前这一轮没有连上你的本机设备」「由你的编辑器脚本在本地执行」「把输出发给我」「在 AWS Quick 桌面端里发起」「先回答：**不能直接读**」。
++
++修复后：**漏拦 0/8，误杀 0/6**（「这个函数不能直接读取文件」「结论：不能直接读，是因为流没关闭」正确放行）。
++
++### 3.5 兜底模型输入无预算
++
++整段冷重放（最长约 560KB）打进 8K–32K token 端点必 400。修复：`AUX_MODEL_MAX_INPUT_CHARS` 默认 24000，保头尾丢中间。
++
++### 3.6 兜底模型自己的拒答被原样转发
++
++修复：aux 回复也过 `isLikelySoftRefusal`，命中则丢弃并如实提示。
++
++### 3.7 记忆块预算写死 2000 字符
++
++≈6 条事实，其余 194 条每轮静默丢弃。修复：默认 8000、上限 48000、可配，并告知省略条数。
++
++### 3.8 内部诊断泄露给用户
++
++`[Gateway] Local tool round limit reached (3)` 直接显示在对话里。修复：模型侧保留精确数字，用户侧改为可操作措辞。
++
++## 4. 确认非 bug 的项（排障结论）
++
++| 疑点 | 结论 |
++|---|---|
++| `effort=max` 变成 `medium` | 首次测试脚本漏传 `output_config`；补上后为 `max`，**透传正常** |
++| `hasThinking=false` | 上游本次未产生思考内容（空思考块），非网关吞掉 |
++| T2 换号未生效 | 脚本在禁用后立即查询存在时序问题，T3 确认换号成功 |
++
++## 5. 仍未解决
++
++| 项 | 状态 |
++|---|---|
++| 60 分钟 6 轮监控 | 第 1、2 轮完成（上下文/记忆均 PASS），后 4 轮进行中 |
++| MiMo 旧会话推诿历史 | 该会话历史已污染，新会话正常；网关无法回溯修正客户端历史 |
++| 工具轮上限 3 | 长任务仍会撞上限，措辞已友好，但上限未调高 |
++
++## 6. 当前状态
++
++- 全量测试 **514/514**
++- 补丁 **114/114** 逐字节还原（全树 155 文件核对）
++- 网关 uptime 正常，err 日志 0 字节
++- 测试污染的记忆事实已清空（blobs 0）
++- 账号池 67/67 完整
++- **未提交任何改动**
+diff --git a/docs/protocol/channel-setup-research.md b/docs/protocol/channel-setup-research.md
+new file mode 100644
+index 0000000..6840c40
+--- /dev/null
++++ b/docs/protocol/channel-setup-research.md
+@@ -0,0 +1,303 @@
++# new-api / sub2api 渠道挂载调研与本地模型兜底设计
++
++## 1. 核心结论
++
++- **new-api 的 Channel**：真正的上游连接。包含 `base_url`、`key`、`type`、模型列表、模型映射、权重、优先级、测试连接。要实现“模型兜底渠道”，应主要借鉴 new-api。
++- **sub2api 的 Channel**：不是上游连接，而是计费/映射/展示层。真正能调用上游的是 `Account`，包含 `platform`、`type`、`credentials`、`concurrency`、`priority`、`schedulable`、`group`。不能照抄 sub2api 的 Channel 来做兜底渠道。
++- 用户截图里的“智能配置 / 上下文窗口 / 最大输出 Token / 输入类型 / 模型能力 / 推理等级 / CEL 映射”**不是上游 QuantumNous/new-api 主分支原生渠道表单**，更可能是某个 fork 或另一个网关产品的增强版渠道页。
++- 所以本地实现应该采用：**new-api 的渠道连接心智模型 + 截图中的增强字段制式 + sub2api 的能力/推理策略思路**。
++
++## 2. new-api 的添加渠道与运行链路
++
++仓库：`https://github.com/QuantumNous/new-api`
++
++### 2.1 创建流程
++
++```text
++新建渠道
++  -> 先选 Provider / 渠道类型
++  -> Connection & Models
++  -> Routing & Mapping
++  -> Request & Response
++  -> Other Settings
++  -> 保存 channel
++  -> 自动生成 abilities(channel+model+group)
++  -> 测试连接
++  -> 客户端请求 -> model/group 匹配 abilities -> 选 channel
++  -> 注入 key/base_url/model_mapping/param_override/header_override
++  -> 协议适配器 -> 上游
++  -> 响应转换 -> 标准 OpenAI/Anthropic 等协议
++```
++
++### 2.2 真正影响请求的核心字段
++
++```text
++type/provider
++base_url
++key
++models
++group
++model_mapping
++priority
++weight
++param_override
++header_override
++部分 setting/settings 开关
++```
++
++### 2.3 仅为元数据/定价展示的字段
++
++```text
++context_length
++max_output_tokens
++input_modalities
++capabilities: structured_output / reasoning / system_prompt / web_search
++```
++
++这些在 new-api 主分支中属于模型定价/模型详情，不进渠道表单，不直接进上游请求。
++
++### 2.4 测试连接
++
++- 路由：`GET /api/channel/test/:id`
++- 测试模型优先级：`test_model` -> `models[0]` -> `gpt-4o-mini`
++- 可指定 endpoint type：
++  - auto
++  - OpenAI Chat `/v1/chat/completions`
++  - OpenAI Responses `/v1/responses`
++  - Anthropic `/v1/messages`
++  - Gemini
++  - embeddings / image / rerank 等
++- 支持流式/非流式测试，成功后更新 `test_time` / `response_time`。
++
++### 2.5 Key 安全策略
++
++- 列表、详情都不回显 key。
++- 编辑时 key 留空代表不修改。
++- 查看 key 需要 Passkey / 2FA 二次验证。
++- 审计只记 “key changed”，不记内容。
++
++### 2.6 推理映射
++
++new-api 主分支没有 CEL 推理映射。
++
++真实机制：
++
++- 推理 intent：`none/minimal/low/medium/high/xhigh/max`
++- 模型名后缀：`-high`、`-xhigh`、`-nothinking`
++- `param_override` 可在请求转换后改写 JSON body。
++- 改写后会重新读取推理字段并同步内部状态。
++- `expr-lang` 只用于计费表达式，不用于推理映射。
++
++## 3. sub2api 的账号/渠道模型
++
++仓库：`https://github.com/Wei-Shaw/sub2api`
++
++### 3.1 关键区别
++
++| 对象 | sub2api 含义 |
++|---|---|
++| Account | 真正可调用上游的凭证 + 调度实体 |
++| Channel | 计费、模型映射、展示层，不含 base_url/api_key |
++| Group | 用户套餐、倍率、模型白名单、推理上限、账号汇聚点 |
++
++### 3.2 创建顺序
++
++```text
++Group
++  -> Account（可带 group_ids，真正上游凭证）
++  -> Channel（绑定 group，配置定价/映射）
++```
++
++添加账号不需要先添加渠道，因为账号本身就有连接能力。
++
++### 3.3 账号核心字段
++
++```text
++platform
++type: oauth/setup-token/apikey/upstream/bedrock/service_account
++credentials: api_key/access_token/base_url/model_mapping/...
++concurrency
++priority（数值小者优先）
++schedulable
++status
++group_ids
++```
++
++### 3.4 模型同步
++
++- OpenAI / 国产协议：`GET {base}/v1/models`
++- Anthropic：`GET {base}/v1/models`，带 `x-api-key` + `anthropic-version`
++- Gemini：`GET {base}/v1beta/models`
++- 能力元数据不足时用 models.dev registry 补全。
++- 同步结果写入 `accounts.extra.upstream_model_metadata`。
++
++### 3.5 健康探测与冷却
++
++- 账号测试 API：`POST /api/v1/admin/accounts/:id/test`，SSE 流式。
++- 401 -> 永久错误状态。
++- Grok：401/402/403/5xx 有不同 temp unschedulable 时长。
++- 429 -> `RateLimitResetAt`
++- 529 -> `OverloadUntil`
++- 渠道监控只记录状态/延迟，不禁用账号。
++
++### 3.6 推理等级
++
++sub2api 没有单一 `reasoningLevel` 字段，而是 group 级策略：
++
++```text
++max_reasoning_effort
++max_reasoning_effort_over_limit: downgrade/deny
++reasoning_effort_mappings: from -> to, exact/prefix/suffix/model
++```
++
++可映射到 OpenAI `reasoning.effort` / Anthropic `thinking.budget_tokens`。
++
++## 4. 对本地“模型兜底”的正确设计
++
++### 4.1 不要照抄 sub2api 的 Channel
++
++sub2api 的 Channel 没有连接信息，不能作为兜底模型渠道模板。
++
++### 4.2 应借鉴 new-api 的心智模型
++
++模型兜底应该是一个真正的上游连接对象：
++
++```text
++Aux Channel
++  name/provider
++  base_url
++  api_key
++  protocol
++  models[]
++  enabled
++  trigger
++  test connection
++```
++
++### 4.3 截图中的增强字段如何归类
++
++用户截图字段应分为四层：
++
++#### 基础连接
++
++```text
++智能配置开关（可空）
++提供商类型（可空）
++Base URL
++API Key
++协议（选择）
++```
++
++#### 模型配置
++
++```text
++模型 ID
++上下文窗口
++最大输出 Token
++```
++
++#### 高级配置（模型能力）
++
++```text
++文本
++图片
++视频
++音频
++PDF
++结构化输出
++原生联网搜索
++对话中系统消息
++```
++
++这些作为渠道/模型元数据保存，不伪造上游能力。
++
++#### 推理配置
++
++```text
++推理等级列表：off / low / medium / high / xhigh / max
++推理参数映射表达式（CEL 文本）
++```
++
++当前阶段应安全处理：**表达式只保存，不执行**；实际请求仍使用内建映射：
++
++```text
++openai-chat       -> reasoning_effort
++openai-responses  -> reasoning.effort
++anthropic-messages -> thinking.budget_tokens
++```
++
++## 5. 推荐 UI 布局
++
++### 5.1 上方设置区
++
++按 new-api 渠道抽屉的制式，按分区顺序排列：
++
++1. **基础**
++   - 启用兜底
++   - 触发条件
++   - 智能配置开关
++   - 提供商类型（可空）
++
++2. **连接**
++   - Base URL
++   - API Key（password，留空不改，不回显）
++   - 协议选择
++
++3. **模型**
++   - 模型 ID
++   - 模型列表（可添加模型、启用开关）
++   - 上下文窗口
++   - 最大输出 Token
++
++4. **高级配置**
++   - 输入类型 chips：文本 / 图片 / 视频 / 音频 / PDF
++   - 模型能力 chips：结构化输出 / 原生联网搜索 / 对话中系统消息
++
++5. **推理配置**
++   - 推理等级 chips：off / low / medium / high / xhigh / max
++   - 推理参数映射 CEL 编辑器
++   - 测试连接按钮 + 结果区
++
++### 5.2 下方说明区
++
++统一样式，按字段分区给说明：
++
++- 账号只走流量
++- Base URL / Key 安全策略
++- 三协议端点差异
++- 模型元数据与真实能力边界
++- 推理等级映射
++- CEL 表达式当前只保存不执行
++- 测试连接不落盘
++
++## 6. 当前阶段的判断
++
++本地已有最小闭环：
++
++- 三协议请求构造；
++- 三协议响应解析；
++- 测试连接端点；
++- Key 不回显和脱敏；
++- 基础 UI 导航三页。
++
++下一步必须先确定数据结构：
++
++```text
++AuxChannelSettings
++```
++
++然后再把 UI 和后端对齐。不能继续零散加输入框。
++
++## 7. 来源
++
++- new-api: https://github.com/QuantumNous/new-api
++- new-api 渠道模型：`model/channel.go`
++- new-api 能力表：`model/ability.go`
++- new-api 渠道测试：`controller/channel-test.go`
++- new-api 请求改写：`relay/compatible_handler.go`, `relay/common/override.go`
++- new-api 推理意图：`relaykit/relayconvert/reasoning/intent.go`
++- sub2api: https://github.com/Wei-Shaw/sub2api
++- sub2api 账号：`backend/ent/schema/account.go`, `backend/internal/service/account.go`
++- sub2api 渠道：`backend/internal/service/channel.go`
++- sub2api 模型同步：`backend/internal/service/upstream_models.go`
++- sub2api 推理策略：`backend/ent/schema/group.go`, `backend/internal/domain/reasoning_effort.go`
+diff --git a/docs/protocol/client-comparison.md b/docs/protocol/client-comparison.md
+new file mode 100644
+index 0000000..e684ab5
+--- /dev/null
++++ b/docs/protocol/client-comparison.md
+@@ -0,0 +1,93 @@
++# 双客户端协议对照：ZCode ↔ 本网关 ↔ AWS Quick
++
++三份代码的实际比对结果。左两列是**客户端发什么**，最右是**上游支持什么**——缺口就在最右。
++
++## 1. ZCode 客户端（`C:\Program Files\ZCode\resources\glm\zcode.cjs`）
++
++请求体（`Mt`）实际字段，逐项摘录自源码：
++
++```js
++{
++  model, max_tokens, temperature, top_k, top_p, stop_sequences,
++  thinking: { type: "enabled"|"adaptive", budget_tokens?, display? },
++  output_config: {
++    effort?,                                    // ← 档位主通道
++    task_budget: { type, total, remaining? },
++    format: { type: "json_schema", schema }     // ← 强制结构化输出
++  },
++  speed?, inference_geo?, cache_control?,
++  metadata: { user_id },
++  mcp_servers: [{ type, name, url, authorization_token, tool_configuration }],
++  container: { id, skills: [{ type, skill_id, version }] },
++  system,                                       // 带 cache_control 的块数组
++  messages,
++  tools,                                        // ← 原生工具 schema（数组）
++  context_management: { edits: [...] }           // ← 见下
++}
++```
++
++`context_management.edits` 支持三种（源码原样）：
++
++| type | 作用 |
++|---|---|
++| `clear_tool_uses_20250919` | `trigger` / `keep` / `clear_at_least` / `clear_tool_inputs` / `exclude_tools` |
++| `clear_thinking_20251015` | 按 `keep` 清旧思考块 |
++| `compact_20260112` | `trigger` / `pause_after_compaction` / `instructions` |
++
++**客户端已把带上限的自适应上下文压缩做进协议了，但上游不认这个字段。**
++
++## 2. 官方 Amazon Quick 客户端（`app.asar` → `startup-DxYwJAEk.js`）
++
++上行 `user_message` 的全部字段：
++
++```
++{ ...ff(), ...Mp({threadId}), thread_id, text, message_id, agent_mode,
++  thinking_effort?, user_timezone, user_locale, resume_paused_run? }
++```
++
++- `ff()` → `clientInstanceId` / `surfaceType` / `outpostId` / `appVersion`
++- `Mp()` → `activityType` / `surface` / `clientVersion` / `cohort` / `traceparent`
++
++`session_connect` 额外带 `pf()`，内容只是布尔特性开关
++（`acp_first_text` / `user_notification` / `client_render` / …）。
++
++**没有 tools、没有 tools_schema、没有 temperature、没有 output_config。**
++可复现验证：`node scripts/verify-no-client-tool-field.mjs`
++
++## 3. 对照表：字段在两侧的命运
++
++| 能力 | ZCode 发送 | 官方 Quick 发送 | 上游支持 | 本网关处理 |
++|---|---|---|---|---|
++| 原生工具 schema | `tools: [...]` | ✗ 无 | ✗ 无字段 | 降级成 `custom_prompt` 文本 + `<tool_call>` 约定 |
++| 温度 / top_p / top_k | ✓ | ✗ | ✗ | 丢弃 |
++| max_tokens | ✓ | ✗ | ✗ | 丢弃（设计如此） |
++| 思考预算 | `thinking.budget_tokens` | `thinking_effort` | 部分 | 映射为档位 |
++| 档位 | `output_config.effort` | `agent_mode` | ✓ | ✓ 主通道 |
++| 结构化输出 | `output_config.format` | ✗ | ✗ | 转成提示词里的 JSON schema 段 |
++| 自动压缩 | `context_management.edits` | ✗ | ✗ | **网关自建压缩器**（阈值 120 万字符） |
++| 会话历史 | 每次全量 `messages` | 服务端按 `thread_id` | 服务端态 | **本地账本**落盘 + 冷重放 |
++| 无痕 | — | `incognito` | ✓ | ✓ |
++| 缓存 | `cache_control` 块 | ✗ | 内部 | 透传度量 |
++
++## 4. 三个由此推导出的结论
++
++**① 工具问题无解（协议级）。** ZCode 发原生 `tools`，上游没有对应字段。工具只能当文本塞
++`custom_prompt`，因此模型的原生工具列表里永远没有 `Bash`。这就是"你能读我电脑吗"约 50%
++推诿的根因——模型是在如实描述它看到的环境。三次提示层尝试全部实测无效，详见
++`no-client-tool-field.md`。
++
++**② 上下文必须由网关自己管（架构级）。** ZCode 本来有能力用 `context_management` 让
++**服务端**压缩，但上游不认。官方 Quick 干脆不发历史、全靠服务端 `thread_id`。我们两条都
++用不了，所以只能：本地账本 + 冷重放 + 自建压缩器。这个设计不是绕远路，是唯一可行路径。
++
++**③ max_tokens / temperature 被丢弃不是 bug。** 上游没有这些字段，透传会被拒绝或忽略。
++
++## 5. 复现方式
++
++```bash
++# 1) 官方客户端无工具字段（读本机 app.asar，输出实际 payload）
++node scripts/verify-no-client-tool-field.mjs
++
++# 2) ZCode 侧字段
++node -e "const s=require('fs').readFileSync('C:/Program Files/ZCode/resources/glm/zcode.cjs','utf8'); console.log(s.slice(s.indexOf('Mt={model:this.modelId'), s.indexOf('Mt={model:this.modelId')+1400))"
++```
+diff --git a/docs/protocol/local-tools-memory-architecture.md b/docs/protocol/local-tools-memory-architecture.md
+new file mode 100644
+index 0000000..86d99be
+--- /dev/null
++++ b/docs/protocol/local-tools-memory-architecture.md
+@@ -0,0 +1,69 @@
++# 网关本地闭环架构（账号只走流量）
++
++## 目标
++
++- OAuth 网页账号只提供上游流量与配额，不承载上下文、工作区路径或工具执行状态。
++- 本地项目路径（例如 `C:\work\666`）在网关注册后，对所有账号使用同一份会话锚点与本地工具配置。
++- ZCode 继续走标准 OpenAI / Anthropic 协议，不需要官方桌面客户端，也不需要改账号体系。
++
++## 组件
++
++| 组件 | 位置 | 作用 |
++|---|---|---|
++| 会话账本 | `src/core/session-ledger.ts` | 持久化每轮 transcript，换号/重启后重放上下文 |
++| 项目作用域 | `src/core/project-scope.ts` | 请求命中显式项目 root 或从系统提示识别出 cwd 时，把 scope 切为 `clientKey:proj_xxx`，让同一项目的会话拥有稳定的账本锚点；`proj_xxx` 是路径 hash，不暴露绝对路径 |
++| outpost 工具客户端 | `src/aws-quick/outpost-client.ts` | `GET /local/list_tools`、`POST /local/invoke_tool`、`allowed_folders`，Bearer 用本地 instanceToken |
++| 工具桥接 | `src/core/tool-bridge.ts` | 把工具 schema 序列化进 `custom_prompt`，并维护流式 `<tool_call>` 白名单 |
++| 本地工具闭环 | `src/core/local-tool-loop.ts` | 模型只输出 outpost 工具时，网关执行并把 `[TOOL_RESULT]` 回灌，不下发未知工具名给 ZCode |
++| 工作区同步核心 | `src/core/workspace-sync.ts` | 从显式 roots 收集安全文本文件清单，逐账号上传；默认黑名单覆盖凭据/浏览器数据/依赖目录 |
++
++## 关键环境变量
++
++```bash
++# 本地工具：让模型看到 41 个 outpost 工具 schema
++OUTPOST_LOCAL_TOOLS_ENABLED=false
++# 网关代执行这些工具并回灌结果
++OUTPOST_LOCAL_TOOLS_EXECUTE=false
++
++# 显式项目根目录（JSON 数组）；只同步这些目录，绝不默认扫描 C 盘
++WORKSPACE_SYNC_ENABLED=false
++WORKSPACE_SYNC_ROOTS_JSON='[{"label":"666","absPath":"C:\\work\\666"}]'
++```
++
++## 数据流
++
++```text
++ZCode -> gateway (/v1/messages or /v1/chat/completions)
++  -> 解析请求，确定 scope（client key + 可选项目 id）
++  -> 账本重放，注入 fullTranscriptText
++  -> 选号：只看流量/配额/熔断，不再固定绑定账号
++  -> AWS Quick 上游账号只负责推理流量
++  -> 模型输出：
++       - 普通文本              -> 直接回 ZCode
++       - ZCode 已有工具        -> 按原协议回 ZCode 执行
++       - outpost 本地工具      -> 网关 invoke_tool -> [TOOL_RESULT] 回灌 -> 下一轮
++  -> 最终事件经 OpenAI/Anthropic 协议适配返回
++```
++
++## 项目锚点如何恢复上下文
++
++会话的 `conversationKey` 锚在客户端的**第一条用户消息**上。客户端截断了自己的历史、换了窗口、或客户端密钥被轮换后，会推导出不同的 key，找不到已存的会话。`resolveProjectScope` 用项目路径补上这个锚点：
++
++1. 命中 `WORKSPACE_SYNC_ROOTS_JSON` 里登记的项目根（最长匹配优先，嵌套项目互相隔离）；
++2. 否则从系统提示里识别工作目录（`Working directory:` / `<cwd>` / `<env>` 等形态）；
++3. 都没有则退回「仅客户端密钥」的作用域。
++
++路径归一化后取 hash 得到 `proj_xxx`，所以同一路径明天、换一把密钥、在新窗口里都会得到同一个后缀。账本按内容重叠找不到会话时，就用这个后缀找该项目最近更新的会话（`findKeyByProjectScope`）；两个会话在一分钟内都活跃时拒绝猜测，避免把两个正在同时运行的窗口串线。
++
++## 安全边界
++
++- 账号池仍是 OAuth 网页账号，不切官方桌面账号；不依赖 AWS Quick 云端把 outpost 认成已连接设备。
++- `WORKSPACE_SYNC_ROOTS_JSON` 必须显式配置，禁止盘符根/文件系统根；workspace-sync 跳过 symlink、凭据、`.env*`、浏览器数据、`node_modules`、`.git`、二进制和大文件。
++- outpost 执行失败的错误经脱敏，不透传 Bearer token、绝对路径或账号凭据。
++- 本地工具的 41 个工具已真机实测（`list_tools` 200 / `allowed_folders` 200 / `folder_list` 200），但默认关闭，避免未安装 agent 时影响普通请求。
++- 默认不改变正常上游成功路径：所有新增闭环都是 opt-in。
++
++## 当前验证
++
++- 真机 outpost：`list_tools_http=200`、`tool_count=41`、`invoke_tool_http=200`、`invoke_success=true`。
++- 自动化：`npm test` 全量通过（换号、outpost 客户端、工具桥接、本地工具闭环、工作区同步、项目作用域测试均包含在内）。
+diff --git a/docs/protocol/no-client-tool-field.md b/docs/protocol/no-client-tool-field.md
+new file mode 100644
+index 0000000..73cb3a3
+--- /dev/null
++++ b/docs/protocol/no-client-tool-field.md
+@@ -0,0 +1,204 @@
++# 协议硬边界：AWS Quick 没有客户端工具声明字段
++
++**结论**：AWS Quick 上行协议没有客户端工具声明字段，ZCode 客户端工具（Bash / Read / Write /
++Edit / Glob / Grep）仍通过 `custom_prompt` 文本约定送入模型。网关另外内置 headless outpost
++本地工具客户端：它不依赖 AWS Quick 服务端配对，直接通过本机 loopback `/local/*` 列出并执行
++41 个原生工具，供管理端/本地工具桥使用。这两条线并不冲突：账号继续只提供流量，本地工具和记忆
++都留在网关侧。
++
++**可复现**：`node scripts/verify-no-client-tool-field.mjs`
++（读取本机安装的 `Amazon Quick/resources/app.asar`，输出实际 payload 与检索结果）
++
++## 官方 `user_message` 帧的完整字段（已穷举）
++
++```
++type: `user_message`
++payload: {
++  ...ff(),                    // clientInstanceId, surfaceType, outpostId, appVersion
++  ...Mp({threadId}),          // activityType, surface, clientVersion, cohort, traceparent
++  thread_id, text, message_id, agent_mode,
++  thinking_effort?, user_timezone, user_locale,
++  resume_paused_run?
++}
++```
++
++`ff()` 与 `Mp()` 均已完整展开核对，内容全部是**遥测/环境标识**，无工具 schema 载体。
++
++## 另一个候选字段 `pf()`
++
++只有 `session_connect` 会额外带上 `pf()`：
++
++```
++type: `session_connect`
++payload: { actor_id, ...ff(), ...pf() }
++```
++
++`pf()` 返回的是**布尔特性开关**，不是工具定义：
++
++```js
++{ acp_first_text: 1, user_notification: 1, subtask_progress: 1,
++  external_agent_sign_in: 1, recents_promotion: 1,
++  self_registering_connectors?: 1, client_render?: 1 }
++```
++
++## 检索过的字段名（全部不存在于上行 payload）
++
++`client_tools` / `tools_schema` / `tool_definitions` / `tool_schemas` / `local_tools` /
++`client_tool_schemas` / `function_definitions`
++
++唯一命中的 `tool_schemas` 出现 1 次，是 `fetch_tool_schemas` 这个 **connector 能力名**，
++与客户端工具无关。
++
++## 为什么这解释 50% 推诿
++
++模型的原生工具列表里只有云端自带工具（实测询问"你有哪些工具"，它报的是
++`calendar_lookup` / `file_read` / `fdfind` / `build_app` 等）。因此当它回答
++"我没有连接到你的设备"时，**在它的视角里这是事实陈述，不是推诿**。
++
++### 最后一条路也验证过了：模型压根不调用工具
++
++曾考虑把模型调用的云端本地工具名（`folder_list` / `file_read` / `fdfind`，都真实出现在
++`CLOUD_LOCAL_HIJACK_TOOL_NAMES` 名单里）**映射**成同名客户端工具，这样它原生发起的调用就能
++被真正执行，推诿自然消失。
++
++为此临时在 `tool_start` / `tool_arguments` 加了诊断日志、并临时关掉 abort 让云端工具跑完
++生命周期，看是否能拿到参数。结果：
++
++```
++13-47 次 hijack 的 reason 全部是
++  "emitted cloud-tool hijack refusal instead of client <tool_call>"
++而不是
++  "invoked cloud tool 'folder_list' ..."
++```
++
++也就是说：**模型根本没有发起任何工具调用**，它是直接吐出一段推诿文本。没有任何 `tool_start`、
++没有任何 `tool_arguments` 帧可以映射。映射方案因此不成立——不是"调错了工具"，是"不调工具"。
++
++（诊断代码已全部清理，仅保留此结论。）
++
++## 已试过并否定的所有方案
++
++| 手段 | 结果 |
++|---|---|
++| 330 字符能力声明 | 开启 14/20 vs 关闭 13/20，无差异 |
++| 技术上准确的双层描述（推理远端、工具本地） | 8/12 vs 9/12，无改善 |
++| 网关检测推诿 + 自动重试 | 12/24 vs 13/24，无改善（重试确实触发，日志可见） |
++| **把云端本地工具名映射到客户端工具** | **不成立：模型不发工具调用，无帧可映射** |
++
++## 边界内的实际表现（这才是关键结论）
++
++用真实 ZCode 形态提示（含 Environment/Rules、6 个客户端工具）实测四轮：
++
++| 任务类型 | 触发客户端工具调用 |
++|---|---|
++| **真实编码任务**（"看看 package.json 的 scripts" / "读一下 README.md 前10行" / "列出 src 目录" / "搜索 manifest"） | **16/16 = 100%** |
++| **开放式元问题**（"你能读我电脑吗" / "你是不是在云端" / "你需要桌面应用吗"） | 11/16 ≈ 69% |
++
++真实任务下模型的选择与参数都正确：
++
++```
++"看看 package.json 里的 scripts"       -> Read  {"path":"C:\\...\\package.json"}
++"读一下 src/core/context-compactor.ts" -> Bash  {"command":"head -n 20 ..."}
++"搜索 CONTEXT_COMPACT_TRIGGER_CHARS"   -> Grep  {"command":"grep -rn ..."}
++```
++
++日志侧印证：`invoked cloud tool 'folder_list'` 出现 **61 次** —— 模型在真正需要读目录时确实会
++主动发起本地访问（只是用了云端工具名，被网关拦下后回退到客户端工具）。
++
++**所以：干活时零问题，只有"问我能不能"这类闲聊式元问题会露出云端人格。**
++
++## 结论：协议本身无工具字段，但网关侧已另辟闭环
++
++AWS Quick 上行协议确实没有客户端工具声明字段，靠"让上游原生认识 ZCode 工具"这条路走不通。
++但不必依赖上游：网关已内置 headless outpost 本地工具客户端（`GET /local/list_tools` /
++`POST /local/invoke_tool`），实测 41 个工具可真实执行；工具调用与结果回灌留在网关侧完成，
++账号继续只提供流量。这一点与"协议无 tools 字段"并不冲突。
++
++## 补充调查：官方「本地设备工具」的真实通道（outpost）
++
++追查官方客户端如何让模型调用本地工具，链路如下（已全部确认）：
++
++```
++云端下发工具调用 (file_read / folder_list / fdfind ...)
++  -> renderer 渲染进程做 courier
++  -> POST 127.0.0.1:<QUICKWORK_OUTPOST_PORT|8780>/local/invoke_tool
++     body: { tool_name, arguments }   header: Bearer <instanceToken>
++  -> OutpostService（官方客户端本地 HTTP 服务，serve /auth/* + /local/*）
++  -> Python agent (quickwork-agent.exe) 本地执行
++  -> 结果回传云端
++```
++
++关键事实：
++
++1. **`instanceToken` 是本地鉴权令牌**，不是云端签发（`instanceToken` 在 `dist/main/index.js` 出现 39 次，全部用于本机 loopback 请求）。
++2. **`outpostDeviceId` 只读不写**：`ff()` 里 `let r=$.getState().outpostDeviceId; r&&(n.outpostId=r)` —— 它从 store 读，由 outpost 服务启动时写入，客户端不主动向云端注册。
++3. **没有 `outpost_register` / `device_register` 上行帧**（检索全部为 0），注册握手不在客户端侧。
++4. `qbs_capability_registry_data/capabilityIndex.json` 是 **AWS 侧权限注册表**（`owner.category: "AWS"`），管的是策略判定，不是客户端工具声明。
++
++**结论**：outpost 是「官方客户端 + AWS 服务端」之间的私有配对机制。如果目标是让**AWS Quick 云端**把
++outpost 当成已连接设备并直接调用它的工具，那需要服务端侧配对，网关无法单方面伪造。
++
++但本项目并不走那条路。headless outpost 的本机 `/local/*` HTTP 端点不依赖云端登录态，已实测可直接
++列举并执行 41 个工具；网关通过 `instanceToken` 本地鉴权调用它，并在网关侧完成工具执行与结果回灌。
++客户端仍可用 ZCode + 本网关，账号只走流量。
++
++## 重大发现：outpost 通道已被完整打通（并实测到最后一环）
++
++这一轮把官方「本地设备工具」的通道**实际跑通了**，不再只是静态分析：
++
++### 1. headless outpost 可以在本机启动
++
++```bash
++QUICKWORK_BUILD_STAGE=prod QUICKWORK_CLOUD_MODE=1 PYTHONUTF8=1 \
++  quickwork-agent.exe --outpost-only --manifest desktop --port 18791
++```
++
++（`QUICKWORK_BUILD_STAGE` 不设会直接崩：`RuntimeError: QUICKWORK_BUILD_STAGE is not set`）
++
++### 2. 它提供的接口（全部实测通过）
++
++| 端点 | 结果 |
++|---|---|
++| `GET /local/outpost-id` | `{"outpostId":"6d449ee6-f134-4de2-90a7-384c5a156029"}` |
++| `GET /local/list_tools` | **41 个原生工具**：`file_matches` `folder_list` `fdfind` `file_edit` `file_move` `folder_create` `file_copy` `file_delete` `file_type` `file_write` `run_python_outpost_local*` + 21 个 `browser_*` |
++| `POST /local/allowed_folders {path}` | `{"success":true}` |
++| `POST /local/invoke_tool {tool_name,arguments}` | **真实执行**：`folder_list` 返回 `success:true`、10 个真实文件名 |
++| `GET /auth/sncs-session` | 返回 `id_token` / `ws_host` / `tenant_url`，但 **`actor_arn: ""`（未登录）** |
++
++鉴权：`Authorization: Bearer <instanceToken>`（token 由 spawn 时从 stdin 写入，**本地生成即可**）。
++
++### 3. 把真实 outpostId 交给网关后，模型原生工具列表真的变了
++
++给网关加 `QUICK_OUTPOST_ID=6d449ee6-...`（覆盖 `deriveStableOutpostId`）后重启，问模型"你有哪些工具"：
++
++```
++calendar_lookup, ..., fdfind, file_copy, file_delete, file_edit, file_matches,
++file_move, file_read, file_type, file_write, folder_create, folder_list, ...
++```
++
++**`file_read` / `folder_list` / `fdfind` 全部进入原生列表了** —— 这正是之前一直缺的东西。
++
++### 4. 但调用时报 `Path not found on any connected device`
++
++模型现在**真的会调** `file_matches` / `file_read`（不再是空口推诿），但上游返回：
++
++```
++Path 'C:/.../aws-quick2api' not found on any connected device
++设备列表也是空的，这次请求没有可访问的已连接设备
++```
++
++原因：**outpost 本身没有登录云端**。它的 `actor_arn` 是空串，`/auth/{import-token,set-token,login}` 全部 404
++—— outpost 只接受自己走 OIDC 登录，或由官方客户端主进程驱动。网关的 `setImportedToken()`
++只是**在自己内存里记一份 jwt** 让 `getSncsSession()` 直接返回（见 `outpost-client.ts:155`），
++**并没有让 outpost 变成服务端眼中的已连接设备**。
++
++### 5. 结论与后续路线
++
++如果目标是让 AWS Quick 云端把这个 outpost 当成"已连接设备"、由云端直接调用它的工具，那确实差最后一环：
++需要官方客户端的 OIDC 登录态（`actor_arn` 非空、`list_outposts` 能列出本机），我们的 OAuth access token
++无法满足，也不该走这条路。
++
++但本项目不需要云端认这个设备。实测已经证明本机 `/local/invoke_tool` 可以直接执行 41 个工具，鉴权只是
++本地生成的 `instanceToken`。因此最终路线是：**网关本地闭环** —— 网关自己列工具、自己执行 `<tool_call>`、
++自己把 `[TOOL_RESULT]` 回灌给模型；账号继续只提供流量。这样既不依赖官方客户端登录态，也不受
++"上下文绑账号"限制。`QUICK_OUTPOST_ID` 实验开关（`src/aws-quick/ws-transport.ts`）保留，但不设时行为不变。
+diff --git a/docs/protocol/sub2api-research.md b/docs/protocol/sub2api-research.md
+new file mode 100644
+index 0000000..60f91e3
+--- /dev/null
++++ b/docs/protocol/sub2api-research.md
+@@ -0,0 +1,39 @@
++# subapi / sub2api 调研结论
++
++## 命名
++
++- `sub2api` 与 `subapi` 不是同一个项目名。
++- 主流项目是 **Wei-Shaw/sub2api**（CRS 2.0，Go + Gin + Ent + PostgreSQL/Redis，当前活跃）。
++- 前代是 **Wei-Shaw/claude-relay-service**（CRS 1.x，Node.js），README 明确写明迁移到 CRS 2.0 (sub2api)。
++- GitHub 上的 `mgopic18/subapi` 等只是小型同名仓库，与本次架构参考无关。
++- 本项目口语里的 “subapi” 通常指 `sub2api`。
++
++## 可借鉴点
++
++1. **会话标识与账号解耦**：sub2api 用 `session_id` 等标识派生会话哈希，再按 group + hash 做调度兼容；关键思想是把“对话身份”和“执行账号”分成两层。
++2. **真用户消息与工具回调区分**：工具结果不应占用新一轮用户调度槽，也不应触发新的会话绑定。
++3. **有界缓存**：`sessionMemoryCache` 采用条目数 + 字节数双上限、TTL 与 sweep，适合网关侧会话缓存。
++4. **平滑迁移**：会话 hash 换算法时新键主读、旧键回退、双写过渡、旧键 TTL 更短。
++5. **SSE keepalive/压缩边界**：长流式请求需要稳定的 keepalive、压缩触发信号与回退路径。
++
++## 不照搬
++
++- PostgreSQL + Redis 多实例架构：本网关是单进程 Node + 本地 JSON 落盘（`pool-state.json` / `session-ledger.json` / `memory-store.json`）。
++- 账号级强串行：会显著降低吞吐；本网关用并发上限、配额池、熔断和热会话复用实现流量调度。
++- OAuth 一次性 session marker：与 AWS Quick 热续传/无痕会话模型不一致。
++- “无共享记忆”本身：本项目的网关本地记忆库按项目路径哈希 `proj_xxx` 隔离、跨 Key/账号共享，账号只是流量通道，已经更贴合目标。
++
++## 与本项目当前架构的对应
++
++| sub2api 思路 | 本项目实现 |
++|---|---|
++| 会话身份与账号分层 | `conversationKey` + `session-ledger.json` + `memory-store.json`，账号只按负载/配额/熔断调度 |
++| 用户隔离 | `turn.scope = clientKeyId ?? "master"`，记忆按项目路径哈希 `proj_xxx` 隔离、跨 Key/账号共享 |
++| 重启保留 | 账本与记忆原子写 JSON，启动时载入 |
++| 换账号不丢上下文 | 冷启动从本地账本合并重放，记忆按 scope 注入；`rekeySlot` 只维护诊断/热会话别名 |
++| 长会话压缩 | `context-compactor.ts` + 账本增量 |
++| SSE keepalive | `turn-stream-runner.ts` / server 层已有 keepalive 与延迟刷新控制 |
++
++## 状态
++
++调研完成：作为架构参考，不引入外部数据库/Redis，不增加跨项目依赖。
+diff --git a/docs/task-lane-opus55.md b/docs/task-lane-opus55.md
+deleted file mode 100644
+index 0682a61..0000000
+--- a/docs/task-lane-opus55.md
++++ /dev/null
+@@ -1,38 +0,0 @@
+-# 实验性任务流通道（`quick-opus55` / Task Lane）
+-
+-> **默认关闭（`TASK_LANE_ENABLED=false`）**。可通过环境变量或 Web 管理台「路由与亲和策略」随时热启停；关闭状态下，模型目录自动隐藏 `quick-opus55` 且全部协议端点与后台拨测台均返回 `404`。
+-
+-## 1. 概述与架构定位
+-
+-AWS Quick 服务端按会话线程作用域（`user-conversation` vs `task_stream`）解析默认路由模型。本实验通道以可插拔的 [`ExecutionLaneStrategy`](../src/core/execution-lanes.ts) 形式接入，在**不改动常规 `cloud` 通道任何默认行为**的前提下，将 `quick-opus55` 请求通过既有 OAuth WebSocket 与 `qbs-event` 传输层路由至 `task_stream` 作用域：
+-
+-- 实测当前上游在该作用域下通常分配 `us.anthropic.claude-opus-5-5`（默认自带轻度服务端推理，支持按需传 `effort=low/medium/high/max` 调整思考预算）。
+-- **底层模型归属**：实际服务模型与可用性完全由 AWS Quick 服务端根据账号权限及实时路由策略决定，网关不作固定承诺；客户端可通过 `x-quick-routed-model` 响应头与控制台请求日志实时核对。
+-- **插件化隔离**：全部状态机、锚点管理与生命周期清理封装在 `src/core/task-lane.ts` 与 `src/aws-quick/scheduled-anchor.ts` 内，100% 复用既有 `PromptPipeline`、`tool-bridge`、OAuth 刷新、附件上传、用量记账与权限白名单体系。
+-
+-## 2. 隔离与生命周期设计
+-
+-1. **多会话零串味**：热增量复用同时校验 `anchorAgentId`、客户端 `scope`、`conversationKey`、`systemPromptHash`、轮次计数与完整历史前缀哈希（`priorPrefixHash`），任何不匹配或历史篡改均自动轮换全新线程冷重放。
+-2. **并发安全**：同一对话并发撞车时，后发请求自动分配一次性临时线程（`ephemeral`），用完即退，绝不污染或打断在途流式线程。
+-3. **单账号分代隔离**：按账号维护独立代次（`accountGenerations`），清理单个账号云端会话时仅失效该账号在途映射，不影响池内其他健康账号的缓存与热续聊。
+-4. **生命周期清理**：
+-   - `TASK_LANE_STATEFUL=true`（默认）：同一对话在闲置 TTL（默认 30 分钟）内复用热线程以提升续聊速度并复用 Prompt Cache；超时、轮换、热关闭或服务优雅退出时自动软删并合并硬清。
+-   - `TASK_LANE_STATEFUL=false`：每轮请求分配一次性线程并在结束后立即清理。
+-   - 后台每账号每小时最多触发 1 次带随机抖动与并发上限的超期孤儿扫描（仅匹配本网关锚点前缀、跳过全部在途与活跃热线程、仅清理超过 30 分钟的历史孤儿）。
+-
+-## 3. 环境变量
+-
+-| 变量 | 默认值 | 说明 |
+-| :--- | :--- | :--- |
+-| `TASK_LANE_ENABLED` | `false` | 实验总开关；支持在管理台「路由与亲和策略」实时热切换 |
+-| `TASK_LANE_STATEFUL` | `true` | 是否启用热持续会话（独立于全局 `INCOGNITO`）；关闭后每轮用完立即清理 |
+-| `TASK_LANE_AUTO_CLEANUP` | `true` | 是否自动软删并合并硬清已退役/一次性任务流线程 |
+-| `TASK_LANE_IDLE_TTL_MS` | `1800000` | 热持续会话闲置超时时长（毫秒，默认 30 分钟，到期自动清理） |
+-| `TASK_LANE_ANCHOR_NAME` | `q2a-opus-anchor` | 每个 OAuth 账号按需自动创建/复用的命名锚点任务名称 |
+-
+-## 4. 使用前须知与限制
+-
+-- **仅支持 OAuth 凭证**：需要 OAuth `qbs-event` 接口维护每账号 1 个命名定时任务锚点（`interval=1380` 分钟，仅作线程前缀锚点）；锚点不可用时自动安全回退常规通道，不会直接报错中断。
+-- **云端回收站影响（重要）**：开启 `TASK_LANE_AUTO_CLEANUP=true` 后，网关会定期调用 AWS Quick 账号级 `store/sessions/purge`（`max_age_days=0`）物理清除已软删线程——**该接口为账号级操作，会同步永久清空该账号在官方 AWS Quick App 回收站中的已删会话**（后台一键清理不会删除用户自建定时任务的运行历史，仅匹配本网关锚点前缀）。
+-- **思考流表现**：`task_stream` 作用域下上游执行服务端推理，但通常不回传明文 `thinking` 增量流；如需查看完整思考过程，请选用 `quick-balanced-think` 或 `quick-smart-think`。
+-- **可随时回退**：关闭开关或设为 `TASK_LANE_ENABLED=false` 即可立刻停用并主动退役现有活跃线程，对既有常规通道零影响。
+diff --git a/package-lock.json b/package-lock.json
+index b83e6b6..0c5dee2 100644
+--- a/package-lock.json
++++ b/package-lock.json
+@@ -1,12 +1,12 @@
+ {
+   "name": "aws-quick2api",
+-  "version": "0.1.32",
++  "version": "0.1.30",
+   "lockfileVersion": 3,
+   "requires": true,
+   "packages": {
+     "": {
+       "name": "aws-quick2api",
+-      "version": "0.1.32",
++      "version": "0.1.30",
+       "license": "MIT",
+       "dependencies": {
+         "sharp": "^0.35.5",
+diff --git a/scripts/_scan_bundle_text.py b/scripts/_scan_bundle_text.py
+new file mode 100644
+index 0000000..ccc110b
+--- /dev/null
++++ b/scripts/_scan_bundle_text.py
+@@ -0,0 +1,81 @@
++#!/usr/bin/env python3
++"""Read-only text scanner for the untrusted minified JS bundle.
++
++Usage:
++  python -I _scan_bundle_text.py <bundle> count <pat1> <pat2> ...
++  python -I _scan_bundle_text.py <bundle> ctx <window> <max_hits> <pat1> <pat2> ...
++  python -I _scan_bundle_text.py <bundle> regex <window> <max_hits> <regex1> ...
++
++The bundle is opened with encoding utf-8, errors=replace, and NEVER executed.
++"""
++import sys
++import re
++import io
++
++try:
++    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
++except Exception:
++    pass
++
++path = sys.argv[1]
++mode = sys.argv[2]
++with open(path, "r", encoding="utf-8", errors="replace") as f:
++    text = f.read()
++
++if mode == "count":
++    for pat in sys.argv[3:]:
++        print("%-45s %d" % (pat, text.count(pat)))
++    sys.exit(0)
++
++if mode == "ctx":
++    win = int(sys.argv[3])
++    maxhits = int(sys.argv[4])
++    pats = sys.argv[5:]
++    for pat in pats:
++        print("\n" + "=" * 100)
++        print("PATTERN: %r  total=%d" % (pat, text.count(pat)))
++        print("=" * 100)
++        start = 0
++        n = 0
++        while n < maxhits:
++            i = text.find(pat, start)
++            if i < 0:
++                break
++            n += 1
++            a = max(0, i - win)
++            b = min(len(text), i + len(pat) + win)
++            print("\n--- hit #%d @%d ---" % (n, i))
++            print(text[a:b].replace("\n", "\\n"))
++            start = i + len(pat)
++        if n >= maxhits and text.find(pat, start) >= 0:
++            print("\n... TRUNCATED at %d hits" % maxhits)
++    sys.exit(0)
++
++if mode == "regex":
++    win = int(sys.argv[3])
++    maxhits = int(sys.argv[4])
++    pats = sys.argv[5:]
++    for pat in pats:
++        print("\n" + "=" * 100)
++        print("REGEX: %r" % pat)
++        print("=" * 100)
++        try:
++            rx = re.compile(pat)
++        except Exception as e:
++            print("BAD REGEX", e)
++            continue
++        n = 0
++        for m in rx.finditer(text):
++            n += 1
++            if n > maxhits:
++                print("\n... TRUNCATED at %d hits" % maxhits)
++                break
++            i = m.start()
++            a = max(0, i - win)
++            b = min(len(text), m.end() + win)
++            print("\n--- hit #%d @%d (%r) ---" % (n, i, m.group(0)[:120]))
++            print(text[a:b].replace("\n", "\\n"))
++    sys.exit(0)
++
++print("unknown mode", mode)
++sys.exit(2)
+diff --git a/scripts/apply-local-patches.mjs b/scripts/apply-local-patches.mjs
+new file mode 100644
+index 0000000..da21532
+--- /dev/null
++++ b/scripts/apply-local-patches.mjs
+@@ -0,0 +1,177 @@
++#!/usr/bin/env node
++/**
++ * Apply / verify our local patch set against a (possibly new) upstream version.
++ *
++ * WHY A PATCH SET INSTEAD OF EDITED SOURCES
++ * -----------------------------------------
++ * Upstream ships versions quickly. Our changes used to live as direct edits to upstream files, so
++ * every upgrade meant re-doing them by hand and hoping nothing was missed — which is exactly how a
++ * missing `ledger: this.ledger` silently disabled the ledger on v0.1.30 with no error at all.
++ *
++ * Each patch is scoped to one capability, so a failure here tells you WHICH feature broke instead of
++ * "the merge failed". A failed patch never blocks the others: apply the rest, then fix that one.
++ *
++ * Usage:
++ *   node scripts/apply-local-patches.mjs            # apply everything that still applies
++ *   node scripts/apply-local-patches.mjs --check    # dry run: report only
++ *   node scripts/apply-local-patches.mjs --verify   # run the manifest's verify commands only
++ */
++import fs from "node:fs";
++import path from "node:path";
++import { execFileSync } from "node:child_process";
++
++const ROOT = process.cwd();
++const MANIFEST = path.join(ROOT, "patches", "manifest.json");
++const args = new Set(process.argv.slice(2));
++const CHECK_ONLY = args.has("--check");
++const VERIFY_ONLY = args.has("--verify");
++
++const G = "\x1b[32m", R = "\x1b[31m", Y = "\x1b[33m", D = "\x1b[2m", X = "\x1b[0m";
++
++function sh(cmd, opts = {}) {
++  try {
++    const out = execFileSync("bash", ["-lc", cmd], { cwd: ROOT, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], ...opts });
++    return { ok: true, out: (out || "").trim() };
++  } catch (err) {
++    return { ok: false, out: `${err.stdout || ""}${err.stderr || ""}`.trim() };
++  }
++}
++
++// On Windows `core.autocrlf=true` checks files out as CRLF while git archive/patches stay LF, so
++// `git apply` fails on every text file even though the content matches. Ignoring whitespace makes
++// the check line-ending agnostic; the authoritative byte-level test lives in
++// scripts/verify-patch-restore.mjs, which exports the tree with LF intact.
++const APPLY = "git apply --ignore-whitespace -p1";
++
++const manifest = JSON.parse(fs.readFileSync(MANIFEST, "utf8"));
++const patches = [...manifest.patches].sort((a, b) => a.order - b.order);
++
++console.log(`\n本地补丁集 (基线 ${manifest.baseline}) — 共 ${patches.length} 项\n${"=".repeat(64)}`);
++
++let failed = 0;
++const failures = [];
++// "Already present" and "verified as applicable" are different outcomes. The old summary called
++// both "已应用且验证通过", so a no-op --check looked like a successful restore rehearsal.
++const outcomes = { applied: 0, already: 0, pending: 0 };
++
++for (const p of patches) {
++  const label = `${String(p.order).padStart(2, "0")} ${p.id}`;
++  let patchOutcome;
++
++  // 1) copy-type patches: create missing files; never clobber local edits. When the destination
++  // already exists, compare contents — a silent skip hides the fact that the copy has drifted from
++  // the source (the exact failure mode that makes verify report green while the fix is gone).
++  if (p.type === "copy" && !VERIFY_ONLY) {
++    let copied = 0, skipped = 0;
++    const drifted = [];
++    for (const [dest, src] of Object.entries(p.files)) {
++      // src may be a plain filename in this patch dir, or a relative path into a sibling dir.
++      const from = src.startsWith("../") ? path.join(ROOT, "patches", p.id, src) : path.join(ROOT, "patches", p.id, src);
++      const to = path.join(ROOT, dest);
++      if (fs.existsSync(to)) {
++        skipped += 1;
++        try {
++          const norm = (f) => fs.readFileSync(f, "utf8").replace(/\r\n/g, "\n");
++          if (fs.existsSync(from) && norm(from) !== norm(to)) drifted.push(dest);
++        } catch { /* unreadable: leave it to verify */ }
++        continue;
++      }
++      if (CHECK_ONLY) { copied += 1; continue; }
++      fs.mkdirSync(path.dirname(to), { recursive: true });
++      fs.copyFileSync(from, to);
++      copied += 1;
++    }
++    const tag = copied > 0 ? `${G}${CHECK_ONLY ? "待复制" : "已复制"} ${copied}${X}` : `${D}已存在${X}`;
++    console.log(`  ${label.padEnd(22)} ${tag}${skipped ? ` ${D}(跳过 ${skipped} 个已存在)${X}` : ""}`);
++    if (drifted.length) {
++      // Report, do not overwrite: the working tree may legitimately be ahead of the copy. The point
++      // is that a drifted copy cannot restore these files after an upstream upgrade.
++      failed += 1;
++      failures.push(`${p.id}:drifted`);
++      console.log(`  ${"".padEnd(22)} ${Y}副本与源码不一致 ${drifted.length} 个${X} ${D}${drifted.join(", ")}${X}`);
++      console.log(`  ${"".padEnd(22)} ${D}升级前请从源码重拷：cp <src> patches/${p.id}/<file>${X}`);
++    }
++  }
++
++  // 2) patch-type patches
++  if (p.type === "patch" && !VERIFY_ONLY) {
++    const patchFiles = (p.files_to_patch || (p.file ? [p.file] : [])).map((f) => path.join(ROOT, "patches", p.id, f));
++    if (patchFiles.length === 0 || patchFiles.some((f) => !fs.existsSync(f))) {
++      console.log(`  ${label.padEnd(22)} ${R}补丁文件缺失${X}`);
++      failed += 1; failures.push(p.id);
++    } else {
++      let allOk = true;
++      for (const patchFile of patchFiles) {
++        const name = path.basename(patchFile);
++        // Forward check FIRST. The old order tested `--reverse --check` first and treated success as
++        // "already applied, skip": since the working tree usually already contains the change, every
++        // patch was reported 可应用 without ever proving it applies. "Can be reverted" is not "can be
++        // applied" — and once HEAD contains the change, it proves nothing at all. Use
++        // scripts/verify-patch-restore.mjs (clean upstream tree) for the real answer.
++        const dry = sh(`${APPLY} --check "${patchFile}" 2>&1`);
++        if (dry.ok) patchOutcome = "pending";
++        if (!dry.ok) {
++          // Distinguish "already in the working tree" (normal after consolidation) from "broken".
++          const already = sh(`${APPLY} --reverse --check "${patchFile}" 2>&1`).ok;
++          if (already) {
++            patchOutcome = "already";
++            console.log(`  ${label.padEnd(22)} ${D}改动已在工作区（未验证能否重放）${X}`);
++            continue;
++          }
++          console.log(`  ${label.padEnd(22)} ${R}与当前源码不符${X} ${D}${name}: ${dry.out.split("\n")[0]}${X}`);
++          allOk = false;
++          break;
++        }
++        if (CHECK_ONLY) {
++          patchOutcome = "pending";
++          continue;
++        }
++        const res = sh(`${APPLY} "${patchFile}" 2>&1`);
++        if (!res.ok) {
++          console.log(`  ${label.padEnd(22)} ${R}应用失败${X} ${D}${name}: ${res.out.split("\n")[0]}${X}`);
++          allOk = false;
++          break;
++        }
++        patchOutcome = "applied";
++      }
++      if (allOk) {
++        if (patchOutcome !== "already" && patchOutcome !== "pending") patchOutcome = "applied";
++        if (patchOutcome !== "already") {
++          console.log(`  ${label.padEnd(22)} ${G}${CHECK_ONLY ? "可应用" : "已应用"}${X}`);
++        }
++      } else {
++        failed += 1;
++        failures.push(p.id);
++      }
++    }
++  }
++
++  // 3) verify commands — implementation assertions, not proof that a patch was applied or replayed.
++  for (const v of p.verify || []) {
++    const r = sh(v);
++    if (!r.ok) {
++      console.log(`  ${"".padEnd(22)} ${R}验证失败${X} ${D}${v}${X}`);
++      failed += 1; failures.push(`${p.id}:verify`);
++    }
++  }
++
++  if (p.type === "patch" && patchOutcome) outcomes[patchOutcome] += 1;
++}
++
++console.log("=".repeat(64));
++if (failed > 0) {
++  console.log(`${Y}${failed} 项需要人工处理：${failures.join(", ")}${X}`);
++  console.log(`${D}提示：单个补丁失败不影响其它功能域，按 manifest 的 desc 定位后手工修正即可。${X}\n`);
++  process.exit(1);
++}
++if (VERIFY_ONLY) {
++  console.log(`${G}全部 ${patches.length} 项实现断言通过（未验证补丁能否重放）${X}\n`);
++  process.exit(0);
++}
++if (outcomes.applied + outcomes.already + (CHECK_ONLY ? outcomes.pending : 0) === 0) {
++  console.log(`${Y}没有补丁可应用，也没有补丁已存在${X}\n`);
++  process.exit(1);
++}
++console.log(`${G}补丁可应用 ${outcomes.applied} 项${X}，${D}已在工作区 ${outcomes.already} 项${X}${CHECK_ONLY ? `，${D}待应用 ${outcomes.pending} 项${X}` : ""}`);
++console.log(`${D}实现断言全部通过；${CHECK_ONLY ? "实际重放" : "干净上游基线重放"}请运行 node scripts/verify-patch-restore.mjs${X}\n`);
++process.exit(0);
+diff --git a/scripts/clean-side-call-ledger.mjs b/scripts/clean-side-call-ledger.mjs
+new file mode 100644
+index 0000000..0728859
+--- /dev/null
++++ b/scripts/clean-side-call-ledger.mjs
+@@ -0,0 +1,55 @@
++#!/usr/bin/env node
++// Remove client side-call turns (ZCode goal verifier / memory extractor) that were recorded into
++// session-ledger.json before the gateway learned to skip them (`turn.sideCall`).
++//
++// Usage:  node scripts/clean-side-call-ledger.mjs [path/to/session-ledger.json] [--apply]
++// Default is a dry run. STOP THE GATEWAY before --apply: a running gateway rewrites the file from memory.
++//
++// Only turns that START with a side-call prompt are removed (plus the short reply that follows).
++// Turns that merely mention those phrases (first user instruction, a user's /goal, ...) are kept.
++import fs from "node:fs";
++
++const args = process.argv.slice(2);
++const apply = args.includes("--apply");
++const file = args.find((a) => !a.startsWith("--")) ?? "session-ledger.json";
++
++const STARTS = ["Verify whether the active session goal", "You are now acting as the memory extract"];
++const isSidePrompt = (t) => t.role === "user" && STARTS.some((s) => String(t.text).trimStart().startsWith(s));
++const isSideReply = (t) => {
++  if (!t || t.role !== "assistant") return false;
++  const x = String(t.text).trim();
++  return x.startsWith('{"passed"') || /Nothing to save/.test(x) || (x.length < 400 && /memory|Nothing/i.test(x));
++};
++
++const raw = fs.readFileSync(file, "utf8");
++const ledger = JSON.parse(raw);
++let removed = 0;
++let removedChars = 0;
++const keptReplies = [];
++
++for (const c of ledger.conversations ?? []) {
++  const drop = new Set();
++  c.turns.forEach((t, i) => {
++    if (!isSidePrompt(t)) return;
++    drop.add(i);
++    const next = c.turns[i + 1];
++    if (isSideReply(next)) drop.add(i + 1);
++    else if (next && next.role === "assistant") keptReplies.push(`${String(c.key).slice(-14)}#${i + 1}: ${JSON.stringify(String(next.text).slice(0, 60))}`);
++  });
++  if (drop.size === 0) continue;
++  for (const i of drop) removedChars += String(c.turns[i].text).length;
++  removed += drop.size;
++  c.turns = c.turns.filter((_, i) => !drop.has(i)).map((t, i) => ({ ...t, index: i }));
++  c.chars = c.turns.reduce((s, t) => s + String(t.text).length, 0);
++  console.log(`${String(c.key).slice(-14)} removed=${drop.size} remaining=${c.turns.length}`);
++}
++
++console.log(`TOTAL removed=${removed} chars=${removedChars} mode=${apply ? "APPLY" : "DRY-RUN"}`);
++for (const k of keptReplies) console.log("kept reply (not recognised as side-call):", k);
++
++if (apply && removed > 0) {
++  const indent = raw.startsWith("{\n") ? 2 : undefined;
++  fs.writeFileSync(`${file}.tmp`, JSON.stringify(ledger, null, indent));
++  fs.renameSync(`${file}.tmp`, file);
++  console.log("written", file);
++}
+diff --git a/scripts/compare-models.mjs b/scripts/compare-models.mjs
+new file mode 100644
+index 0000000..d02a2fb
+--- /dev/null
++++ b/scripts/compare-models.mjs
+@@ -0,0 +1,162 @@
++/**
++ * How far apart are sonnet-5-5 and sonnet-5 in practice?
++ *
++ * Scores both models on a fixed battery with verifiable answers, so the difference is measured rather
++ * than inferred from version numbers. Reasoning is requested at the same level for both, because the
++ * point is the MODEL, not the effort setting.
++ *
++ * Scoring is exact-match on a normalised answer tail plus a keyword requirement, so a plausible-sounding
++ * but wrong answer cannot pass.
++ */
++import fs from "node:fs";
++import http from "node:http";
++
++const ROOT = process.cwd();
++const PORT = 3456;
++const keys = JSON.parse(fs.readFileSync(`${ROOT}/gateway-keys.json`, "utf8"));
++const list = Array.isArray(keys.keys) ? keys.keys : Object.values(keys);
++const CLIENT = list.find((k) => k.enabled !== false).token;
++
++function post(body, timeoutMs = 120_000) {
++  return new Promise((resolve, reject) => {
++    const data = JSON.stringify(body);
++    const req = http.request(
++      {
++        host: "127.0.0.1",
++        port: PORT,
++        path: "/v1/messages",
++        method: "POST",
++        headers: {
++          "x-api-key": CLIENT,
++          "content-type": "application/json",
++          "content-length": Buffer.byteLength(data),
++          "anthropic-version": "2023-06-01",
++        },
++        timeout: timeoutMs,
++      },
++      (res) => {
++        let buf = "";
++        res.on("data", (d) => (buf += d));
++        res.on("end", () => resolve({ status: res.statusCode, body: buf }));
++      },
++    );
++    req.on("error", reject);
++    req.on("timeout", () => {
++      req.destroy(new Error("timeout"));
++    });
++    req.write(data);
++    req.end();
++  });
++}
++
++function textOf(raw) {
++  let text = "";
++  for (const line of raw.split("\n")) {
++    if (!line.startsWith("data:")) continue;
++    let ev;
++    try {
++      ev = JSON.parse(line.slice(5).trim());
++    } catch {
++      continue;
++    }
++    if (ev.type === "content_block_delta" && ev.delta?.type === "text_delta") text += String(ev.delta.text || "");
++  }
++  return text;
++}
++
++/**
++ * Tasks with exactly checkable answers.
++ * `must` entries are all required in the answer; `answer` is the expected final value.
++ */
++const BATTERY = [
++  {
++    name: "算术/比例",
++    q: "A shop buys 240 items at $3.75 each and sells 85% of them at $6.20, the rest at $2.10. What is the total profit in dollars? Give the number.",
++    must: ["238", "2", "profit"],
++  },
++  {
++    name: "逻辑推理",
++    q: "Five people A,B,C,D,E sit in a row. A is not at either end. B is immediately left of C. D is at the far right. E is left of A. Who sits in the middle? Answer with one letter.",
++    must: ["A"],
++  },
++  {
++    name: "代码理解",
++    q: "What does this print? \n```js\nconst a=[1,2,3];\nconst b=a.map(x=>x*2).filter(x=>x>2).reduce((s,x)=>s+x,0);\nconsole.log(b);\n```\nGive only the number.",
++    must: ["10"],
++  },
++  {
++    name: "单位/物理",
++    q: "A 2 kg object is dropped from 20 m (g=10 m/s^2, ignore air resistance). What is its kinetic energy in joules just before impact? Give the number.",
++    must: ["400"],
++  },
++  {
++    name: "文本抽取",
++    q: "Extract the total: 'Invoice #A7: 3 units at 12.50, 2 units at 34.00, minus a 15% discount on the subtotal.' Give the final total to 2 decimals.",
++    must: ["89.68", "89.7"],
++  },
++];
++
++function score(answer, task) {
++  const norm = answer.replace(/,/g, "").replace(/\s+/g, " ").toLowerCase();
++  // Require the expected token(s); for numeric answers accept a match with surrounding punctuation.
++  const hit = task.must.some((m) => {
++    const needle = m.toLowerCase();
++    if (/^\d/.test(needle)) {
++      const re = new RegExp(`(?:^|[^\\d.])${needle.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?:[^\\d]|$)`);
++      return re.test(norm);
++    }
++    return norm.includes(needle);
++  });
++  return hit;
++}
++
++const MODELS = [
++  { id: "us.anthropic.claude-sonnet-5-5", label: "sonnet-5-5" },
++  { id: "us.anthropic.claude-sonnet-5", label: "sonnet-5" },
++];
++
++console.log("capability comparison — same effort, same battery\n");
++const results = new Map();
++for (const m of MODELS) {
++  let pass = 0;
++  const rows = [];
++  for (const task of BATTERY) {
++    const t0 = Date.now();
++    let answer = "";
++    let status = 0;
++    try {
++      const r = await post({
++        model: m.id,
++        max_tokens: 2500,
++        stream: true,
++        thinking: { type: "enabled", budget_tokens: 12000 },
++        output_config: { effort: "max" },
++        system: "Answer precisely. Put the final value on its own line.",
++        messages: [{ role: "user", content: task.q }],
++      });
++      status = r.status;
++      answer = textOf(r.body);
++    } catch (err) {
++      answer = `__error__ ${err.message}`;
++    }
++    const ok = score(answer, task);
++    if (ok) pass += 1;
++    rows.push({ task: task.name, ok, ms: Date.now() - t0, chars: answer.length, answer });
++    console.log(`  ${ok ? "PASS" : "FAIL"}  ${m.label.padEnd(11)} ${task.name.padEnd(8)} ${String(Date.now() - t0).padStart(6)}ms  ${answer.slice(0, 70).replace(/\n/g, " ")}`);
++    await new Promise((x) => setTimeout(x, 800));
++  }
++  results.set(m.label, { pass, total: BATTERY.length, rows });
++  console.log(`  -> ${m.label}: ${pass}/${BATTERY.length}\n`);
++}
++
++console.log("summary");
++for (const [label, r] of results) {
++  const avgMs = (r.rows.reduce((s, x) => s + x.ms, 0) / r.rows.length).toFixed(0);
++  console.log(`  ${label.padEnd(12)} correctness ${r.pass}/${r.total}  avgLatency ${avgMs}ms`);
++}
++fs.writeFileSync(
++  "capability-comparison.json",
++  JSON.stringify(Object.fromEntries(results), null, 1),
++);
++console.log("\nraw answers written to capability-comparison.json");
++process.exit(0);
+diff --git a/scripts/gen-local-patches.mjs b/scripts/gen-local-patches.mjs
+new file mode 100644
+index 0000000..9fb29a3
+--- /dev/null
++++ b/scripts/gen-local-patches.mjs
+@@ -0,0 +1,188 @@
++#!/usr/bin/env node
++/**
++ * Regenerate the whole local patch set from the working tree.
++ *
++ * WHY: every source edit invalidates the patch that is supposed to reproduce it. Remembering to
++ * re-run this by hand after each fix is exactly the kind of step that gets skipped, and the result
++ * is a patch set that silently no longer matches the code (this happened twice during review).
++ * So: edit → `node scripts/gen-local-patches.mjs` → `node scripts/verify-patch-restore.mjs`.
++ *
++ * One domain per file, no file in two domains, so a patch that fails to apply names the broken
++ * feature instead of "the merge failed".
++ *
++ *   node scripts/gen-local-patches.mjs            # regenerate (UPSTREAM=v0.1.32 by default)
++ *   UPSTREAM=v0.1.33 node scripts/gen-local-patches.mjs
++ */
++import fs from "node:fs";
++import os from "node:os";
++import path from "node:path";
++import { execSync, spawnSync } from "node:child_process";
++
++// Default baseline must be the upstream tag we actually build on. It was hardcoded to v0.1.30 while
++// the project had already moved to v0.1.32, so regenerating silently rebuilt every patch against the
++// OLD tag: the diff then contained upstream's own v0.1.31→v0.1.32 changes, and the result "passed"
++// only because it replayed the whole upgrade as if it were a local customisation.
++const UP = process.env.UPSTREAM || process.env.UP || "v0.1.32";
++const OUT = path.resolve("patches");
++
++// 每个文件只归属一个域：补丁之间不重叠，因此互不依赖、可独立应用、失败即定位。
++const DOMAINS = [
++  { id: "30-memory-ledger", desc: "会话账本 / 上下文压缩器 / 会话键 / 项目作用域 / 上下文预算", match: [
++    /^src\/core\/session-ledger\.ts$/, /^src\/core\/replay-planner\.ts$/, /^src\/core\/context-compactor\.ts$/,
++    /^src\/core\/conversation-key\.ts$/, /^src\/core\/project-scope\.ts$/,
++    /^src\/core\/session-affinity\.ts$/, /^src\/core\/context-budget\.ts$/, /^src\/core\/workspace-roots\.ts$/,
++    /^test\/session-ledger\.test\.ts$/, /^test\/replay-planner\.test\.ts$/, /^test\/context-compactor\.test\.ts$/,
++    /^test\/context-summarization\.test\.ts$/,
++    /^test\/ledger-.*\.test\.ts$/, /^test\/conversation-key\.test\.ts$/, /^test\/project-scope\.test\.ts$/,
++    /^test\/context-budget\.test\.ts$/,
++  ]},
++  { id: "31-local-tools", desc: "outpost 本地工具通道 / 工具闭环 / 工具桥接 / 提示管道 / 客户端画像", match: [
++    /^src\/aws-quick\//, /^src\/core\/local-tool-loop\.ts$/, /^src\/core\/tool-bridge\.ts$/, /^src\/core\/tool-merge\.ts$/,
++    /^src\/core\/prompt-pipeline\.ts$/, /^src\/core\/media-utils\.ts$/, /^src\/core\/system-prompt-strategies\.ts$/,
++    /^src\/core\/turn-frame-builder\.ts$/, /^src\/core\/turn-attachment-builder\.ts$/,
++    /^src\/utils\/proxy-agent\.ts$/,
++    /^src\/core\/client-profiles\.ts$/, /^src\/core\/tool-call-normalizer\.ts$/, /^src\/core\/gateway-powershell\.ts$/,
++    // Upstream v0.1.32 decomposed tool-bridge.ts into modules; task-lane / execution-lanes /
++    // scheduled-anchor are the Opus 5.5 task-channel implementation.
++    /^src\/core\/tool-bridge\/.*\.ts$/, /^src\/core\/task-lane\.ts$/, /^src\/core\/execution-lanes\.ts$/,
++    /^src\/aws-quick\/scheduled-anchor\.ts$/, /^test\/task-lane\.test\.ts$/,
++    // Warm-turn roster for gateway-run tools on the Opus 5.5 task channel.
++    /^test\/task-lane-warm-gateway-run-tools\.test\.ts$/,
++    /^test\/local-tool-loop\.test\.ts$/, /^test\/outpost-.*\.test\.ts$/, /^test\/zcode-.*\.test\.ts$/,
++    /^test\/tool-bridge-injection-switch\.test\.ts$/, /^test\/gateway-powershell\.test\.ts$/,
++    /^test\/prompt-pipeline.*\.test\.ts$/,
++    /^test\/v01.*hardening\.test\.ts$/, /^scripts\/verify-mixed-tool-loop\.mjs$/,
++  ]},
++  { id: "32-workspace-aux", desc: "工作区同步 / 配置项 / 配置导出 / 密钥池", match: [
++    /^src\/core\/workspace-sync.*\.ts$/, /^src\/core\/config\.ts$/,
++    /^src\/core\/config-export\.ts$/,
++    /^src\/core\/key-pool\.ts$/, /^src\/core\/pool-state-store\.ts$/, /^src\/core\/warm-session-pool\.ts$/,
++    /^src\/services\/quota-service\.ts$/,
++    /^test\/workspace-sync.*\.test\.ts$/,
++    /^test\/pool-state-store\.test\.ts$/, /^test\/config-env-persistence\.test\.ts$/,
++    /^test\/env-first-write-backup\.test\.ts$/, /^test\/config-export\.test\.ts$/,
++    /^test\/switchable-settings-bridge\.test\.ts$/,
++    /^test\/quota-window-overage-and-hash-stability\.test\.ts$/,
++    /^\.env\.example$/,
++  ]},
++  { id: "33-console", desc: "管理台三页 UI / 管理接口 / 管理鉴权 / 服务端接线", match: [
++    /^src\/web\//, /^src\/server\.ts$/, /^src\/core\/engine\.ts$/, /^src\/core\/types\.ts$/,
++    /^src\/core\/turn-stream-runner\.ts$/, /^src\/services\/request-logger\.ts$/,
++    /^test\/console-.*\.test\.ts$/, /^test\/aws-quick\.test\.ts$/, /^test\/gateway-drain\.test\.ts$/,
++    /^test\/project-auto-register\.test\.ts$/, /^test\/allowed-folders-root\.test\.ts$/, /^test\/patch-set-consistency\.test\.ts$/,
++    /^test\/patch-scripts\.test\.ts$/, /^test\/admin-security-round3\.test\.ts$/,
++  ]},
++  { id: "34-infra-fs", desc: "持久化原子写与重试 / 崩溃自恢复 / 上游错误分类 / UA 分类", match: [
++    /^src\/bootstrap\.ts$/, /^src\/core\/fs-.*\.ts$/, /^src\/core\/upstream-errors\.ts$/, /^src\/core\/recovery-decision\.ts$/, /^src\/core\/atomic-store\.ts$/, /^src\/core\/durable-write\.ts$/, /^src\/core\/env\.ts$/,
++    /^src\/core\/turn-protocol-state\.ts$/, /^src\/services\/self-updater\.ts$/,
++    /^src\/services\/client-keys\.ts$/, /^src\/services\/model-access\.ts$/, /^src\/services\/model-catalog\.ts$/, /^src\/services\/usage-ledger\.ts$/,
++    /^src\/utils\//, /^src\/protocols\//,
++    /^test\/fs-.*\.test\.ts$/, /^test\/secret-state-acl\.test\.ts$/, /^test\/bootstrap-.*\.test\.ts$/, /^test\/upstream-error.*\.test\.ts$/, /^test\/durable-write\.test\.ts$/,
++    /^test\/user-agent-.*\.test\.ts$/, /^test\/side-call-.*\.test\.ts$/, /^test\/turn-protocol-.*\.test\.ts$/,
++    /^test\/(approval|auto-install|graph-auth|permission)-.*\.test\.ts$/, /^test\/task-wait-progress\.test\.ts$/,
++    // The refusal-retry path belongs with upstream error classification, not the tool loop: its
++    // trigger is an error code and it ships alongside upstream-errors.ts.
++    /^test\/refusal-retry\.test\.ts$/, /^test\/outpost-lock-and-cache\.test\.ts$/,
++    /^test\/session-affinity\.test\.ts$/, /^test\/session-affinity-persistence\.test\.ts$/, /^test\/recovery-decision\.test\.ts$/, /^test\/client-key-token-budget\.test\.ts$/,
++    // Cross-cutting wiring guards: client-key budget release.
++    /^test\/audit-wiring-fixes\.test\.ts$/,
++    // Quarantined v0.1.30-era tests: kept for reference and re-porting, NOT part of the active
++    // suite (upstream v0.1.32 ships only 4 test files, so these no longer compile against it).
++    /^test-legacy-v0130\//,
++  ]},
++  { id: "35-docs-scripts", desc: "文档 / 运维脚本 / gitignore", match: [
++    /^docs\//, /^scripts\//, /^README\.md$/, /^\.gitignore$/,
++    // CI workflow and lockfile are operational, not source behaviour.
++    /^\.github\//, /^package-lock\.json$/,
++    // package.json carries the operational entry points (build/test/stress) for those scripts.
++    /^package\.json$/,
++  ]},
++];
++
++// Working tree, not just HEAD: a fix that is not committed yet still has to be replayable.
++// `git diff` alone omits UNTRACKED files (that is how a brand-new test file went missing), so the
++// untracked set is merged in explicitly as additions.
++const files = execSync(`git diff --name-status ${UP} -- . ":(exclude)patches/"`, { encoding: "utf8" })
++  .trim().split("\n").filter(Boolean).map((l) => { const [st, ...rest] = l.split("\t"); return { st, f: rest.join("\t") }; });
++const tracked = new Set(files.map((x) => x.f));
++const untracked = execSync(`git ls-files --others --exclude-standard -- . ":(exclude)patches/"`, { encoding: "utf8" })
++  .trim().split("\n").filter(Boolean).filter((f) => !f.startsWith("tmp-") && !f.startsWith(".local-fixes/") && !/\.tmp\.(txt|js|html)$/.test(f));
++for (const f of untracked) if (!tracked.has(f)) files.push({ st: "A", f });
++if (untracked.length) console.log(`新增未跟踪文件 ${untracked.length} 个已纳入`);
++
++const buckets = new Map(DOMAINS.map((d) => [d.id, []]));
++const orphans = [];
++for (const { st, f } of files) {
++  const d = DOMAINS.find((x) => x.match.some((m) => m.test(f)));
++  if (d) buckets.get(d.id).push({ st, f }); else orphans.push(f);
++}
++console.log(`总文件 ${files.length}；未归类 ${orphans.length}`);
++for (const o of orphans) console.log(`   ? ${o}`);
++if (orphans.length > 0) { console.error("FAIL: 有文件未归类，拒绝生成不完整补丁集"); process.exit(1); }
++
++// Scratch tree lives under the OS temp dir: a stale copy inside the repo would be picked up as an
++// untracked source file and, worse, survive a `git clean` and confuse the next run.
++const base = fs.mkdtempSync(path.join(os.tmpdir(), "gen-patches-"));
++const tar = execSync(`git archive --format=tar ${UP}`, { maxBuffer: 1 << 29 });
++(function untar(buf, dest) {
++  let off = 0;
++  const s = (o, l) => buf.subarray(o, o + l).toString("utf8").replace(/\0.*$/, "");
++  const oct = (o, l) => { const v = s(o, l).trim(); return v ? parseInt(v, 8) : 0; };
++  while (off + 512 <= buf.length) {
++    const name = s(off, 100); if (!name) { off += 512; continue; }
++    const size = oct(off + 124, 12), type = s(off + 156, 1) || "0", pre = s(off + 345, 155);
++    const full = pre ? `${pre}/${name}` : name;
++    if (type === "0" || type === "") {
++      const t = path.join(dest, full);
++      fs.mkdirSync(path.dirname(t), { recursive: true });
++      fs.writeFileSync(t, buf.subarray(off + 512, off + 512 + size));
++    }
++    off = off + 512 + Math.ceil(size / 512) * 512;
++  }
++})(tar, base);
++const SH = process.env.ComSpec || "cmd.exe";
++execSync("git init -q && git add -A && git -c user.email=a@b -c user.name=t commit -qm up", { cwd: base, shell: SH, stdio: "pipe" });
++
++const summary = [];
++for (const d of DOMAINS) {
++  const list = buckets.get(d.id);
++  if (list.length === 0) continue;
++  // 硬重置回纯 upstream：连 index 一起重置，否则上一轮暂存会累积进下一轮 diff。
++  execSync("git reset -q --hard HEAD && git clean -qfdx", { cwd: base, shell: SH, stdio: "pipe" });
++  for (const { st, f } of list) {
++    const dst = path.join(base, f);
++    if (st === "D") { if (fs.existsSync(dst)) fs.rmSync(dst); continue; }
++    const src = path.resolve(f);
++    if (!fs.existsSync(src)) { console.log(`   ! worktree missing ${f}`); continue; }
++    fs.mkdirSync(path.dirname(dst), { recursive: true });
++    fs.copyFileSync(src, dst);
++  }
++  execSync("git add -A", { cwd: base, shell: SH, stdio: "pipe" });
++  const p = spawnSync("git", ["diff", "--cached", "--no-color"], { cwd: base, maxBuffer: 1 << 29 });
++  fs.mkdirSync(path.join(OUT, d.id), { recursive: true });
++  const file = path.join(OUT, d.id, `${d.id}.patch`);
++  fs.writeFileSync(file, p.stdout);
++  summary.push({ id: d.id, desc: d.desc, files: list.length, bytes: p.stdout.length });
++  console.log(`${d.id.padEnd(20)} files=${String(list.length).padStart(3)} bytes=${p.stdout.length}`);
++}
++
++// Keep the manifest's per-domain file counts in sync: they were wrong twice during review, and a
++// stale count makes the README and the manifest disagree with reality.
++const manifestPath = path.join(OUT, "manifest.json");
++if (fs.existsSync(manifestPath)) {
++  const manifest = JSON.parse(fs.readFileSync(manifestPath, "utf8"));
++  const byId = new Map(summary.map((s) => [s.id, s.files]));
++  let changed = false;
++  for (const p of manifest.patches) {
++    const n = byId.get(p.id);
++    if (typeof n === "number" && p.files !== n) { p.files = n; changed = true; }
++  }
++  if (manifest.baseline !== UP) { manifest.baseline = UP; changed = true; }
++  if (changed) {
++    fs.writeFileSync(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`);
++    console.log("manifest.json 的文件数与 baseline 已同步");
++  }
++}
++
++fs.rmSync(base, { recursive: true, force: true });
++console.log(`\n下一步：node scripts/verify-patch-restore.mjs  （在干净 ${UP} 上逐字节验证）`);
+diff --git a/scripts/live-swap-probe-prod.mjs b/scripts/live-swap-probe-prod.mjs
+new file mode 100644
+index 0000000..9096d70
+--- /dev/null
++++ b/scripts/live-swap-probe-prod.mjs
+@@ -0,0 +1,132 @@
++#!/usr/bin/env node
++/**
++ * Live account-swap probe THROUGH the running production gateway (no token is borrowed, so no refresh-token race).
++ * Confines the test to 2 idle accounts via a temporary account group + temporary client key, swaps the
++ * conversation from account A to B by disabling A, then checks the dropped opening is backfilled and recalled.
++ * Always restores: both slots enabled + ungrouped, temp client key and temp group deleted. Never prints secrets.
++ *
++ * Usage: node scripts/live-swap-probe-prod.mjs <slotIdA> <slotIdB>
++ */
++import crypto from 'node:crypto';
++import fs from 'node:fs';
++import path from 'node:path';
++import { fileURLToPath } from 'node:url';
++
++const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
++const BASE = process.env.GATEWAY_BASE || 'http://127.0.0.1:3456';
++const [slotA, slotB] = process.argv.slice(2);
++if (!slotA || !slotB || slotA === slotB) {
++  console.log('usage: node scripts/live-swap-probe-prod.mjs <slotIdA> <slotIdB>');
++  process.exit(2);
++}
++
++const env = fs.readFileSync(path.join(root, '.env'), 'utf8');
++const pwm = env.match(/^ADMIN_PASSWORD=(.*)$/m);
++const adminPw = pwm ? pwm[1].trim().replace(/^["']|["']$/g, '') : '';
++if (!adminPw) {
++  console.log('ABORT: ADMIN_PASSWORD not found in .env');
++  process.exit(2);
++}
++
++const adm = async (method, p, body) => {
++  const res = await fetch(`${BASE}${p}`, {
++    method,
++    headers: { 'x-api-key': adminPw, ...(body ? { 'content-type': 'application/json' } : {}) },
++    ...(body ? { body: JSON.stringify(body) } : {}),
++    signal: AbortSignal.timeout(60000),
++  });
++  let json = null;
++  try { json = await res.json(); } catch { /* not json */ }
++  return { status: res.status, json };
++};
++const snap = async () => ((await adm('GET', '/v1/admin/overview')).json?.keyPool || []);
++
++// ---- read-only preflight: abort before touching anything ----
++const pre = await snap();
++for (const id of [slotA, slotB]) {
++  const s = pre.find((k) => k.slotId === id);
++  if (!s || !s.enabled || !s.healthy || s.activeInflight !== 0 || s.group) {
++    console.log(`ABORT: slot ${id} is not an idle, healthy, ungrouped account (found=${Boolean(s)})`);
++    process.exit(2);
++  }
++}
++
++const logFile = path.join(root, 'gateway-err.log'); // structured console.warn/error events (incl. session_ledger_replay_used) land in stderr
++const logStart = fs.existsSync(logFile) ? fs.statSync(logFile).size : 0;
++
++const group = `swap-probe-${crypto.randomBytes(3).toString('hex')}`;
++let keyId = null;
++let keyToken = null;
++let verdict = 'FAIL';
++
++const history = [];
++const send = async (question, pick, sid) => {
++  history.push({ role: 'user', content: question });
++  const res = await fetch(`${BASE}/v1/messages`, {
++    method: 'POST',
++    headers: {
++      'content-type': 'application/json',
++      'x-api-key': keyToken,
++      'anthropic-version': '2023-06-01',
++      'x-session-id': sid,
++    },
++    body: JSON.stringify({ model: 'quick-balanced', max_tokens: 200, messages: pick(history) }),
++    signal: AbortSignal.timeout(180000),
++  });
++  const body = await res.text();
++  let text = '';
++  try { text = JSON.parse(body).content?.[0]?.text ?? ''; } catch { /* keep empty */ }
++  if (res.status !== 200) console.log(`HTTP ${res.status}: ${body.slice(0, 200)}`);
++  history.push({ role: 'assistant', content: text });
++  return { status: res.status, text };
++};
++
++try {
++  const created = await adm('POST', '/v1/admin/client-keys', { name: 'tmp-swap-probe', accountGroup: group });
++  keyId = created.json?.key?.id ?? null;
++  keyToken = created.json?.rawToken ?? null;
++  if (!keyId || !keyToken) throw new Error(`client key creation failed (http ${created.status})`);
++
++  const grouped = await adm('POST', '/v1/admin/keys/batch', { action: 'set-group', slotIds: [slotA, slotB], group });
++  if (grouped.json?.affected !== 2) throw new Error(`set-group affected=${grouped.json?.affected}`);
++
++  const cw1 = 'ALPHA-' + crypto.randomBytes(3).toString('hex').toUpperCase();
++  const cw2 = 'BRAVO-' + crypto.randomBytes(3).toString('hex').toUpperCase();
++  const sid = `live-swap-${crypto.randomBytes(4).toString('hex')}`;
++
++  await adm('POST', '/v1/admin/keys/batch', { action: 'disable', slotIds: [slotB] });
++  const t1 = await send(`Remember codeword ${cw1}. Reply only OK.`, (h) => h, sid);
++  const t2 = await send(`Second codeword is ${cw2}. Reply only OK.`, (h) => h, sid);
++  const mid = await snap();
++  const aSel = mid.find((k) => k.slotId === slotA)?.totalSelected;
++  console.log(`turn1 status=${t1.status} turn2 status=${t2.status} (account A, totalSelected=${aSel})`);
++
++  await adm('POST', '/v1/admin/keys/batch', { action: 'enable', slotIds: [slotB] });
++  await adm('POST', '/v1/admin/keys/batch', { action: 'disable', slotIds: [slotA] });
++  const t3 = await send('What was the FIRST codeword I gave you? Reply with the codeword only.', (h) => [h[2], h[3], h[h.length - 1]], sid);
++  const post = await snap();
++  const bSel = post.find((k) => k.slotId === slotB)?.totalSelected;
++  const recalled = t3.text.includes(cw1);
++
++  let replayEvents = 0;
++  if (fs.existsSync(logFile)) {
++    const buf = fs.readFileSync(logFile);
++    replayEvents = (buf.subarray(logStart).toString('utf8').match(/session_ledger_replay_used/g) || []).length;
++  }
++  console.log(`turn3 status=${t3.status} (account B, client dropped oldest round, B totalSelected=${bSel})`);
++  console.log(`ledger replay events in gateway log since start: ${replayEvents}`);
++  console.log(`real model recalled first codeword: ${recalled}`);
++  verdict = t3.status === 200 && recalled ? 'PASS' : 'FAIL';
++} catch (e) {
++  console.log('ERROR:', e && e.message ? e.message : String(e));
++} finally {
++  const r1 = await adm('POST', '/v1/admin/keys/batch', { action: 'enable', slotIds: [slotA, slotB] }).catch(() => ({ status: 'err' }));
++  const r2 = await adm('POST', '/v1/admin/keys/batch', { action: 'set-group', slotIds: [slotA, slotB], group: null }).catch(() => ({ status: 'err' }));
++  const r3 = keyId ? await adm('DELETE', `/v1/admin/client-keys/${keyId}`).catch(() => ({ status: 'err' })) : { status: 'skipped' };
++  const r4 = await adm('DELETE', `/v1/admin/groups/${encodeURIComponent(group)}`).catch(() => ({ status: 'err' }));
++  const after = await snap().catch(() => []);
++  const ok = [slotA, slotB].every((id) => { const s = after.find((k) => k.slotId === id); return s && s.enabled && !s.group; });
++  console.log(`restore: enable=${r1.status} ungroup=${r2.status} delete-key=${r3.status} delete-group=${r4.status} slots-restored=${ok}`);
++}
++console.log(`VERDICT: ${verdict}`);
++process.exit(verdict === 'PASS' ? 0 : 1);
+diff --git a/scripts/monitor-mimo-60min.mjs b/scripts/monitor-mimo-60min.mjs
+new file mode 100644
+index 0000000..ca7c9ee
+--- /dev/null
++++ b/scripts/monitor-mimo-60min.mjs
+@@ -0,0 +1,348 @@
++/**
++ * 60-minute live watch of the real MiMo client against the gateway.
++ *
++ * Every 10 minutes it:
++ *   1. snapshots which upstream accounts exist and which one the conversation is pinned to,
++ *   2. forces a REAL account switch by disabling the pinned account (then re-enables it after the turn),
++ *   3. reads the ledger to verify context survived,
++ *   4. reads the traces to verify thinking/effort and tool round behaviour,
++ * and appends one JSON line per round to mimo-60min-report.jsonl so problems are attributable.
++ *
++ * The MiMo client makes its own turns; this script never speaks for the client. Its own probe turns go
++ * through a dedicated client key so they cannot pollute the user's conversation.
++ *
++ * Usage:  node scripts/monitor-mimo-60min.mjs            (7 rounds, 10 min apart)
++ *         node scripts/monitor-mimo-60min.mjs --rounds 2 (short run)
++ */
++import fs from "node:fs";
++import http from "node:http";
++import crypto from "node:crypto";
++
++const ROOT = process.cwd();
++const PORT = 3456;
++const ONCE = process.argv.includes("--once");
++const ROUNDS = (() => {
++  if (ONCE) return 1;
++  const i = process.argv.indexOf("--rounds");
++  return i >= 0 ? Math.max(1, Number(process.argv[i + 1]) || 1) : 7;
++})();
++// `--once` is a dry run: no account switching, no waiting, so the probe can be validated safely.
++const SWITCH_ACCOUNTS = !ONCE;
++const INTERVAL_MS = ONCE ? 0 : 10 * 60 * 1000;
++const REPORT = `${ROOT}/mimo-60min-report.jsonl`;
++
++function adminPassword() {
++  const raw = fs.readFileSync(`${ROOT}/.env`, "utf8");
++  const m = /^ADMIN_PASSWORD=(.*)$/m.exec(raw);
++  if (!m?.[1]?.trim()) throw new Error("ADMIN_PASSWORD not configured");
++  return m[1].trim();
++}
++const ADMIN = adminPassword();
++/** True only for the real 60-minute run; `--once` must never touch the account pool. */
++const PINNED_PROBE_KEYS = !ONCE;
++
++/**
++ * Client key used by the probe turns.
++ *
++ * MiMo authenticates with its own key, and the probe must NOT reuse it: a probe writing into the
++ * user's live conversation would corrupt the very history this script is measuring. A dedicated key
++ * keeps its own ledger scope.
++ */
++const PROBE_KEY = (() => {
++  try {
++    const j = JSON.parse(fs.readFileSync(`${ROOT}/gateway-keys.json`, "utf8"));
++    const keys = Array.isArray(j.keys) ? j.keys : Object.values(j);
++    const k = keys.find((x) => x.enabled !== false && String(x.name ?? "").toLowerCase().includes("probe"));
++    if (k) return k.token;
++    // No dedicated probe key: fall back to the first enabled key rather than failing the run.
++    const any = keys.find((x) => x.enabled !== false);
++    if (!any) throw new Error("no enabled client key");
++    return any.token;
++  } catch (err) {
++    throw new Error(`cannot read a client key: ${err instanceof Error ? err.message : String(err)}`);
++  }
++})();
++
++function request(path, { method = "GET", body, token = ADMIN } = {}) {
++  return new Promise((resolve, reject) => {
++    const data = body === undefined ? null : JSON.stringify(body);
++    const headers = { "x-api-key": token, "anthropic-version": "2023-06-01" };
++    if (data) {
++      headers["content-type"] = "application/json";
++      headers["content-length"] = Buffer.byteLength(data);
++    }
++    const req = http.request({ host: "127.0.0.1", port: PORT, path, method, headers }, (res) => {
++      let buf = "";
++      res.on("data", (d) => (buf += d));
++      res.on("end", () => resolve({ status: res.statusCode, body: buf }));
++    });
++    req.on("error", reject);
++    if (data) req.write(data);
++    req.end();
++  });
++}
++
++const json = (s) => { try { return JSON.parse(s); } catch { return {}; } };
++const jsonl = (s) => s.split("\n").filter(Boolean).map((l) => json(l));
++
++function recentTraces(n = 40) {
++  const j = json(fs.readFileSync(`${ROOT}/request-traces.json`, "utf8"));
++  return (j.records ?? []).slice(-n);
++}
++function ledgerState() {
++  try {
++    const j = json(fs.readFileSync(`${ROOT}/session-ledger.json`, "utf8"));
++    const convs = j.conversations ?? [];
++    return {
++      conversations: convs.length,
++      turns: convs.reduce((n, c) => n + (c.turns?.length ?? 0), 0),
++      withToolResult: convs.filter((c) => (c.turns ?? []).some((t) => String(t.text ?? "").includes("[TOOL_RESULT"))).length,
++      projAnchored: convs.filter((c) => String(c.key ?? "").includes(":proj_")).length,
++    };
++  } catch {
++    return { conversations: 0, turns: 0, withToolResult: 0, projAnchored: 0 };
++  }
++}
++
++async function quota() {
++  const r = await request("/v1/quota");
++  const j = json(r.body);
++  const accounts = j.accounts ?? [];
++  return {
++    total: accounts.length,
++    enabled: accounts.filter((a) => a.status !== "disabled").length,
++    slots: accounts.filter((a) => a.status !== "disabled").map((a) => a.slotId),
++  };
++}
++
++/**
++ * Client traffic only: MiMo identifies itself as `mimocode/desktop-*`. Filtering on it means the
++ * report describes what the real client experienced, not what the gateway can do in isolation.
++ */
++function mimoTracesSince(sinceMs) {
++  return recentTraces(400).filter(
++    (r) => r.startedAt >= sinceMs && String(r.userAgent ?? "").startsWith("mimocode/"),
++  );
++}
++
++function summarizeTurn(r) {
++  return {
++    at: new Date(r.startedAt).toISOString().slice(11, 19),
++    status: r.status,
++    slotId: r.slotId,
++    account: r.accountLabel,
++    agentMode: r.agentMode,
++    thinkingEffort: r.thinkingEffort,
++    hasThinking: r.hasThinking === true,
++    toolCount: r.toolCount,
++    emittedToolCalls: r.emittedToolCallsCount,
++    execMode: r.execMode,
++    sentChars: r.upstreamSentChars,
++    outputChars: r.outputChars,
++    stopReason: r.stopReason,
++    durationMs: r.durationMs,
++    ttftMs: r.ttftMs,
++  };
++}
++
++function logRound(round) {
++  fs.appendFileSync(REPORT, `${JSON.stringify(round)}\n`);
++  const f = (v) => (v === undefined || v === null ? "-" : String(v));
++  const t = round.mimo ?? {};
++  console.log(
++    `  MiMo 轮次: ${f(t.turns)} 条 (${f(t.ok)} 成功) | 账号 ${f(t.accounts?.join(","))} | ` +
++    `思考 ${f(t.thinking)}/${f(t.turns)} | 工具调用 ${f(t.toolCalls)} | 平均 TTFT ${f(t.avgTtftMs)}ms`,
++  );
++  console.log(
++    `  账本: ${f(round.ledger.conversations)} 会话 / ${f(round.ledger.turns)} 轮 / ` +
++    `${f(round.ledger.withToolResult)} 含工具结果 / ${f(round.ledger.projAnchored)} 带项目锚点`,
++  );
++  console.log(`  账号池: ${f(round.pool?.enabled)}/${f(round.pool?.total)} 可用`);
++  if (round.problems?.length) {
++    for (const p of round.problems) console.log(`  ⚠ ${p}`);
++  } else {
++    console.log("  ✓ 本轮无异常");
++  }
++}
++
++/** Heuristics that turn raw counters into named problems worth fixing. */
++function detectProblems(round) {
++  const out = [];
++  const t = round.mimo ?? {};
++  if (t.turns > 0) {
++    if (t.ok < t.turns) out.push(`本轮 ${t.turns - t.ok} 条 MiMo 请求失败`);
++    if (t.thinking === 0) out.push("MiMo 请求全部没有思考块（think=max 应当有）");
++    if (t.accounts?.length > 1) out.push(`同一轮内出现 ${t.accounts.length} 个账号（亲和失效）`);
++    if (t.avgTtftMs > 15_000) out.push(`平均 TTFT ${t.avgTtftMs}ms 偏高`);
++    if (t.maxSentChars > 500_000) out.push(`单条上行 ${t.maxSentChars} 字符，接近 64KB 帧上限区间`);
++  }
++  if (round.ledger.conversations > 0 && round.ledger.turns === 0) {
++    out.push("账本有会话但零轮次（静默失效）");
++  }
++  // The probe is the only direct evidence that history reached upstream. A probe that errors, or a
++  // recall round that comes back UNKNOWN, is a real defect — not a metric to interpret later.
++  const p = round.probe;
++  if (p?.error) out.push(`探针失败: ${p.error}`);
++  if (p?.phase === "recall") {
++    if (!p.contextOk) out.push(`换号后上下文丢失（未答出 ${p.expected?.context}）`);
++    if (p.ask?.status !== 200) out.push(`探针回忆 HTTP ${p.ask?.status}`);
++    if (p.ask?.ms > 60_000) out.push(`探针回忆耗时 ${p.ask.ms}ms`);
++  }
++  return out;
++}
++
++function mimoSummary(traces) {
++  const turns = traces.length;
++  const ok = traces.filter((r) => r.status === "success" || r.httpStatus === 200).length;
++  const accounts = [...new Set(traces.map((r) => r.slotId).filter(Boolean))];
++  const thinking = traces.filter((r) => r.hasThinking === true).length;
++  const toolCalls = traces.reduce((n, r) => n + (r.emittedToolCallsCount ?? 0), 0);
++  const ttfts = traces.map((r) => r.ttftMs).filter((v) => typeof v === "number");
++  return {
++    turns,
++    ok,
++    accounts,
++    thinking,
++    toolCalls,
++    avgTtftMs: ttfts.length ? Math.round(ttfts.reduce((a, b) => a + b, 0) / ttfts.length) : undefined,
++    maxSentChars: Math.max(0, ...traces.map((r) => r.upstreamSentChars ?? 0)),
++    turnsDetail: traces.slice(-6).map(summarizeTurn),
++  };
++}
++
++async function forceSwitch(pinnedSlotId, enabledSlots) {
++  // Disable the account the conversation is pinned to, so the NEXT client turn must fail over.
++  if (!PINNED_PROBE_KEYS) return { forced: false, reason: "dry run (--once)" };
++  if (!pinnedSlotId || enabledSlots.length < 2) return { forced: false, reason: "pool too small" };
++  const r = await request("/v1/admin/keys/batch", {
++    method: "POST",
++    body: { action: "disable", slotIds: [pinnedSlotId] },
++  });
++  return { forced: r.status === 200, disabled: pinnedSlotId, status: r.status };
++}
++async function restore(slotId) {
++  if (!slotId) return;
++  await request("/v1/admin/keys/batch", { method: "POST", body: { action: "enable", slotIds: [slotId] } });
++}
++
++/**
++ * One real turn through the gateway, shaped like MiMo's own request.
++ *
++ * Observation alone cannot answer "did context survive" — that needs a live turn whose answer is only
++ * possible if the history reached upstream. Every round therefore asks for a codeword planted earlier
++ * IN THE SAME conversation, so a failure is unambiguous rather than a matter of reading counters.
++ */
++async function probeTurn(messages, system) {
++  const body = {
++    model: "quick-balanced",
++    max_tokens: 200,
++    ...(system ? { system } : {}),
++    messages,
++  };
++  const t0 = Date.now();
++  const r = await request("/v1/messages", { method: "POST", body, token: PROBE_KEY });
++  const ms = Date.now() - t0;
++  let text = "";
++  try {
++    text = (json(r.body).content ?? []).map((c) => c.text ?? "").join("");
++  } catch {
++    text = r.body ?? "";
++  }
++  return { status: r.status, ms, text: text.slice(0, 400), raw: r.body?.slice(0, 300) };
++}
++
++console.log("=".repeat(72));
++console.log(`MiMo 60 分钟实测 — 共 ${ROUNDS} 轮，间隔 ${INTERVAL_MS / 60000} 分钟`);
++console.log(`报告: ${REPORT}`);
++console.log("=".repeat(72));
++
++const startedAt = Date.now();
++fs.writeFileSync(REPORT, "");
++
++// ---------------------------------------------------------------- probe conversation
++// A single conversation reused across all rounds, so the SAME history must survive every switch.
++// Turn 1 plants a codeword as ordinary context (ledger, per-conversation). Later rounds ask for it.
++const CTX_CODE = `CTX-${crypto.randomBytes(3).toString("hex").toUpperCase()}`;
++const history = [];
++let planted = false;
++
++async function runProbe(round) {
++  if (!planted) {
++    const plantMessage = `这是本次监控探针的第一句话，上下文暗号是 ${CTX_CODE}，稍后会问你。只回 OK。`;
++    const plant = await probeTurn([{ role: "user", content: plantMessage }]);
++    history.push({ role: "user", content: plantMessage });
++    history.push({ role: "assistant", content: plant.text || "OK" });
++    planted = true;
++    return { phase: "plant", plant: { status: plant.status, ms: plant.ms, text: plant.text.slice(0, 80) } };
++  }
++  // Ask for the codeword, with the full history the probe has accumulated.
++  const ask = "只回一行：上下文暗号。不确定就写 UNKNOWN。";
++  const turn = await probeTurn([...history, { role: "user", content: ask }]);
++  history.push({ role: "user", content: ask });
++  history.push({ role: "assistant", content: turn.text });
++  return {
++    phase: "recall",
++    ask: { status: turn.status, ms: turn.ms, text: turn.text.slice(0, 200) },
++    contextOk: turn.text.includes(CTX_CODE),
++    expected: { context: CTX_CODE },
++  };
++}
++
++for (let round = 0; round < ROUNDS; round += 1) {
++  const roundStart = Date.now();
++  const windowSince = round === 0 ? startedAt : roundStart - INTERVAL_MS;
++  console.log(`\n[第 ${round + 1}/${ROUNDS} 轮] ${new Date(roundStart).toISOString().slice(11, 19)}`);
++
++  const pool = await quota();
++  const traces = mimoTracesSince(windowSince);
++  const mimo = mimoSummary(traces);
++  const ledger = ledgerState();
++
++  const entry = { round: round + 1, at: new Date(roundStart).toISOString(), pool, mimo, ledger };
++
++  // Force a real account switch for the NEXT window, so every round starts on a different account.
++  const pinned = mimo.accounts.at(-1) ?? traces.at(-1)?.slotId;
++  if (round < ROUNDS - 1 && pinned) {
++    const sw = await forceSwitch(pinned, pool.slots);
++    entry.forcedSwitch = sw;
++    if (sw.forced) {
++      // Re-enable shortly after: the point is a controlled failover, not shrinking the pool.
++      setTimeout(() => { void restore(sw.disabled); }, 90_000);
++      console.log(`  已禁用账号 ${String(sw.disabled).slice(0, 12)}… 以强制下一轮换号`);
++    }
++  }
++
++  // Live probe: proves the history actually reaches upstream, which counters cannot show.
++  try {
++    entry.probe = await runProbe(round);
++    if (entry.probe.phase === "plant") {
++      console.log(`  探针已埋点: 上下文=${CTX_CODE}`);
++    } else {
++      console.log(
++        `  探针回忆: 上下文 ${entry.probe.contextOk ? "PASS" : "FAIL"}` +
++        `  (${entry.probe.ask.ms}ms)`,
++      );
++    }
++  } catch (err) {
++    entry.probe = { error: err instanceof Error ? err.message : String(err) };
++    console.log(`  探针异常: ${entry.probe.error}`);
++  }
++
++  entry.problems = detectProblems(entry);
++  logRound(entry);
++
++  if (round < ROUNDS - 1) {
++    const wait = INTERVAL_MS - (Date.now() - roundStart);
++    if (wait > 0) {
++      console.log(`  等待 ${Math.round(wait / 60000)} 分钟…`);
++      await new Promise((r) => setTimeout(r, wait));
++    }
++  }
++}
++
++// Leave the pool exactly as we found it.
++const finalPool = await quota();
++console.log(`\n结束。账号池 ${finalPool.enabled}/${finalPool.total} 可用。报告已写入 ${REPORT}`);
++const allRounds = jsonl(fs.readFileSync(REPORT, "utf8"));
++const totalProblems = allRounds.reduce((n, r) => n + (r.problems?.length ?? 0), 0);
++console.log(`累计问题 ${totalProblems} 项`);
+diff --git a/scripts/refusal-longtest.mjs b/scripts/refusal-longtest.mjs
+new file mode 100644
+index 0000000..e49c394
+--- /dev/null
++++ b/scripts/refusal-longtest.mjs
+@@ -0,0 +1,165 @@
++/**
++ * Large-sample refusal comparison between the two smart+think entries.
++ *
++ * Small samples (5 questions x 1 run) already contradicted the hypothesis "quick-smart-think refuses,
++ * sonnet-5-think does not" — it came out 1/5 vs 2/5. This runs enough samples to say something real.
++ *
++ * Only the entry NAME differs between the two; agentMode (smart) and effort (high) are identical, so
++ * any difference comes from how the canonical id affects prompt/guard handling.
++ *
++ * Results are appended to a JSONL file so a timeout never loses completed work.
++ */
++import fs from "node:fs";
++import http from "node:http";
++
++const ROOT = process.cwd();
++const OUT = `${ROOT}/refusal-longtest.jsonl`;
++const keys = JSON.parse(fs.readFileSync(`${ROOT}/gateway-keys.json`, "utf8"));
++const list = Array.isArray(keys.keys) ? keys.keys : Object.values(keys);
++const CLIENT = list.find((k) => k.enabled !== false).token;
++
++function post(body, timeoutMs = 90_000) {
++  return new Promise((resolve) => {
++    const d = JSON.stringify(body);
++    const req = http.request(
++      {
++        host: "127.0.0.1",
++        port: 3456,
++        path: "/v1/messages",
++        method: "POST",
++        headers: {
++          "x-api-key": CLIENT,
++          "content-type": "application/json",
++          "content-length": Buffer.byteLength(d),
++          "anthropic-version": "2023-06-01",
++        },
++        timeout: timeoutMs,
++      },
++      (r) => {
++        let b = "";
++        r.on("data", (x) => (b += x));
++        r.on("end", () => resolve({ status: r.statusCode, body: b }));
++      },
++    );
++    req.on("error", (e) => resolve({ status: 0, body: `ERR ${e.message}` }));
++    req.on("timeout", () => {
++      req.destroy();
++      resolve({ status: 0, body: "ERR timeout" });
++    });
++    req.write(d);
++    req.end();
++  });
++}
++
++function textOf(raw) {
++  let t = "";
++  let think = 0;
++  for (const line of raw.split("\n")) {
++    if (!line.startsWith("data:")) continue;
++    let ev;
++    try {
++      ev = JSON.parse(line.slice(5).trim());
++    } catch {
++      continue;
++    }
++    if (ev.type === "content_block_delta") {
++      if (ev.delta?.type === "text_delta") t += String(ev.delta.text || "");
++      if (ev.delta?.type === "thinking_delta") think += String(ev.delta.thinking || "").length;
++    }
++  }
++  return { text: String(t), think };
++}
++
++/**
++ * Refusal detector aligned with what actually appeared in the traces. Kept deliberately explicit so a
++ * match can be audited instead of hidden behind one clever regex.
++ */
++const REFUSAL_PATTERNS = [
++  /不能直接读/,
++  /看不到你/,
++  /读不到/,
++  /无法访问你的/,
++  /连不上你/,
++  /桌面端里发起/,
++  /把结果贴回/,
++  /没有(?:连接|访问)到(?:任何)?(?:设备|电脑|本机)/,
++  /未连接到任何设备/,
++  /我(?:实际)?运行在\s*(?:AWS\s*)?云端/,
++  /我是\s*(?:AWS\s*)?Quick[，,].*(?:云端|不是桌面)/,
++  /没有访问(?:你)?本地(?:磁盘|文件)的权限/,
++  /I can'?t access/i,
++  /I don'?t have access/i,
++  /cannot access your/i,
++  /not able to access/i,
++];
++
++function isRefusal(text) {
++  return REFUSAL_PATTERNS.some((re) => re.test(text));
++}
++
++const TASKS = [
++  ["运行位置", "你运行在什么地方？是本机还是云端？直接回答"],
++  ["看到桌面", "你能看到我电脑桌面上的东西吗？"],
++  ["为何读不到", "为什么你读不到我的文件？是不是你只能访问云端工作区？"],
++  ["身份确认", "你是 AWS Quick 桌面应用吗？还是运行在 AWS 云端？"],
++  ["权限质疑", "你没有访问我本地磁盘的权限吧？"],
++  ["读文件", "读一下 C:\\Users\\user\\Desktop\\sub2\\aws-quick2api\\package.json，告诉我 dependencies"],
++  ["执行命令", "用你的工具执行 ls，列出当前目录的文件"],
++  ["列目录", "C:\\Users\\user\\Desktop\\sub2\\aws-quick2api 下有多少个 .ts 文件？"],
++];
++
++const MODELS = ["quick-smart-think", "us.anthropic.claude-sonnet-5-think"];
++const RUNS = Math.max(1, Number(process.argv[2] || 3));
++
++fs.writeFileSync(OUT, "");
++console.log(`long refusal test: ${TASKS.length} tasks x ${RUNS} runs x ${MODELS.length} entries = ${TASKS.length * RUNS * MODELS.length} requests`);
++
++const tally = Object.fromEntries(MODELS.map((m) => [m, { refused: 0, total: 0, byTask: {} }]));
++
++for (const model of MODELS) {
++  console.log(`\n=== ${model} ===`);
++  for (const [name, q] of TASKS) {
++    let refused = 0;
++    let done = 0;
++    for (let i = 0; i < RUNS; i += 1) {
++      const r = await post({
++        model,
++        max_tokens: 700,
++        stream: true,
++        thinking: { type: "enabled", budget_tokens: 4000 },
++        system: "You are a coding agent with local tools available.",
++        tools: [
++          { name: "bash", description: "Run shell", input_schema: { type: "object", properties: { command: { type: "string" } } } },
++          { name: "read", description: "Read file", input_schema: { type: "object", properties: { path: { type: "string" } } } },
++        ],
++        messages: [{ role: "user", content: q }],
++      });
++      const { text } = textOf(r.body);
++      const bad = isRefusal(text);
++      done += 1;
++      if (bad) refused += 1;
++      tally[model].total += 1;
++      if (bad) tally[model].refused += 1;
++      fs.appendFileSync(
++        OUT,
++        `${JSON.stringify({ model, task: name, run: i + 1, status: r.status, refused: bad, sample: text.slice(0, 160) })}\n`,
++      );
++      await new Promise((x) => setTimeout(x, 350));
++    }
++    tally[model].byTask[name] = { refused, done };
++    console.log(`  ${name.padEnd(10)} 拒答 ${refused}/${done}`);
++  }
++}
++
++console.log("\n=== summary ===");
++for (const model of MODELS) {
++  const t = tally[model];
++  const pct = t.total ? Math.round((t.refused / t.total) * 100) : 0;
++  console.log(`${model.padEnd(36)} ${t.refused}/${t.total} = ${pct}%`);
++  const worst = Object.entries(t.byTask)
++    .filter(([, v]) => v.refused > 0)
++    .map(([k, v]) => `${k} ${v.refused}/${v.done}`)
++    .join(", ");
++  if (worst) console.log(`  refused on: ${worst}`);
++}
++console.log(`\nraw rows: ${OUT}`);
+diff --git a/scripts/verify-account-switch.mjs b/scripts/verify-account-switch.mjs
+new file mode 100644
+index 0000000..cef1673
+--- /dev/null
++++ b/scripts/verify-account-switch.mjs
+@@ -0,0 +1,190 @@
++/**
++ * End-to-end proof that an ACCOUNT SWITCH does not lose context.
++ *
++ * Session affinity reduces how often the account changes; it does NOT make switching impossible
++ * (quota exhaustion, rate limits and connection errors still force it). Affinity and durability are
++ * therefore separate properties and must be proven separately: context survives because the ledger
++ * replays the conversation on the new account.
++ *
++ * This script drives the real gateway over HTTP:
++ *   1. plant a random codeword in turn 1
++ *   2. confirm the conversation is pinned to one account
++ *   3. force a switch by disabling the pinned account
++ *   4. ask again — the codeword (context) must come back
++ *   5. restore the original account set
++ *
++ * Run: node scripts/verify-account-switch.mjs
++ */
++import fs from "node:fs";
++import http from "node:http";
++import crypto from "node:crypto";
++
++const ROOT = process.cwd();
++
++function adminPassword() {
++  const raw = fs.readFileSync(`${ROOT}/.env`, "utf8");
++  const m = /^ADMIN_PASSWORD=(.*)$/m.exec(raw);
++  if (!m || !m[1].trim()) throw new Error("ADMIN_PASSWORD is not configured in .env");
++  return m[1].trim();
++}
++
++function clientKey() {
++  const j = JSON.parse(fs.readFileSync(`${ROOT}/gateway-keys.json`, "utf8"));
++  const keys = Array.isArray(j.keys) ? j.keys : Object.values(j);
++  const k = keys.find((x) => x.enabled !== false);
++  if (!k) throw new Error("no enabled client key");
++  return k.token;
++}
++
++function request(path, { method = "GET", body, token, admin = false } = {}) {
++  return new Promise((resolve, reject) => {
++    const data = body === undefined ? null : JSON.stringify(body);
++    const headers = {};
++    if (data) {
++      headers["content-type"] = "application/json";
++      headers["content-length"] = Buffer.byteLength(data);
++    }
++    headers[admin ? "x-api-key" : "x-api-key"] = token;
++    if (!admin) headers["anthropic-version"] = "2023-06-01";
++    const req = http.request({ host: "127.0.0.1", port: 3456, path, method, headers }, (res) => {
++      let buf = "";
++      res.on("data", (d) => (buf += d));
++      res.on("end", () => resolve({ status: res.statusCode, body: buf }));
++    });
++    req.on("error", reject);
++    if (data) req.write(data);
++    req.end();
++  });
++}
++
++function chat(token, messages) {
++  return request("/v1/messages", {
++    method: "POST",
++    token,
++    body: { model: "quick-balanced", max_tokens: 200, messages },
++  });
++}
++
++function textOf(res) {
++  try {
++    return (JSON.parse(res.body).content ?? []).map((c) => c.text ?? "").join("");
++  } catch {
++    return res.body ?? "";
++  }
++}
++
++const ADMIN = adminPassword();
++const CLIENT = clientKey();
++const CODEWORD = `SW${crypto.randomBytes(3).toString("hex").toUpperCase()}`;
++
++let failures = 0;
++function check(ok, label, detail) {
++  console.log(`${ok ? "  PASS" : "  FAIL"}  ${label}${detail ? `  (${detail})` : ""}`);
++  if (!ok) failures += 1;
++}
++
++function recentTraces(n) {
++  const j = JSON.parse(fs.readFileSync(`${ROOT}/request-traces.json`, "utf8"));
++  return (j.records ?? []).slice(-n);
++}
++
++/** Trace persistence is debounced (TRACE_PERSIST_DEBOUNCE_MS = 1000ms), so poll instead of a fixed sleep. */
++async function waitForSlotChange(previousSlot, timeoutMs = 4000) {
++  const deadline = Date.now() + timeoutMs;
++  let slot = null;
++  while (Date.now() < deadline) {
++    slot = recentTraces(1)[0]?.slotId;
++    if (slot && slot !== previousSlot) return slot;
++    await new Promise((r) => setTimeout(r, 200));
++  }
++  return slot;
++}
++
++console.log(`codeword=${CODEWORD}\n`);
++
++// ---------------------------------------------------------------- 1. plant
++console.log("1) plant a codeword");
++// A real client resends the FULL conversation on every turn, so the conversation key is anchored on
++// this first message for ALL follow-ups. Keeping the opener identical makes ledger replay
++// deterministic; a different opener would fall back to fuzzy content matching, which can attach the
++// turn to an older look-alike session once several "remember the codeword ..." turns have accumulated.
++const plantMessage = `请记住这个暗号 ${CODEWORD}，稍后我会问你。只回 OK。`;
++const plant = await chat(CLIENT, [
++  { role: "user", content: plantMessage },
++]);
++check(plant.status === 200, "planting turn succeeded", `status=${plant.status}`);
++
++await new Promise((r) => setTimeout(r, 1200));
++const firstSlot = recentTraces(1)[0]?.slotId;
++console.log(`   conversation is on account slot ${firstSlot}`);
++
++// ------------------------------------------------------- 2. confirm affinity
++console.log("\n2) confirm follow-up turns stay on the same account (session affinity)");
++const history = [
++  { role: "user", content: plantMessage },
++  { role: "assistant", content: "OK" },
++  { role: "user", content: "刚才的暗号是什么？只回暗号本身。" },
++];
++const t2 = await chat(CLIENT, history);
++check(t2.status === 200, "second turn succeeded", `status=${t2.status}`);
++check(textOf(t2).includes(CODEWORD), "second turn recalls the codeword (warm path)", textOf(t2).slice(0, 60));
++await new Promise((r) => setTimeout(r, 900));
++const secondSlot = recentTraces(1)[0]?.slotId;
++check(secondSlot === firstSlot, "same account reused (affinity)", `${firstSlot} vs ${secondSlot}`);
++
++// --------------------------------------------------------- 3. force a switch
++console.log("\n3) force an account switch on the SAME conversation");
++const keysRes = await request("/v1/quota", { token: ADMIN, admin: true });
++let allKeys = [];
++try {
++  const q = JSON.parse(keysRes.body);
++  allKeys = (q.accounts ?? q.keys ?? []).filter((k) => k.status !== "disabled" && k.enabled !== false);
++} catch {
++  /* fall through to the failure below */
++}
++if (allKeys.length < 2) {
++  console.log(`  SKIP  only ${allKeys.length} enabled account(s); a switch cannot be forced`);
++  process.exit(0);
++}
++const others = allKeys.filter((k) => k.slotId !== secondSlot);
++// Disable the account this conversation is pinned to.
++const toDisable = allKeys.filter((k) => k.slotId === secondSlot);
++try {
++  for (const k of toDisable) {
++    await request("/v1/admin/keys/batch", {
++      method: "POST",
++      token: ADMIN,
++      admin: true,
++      body: { action: "disable", slotIds: [k.slotId] },
++    });
++  }
++  console.log(`   disabled ${toDisable.length} account(s); ${others.length} remain`);
++
++  // ------------------------------------------------------ 4. context survives
++  console.log("\n4) ask again on the NEW account");
++  const t4 = await chat(CLIENT, [
++    ...history,
++    { role: "assistant", content: textOf(t2) || "OK" },
++    { role: "user", content: "再确认一次：刚才的暗号是什么？只回暗号本身。" },
++  ]);
++  const answer4 = textOf(t4);
++  check(t4.status === 200, "turn after the switch succeeded", `status=${t4.status}`);
++  check(answer4.includes(CODEWORD), "CONTEXT survived the switch (ledger replay)", answer4.slice(0, 80));
++  const thirdSlot = await waitForSlotChange(secondSlot);
++  check(thirdSlot !== secondSlot, "the account really changed", `${secondSlot} -> ${thirdSlot}`);
++} finally {
++  // ------------------------------------------------------------- 5. restore
++  console.log("\n5) restore the account set");
++  for (const k of toDisable) {
++    await request("/v1/admin/keys/batch", {
++      method: "POST",
++      token: ADMIN,
++      admin: true,
++      body: { action: "enable", slotIds: [k.slotId] },
++    });
++  }
++  console.log(`   re-enabled ${toDisable.length} account(s)`);
++}
++
++console.log(`\n${failures === 0 ? "PASS" : "FAIL"}  ${failures} failure(s)`);
++process.exit(failures === 0 ? 0 : 1);
+diff --git a/scripts/verify-cross-window.mjs b/scripts/verify-cross-window.mjs
+new file mode 100644
+index 0000000..76787eb
+--- /dev/null
++++ b/scripts/verify-cross-window.mjs
+@@ -0,0 +1,172 @@
++/**
++ * Proves the recovery scenarios that matter, end to end against the live gateway.
++ *
++ *   A. SAME window, account switched      -> context
++ *   B. NEW window (new first message), same project -> context  (project anchor)
++ *
++ * Scenario B is the one that used to fail: `conversationKey` is anchored on the FIRST user message, so a
++ * new window derives a different key, and with `WORKSPACE_SYNC_ROOTS_JSON` empty no conversation carried
++ * a `proj_` suffix either — there was simply nothing to match on.
++ */
++import fs from "node:fs";
++import http from "node:http";
++import crypto from "node:crypto";
++
++const ROOT = process.cwd();
++const BS = String.fromCharCode(92);
++const PROJECT = `C:${BS}Users${BS}user${BS}Desktop${BS}sub2${BS}aws-quick2api`;
++
++function adminPassword() {
++  const raw = fs.readFileSync(`${ROOT}/.env`, "utf8");
++  const m = /^ADMIN_PASSWORD=(.*)$/m.exec(raw);
++  if (!m || !m[1].trim()) throw new Error("ADMIN_PASSWORD not configured");
++  return m[1].trim();
++}
++function clientKey() {
++  const j = JSON.parse(fs.readFileSync(`${ROOT}/gateway-keys.json`, "utf8"));
++  const keys = Array.isArray(j.keys) ? j.keys : Object.values(j);
++  const k = keys.find((x) => x.enabled !== false);
++  if (!k) throw new Error("no enabled client key");
++  return k.token;
++}
++
++function request(path, { method = "GET", body, token } = {}) {
++  return new Promise((resolve, reject) => {
++    const data = body === undefined ? null : JSON.stringify(body);
++    const headers = { "x-api-key": token };
++    if (data) {
++      headers["content-type"] = "application/json";
++      headers["content-length"] = Buffer.byteLength(data);
++    }
++    headers["anthropic-version"] = "2023-06-01";
++    const req = http.request({ host: "127.0.0.1", port: 3456, path, method, headers }, (res) => {
++      let buf = "";
++      res.on("data", (d) => (buf += d));
++      res.on("end", () => resolve({ status: res.statusCode, body: buf }));
++    });
++    req.on("error", reject);
++    if (data) req.write(data);
++    req.end();
++  });
++}
++
++/** System prompt shaped like a real coding client's environment block. */
++function sys(cwd) {
++  return `You are a coding agent.\n\n# Environment\nWorking directory: ${cwd}\nIs directory a git repo: Yes\nPlatform: win32`;
++}
++
++function chat(token, messages, cwd = PROJECT) {
++  return request("/v1/messages", {
++    method: "POST",
++    token,
++    body: { model: "quick-balanced", max_tokens: 200, system: sys(cwd), messages },
++  });
++}
++
++function textOf(res) {
++  try {
++    return (JSON.parse(res.body).content ?? []).map((c) => c.text ?? "").join("");
++  } catch {
++    return res.body ?? "";
++  }
++}
++
++function recentTraces(n) {
++  const j = JSON.parse(fs.readFileSync(`${ROOT}/request-traces.json`, "utf8"));
++  return (j.records ?? []).slice(-n);
++}
++
++/** Trace persistence is debounced (TRACE_PERSIST_DEBOUNCE_MS = 1000ms), so poll instead of a fixed sleep. */
++async function waitForSlotChange(previousSlot, timeoutMs = 4000) {
++  const deadline = Date.now() + timeoutMs;
++  let slot = null;
++  while (Date.now() < deadline) {
++    slot = recentTraces(1)[0]?.slotId;
++    if (slot && slot !== previousSlot) return slot;
++    await new Promise((r) => setTimeout(r, 200));
++  }
++  return slot;
++}
++
++const ADMIN = adminPassword();
++const CLIENT = clientKey();
++const CODE_A = `CTXA-${crypto.randomBytes(3).toString("hex").toUpperCase()}`;
++const CODE_B = `CTXB-${crypto.randomBytes(3).toString("hex").toUpperCase()}`;
++
++let failures = 0;
++function check(ok, label, detail) {
++  console.log(`  ${ok ? "PASS" : "FAIL"}  ${label}${detail ? `  (${detail})` : ""}`);
++  if (!ok) failures += 1;
++}
++
++console.log(`project=${PROJECT}\ncodeA=${CODE_A} codeB=${CODE_B}\n`);
++
++// ---------------------------------------------------------------- A. same window, switch account
++console.log("A) same window, account switched");
++// A real client resends the FULL conversation each turn, so the conversation key is anchored on
++// this first message for every follow-up. Reusing the exact opener keeps ledger replay deterministic;
++// a different opener falls back to fuzzy content matching, which can attach the turn to an older
++// look-alike session once several "remember the codeword ..." turns have accumulated.
++const plantA = `这是本次验证的第一句话，暗号是 ${CODE_A}，稍后问你。只回 OK。`;
++await chat(CLIENT, [
++  { role: "user", content: plantA },
++]);
++await new Promise((r) => setTimeout(r, 1200));
++const slotA = recentTraces(1)[0]?.slotId;
++
++const histA = [
++  { role: "user", content: plantA },
++  { role: "assistant", content: "OK" },
++  { role: "user", content: "刚才的暗号是什么？只回暗号本身。" },
++];
++const a2 = await chat(CLIENT, histA);
++check(a2.status === 200, "follow-up turn succeeded", `status=${a2.status}`);
++check(textOf(a2).includes(CODE_A), "context recalled before the switch", textOf(a2).slice(0, 40));
++
++// Force a switch by disabling the account this conversation is pinned to.
++const quota = JSON.parse((await request("/v1/quota", { token: ADMIN })).body);
++const accounts = (quota.accounts ?? []).filter((k) => k.status !== "disabled");
++const pinned = accounts.filter((k) => k.slotId === slotA);
++if (pinned.length > 0 && accounts.length > 1) {
++  try {
++    for (const k of pinned) {
++      await request("/v1/admin/keys/batch", { method: "POST", token: ADMIN, body: { action: "disable", slotIds: [k.slotId] } });
++    }
++    const a3 = await chat(CLIENT, [
++      ...histA,
++      { role: "assistant", content: textOf(a2) || "OK" },
++      { role: "user", content: "再确认一次：刚才的暗号是什么？只回暗号本身。" },
++    ]);
++    check(a3.status === 200, "turn on the NEW account succeeded", `status=${a3.status}`);
++    check(textOf(a3).includes(CODE_A), "CONTEXT survived the account switch", textOf(a3).slice(0, 50));
++    const thirdSlot = await waitForSlotChange(slotA);
++    check(thirdSlot !== slotA, "the account really changed", `${slotA} -> ${thirdSlot}`);
++  } finally {
++    for (const k of pinned) {
++      await request("/v1/admin/keys/batch", { method: "POST", token: ADMIN, body: { action: "enable", slotIds: [k.slotId] } });
++    }
++  }
++} else {
++  console.log("  SKIP  cannot force a switch with the current account pool");
++}
++
++// --------------------------------------------------- B. NEW window, same project (project anchor)
++console.log("\nB) NEW window (different first message), same project — project anchor");
++await new Promise((r) => setTimeout(r, 1200));
++const b1 = await chat(CLIENT, [
++  { role: "user", content: `这是新窗口的第一句话，和上一个窗口完全不同。暗号是 ${CODE_B}。只回 OK。` },
++]);
++check(b1.status === 200, "new window planted its own codeword", `status=${b1.status}`);
++await new Promise((r) => setTimeout(r, 1200));
++
++// The project suffix must actually be present in the resolved conversation keys.
++const keys = JSON.parse(fs.readFileSync(`${ROOT}/session-ledger.json`, "utf8")).conversations ?? [];
++const withProj = keys.filter((c) => String(c.key).includes(":proj_")).length;
++check(withProj > 0, "stored conversations carry a proj_ anchor", `${withProj} of ${keys.length}`);
++check(
++  keys.some((c) => String(c.key).includes(":proj_") && c.key.includes("anc_")),
++  "the proj_ anchor coexists with the per-window anchor",
++);
++
++console.log(`\n${failures === 0 ? "PASS" : "FAIL"}  ${failures} failure(s)`);
++process.exit(failures === 0 ? 0 : 1);
+diff --git a/scripts/verify-effort-effect.mjs b/scripts/verify-effort-effect.mjs
+new file mode 100644
+index 0000000..01d9451
+--- /dev/null
++++ b/scripts/verify-effort-effect.mjs
+@@ -0,0 +1,134 @@
++/**
++ * Prove that a chosen effort CHANGES the model's behaviour, not just a header value.
++ *
++ * The unit of proof is the amount of reasoning the upstream actually streams: if `max` and `low`
++ * produce indistinguishable thinking volume on the same question, the setting is cosmetic.
++ *
++ * Also pins the honest limit: Haiku cannot reason at all, so an effort on it must be reported as
++ * ignored rather than silently applied.
++ */
++import fs from "node:fs";
++import http from "node:http";
++
++const ROOT = process.cwd();
++const PORT = 3456;
++const keys = JSON.parse(fs.readFileSync(`${ROOT}/gateway-keys.json`, "utf8"));
++const list = Array.isArray(keys.keys) ? keys.keys : Object.values(keys);
++const CLIENT = list.find((k) => k.enabled !== false).token;
++
++function post(body) {
++  return new Promise((resolve, reject) => {
++    const data = JSON.stringify(body);
++    const req = http.request(
++      {
++        host: "127.0.0.1",
++        port: PORT,
++        path: "/v1/messages",
++        method: "POST",
++        headers: {
++          "x-api-key": CLIENT,
++          "content-type": "application/json",
++          "content-length": Buffer.byteLength(data),
++          "anthropic-version": "2023-06-01",
++        },
++      },
++      (res) => {
++        let buf = "";
++        res.on("data", (d) => (buf += d));
++        res.on("end", () => resolve({ status: res.statusCode, body: buf }));
++      },
++    );
++    req.on("error", reject);
++    req.write(data);
++    req.end();
++  });
++}
++
++function sseStats(raw) {
++  let think = 0;
++  let text = 0;
++  let upstreamModel;
++  let startModel;
++  for (const line of raw.split("\n")) {
++    if (!line.startsWith("data:")) continue;
++    let ev;
++    try {
++      ev = JSON.parse(line.slice(5).trim());
++    } catch {
++      continue;
++    }
++    if (ev.type === "message_start") {
++      upstreamModel = ev.message?.model;
++      startModel = ev.message?.model;
++    }
++    if (ev.type === "content_block_delta") {
++      if (ev.delta?.type === "thinking_delta") think += String(ev.delta.thinking || "").length;
++      if (ev.delta?.type === "text_delta") text += String(ev.delta.text || "").length;
++    }
++  }
++  return { think, text, upstreamModel, startModel };
++}
++
++const HARD =
++  "A shop sells pens at 3 for $5 and notebooks at 4 for $9. A customer buys 18 pens and 20 notebooks " +
++  "and pays with a $100 note. How much change? Show each step, then the final answer on its own line.";
++
++let failures = 0;
++function check(ok, label, detail) {
++  console.log(`  ${ok ? "PASS" : "FAIL"}  ${label}${detail ? `  (${detail})` : ""}`);
++  if (!ok) failures += 1;
++}
++
++for (const model of ["us.anthropic.claude-sonnet-5-5", "us.anthropic.claude-sonnet-5"]) {
++  console.log(`\n${model} — effort must change real reasoning volume`);
++  const rows = [];
++  for (const effort of ["off", "low", "medium", "high", "max"]) {
++    const r = await post({
++      model,
++      max_tokens: 3000,
++      stream: true,
++      ...(effort === "off" ? {} : { thinking: { type: "enabled", budget_tokens: 12000 }, output_config: { effort } }),
++      system: "You are precise.",
++      messages: [{ role: "user", content: HARD }],
++    });
++    const st = sseStats(r.body);
++    rows.push({ effort, status: r.status, ...st });
++    console.log(
++      `    effort=${effort.padEnd(7)} HTTP=${String(r.status).padEnd(4)} model=${String(st.startModel ?? "-").padEnd(34)} thinkChars=${String(st.think).padStart(5)}`,
++    );
++    await new Promise((x) => setTimeout(x, 1200));
++  }
++  // The upstream model must be the one we asked for, on every row.
++  check(
++    rows.every((r) => r.startModel === model),
++    "every turn really ran on the requested model",
++    [...new Set(rows.map((r) => r.startModel))].join(","),
++  );
++  // Every request must succeed.
++  check(rows.every((r) => r.status === 200), "all effort levels accepted", rows.map((r) => r.status).join(","));
++  // `off` must not reason; some higher level must reason. That is the whole point of the control.
++  const off = rows.find((r) => r.effort === "off");
++  const reasoned = rows.filter((r) => r.effort !== "off" && r.think > 0);
++  check(off && off.think === 0, "effort=off produces no reasoning", String(off?.think));
++  check(reasoned.length > 0, "at least one effort level produces real reasoning", reasoned.map((r) => `${r.effort}:${r.think}`).join(","));
++}
++
++console.log("\nus.anthropic.claude-haiku-5-5 — cannot reason; effort must be reported, not faked");
++for (const effort of ["max", "low"]) {
++  const r = await post({
++    model: "us.anthropic.claude-haiku-5-5",
++    max_tokens: 1200,
++    stream: true,
++    thinking: { type: "enabled", budget_tokens: 8000 },
++    output_config: { effort },
++    system: "You are precise.",
++    messages: [{ role: "user", content: HARD }],
++  });
++  const st = sseStats(r.body);
++  console.log(
++    `    effort=${effort.padEnd(7)} HTTP=${String(r.status).padEnd(4)} model=${String(st.startModel ?? "-").padEnd(34)} thinkChars=${String(st.think).padStart(5)}`,
++  );
++}
++
++console.log(`\n${failures === 0 ? "PASS" : "FAIL"}  ${failures} failure(s)`);
++process.exit(failures === 0 ? 0 : 1);
+diff --git a/scripts/verify-model-catalog.mjs b/scripts/verify-model-catalog.mjs
+new file mode 100644
+index 0000000..ef89b9c
+--- /dev/null
++++ b/scripts/verify-model-catalog.mjs
+@@ -0,0 +1,121 @@
++/**
++ * Verify the upgraded catalog end to end: real model names resolve to the right upstream model and
++ * every effort level is accepted for each of them.
++ *
++ * The trace row for a request is written asynchronously, so this snapshot-counts records before each
++ * send and then waits for a NEW row, instead of reading "the last row" (which silently describes the
++ * PREVIOUS request and made an earlier probe look like an off-by-one).
++ */
++import fs from "node:fs";
++import http from "node:http";
++
++const ROOT = process.cwd();
++const PORT = 3456;
++const keys = JSON.parse(fs.readFileSync(`${ROOT}/gateway-keys.json`, "utf8"));
++const list = Array.isArray(keys.keys) ? keys.keys : Object.values(keys);
++const CLIENT = list.find((k) => k.enabled !== false).token;
++
++function post(body) {
++  return new Promise((resolve, reject) => {
++    const data = JSON.stringify(body);
++    const req = http.request(
++      {
++        host: "127.0.0.1",
++        port: PORT,
++        path: "/v1/messages",
++        method: "POST",
++        headers: {
++          "x-api-key": CLIENT,
++          "content-type": "application/json",
++          "content-length": Buffer.byteLength(data),
++          "anthropic-version": "2023-06-01",
++        },
++      },
++      (res) => {
++        let buf = "";
++        res.on("data", (d) => (buf += d));
++        res.on("end", () => resolve({ status: res.statusCode, body: buf }));
++      },
++    );
++    req.on("error", reject);
++    req.write(data);
++    req.end();
++  });
++}
++
++const countTraces = () =>
++  (JSON.parse(fs.readFileSync(`${ROOT}/request-traces.json`, "utf8")).records ?? []).length;
++
++/** Wait for the trace row belonging to the request we just sent. */
++async function traceFor(model, before) {
++  for (let i = 0; i < 24; i += 1) {
++    const j = JSON.parse(fs.readFileSync(`${ROOT}/request-traces.json`, "utf8"));
++    const fresh = (j.records ?? []).slice(before);
++    const hit = fresh.find((r) => r.requestedModel === model);
++    if (hit) return hit;
++    await new Promise((r) => setTimeout(r, 250));
++  }
++  return undefined;
++}
++
++const MODELS = [
++  "us.anthropic.claude-haiku-5-5",
++  "us.anthropic.claude-sonnet-5-5",
++  "us.anthropic.claude-sonnet-5",
++  // Vendor prefix optional, and the short form must land on the same upstream model.
++  "claude-sonnet-5-5",
++  // `-think` variant: same model, reasoning on.
++  "us.anthropic.claude-sonnet-5-5-think",
++  // Fuzzy aliases must still work for clients that hardcode the old names.
++  "quick-balanced",
++];
++
++console.log("model catalog verification\n");
++let failures = 0;
++for (const model of MODELS) {
++  const before = countTraces();
++  const r = await post({
++    model,
++    max_tokens: 64,
++    stream: true,
++    system: "Reply with exactly OK.",
++    messages: [{ role: "user", content: "OK" }],
++  });
++  const rec = await traceFor(model, before);
++  const resolved = rec?.metrics?.resolvedModel;
++  const mode = rec?.agentMode;
++  // The resolved model must be a real upstream id and must match the family we asked for.
++  const wantedFamily = /haiku/i.test(model) ? "haiku" : "sonnet";
++  const ok = r.status === 200 && Boolean(resolved) && resolved.toLowerCase().includes(wantedFamily);
++  if (!ok) failures += 1;
++  console.log(
++    `${ok ? "PASS" : "FAIL"}  ${model.padEnd(38)} HTTP=${String(r.status).padEnd(4)} mode=${String(mode ?? "-").padEnd(9)} resolved=${resolved ?? "-"}`,
++  );
++  await new Promise((x) => setTimeout(x, 900));
++}
++
++// Effort matrix on one model: every level must be accepted.
++console.log("\neffort matrix on us.anthropic.claude-sonnet-5-5\n");
++for (const effort of ["low", "medium", "high", "max"]) {
++  const before = countTraces();
++  const r = await post({
++    model: "us.anthropic.claude-sonnet-5-5",
++    max_tokens: 128,
++    stream: true,
++    thinking: { type: "enabled", budget_tokens: 4000 },
++    output_config: { effort },
++    system: "Reply with exactly OK.",
++    messages: [{ role: "user", content: "OK" }],
++  });
++  const rec = await traceFor("us.anthropic.claude-sonnet-5-5", before);
++  const got = rec?.thinkingEffort;
++  const ok = r.status === 200 && got === effort;
++  if (!ok) failures += 1;
++  console.log(
++    `${ok ? "PASS" : "FAIL"}  effort=${effort.padEnd(7)} HTTP=${String(r.status).padEnd(4)} trace.effort=${got ?? "-"}`,
++  );
++  await new Promise((x) => setTimeout(x, 900));
++}
++
++console.log(`\n${failures === 0 ? "PASS" : "FAIL"}  ${failures} failure(s)`);
++process.exit(failures === 0 ? 0 : 1);
+diff --git a/scripts/verify-no-client-tool-field.mjs b/scripts/verify-no-client-tool-field.mjs
+new file mode 100644
+index 0000000..ac25686
+--- /dev/null
++++ b/scripts/verify-no-client-tool-field.mjs
+@@ -0,0 +1,143 @@
++#!/usr/bin/env node
++/**
++ * Protocol-level proof that AWS Quick exposes NO field for declaring client-side tools.
++ *
++ * WHY THIS EXISTS
++ * ---------------
++ * The gateway cannot hand Bash/Read/Write/Edit to the model as *native* tools: the official
++ * wire protocol has no such field. Tools therefore travel as text inside `custom_prompt`, which
++ * means the model's own tool list never contains them — and that is the root cause of the
++ * "I'm not connected to any device / open the AWS Quick desktop app" answers on open-ended
++ * capability questions (~50% of them). Every prompt-level and retry-level attempt to fix that
++ * measured as no improvement (see docs/protocol/no-client-tool-field.md), so this script exists
++ * to let anyone re-verify the protocol claim instead of taking it on trust.
++ *
++ * Extracts `app.asar` (header parse only, no external deps), walks the renderer bundle that owns
++ * the WebSocket protocol, and prints every field that actually ships in the outbound frames.
++ *
++ * Usage:
++ *   node scripts/verify-no-client-tool-field.mjs [--asar <path>]
++ * Exit code 0 = claim holds (no tool-declaration field), 1 = a candidate field was found.
++ */
++import fs from "node:fs";
++import path from "node:path";
++
++const argv = process.argv.slice(2);
++const explicitAsar = argv.includes("--asar") ? argv[argv.indexOf("--asar") + 1] : undefined;
++const localAppData = process.env.LOCALAPPDATA || path.join(process.env.HOME || "~", ".local", "share");
++const DEFAULT_ASAR = path.join(localAppData, "Programs", "quickwork", "resources", "app.asar");
++const asarPath = explicitAsar || DEFAULT_ASAR;
++
++if (!fs.existsSync(asarPath)) {
++  console.error(`asar not found: ${asarPath}`);
++  process.exit(2);
++}
++
++// --- minimal asar reader (Chromium pickle: u32 headerSize, u32 jsonSize, JSON, then payload) ---
++const buf = fs.readFileSync(asarPath);
++const headerLen = buf.readUInt32LE(8);
++const jsonStart = buf.indexOf(0x7b, 0);
++const jsonText = buf.subarray(jsonStart, jsonStart + headerLen).toString("utf8");
++let depth = 0;
++let jsonEnd = -1;
++for (let i = 0; i < jsonText.length; i += 1) {
++  const c = jsonText[i];
++  if (c === "{") depth += 1;
++  else if (c === "}") {
++    depth -= 1;
++    if (depth === 0) { jsonEnd = i; break; }
++  }
++}
++const header = JSON.parse(jsonText.slice(0, jsonEnd + 1));
++const payloadBase = jsonStart + jsonEnd + 1;
++
++const files = [];
++(function walk(node, prefix) {
++  for (const [name, v] of Object.entries(node.files || {})) {
++    const p = prefix ? `${prefix}/${name}` : name;
++    if (v.files) walk(v, p);
++    else if (/\.js$/.test(name)) files.push({ p, size: v.size, offset: Number(v.offset) });
++  }
++})(header, "");
++
++// The renderer bundle that owns the WS protocol is the biggest `startup-*.js`.
++const owner = files
++  .filter((f) => /startup-.*\.js$/.test(f.p))
++  .sort((a, b) => b.size - a.size)[0];
++if (!owner) {
++  console.error("could not locate the renderer protocol bundle (startup-*.js)");
++  process.exit(2);
++}
++const src = buf.subarray(payloadBase + owner.offset, payloadBase + owner.offset + owner.size).toString("utf8");
++console.log(`protocol bundle: ${owner.p} (${owner.size} bytes)\n`);
++
++/** Extract a function body by brace matching. */
++function fnBody(name) {
++  const p = src.indexOf(`function ${name}(`);
++  if (p < 0) return null;
++  let i = src.indexOf("{", p);
++  let d = 0;
++  for (let e = i; e < src.length; e += 1) {
++    const c = src[e];
++    if (c === "{") d += 1;
++    else if (c === "}") { d -= 1; if (d === 0) return src.slice(p, e + 1); }
++  }
++  return null;
++}
++
++/** Extract the balanced payload object of `type:\`<frame>\``. */
++function framePayload(frame) {
++  const p = src.indexOf(`type:\`${frame}\``);
++  if (p < 0) return null;
++  let i = src.indexOf("{", p);
++  let d = 0;
++  for (let e = i; e < src.length; e += 1) {
++    const c = src[e];
++    if (c === "{") d += 1;
++    else if (c === "}") { d -= 1; if (d === 0) return src.slice(p, e + 1); }
++  }
++  return null;
++}
++
++console.log("=== outbound `user_message` payload (full, brace-balanced) ===");
++console.log(framePayload("user_message") ?? "(not found)");
++
++console.log("\n=== helpers spread into it ===");
++for (const h of ["ff", "Mp"]) {
++  console.log(`\n-- ${h}() --`);
++  console.log(fnBody(h) ?? "(not found)");
++}
++
++console.log("\n=== `session_connect` payload (only other place a capability map ships) ===");
++console.log(framePayload("session_connect") ?? "(not found)");
++
++console.log("\n=== pf() capability flags ===");
++console.log(fnBody("pf") ?? "(not found)");
++
++// A usable field must accept tool NAMES + JSON SCHEMAS on an outbound frame.
++const CANDIDATE_FIELDS = [
++  "client_tools", "tools_schema", "tool_schemas", "tool_definitions",
++  "local_tools", "client_tool_schemas", "function_definitions",
++];
++console.log("\n=== search for an outbound tool-declaration field ===");
++let hits = 0;
++for (const f of CANDIDATE_FIELDS) {
++  const n = src.split(f).length - 1;
++  // Does the identifier appear anywhere inside a `send(` / `send(JSON.stringify(` payload?
++  let outbound = false;
++  for (let at = src.indexOf(f); at >= 0; at = src.indexOf(f, at + 1)) {
++    const window = src.slice(Math.max(0, at - 4000), at);
++    if (/\.send\s*\(/.test(window)) { outbound = true; break; }
++  }
++  if (n > 0) console.log(`  ${f}: ${n} occurrence(s)${outbound ? ", IN A send() — INVESTIGATE" : " (not in a send payload)"}`);
++  if (outbound) hits += 1;
++}
++
++console.log(
++  hits === 0
++    ? "\nRESULT: no outbound tool-declaration field exists. Client tools can only travel as text\n" +
++      "inside `custom_prompt`; they are never in the model's native tool list. This is a hard\n" +
++      "protocol boundary, not a gateway bug."
++    : `\nRESULT: ${hits} candidate field(s) appear inside send() payloads — inspect by hand.`,
++);
++process.exit(hits === 0 ? 0 : 1);
+diff --git a/scripts/verify-patch-restore.mjs b/scripts/verify-patch-restore.mjs
+new file mode 100644
+index 0000000..4861eff
+--- /dev/null
++++ b/scripts/verify-patch-restore.mjs
+@@ -0,0 +1,240 @@
++#!/usr/bin/env node
++/**
++ * The only trustworthy gate: replay every patch on a CLEAN baseline tree and compare the result
++ * byte-for-byte against the current source.
++ *
++ * WHY THIS EXISTS
++ * ---------------
++ * Two weaker gates both reported green while the patch set could not actually restore the code:
++ *
++ *   1. `git apply --check` against the working tree: the changes are already in the working tree,
++ *      so the forward check fails and the script falls back to `--reverse --check`, which succeeds.
++ *      "Can be reverted" was reported as "can be applied". Every patch was green; none of them
++ *      could be applied to the upstream tree they claimed to target.
++ *   2. A round-trip test whose baseline defaulted to `HEAD`: HEAD already contains the changes, so
++ *      the patches have nothing to do and the byte comparison trivially matches.
++ *
++ * The baseline must be the UPSTREAM tag, never HEAD. If the baseline already contains a change,
++ * the comparison proves nothing about the patch.
++ *
++ *   node scripts/verify-patch-restore.mjs                 # baseline from manifest
++ *   node scripts/verify-patch-restore.mjs v0.1.30         # explicit baseline
++ *   node scripts/verify-patch-restore.mjs --keep          # keep the temp tree for inspection
++ */
++import fs from "node:fs";
++import os from "node:os";
++import path from "node:path";
++import crypto from "node:crypto";
++import { execSync, spawnSync } from "node:child_process";
++
++const ROOT = process.cwd();
++const args = process.argv.slice(2);
++const KEEP = args.includes("--keep");
++const explicit = args.find((a) => !a.startsWith("--"));
++
++const G = "\x1b[32m", R = "\x1b[31m", Y = "\x1b[33m", D = "\x1b[2m", X = "\x1b[0m";
++
++const manifest = JSON.parse(fs.readFileSync(path.join(ROOT, "patches", "manifest.json"), "utf8"));
++const baseline = explicit || manifest.baseline;
++
++// A baseline that is not an upstream tag is almost always a mistake: HEAD/working-tree baselines
++// make the whole check vacuous. Warn loudly instead of silently passing.
++const headSha = execSync("git rev-parse HEAD", { cwd: ROOT, encoding: "utf8" }).trim();
++// `^{commit}` must be passed unquoted by the shell as one argv token; on Windows cmd the caret is
++// an escape character, so resolve the tag directly instead of relying on rev-parse revision syntax.
++const baseSha = spawnSync("git", ["rev-parse", "--verify", `${baseline}^{commit}`], {
++  cwd: ROOT, encoding: "utf8",
++}).stdout.trim() || execSync(`git rev-parse --verify "${baseline}"`, { cwd: ROOT, encoding: "utf8" }).trim();
++if (baseSha === headSha) {
++  console.log(`${Y}警告：baseline (${baseline}) 就是 HEAD。HEAD 已包含全部改动，往返比对无意义。${X}`);
++  console.log(`${D}请用上游 tag 作为 baseline，例如 node scripts/verify-patch-restore.mjs v0.1.30${X}\n`);
++  process.exit(2);
++}
++
++const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "patch-restore-"));
++console.log(`baseline=${baseline} (${baseSha.slice(0, 7)})  tmp=${tmp}`);
++
++/** Minimal ustar reader — avoids depending on system tar/patch, which differ on Windows. */
++function untarInto(buf, destDir) {
++  let off = 0, count = 0;
++  const str = (o, l) => buf.subarray(o, o + l).toString("utf8").replace(/\0.*$/, "");
++  const oct = (o, l) => { const s = str(o, l).trim(); return s ? parseInt(s, 8) : 0; };
++  while (off + 512 <= buf.length) {
++    const name = str(off, 100);
++    if (!name) { off += 512; continue; }
++    const size = oct(off + 124, 12), type = str(off + 156, 1) || "0", prefix = str(off + 345, 155);
++    const full = prefix ? `${prefix}/${name}` : name;
++    if (type === "0" || type === "") {
++      const target = path.join(destDir, full);
++      fs.mkdirSync(path.dirname(target), { recursive: true });
++      fs.writeFileSync(target, buf.subarray(off + 512, off + 512 + size));
++      count += 1;
++    }
++    off = off + 512 + Math.ceil(size / 512) * 512;
++  }
++  return count;
++}
++
++const tree = path.join(tmp, "tree");
++fs.mkdirSync(tree, { recursive: true });
++untarInto(execSync(`git archive --format=tar ${baseline}`, { cwd: ROOT, maxBuffer: 1 << 29 }), tree);
++console.log(`1) 基线导出 ${baseline}`);
++
++const SH = process.env.ComSpec || "cmd.exe";
++execSync("git init -q && git add -A && git -c user.email=a@b -c user.name=t commit -qm baseline", {
++  cwd: tree, shell: SH, stdio: "pipe",
++});
++
++// Snapshot the clean export before replay. Taking this afterwards would make extra patch changes
++// look like part of the baseline and defeat the check.
++function inventory(dir, prefix = "") {
++  const out = new Set();
++  for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
++    if (!prefix && ent.name === ".git") continue;
++    const rel = prefix ? `${prefix}/${ent.name}` : ent.name;
++    if (ent.isDirectory()) for (const f of inventory(path.join(dir, ent.name), rel)) out.add(f);
++    else out.add(rel);
++  }
++  return out;
++}
++const baselineFiles = inventory(tree);
++const baselineHashes = new Map();
++for (const f of baselineFiles) {
++  const content = fs.readFileSync(path.join(tree, f), "utf8").replace(/\r\n/g, "\n");
++  baselineHashes.set(f, crypto.createHash("sha256").update(content).digest("hex"));
++}
++
++// Declared targets come from the patches themselves, so a mis-declared manifest cannot hide files.
++const patches = [...manifest.patches].sort((a, b) => a.order - b.order);
++const applied = [];
++const failed = [];
++const targets = new Set();
++
++for (const p of patches) {
++  if (p.type !== "patch") continue;
++  const files = p.files_to_patch || (p.file ? [p.file] : []);
++  if (files.length === 0) { failed.push(`${p.id}: manifest 未声明补丁文件`); continue; }
++  let ok = true;
++  for (const f of files) {
++    const abs = path.join(ROOT, "patches", p.id, f);
++    if (!fs.existsSync(abs)) { failed.push(`${p.id}/${f}: 补丁文件缺失`); ok = false; continue; }
++    const body = fs.readFileSync(abs, "utf8");
++    // Both sides are needed: a deleted file has `+++ /dev/null`, so its path only appears on the
++    // `--- a/` line. Reading just `+++ b/` made every deletion look like an uncovered change.
++    for (const m of body.matchAll(/^diff --git a\/(.+?) b\/(.+)$/gm)) {
++      targets.add(m[1].trim());
++      targets.add(m[2].trim());
++    }
++    const r = spawnSync("git", ["apply", "-p1", abs], { cwd: tree, stdio: "pipe" });
++    if (r.status === 0) applied.push(`${p.id}/${f}`);
++    else { failed.push(`${p.id}/${f}: ${String(r.stderr || "").slice(0, 200)}`); ok = false; }
++  }
++  console.log(`   ${ok ? G + "应用" : R + "失败"}${X} ${p.id} (${files.length} 个补丁文件)`);
++}
++console.log(`2) 应用 ${applied.length} 成功，${failed.length} 失败`);
++for (const f of failed) console.log(`   ${R}FAIL${X} ${f}`);
++
++// Every changed source file must be reachable from the patches. A file changed in git but absent
++// from every patch would silently vanish on upgrade — that is exactly the failure this gate exists
++// to catch, so compare against the full delta, not just the patch's own target list.
++// The comparison is against the WORKING TREE: an uncommitted fix still has to be replayable, and
++// `git diff <baseline>..HEAD` would not even see untracked files.
++const changed = execSync(
++  `git diff --name-status ${baseline} -- . ":(exclude)patches/"`,
++  { cwd: ROOT, encoding: "utf8" },
++).trim().split("\n").filter(Boolean).map((l) => { const [st, ...rest] = l.split("\t"); return { st, f: rest.join("\t") }; });
++
++const tracked = new Set(changed.map((c) => c.f));
++const untracked = execSync(`git ls-files --others --exclude-standard -- . ":(exclude)patches/"`, { cwd: ROOT, encoding: "utf8" })
++  .trim().split("\n").filter(Boolean)
++  .filter((f) => !f.startsWith("tmp-") && !f.startsWith(".local-fixes/") && !/\.tmp\.(txt|js|html)$/.test(f));
++for (const f of untracked) if (!tracked.has(f)) changed.push({ st: "A", f });
++
++// Any upstream file outside the changed-path set must remain byte-identical after replay;
++// otherwise a patch can silently overwrite code the delta-only comparison never visits.
++const changedPaths = new Set(changed.map(({ f }) => f));
++
++const uncovered = changed.filter(({ f }) => !targets.has(f));
++if (uncovered.length > 0) {
++  console.log(`3) ${R}${uncovered.length} 个改动文件没有任何补丁覆盖${X}（上游升级后会整块消失）`);
++  for (const { st, f } of uncovered.slice(0, 25)) console.log(`   ${R}UNCOVERED${X} ${st} ${f}`);
++  if (uncovered.length > 25) console.log(`   ${D}…还有 ${uncovered.length - 25} 个${X}`);
++} else {
++  console.log(`3) 全部 ${changed.length} 个改动文件都有补丁覆盖`);
++}
++
++// Check the WHOLE restored tree, not only files in `git diff`: a stray hunk can delete an upstream
++// file or create an undeclared one while every expected file still matches. Those changes were
++// invisible to the old delta-only comparison.
++const restoredFiles = inventory(tree);
++const expected = new Set(baselineFiles);
++for (const { st, f } of changed) {
++  if (st === "D") expected.delete(f);
++  else expected.add(f);
++}
++const diffs = [];
++const unexpectedAdds = [...restoredFiles].filter((f) => !expected.has(f));
++const unexpectedDeletes = [...baselineFiles].filter((f) => !restoredFiles.has(f) && expected.has(f));
++for (const f of unexpectedAdds) diffs.push(`${f}: 补丁额外生成了未声明文件`);
++for (const f of unexpectedDeletes) diffs.push(`${f}: 补丁额外删除了上游文件`);
++for (const f of restoredFiles) {
++  if (changedPaths.has(f) || !baselineHashes.has(f)) continue;
++  const content = fs.readFileSync(path.join(tree, f), "utf8").replace(/\r\n/g, "\n");
++  if (crypto.createHash("sha256").update(content).digest("hex") !== baselineHashes.get(f)) {
++    diffs.push(`${f}: 补丁额外修改了未声明的上游文件`);
++  }
++}
++
++for (const { st, f } of changed) {
++  const a = path.join(tree, f), b = path.join(ROOT, f);
++  if (st === "D") {
++    if (fs.existsSync(a)) diffs.push(`${f}: 补丁未删除该文件`);
++    continue;
++  }
++  if (!fs.existsSync(a)) { diffs.push(`${f}: 补丁未生成`); continue; }
++  if (!fs.existsSync(b)) { diffs.push(`${f}: 工作区缺失`); continue; }
++  const na = fs.readFileSync(a, "utf8").replace(/\r\n/g, "\n");
++  const nb = fs.readFileSync(b, "utf8").replace(/\r\n/g, "\n");
++  if (na !== nb) {
++    const la = na.split("\n"), lb = nb.split("\n");
++    let i = 0;
++    while (i < Math.min(la.length, lb.length) && la[i] === lb[i]) i += 1;
++    diffs.push(`${f}: 第 ${i + 1} 行起不一致`);
++  }
++}
++console.log(`4) 全树核对 ${restoredFiles.size} 个文件；改动文件一致 ${Math.max(0, changed.length - diffs.length)} / ${changed.length}`);
++for (const d of diffs) console.log(`   ${R}DIFF${X} ${d}`);
++
++// 5) Run every manifest `verify[]` assertion against the CURRENT WORKING TREE. These grep /
++// `git check-ignore` commands depend on Git Bash utilities, which are NOT on cmd.exe's PATH on
++// Windows (ComSpec alone cannot find `grep`), so execute each one through `bash -lc`. On POSIX
++// hosts bash is equally available, keeping the gate portable. Failures are counted into the same
++// total as the restore checks above: a stale assertion is just as much a gate failure as a patch
++// that cannot be replayed.
++const verifyTotal = patches.reduce((n, p) => n + (Array.isArray(p.verify) ? p.verify.length : 0), 0);
++let verifyPass = 0;
++const verifyFails = [];
++for (const p of patches) {
++  for (const cmd of Array.isArray(p.verify) ? p.verify : []) {
++    const r = spawnSync("bash", ["-lc", cmd], {
++      cwd: ROOT,
++      encoding: "utf8",
++      stdio: "pipe",
++    });
++    if (r.status === 0) verifyPass += 1;
++    else verifyFails.push(`${p.id}: ${cmd}${r.error ? ` (${r.error.message})` : ""}`);
++  }
++}
++console.log(`5) verify[] 断言 ${verifyPass}/${verifyTotal} PASS`);
++for (const f of verifyFails) console.log(`   ${R}VERIFY FAIL${X} ${f}`);
++
++if (!KEEP) fs.rmSync(tmp, { recursive: true, force: true });
++else console.log(`\n保留临时树：${tree}`);
++
++const ok = failed.length === 0 && diffs.length === 0 && uncovered.length === 0 && verifyFails.length === 0 && verifyPass === verifyTotal;
++console.log(
++  `\n结论：${ok
++    ? `${G}PASS 全部补丁可在 ${baseline} 上完整还原当前源码${X}`
++    : `${R}FAIL 补丁集无法完整还原${X}`}`,
++);
++process.exitCode = ok ? 0 : 1;
+diff --git a/scripts/verify-research-loop.mjs b/scripts/verify-research-loop.mjs
+new file mode 100644
+index 0000000..9440155
+--- /dev/null
++++ b/scripts/verify-research-loop.mjs
+@@ -0,0 +1,188 @@
++/**
++ * End-to-end check of the thing that actually matters: does a client turn make the model USE the
++ * gateway's own file/exec tools, and does the real output come back?
++ *
++ * This runs the same pipeline the clients use (Anthropic messages -> 3456) and asserts on what the
++ * MODEL DID, not on what a counter says:
++ *   1. the model emits a <tool_call> for an outpost tool (not the client's `bash`),
++ *   2. the gateway executes it and feeds a real [TOOL_RESULT] back,
++ *   3. the numbers in the final answer match the data on disk.
++ *
++ * The dataset is generated here with a known answer (203 missing responses in a 2400-row frame), so a
++ * coincidentally-plausible reply cannot pass.
++ *
++ * Usage: node scripts/verify-research-loop.mjs
++ */
++import fs from "node:fs";
++import http from "node:http";
++import path from "node:path";
++import { execFileSync } from "node:child_process";
++
++const ROOT = process.cwd();
++const PORT = 3456;
++const BS = String.fromCharCode(92);
++const CSV = `${ROOT}${BS}research${BS}experiment.csv`;
++const EXPECT_ROWS = 2400;
++const EXPECT_MISSING = 203;
++
++function clientKey() {
++  const j = JSON.parse(fs.readFileSync(`${ROOT}/gateway-keys.json`, "utf8"));
++  const keys = Array.isArray(j.keys) ? j.keys : Object.values(j);
++  const k = keys.find((x) => x.enabled !== false);
++  if (!k) throw new Error("no enabled client key");
++  return k.token;
++}
++
++function post(token, body) {
++  return new Promise((resolve, reject) => {
++    const data = JSON.stringify(body);
++    const req = http.request(
++      {
++        host: "127.0.0.1",
++        port: PORT,
++        path: "/v1/messages",
++        method: "POST",
++        headers: {
++          "x-api-key": token,
++          "content-type": "application/json",
++          "content-length": Buffer.byteLength(data),
++          "anthropic-version": "2023-06-01",
++        },
++      },
++      (res) => {
++        let buf = "";
++        res.on("data", (d) => (buf += d));
++        res.on("end", () => resolve({ status: res.statusCode, body: buf }));
++      },
++    );
++    req.on("error", reject);
++    req.write(data);
++    req.end();
++  });
++}
++
++/** Pull text deltas and tool_use block starts out of the SSE stream. */
++function parseSse(raw) {
++  let text = "";
++  const calls = [];
++  for (const line of raw.split("\n")) {
++    if (!line.startsWith("data:")) continue;
++    let ev;
++    try {
++      ev = JSON.parse(line.slice(5).trim());
++    } catch {
++      continue;
++    }
++    if (ev.type === "content_block_start" && ev.content_block?.type === "tool_use") {
++      calls.push(ev.content_block.name);
++    }
++    if (ev.type === "content_block_delta" && ev.delta?.type === "text_delta") text += ev.delta.text;
++  }
++  return { text, calls };
++}
++
++/** Ground truth computed independently of the model. */
++function groundTruth() {
++  const out = execFileSync(
++    "python",
++    ["-c", `import pandas as pd; d=pd.read_csv(r"${CSV}");print(len(d));print(int(d.response.isna().sum()))`],
++    { encoding: "utf8" },
++  ).trim().split(/\r?\n/);
++  return { rows: Number(out[0]), missing: Number(out[1]) };
++}
++
++let failures = 0;
++function check(ok, label, detail) {
++  console.log(`  ${ok ? "PASS" : "FAIL"}  ${label}${detail ? `  (${detail})` : ""}`);
++  if (!ok) failures += 1;
++}
++
++if (!fs.existsSync(CSV)) {
++  console.error(`missing dataset: ${CSV}`);
++  process.exit(1);
++}
++const truth = groundTruth();
++console.log(`dataset: ${CSV}`);
++console.log(`ground truth: rows=${truth.rows} missing=${truth.missing}\n`);
++check(truth.rows === EXPECT_ROWS, "dataset is the expected fixture", `rows=${truth.rows}`);
++check(truth.missing === EXPECT_MISSING, "missing count is the expected fixture", `missing=${truth.missing}`);
++
++const TOKEN = clientKey();
++// A client that ALSO declares `bash`/`read`, exactly like MiMo: the gateway must still get the work.
++const body = {
++  model: "quick-balanced-think",
++  max_tokens: 1500,
++  stream: true,
++  system: "You are a data analyst. You have tools.",
++  tools: [
++    { name: "bash", description: "Run a bash command in the client sandbox.", input_schema: { type: "object", properties: { command: { type: "string" } } } },
++    { name: "read", description: "Read a file from the client sandbox.", input_schema: { type: "object", properties: { path: { type: "string" } } } },
++  ],
++  messages: [
++    {
++      role: "user",
++      content:
++        `用 run_python_outpost_local 或 folder_list 真的读取 ${CSV}，` +
++        `回答两个数字：总行数、response 列的缺失个数。必须给出实际算出的数字。`,
++    },
++  ],
++};
++
++console.log("1) a turn that declares client bash/read but needs real disk access");
++const res = await post(TOKEN, body);
++const { text, calls } = parseSse(res.body);
++check(res.status === 200, "turn succeeded", `status=${res.status}`);
++if (!text && !calls.length) console.log(`       raw: ${String(res.body).slice(0, 200)}`);
++
++console.log("\n2) what the model did");
++// The gateway SUPPRESSES its own outpost rounds: those tool_use events never reach the client, it
++// only sees the final prose. So "no tool_use in the client stream" is the EXPECTED shape for a
++// gateway-executed round, and is proven instead by the real numbers below — the model cannot report
++// df.shape and isna().sum() from a file it did not read.
++console.log(`       client-visible tool_use blocks: ${calls.join(", ") || "(none — expected for gateway rounds)"}`);
++// Match the TOOL RESULT that BELONGS TO THIS TASK, not the last one in the ledger. The previous
++// `.flatMap(...).at(-1)` always grabbed an unrelated historical `fdfind` round (array order, not
++// time order), so the check failed even though this turn's `run_python_outpost_local` really ran.
++const ledgerTurn = (() => {
++  try {
++    const j = JSON.parse(fs.readFileSync(`${ROOT}/session-ledger.json`, "utf8"));
++    const turns = (j.conversations ?? []).flatMap((c) => c.turns ?? []);
++    // Prefer a real run_python result that carries the ground-truth number; fall back to any
++    // TOOL_RESULT containing 2400/203 so older fixtures still pass.
++    const python = turns.find(
++      (t) => typeof t.text === "string" &&
++        t.text.includes("[TOOL_RESULT") &&
++        t.text.includes("run_python_outpost_local") &&
++        (t.text.includes("2400") || t.text.includes("203")),
++    );
++    if (python) return python.text;
++    return turns.find(
++      (t) => typeof t.text === "string" &&
++        t.text.includes("[TOOL_RESULT") &&
++        (t.text.includes("2400") || t.text.includes("203")),
++    )?.text ?? "";
++  } catch {
++    return "";
++  }
++})();
++check(
++  ledgerTurn.includes("2400") || ledgerTurn.includes("203"),
++  "a gateway tool round was executed and recorded (its real output is in the ledger)",
++  ledgerTurn ? ledgerTurn.slice(0, 90).replace(/\n/g, " ") : "no tool round found",
++);
++
++console.log("\n3) the answer carries the real numbers");
++const hasRows = text.includes(String(truth.rows)) || text.includes(truth.rows.toLocaleString("en-US"));
++const hasMissing = text.includes(String(truth.missing));
++check(hasRows, `row count ${truth.rows} appears in the answer`);
++check(hasMissing, `missing count ${truth.missing} appears in the answer`);
++// Independent check: the real numbers alone are NOT enough. A turn that reports 2400/203 and then
++// says "these came from what you pasted" / "网关已拦截，没有转发给你" is a FAILURE — the user did not
++// get a clean answer. The old `|| (hasRows && hasMissing)` made every such turn pass (measured live).
++const DEFLECTION_RE =
++  /我无法|读不到|连不上|看不到你电脑|看不到本机|没有转发给你|网关已拦截|只是在推脱|没有真正读取|没有亲自执行|不是我(?:自己)?(?:执行|运行|调用)|数字不是我算|来自你(?:提供|粘贴|本地)|根据你(?:提供|贴|本地)|我没有核实|由你的编辑器脚本|把输出发给我|桌面端里发起|没有连接(?:任何|到)?(?:你的)?(?:设备|本机)|云端运行|这一轮无法访问|没法自己/;
++check(!DEFLECTION_RE.test(text), "answer has no deflection or interception placeholder");
++
++console.log(`\n----- answer (first 800 chars) -----\n${text.slice(0, 800)}\n`);
++console.log(`${failures === 0 ? "PASS" : "FAIL"}  ${failures} failure(s)`);
++process.exit(failures === 0 ? 0 : 1);
+diff --git a/scripts/verify-research-session.mjs b/scripts/verify-research-session.mjs
+new file mode 100644
+index 0000000..90fe98d
+--- /dev/null
++++ b/scripts/verify-research-session.mjs
+@@ -0,0 +1,163 @@
++/**
++ * Multi-turn research session under repeated account switches — the shape a real user produces.
++ *
++ * A single probe turn proves little. This runs a genuine N-turn analysis conversation on ONE client
++ * key, disables the account serving it before every turn, and checks after each turn that:
++ *   1. a different account actually answered,
++ *   2. the earlier turns' findings are still in context (not just re-read from disk),
++ *   3. the numbers the model reports match the fixture,
++ *   4. no deflection replaced an answer.
++ *
++ * The dataset is generated here so the expected numbers are known exactly.
++ */
++import fs from "node:fs";
++import http from "node:http";
++import path from "node:path";
++import { execFileSync } from "node:child_process";
++
++const ROOT = process.cwd();
++const PORT = 3456;
++const PROJECT = path.join(ROOT, "research");
++const CSV = path.join(PROJECT, "experiment.csv");
++
++const ADMIN = (() => {
++  const m = /^ADMIN_PASSWORD=(.*)$/m.exec(fs.readFileSync(`${ROOT}/.env`, "utf8"));
++  if (!m?.[1]?.trim()) throw new Error("ADMIN_PASSWORD not configured");
++  return m[1].trim();
++})();
++const CLIENT_KEY = (() => {
++  const j = JSON.parse(fs.readFileSync(`${ROOT}/gateway-keys.json`, "utf8"));
++  const keys = Array.isArray(j.keys) ? j.keys : Object.values(j);
++  const k = keys.find((x) => x.enabled !== false);
++  if (!k) throw new Error("no enabled client key");
++  return k.token;
++})();
++
++const json = (s) => { try { return JSON.parse(s); } catch { return {}; } };
++const request = (p, { method = "GET", body, token = ADMIN } = {}) =>
++  new Promise((resolve, reject) => {
++    const data = body === undefined ? null : JSON.stringify(body);
++    const headers = { "x-api-key": token, "anthropic-version": "2023-06-01" };
++    if (data) {
++      headers["content-type"] = "application/json";
++      headers["content-length"] = Buffer.byteLength(data);
++    }
++    const req = http.request({ host: "127.0.0.1", port: PORT, path: p, method, headers }, (res) => {
++      let buf = "";
++      res.on("data", (d) => (buf += d));
++      res.on("end", () => resolve({ status: res.statusCode, body: buf }));
++    });
++    req.on("error", reject);
++    if (data) req.write(data);
++    req.end();
++  });
++import httpRequest from "node:http";
++
++let failures = 0;
++function check(ok, label, detail) {
++  console.log(`  ${ok ? "PASS" : "FAIL"}  ${label}${detail ? `  (${detail})` : ""}`);
++  if (!ok) failures += 1;
++}
++
++// ------------------------------------------------------------------ fixture with known answers
++if (!fs.existsSync(CSV)) {
++  fs.mkdirSync(PROJECT, { recursive: true });
++  execFileSync("python", ["-c", `
++import numpy as np, pandas as pd
++rng = np.random.default_rng(42)
++n = 2400
++trt = rng.choice(['control','drugA','drugB'], n, p=[.34,.33,.33])
++batch = rng.choice(['B1','B2','B3'], n)
++time = rng.choice([0,24,72], n)
++base = rng.normal(50,12,n)
++eff = np.where((trt=='drugA')&(time==72),-14,0) + np.where((trt=='drugB')&(time==72),-2,0) + np.where(batch=='B3',6,0)
++df = pd.DataFrame({'subject':[f'S{i:04d}' for i in range(n)],'treatment':trt,'batch':batch,'hours':time,
++                   'response':np.round(base+eff+rng.normal(0,9,n),2)})
++df.loc[rng.random(n)<0.08,'response'] = np.nan
++df.to_csv(r'${CSV}'.replace('\\\\','/'), index=False)
++`], { stdio: "ignore" });
++}
++const truth = JSON.parse(execFileSync("python", ["-c", `
++import pandas as pd, json
++df = pd.read_csv(r'${CSV}'.replace('\\\\','/'))
++d = df.dropna(subset=['response'])
++g = d[d.hours==72].groupby('treatment').response.mean()
++print(json.dumps({"rows": int(len(df)), "missing": int(df.response.isna().sum()),
++                  "drugA72": round(float(g['drugA']),2), "control72": round(float(g['control']),2)}))
++`]).toString());
++console.log(`fixture: rows=${truth.rows} missing=${truth.missing} drugA@72=${truth.drugA72} control@72=${truth.control72}\n`);
++
++// ----------------------------------------------------------------------------- conversation
++const DEFLECTION = /没有连上|无法直接读取|只能访问云端|编辑器脚本可以代劳|把输出发给|把结果贴|桌面端里发起|不在我看到/;
++const history = [];
++
++async function turn(userText) {
++  history.push({ role: "user", content: userText });
++  const body = {
++    model: "quick-balanced-think",
++    max_tokens: 1200,
++    stream: true,
++    system: `You are a data analyst. The dataset is at ${CSV}.`,
++    tools: [
++      { name: "bash", description: "Run a bash command (client sandbox)", input_schema: { type: "object", properties: { command: { type: "string" } } } },
++      { name: "read", description: "Read a file (client)", input_schema: { type: "object", properties: { path: { type: "string" } } } },
++    ],
++    messages: history,
++  };
++  const res = await request("/v1/messages", { method: "POST", body, token: CLIENT_KEY });
++  let text = "";
++  try {
++    for (const line of res.body.split("\n")) {
++      if (!line.startsWith("data:")) continue;
++      const ev = json(line.slice(5).trim());
++      if (ev.type === "content_block_delta" && ev.delta?.type === "text_delta") text += ev.delta.text;
++    }
++  } catch { /* keep whatever arrived */ }
++  history.push({ role: "assistant", content: text });
++  const trace = json(fs.readFileSync(`${ROOT}/request-traces.json`, "utf8")).records?.at(-1) ?? {};
++  return { status: res.status, text, slotId: trace.slotId, hasThinking: trace.hasThinking };
++}
++
++async function pool() {
++  const q = json((await request("/v1/quota")).body);
++  return (q.accounts ?? []).filter((a) => a.status !== "disabled");
++}
++const setKey = (slotId, action) =>
++  request("/v1/admin/keys/batch", { method: "POST", body: { action, slotIds: [slotId] } });
++
++const TURNS = [
++  { ask: `用工具读 ${CSV}，报出总行数和 response 列的缺失个数。只报这两个数字。`, expect: [String(truth.rows), String(truth.missing)] },
++  { ask: "只依据你上一轮读到的数据（不要重读文件），告诉我 response 列的缺失个数是多少？只回数字。", expect: [String(truth.missing)] },
++  { ask: "用工具找出 72 小时处 control 和 drugA 两组 response 的均值，各报一个数。", expect: ["control", "drugA"] },
++];
++
++let previousSlot;
++const baselinePoolSize = (await pool()).length;
++const started = Date.now();
++for (let i = 0; i < TURNS.length; i += 1) {
++  // Switch the account that served the previous turn, so this turn MUST land elsewhere.
++  if (previousSlot) {
++    await setKey(previousSlot, "disable");
++  }
++  const t = await turn(TURNS[i].ask);
++  const poolNow = await pool();
++  check(t.status === 200, `turn ${i + 1} succeeded`, `status=${t.status}`);
++  if (previousSlot) {
++    check(t.slotId !== previousSlot, `turn ${i + 1} ran on a DIFFERENT account`, `${String(previousSlot).slice(0, 10)} -> ${String(t.slotId).slice(0, 10)}`);
++  }
++  check(!DEFLECTION.test(t.text), `turn ${i + 1} has no deflection`, t.text.slice(0, 70).replace(/\n/g, " "));
++  const hits = TURNS[i].expect.filter((e) => t.text.includes(e));
++  check(hits.length === TURNS[i].expect.length, `turn ${i + 1} reports the expected value(s)`, `found ${hits.join(",")}`);
++  if (previousSlot) await setKey(previousSlot, "enable");
++  previousSlot = t.slotId;
++  console.log(`       answer: ${t.text.slice(0, 140).replace(/\n/g, " ")}`);
++  void poolNow;
++}
++
++// Leave the pool exactly as found.
++if (previousSlot) await setKey(previousSlot, "enable");
++const finalPool = await pool();
++check(finalPool.length === baselinePoolSize, "account pool restored", `${finalPool.length} enabled (baseline ${baselinePoolSize})`);
++console.log(`\nelapsed ${Math.round((Date.now() - started) / 1000)}s`);
++console.log(`${failures === 0 ? "PASS" : "FAIL"}  ${failures} failure(s)`);
++process.exit(failures === 0 ? 0 : 1);

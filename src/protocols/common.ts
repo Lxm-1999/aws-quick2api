@@ -39,7 +39,12 @@ function upgradeRoutedHeaderExact(thinking: string, actualModel: string): string
  */
 export async function collectTurnEvents(
   events: AsyncIterable<GatewayStreamEvent>,
-  opts?: { allowedToolNames?: Set<string>; customToolNames?: Set<string>; disableParallelToolUse?: boolean },
+  opts?: {
+    allowedToolNames?: Set<string>;
+    customToolNames?: Set<string>;
+    allDeclaredToolNames?: Set<string>;
+    disableParallelToolUse?: boolean;
+  },
 ): Promise<CollectedTurnResult> {
   let thinking = "";
   let text = "";
@@ -86,7 +91,12 @@ export async function collectTurnEvents(
   }
 
   if (toolCalls.length === 0 && opts?.allowedToolNames && opts.allowedToolNames.size > 0 && text) {
-    const recovered = parseToolCallsFromText(text, opts.allowedToolNames, opts.customToolNames);
+    const recovered = parseToolCallsFromText(
+      text,
+      opts.allowedToolNames,
+      opts.customToolNames,
+      opts.allDeclaredToolNames,
+    );
     if (recovered.toolCalls.length > 0) {
       text = recovered.cleanText;
       toolCalls = opts.disableParallelToolUse ? recovered.toolCalls.slice(0, 1) : recovered.toolCalls;
@@ -104,7 +114,12 @@ export async function collectTurnEvents(
  */
 export function toolRecoverySetsForTurn(
   turn: Pick<ParsedProtocolTurn, "tools" | "toolChoice" | "rawBody">,
-): { allowedToolNames?: Set<string>; customToolNames?: Set<string>; disableParallelToolUse?: boolean } {
+): {
+  allowedToolNames?: Set<string>;
+  customToolNames?: Set<string>;
+  allDeclaredToolNames?: Set<string>;
+  disableParallelToolUse?: boolean;
+} {
   if (!turn.tools.length || turn.toolChoice === "none") return {};
   const rawTc =
     turn.rawBody?.tool_choice && typeof turn.rawBody.tool_choice === "object"
@@ -118,7 +133,10 @@ export function toolRecoverySetsForTurn(
       : "";
   const allowedToolNames = new Set<string>();
   const customToolNames = new Set<string>();
+  const allDeclaredToolNames = new Set<string>();
   for (const t of turn.tools) {
+    if (t.name) allDeclaredToolNames.add(t.name);
+    if (t.wireName) allDeclaredToolNames.add(t.wireName);
     const matchesForced = !forcedToolName || t.name === forcedToolName || t.wireName === forcedToolName;
     if (matchesForced) {
       if (t.name) allowedToolNames.add(t.name);
@@ -129,12 +147,26 @@ export function toolRecoverySetsForTurn(
       if (t.wireName) customToolNames.add(t.wireName);
     }
   }
+  if (Array.isArray(turn.rawBody?.tools)) {
+    for (const rawT of turn.rawBody.tools) {
+      if (rawT && typeof rawT === "object") {
+        const rt = rawT as Record<string, unknown>;
+        if (typeof rt.name === "string" && rt.name.trim()) allDeclaredToolNames.add(rt.name.trim());
+        if (rt.function && typeof rt.function === "object") {
+          const fnName = (rt.function as { name?: unknown }).name;
+          if (typeof fnName === "string" && fnName.trim()) allDeclaredToolNames.add(fnName.trim());
+        }
+      }
+    }
+  }
   if (forcedToolName && allowedToolNames.size === 0) {
     allowedToolNames.add(forcedToolName);
+    allDeclaredToolNames.add(forcedToolName);
   }
   return {
     allowedToolNames,
     ...(customToolNames.size > 0 ? { customToolNames } : {}),
+    ...(allDeclaredToolNames.size > 0 ? { allDeclaredToolNames } : {}),
     ...(disableParallelToolUse ? { disableParallelToolUse: true } : {}),
   };
 }

@@ -1,6 +1,7 @@
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import net from 'node:net';
 import path from 'node:path';
 import type { NormalizedTool } from '../core/types.js';
 import { QUICK_APP_VERSION, QUICK_DESKTOP_USER_AGENT } from './oauth-client.js';
@@ -26,6 +27,39 @@ export interface SncsSession {
 const DEFAULT_AGENT_PATH = '/Applications/Amazon Quick.app/Contents/Resources/agent/quickwork-agent';
 const DEFAULT_RESOURCES_PATH = '/Applications/Amazon Quick.app/Contents/Resources';
 const SESSION_SKEW_MS = 30_000;
+const PORT_PROBE_TIMEOUT_MS = 400;
+
+/**
+ * Is something already listening on the outpost port?
+ *
+ * The agent authenticates each process with its own `instanceToken` (handed over on stdin), so an
+ * agent started by ANOTHER gateway process can never be reused here — a second spawn is doomed to
+ * fail on the busy port. But it only finds out AFTER loading its Python module graph, which costs
+ * 6-9s of CPU per attempt (measured 2026-12-04: `module_graph +6098ms`, then exit code 1). Checking
+ * the port first turns that into a millisecond failure.
+ */
+function isOutpostPortBusy(port: number): Promise<boolean> {
+  return new Promise((resolve) => {
+    const socket = net.connect(port, '127.0.0.1');
+    let settled = false;
+    const finish = (busy: boolean) => {
+      if (settled) return;
+      settled = true;
+      resolve(busy);
+    };
+    socket.setTimeout(PORT_PROBE_TIMEOUT_MS);
+    // A connection that is ACCEPTED means a listener owns the port.
+    socket.once('connect', () => {
+      socket.destroy();
+      finish(true);
+    });
+    socket.once('error', () => finish(false));
+    socket.once('timeout', () => {
+      socket.destroy();
+      finish(false);
+    });
+  });
+}
 
 /** Shape returned by the outpost agent's `GET /local/list_tools` endpoint. */
 export interface OutpostLocalToolDefinition {
@@ -124,16 +158,27 @@ export function resolveAgentPath(explicit?: string): string {
   return DEFAULT_AGENT_PATH;
 }
 
-/** Builds the child-process environment, adding Windows-only variables when needed. */
+/**
+ * Builds the child-process environment.
+ *
+ * INHERITS the parent environment first. Rebuilding from scratch dropped variables the frozen
+ * agent needs, which killed it on boot:
+ *   - `pathlib.Path.home()` on Windows reads `USERPROFILE`, not `HOME`, so an empty inherited
+ *     `USERPROFILE` produced `RuntimeError: Could not determine home directory.`
+ *   - `QUICKWORK_BUILD_STAGE` must survive for the stage gate (`get_profile_stage` raises without it).
+ * Both were verified by running the shipped agent directly: with the parent env it listens on the
+ * outpost port and reaches the cloud; without it, it exits with code 1.
+ */
 export function buildAgentEnv(port: number, resourcesPath: string): NodeJS.ProcessEnv {
   const base: NodeJS.ProcessEnv = {
-    HOME: process.env.HOME || '',
+    ...process.env,
+    HOME: process.env.HOME || process.env.USERPROFILE || '',
     PATH: `${process.env.PATH || ''}${path.delimiter}/usr/bin${path.delimiter}/bin`,
-    USER: process.env.USER || '',
-    TMPDIR: process.env.TMPDIR || '/tmp',
+    USER: process.env.USER || process.env.USERNAME || '',
+    TMPDIR: process.env.TMPDIR || process.env.TEMP || '/tmp',
     LANG: process.env.LANG || 'en_US.UTF-8',
     PYTHONUTF8: '1',
-    QUICKWORK_BUILD_STAGE: 'prod',
+    QUICKWORK_BUILD_STAGE: process.env.QUICKWORK_BUILD_STAGE || 'prod',
     QUICKWORK_CLOUD_MODE: '1',
     QUICKWORK_OUTPOST_PORT: String(port),
     QUICKWORK_RESOURCES_PATH: fs.existsSync(resourcesPath) ? resourcesPath : DEFAULT_RESOURCES_PATH,
@@ -141,7 +186,8 @@ export function buildAgentEnv(port: number, resourcesPath: string): NodeJS.Proce
     ...(process.env.HTTP_PROXY ? { HTTP_PROXY: process.env.HTTP_PROXY } : {}),
   };
   if (process.platform === 'win32') {
-    base.USERPROFILE = process.env.USERPROFILE || '';
+    // `USERPROFILE` is what Python's pathlib resolves on Windows; never leave it empty.
+    base.USERPROFILE = process.env.USERPROFILE || base.HOME || '';
     base.LOCALAPPDATA = process.env.LOCALAPPDATA || '';
     base.APPDATA = process.env.APPDATA || '';
     base.SystemRoot = process.env.SystemRoot || '';
@@ -195,6 +241,13 @@ export class OutpostHandle {
 
     const instanceToken = crypto.randomBytes(32).toString('hex');
     const resourcesPath = path.resolve(path.dirname(agentPath), '..');
+
+    // Fail fast instead of booting a Python runtime that is going to die on a busy port. The one
+    // legitimate "busy" case is our own previous child that has not released the port yet; that is
+    // handled by `getSharedOutpost()` keeping the live handle, so a busy port here is always foreign.
+    if (await isOutpostPortBusy(port)) {
+      throw new Error(`Outpost port ${port} is already in use by another process`);
+    }
 
     const child = spawn(agentPath, ['--outpost-only', '--manifest', 'desktop', '--port', String(port)], {
       stdio: ['pipe', 'pipe', 'pipe'],

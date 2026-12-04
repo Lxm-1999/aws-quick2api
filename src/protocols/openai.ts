@@ -10,7 +10,7 @@ import {
   type TurnTokenMetrics
 } from "../core/types.js";
 import { computeDialogPrefixHashes, extractFirstUserTurnText, type HashableDialogItem } from "../utils/hash.js";
-import { deriveConversationKey } from "../core/conversation-key.js";
+import { deriveConversationAffinityKey } from "../core/session-affinity.js";
 import { isTextOrCodeFilename } from "../core/media-utils.js";
 import { parseStopSequences } from "../core/stop-sequence-matcher.js";
 import { formatHistoryToolCall } from "../core/tool-bridge.js";
@@ -429,6 +429,7 @@ export function parseChatCompletionsRequest(
   }
   const toolChoice = parseOpenAiToolChoice(body.tool_choice, parsedCustomTools);
   const tools = filterOpenAiToolsByAllowedTools(parsedCustomTools, body.tool_choice);
+  const takenToolLowerNames = new Set(parsedCustomTools.map((t) => t.name.trim().toLowerCase()));
 
   const systemParts: string[] = [];
   const items: ChatTurnLine[] = [];
@@ -480,7 +481,7 @@ export function parseChatCompletionsRequest(
                 ? fn.arguments
                 : {};
             if (id || name) toolCallRefs.push({ id, name });
-            return formatHistoryToolCall(name, rawArgs, id);
+            return formatHistoryToolCall(name, rawArgs, id, takenToolLowerNames);
           })
           .filter(Boolean);
         if (callsDesc.length) {
@@ -563,7 +564,7 @@ export function parseChatCompletionsRequest(
     idx -= 1;
   }
 
-  const conversationKey = deriveConversationKey({
+  const conversationKey = deriveConversationAffinityKey({
     headers,
     rawBody: body,
     systemPrompt: systemJoined,
@@ -622,6 +623,7 @@ export function parseResponsesRequest(
   const { customTools: parsedCustomTools, nativeSdkTools } = parseOpenAiTools(body.tools);
   const toolChoice = parseOpenAiToolChoice(body.tool_choice, parsedCustomTools);
   const tools = filterOpenAiToolsByAllowedTools(parsedCustomTools, body.tool_choice);
+  const takenToolLowerNames = new Set(parsedCustomTools.map((t) => t.name.trim().toLowerCase()));
   const systemParts: string[] = [];
   if (typeof body.instructions === "string" && body.instructions.trim()) {
     systemParts.push(body.instructions.trim());
@@ -740,7 +742,7 @@ export function parseResponsesRequest(
                 : typeof item.arguments === "string" || (item.arguments && typeof item.arguments === "object")
                   ? item.arguments
                   : {};
-        const toolCallLine = `[ASSISTANT]:\n${formatHistoryToolCall(name, rawRespArgs, callId)}`;
+        const toolCallLine = `[ASSISTANT]:\n${formatHistoryToolCall(name, rawRespArgs, callId, takenToolLowerNames)}`;
         transcriptLines.push(toolCallLine);
         items.push({
           role: "assistant",
@@ -840,7 +842,7 @@ export function parseResponsesRequest(
     toolNamesSignature: toolSig,
     items
   });
-  const conversationKey = deriveConversationKey({
+  const conversationKey = deriveConversationAffinityKey({
     headers,
     rawBody: body,
     systemPrompt: systemJoined,

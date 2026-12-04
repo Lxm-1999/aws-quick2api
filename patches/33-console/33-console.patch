@@ -1,0 +1,2777 @@
+diff --git a/src/core/engine.ts b/src/core/engine.ts
+index b4ffc77..604eb65 100644
+--- a/src/core/engine.ts
++++ b/src/core/engine.ts
+@@ -30,7 +30,7 @@ import {
+   type QuickFrameEncoder,
+   type QuickWebSocketFactory,
+ } from "../aws-quick/ws-transport.js";
+-import { listLiveModels, resolveModelSelection } from "../services/model-catalog.js";
++import { listLiveModels, resolveModelSelection, TASK_LANE_MODEL_IDS } from "../services/model-catalog.js";
+ import type { ExecutionModeTag, UsageTracker } from "../services/usage-tracker.js";
+ import { redactSecrets } from "../utils/hash.js";
+ import { resolveEffectiveProxyUrl } from "../utils/proxy-agent.js";
+@@ -61,8 +61,11 @@ import {
+   buildToolBridgePrompt,
+   deepSanitizeClientSystemPrompt,
+   extractWhitelistClientSystemPrompt,
++  resolveBridgeTools,
++  outpostToolNames,
+   StreamingToolCallFilter,
+ } from "./tool-bridge.js";
++import { GATEWAY_POWERSHELL_TOOL } from "./gateway-powershell.js";
+ import {
+   buildPromptAndAttachmentsForTurn,
+   finalizePromptChunksAndOutOfBandText,
+@@ -79,11 +82,15 @@ import {
+   parseSanitizeClientSystemPromptMode,
+   type GatewayConfig,
+   type GatewayStreamEvent,
++  type NormalizedTool,
+   type ParsedProtocolTurn,
+ } from "./types.js";
++import { SessionLedger } from "./session-ledger.js";
++import { compactFullTranscript } from "./context-compactor.js";
+ import { StreamingUiTagSanitizer } from "./ui-tag-sanitizer.js";
+ import {
+   classifyUpstreamError,
++  shouldRetryOnSameSlotBeforeFailover,
+   isLikelySoftRefusal,
+   isPseudo200ContentFilterPrefix,
+   isPseudo200ContentFilterText,
+@@ -104,6 +111,7 @@ export {
+   buildOutOfBandContextPrompt,
+   buildQuickImageAttachments,
+   classifyUpstreamError,
++  shouldRetryOnSameSlotBeforeFailover,
+   deepSanitizeClientSystemPrompt,
+   defaultPromptPipeline,
+   PromptPipeline,
+@@ -137,6 +145,7 @@ const STANDBY_DIAL_FAILURE_BACKOFF_MS = [30_000, 120_000, 300_000, 900_000] as c
+ 
+ export class QuickExecutionEngine {
+   private readonly config: GatewayConfig;
++  private readonly ledger?: SessionLedger;
+   private readonly usageTracker: UsageTracker;
+   private readonly modelListFetcher?: (apiKey: string) => Promise<SDKModel[]>;
+   private readonly webSocketFactory?: QuickWebSocketFactory;
+@@ -146,6 +155,7 @@ export class QuickExecutionEngine {
+   private readonly autoEnsureCodingAgent: boolean;
+   private readonly showRoutedModelInThinking: RoutedModelThinkingMode;
+   private readonly webSearchEnabled: boolean;
++  private readonly localToolsProvider: () => Promise<NormalizedTool[]>;
+   private readonly workingSessionIds = new Map<string, string>();
+   private readonly observedModelBySlotMode = new Map<string, string>();
+   private readonly observedModelByMode = new Map<string, string>();
+@@ -169,8 +179,26 @@ export class QuickExecutionEngine {
+     standbyTtlMs?: number;
+     standbyMaintainIntervalMs?: number;
+     standbyReplenishDelayMs?: number;
++    /** Injectable for tests; defaults to SessionLedger under config.dataDir. */
++    ledger?: SessionLedger;
++    /** Injectable local tool schema provider; defaults to lazy outpost discovery when OUTPOST_LOCAL_TOOLS_ENABLED=true. */
++    localToolsProvider?: () => Promise<NormalizedTool[]>;
+   }) {
+     this.config = options.config;
++    // NOTE: only attach a ledger when a real `dataDir` is configured. Falling back to
++    // `process.cwd()` made unit tests share one `session-ledger.json` with the developer's own
++    // runs, so a test that planted `SECRET-W01` leaked it into another test case.
++    const ledgerDir = options.config.dataDir?.trim() || process.env.DATA_DIR?.trim();
++    this.ledger =
++      options.ledger ?? (ledgerDir ? new SessionLedger({ dataDir: ledgerDir }) : undefined);
++    // A chat window here routinely runs for more than a day. The 6h/12h match windows were hardcoded,
++    // which silently made every older conversation unreachable for any client that had trimmed its
++    // own history (measured: 116 of 153 stored conversations were already past the 12h cutoff).
++    this.ledger?.configureMatchWindows({
++      contentTtlMs: options.config.ledgerContentMatchTtlMs,
++      prefixTtlMs: options.config.ledgerPrefixMatchTtlMs,
++    });
++
+     this.usageTracker = options.usageTracker;
+     this.modelListFetcher = options.modelListFetcher;
+     this.webSocketFactory = options.webSocketFactory;
+@@ -197,6 +225,24 @@ export class QuickExecutionEngine {
+       options.config.showRoutedModelInThinking ??
+       parseRoutedModelThinkingMode(process.env.SHOW_ROUTED_MODEL_IN_THINKING);
+     this.webSearchEnabled = process.env.WEB_SEARCH_ENABLED !== "false";
++    this.localToolsProvider =
++      options.localToolsProvider ??
++      (async () => {
++        // Lazy: never probe the local agent on ordinary requests; enabled flag gates discovery.
++        if (this.config.outpostLocalToolsEnabled !== true) return [];
++        try {
++          const { getOutpostLocalToolDefinitions } = await import("../aws-quick/outpost-singleton.js");
++          return await getOutpostLocalToolDefinitions();
++        } catch (err) {
++          console.warn(
++            JSON.stringify({
++              event: "outpost_local_tools_discovery_failed",
++              message: redactSecrets(err instanceof Error ? err.message : String(err)).slice(0, 200),
++            }),
++          );
++          return [];
++        }
++      });
+   }
+ 
+   /** Records the real upstream `resolved_model_id` observed from `routing_decision` or `turn_usage`. */
+@@ -249,6 +295,50 @@ export class QuickExecutionEngine {
+     }
+   }
+ 
++  /**
++   * Record one gateway-executed tool round into the conversation's ledger.
++   *
++   * The engine snapshots `originalTranscriptText` before any outpost round runs, so tool calls and
++   * their results never reached the ledger on their own — after an account swap or a reopened window
++   * the model re-ran the same lookups from scratch. Called by `wrapWithLocalToolLoop` per round.
++   *
++   * Stored as a single assistant-role turn so `transcript()` replays it verbatim; the block already
++   * carries its own `[TOOL_RESULT …]` markers.
++   */
++  recordLocalToolRound(conversationKey: string | undefined, feedback: string): void {
++    const key = conversationKey?.trim();
++    // The ledger stores bare payloads and `transcript()` re-adds the role marker, so drop the
++    // `[ASSISTANT]:` header the live feedback carries or replay would show it twice.
++    const payload = feedback.trim().replace(/^\[ASSISTANT\]:[ \t]*\r?\n?/, "").trim();
++    if (!this.ledger || !key || !payload) return;
++    try {
++      this.ledger.appendTurn(key, { role: "assistant", text: payload });
++    } catch (err) {
++      // Bookkeeping must never break a turn the client is waiting on.
++      console.warn(
++        JSON.stringify({
++          event: "session_ledger_tool_round_failed",
++          message: err instanceof Error ? err.message : String(err),
++        }),
++      );
++    }
++  }
++
++  /**
++   * Re-point the conversation history from one client gateway key to another.
++   *
++   * Used by key rotation: a leaked client key must be replacable without losing the user's conversation
++   * history. Only the ledger follows the key (conversation key == `<scope>:<anchor>`); warm threads
++   * are bound to the upstream account, not to the client, so they are dropped rather than moved.
++   * Dropping them costs one cold start per conversation and cannot corrupt anything.
++   */
++  migrateClientScope(oldScope: string, newScope: string): { conversations: number } {
++    const from = oldScope.trim();
++    const to = newScope.trim();
++    if (!from || !to || from === to) return { conversations: 0 };
++    return { conversations: this.ledger?.rekeyScope(from, to) ?? 0 };
++  }
++
+   async sweepStaleAssets(): Promise<void> {
+     this.warmPool.sweepExpired();
+     this.laneRegistry.sweepAll();
+@@ -257,6 +347,20 @@ export class QuickExecutionEngine {
+   async disposeAll(): Promise<void> {
+     this.disposed = true;
+     await this.laneRegistry.disposeAll();
++    // Flush the ledger BEFORE tearing anything down (note to future readers:
++    // `appendTurn` only schedules a debounced async write, and `close()` is the synchronous
++    // variant). Without this the last turns of a session are lost on every restart; measured:
++    // an abrupt exit right after appendTurn leaves no file at all.
++    try {
++      await this.ledger?.closeAsync();
++    } catch (err) {
++      console.warn(
++        JSON.stringify({
++          event: "session_ledger_close_failed",
++          message: err instanceof Error ? err.message : String(err),
++        }),
++      );
++    }
+     if (this.standbyMaintainTimer) {
+       clearInterval(this.standbyMaintainTimer);
+       this.standbyMaintainTimer = undefined;
+@@ -297,6 +401,10 @@ export class QuickExecutionEngine {
+    */
+   rekeyWarmSessionsForSlot(oldSlotId: string, newSlotId: string, newRawKey?: string): void {
+     this.warmPool.rekeySlot(oldSlotId, newSlotId, newRawKey);
++    // Keep the ledger in step: the stored binding still names `oldSlotId`, the next lease
++    // reports `newSlotId`, and `accountMovedFromLedger` would force a full cold replay on a
++    // conversation that never actually left the account.
++    this.ledger?.rekeySlot(oldSlotId, newSlotId);
+     const oldWsId = this.workingSessionIds.get(oldSlotId);
+     if (oldWsId) {
+       this.workingSessionIds.delete(oldSlotId);
+@@ -1009,6 +1117,153 @@ export class QuickExecutionEngine {
+       await Promise.all([...checkedRemoteUrls].map((u) => assertSafeRemoteImageUrl(u)));
+     }
+ 
++    // Key recovered from ledger content match (see below): a trimmed client's incremental view is a
++    // strict subset of what we have on disk, so it must not take the warm path.
++    let ledgerKeyRecovered = false;
++
++    // Snapshot the client's transcript BEFORE any ledger merge or compaction rewrites
++    // `fullTranscriptText`. The ledger records from this copy, so compaction can never leak into the
++    // only durable history (it used to: `[COMPACTED_HISTORY]` ended up stored as turn 0).
++    if (turn.originalTranscriptText === undefined) {
++      turn.originalTranscriptText = turn.fullTranscriptText;
++    }
++
++    // NOTE: the client's own transcript is authoritative for WHAT to say this turn, but it is not
++    // the most complete record we have — a client that trims history (or reconnects with a shortened
++    // conversation) would silently shrink what upstream sees. Log when the ledger holds materially
++    // more history than the client sent, so that case is visible instead of looking like data loss.
++    if (turn.conversationKey) {
++      const ledgerChars = this.ledger?.charCount(turn.conversationKey) ?? 0;
++      const sentChars = turn.fullTranscriptText.length;
++      if (ledgerChars > sentChars * 1.5 && ledgerChars - sentChars > 20_000) {
++        console.warn(
++          JSON.stringify({
++            event: "session_ledger_ahead_of_client",
++            conversationKey: turn.conversationKey.slice(0, 16),
++            ledgerChars,
++            sentChars,
++          }),
++        );
++      }
++    }
++
++    // KEY MISS RECOVERY — must run BEFORE the warm/cold decision, and independently of it.
++    //
++    // `conversationKey` is anchored on the client's FIRST user message, so a client that trimmed
++    // its own history derives a DIFFERENT key and would never reach the stored conversation —
++    // precisely the situation the ledger exists for. Verified live: with all four turns on disk, a
++    // trimmed client asking "what did I first tell you?" was told "I can't see that", because the
++    // new key missed and the ledger was never consulted.
++    //
++    // It also has to run regardless of `incrementalUserText`: a trimmed client still sends only its
++    // new message as the "increment", so gating recovery on cold replay left the exact case broken.
++    // Adopting the matched key here means the warm lookup, the replay merge, and the end-of-turn
++    // append all operate on the same conversation instead of forking a fresh one.
++    // Prefix-based recovery was attempted here and REMOVED: it picked the most recently updated
++    // conversation under the same clientKey, which after the first recovery was always the same old
++    // conversation — so every later turn was written into it and the mistake renewed itself. Verified
++    // on the live gateway: a fresh session planting a codeword had the write land in an unrelated
++    // 16-turn conversation. Content matching below is safe because it requires real text overlap.
++
++    if (turn.conversationKey && !turn.sideCall && (this.ledger?.turns(turn.conversationKey).length ?? 0) === 0) {
++      // Recovery order, cheapest and most specific first:
++      //   1. real text overlap  — unambiguous, works after any rotation
++      //   2. project scope      — stable across a client-key rotation, a reopened window and >24h
++      //
++      // The project path is the anchor that does not rot: `<scope>` keeps its `proj_xxx` suffix when
++      // the request mentions a configured workspace root, and that suffix is a hash of the root path —
++      // the same path tomorrow, on a new key, in a new window. Prefix matching (`findKeyByClientPrefix`)
++      // is deliberately NOT used here: it was removed after it kept re-selecting the same stale
++      // conversation and writing every later turn into it.
++      let recoveredBy: "content" | "project" | undefined;
++      let matched = this.ledger?.findKeyByContent(turn.fullTranscriptText);
++      if (matched) recoveredBy = "content";
++      if (!matched && turn.scope?.includes(":proj_")) {
++        matched = this.ledger?.findKeyByProjectScope(turn.scope);
++        if (matched) recoveredBy = "project";
++      }
++      if (matched && recoveredBy) {
++        const recoveredTurns = this.ledger?.turns(matched).length ?? 0;
++        console.warn(
++          JSON.stringify({
++            event: "session_ledger_key_recovered_by_content",
++            via: recoveredBy,
++            fromKey: turn.conversationKey.slice(0, 16),
++            toKey: matched.slice(0, 16),
++            turns: recoveredTurns,
++            incremental: turn.incrementalUserText !== undefined,
++          }),
++        );
++        turn.conversationKey = matched;
++        // A trimmed client's view is a strict subset of the stored one, so a warm incremental turn
++        // would still lose everything the client dropped. Force the replay path for this turn.
++        if (recoveredTurns > 0) ledgerKeyRecovered = true;
++      }
++    }
++    // Cold-replay history: when the ledger knows this conversation, it — not the client — supplies
++    // the record of what was already said. Two cases need this:
++    //   · the conversation just moved to another account (server history does not follow it), and
++    //   · the client trimmed its own history and would otherwise silently shrink the context.
++    // The merge is an ALIGNED merge, not a prefix: see `SessionLedger.mergeForReplay`. Prefixing
++    // duplicated whatever the client had kept (measured: `Q2` delivered twice in a row) and would
++    // also drop the client's live turn if the ledger happened to be unaware of it.
++    //
++    // `ledgerKeyRecovered` re-enters this branch for a trimmed client: it DID send an incremental
++    // line, but its history is a strict subset of ours, so the merge is still what has to happen —
++    // and it appends the client's own new turn, so nothing is lost either way.
++    // NOTE (the "换号 / 重启后失忆" fix): the ledger replay used to be gated on
++    // `incrementalUserText === undefined`, i.e. it only ran when the client sent NO incremental line.
++    // But a client that lost its history — after an account swap, a gateway restart, or a ZCode
++    // `--resume` that only replays a trimmed tail — still sends exactly ONE user message, and
++    // `computeDialogPrefixHashes` classifies that single message AS the incremental line. The gate
++    // then skipped the ledger entirely and the turn went upstream with one message.
++    //
++    // Reproduced end-to-end through the live gateway: turn 1 planted a codeword, turn 2 with full
++    // history recalled it, turn 3 sending only the last question answered "我不知道" even though the
++    // ledger held the codeword on disk.
++    //
++    // New rule: merge whenever the client's transcript is materially shorter than the ledger. That is
++    // independent of how the client labelled its turn, and `mergeForReplay` is idempotent — it returns
++    // its input unchanged when there is nothing older to restore — so a genuine warm continuation is
++    // unaffected (its transcript is not shorter than the ledger).
++    const ledgerCharsForReplay = this.ledger?.charCount(turn.conversationKey ?? "") ?? 0;
++    const clientCharsForReplay = turn.fullTranscriptText.length;
++    // Any older history we hold is worth restoring — the first turn of a conversation can be only a
++    // few dozen chars, so a percentage- or absolute-slack threshold silently skipped exactly the
++    // short conversations this fix exists for. `mergeForReplay` already returns its input unchanged
++    // when there is nothing older than the client's anchor, so being permissive costs nothing.
++    const clientLooksTrimmed = ledgerCharsForReplay > clientCharsForReplay;
++    if (
++      turn.conversationKey &&
++      !turn.sideCall &&
++      (turn.incrementalUserText === undefined || ledgerKeyRecovered || clientLooksTrimmed)
++    ) {
++      const ledgerTurns = this.ledger?.turns(turn.conversationKey) ?? [];
++      if (ledgerTurns.length > 0) {
++        const clientChars = turn.fullTranscriptText.length;
++        const merged = this.ledger?.mergeForReplay(turn.conversationKey, turn.fullTranscriptText)
++          ?? turn.fullTranscriptText;
++        if (merged.length > clientChars) {
++          console.warn(
++            JSON.stringify({
++              event: "session_ledger_replay_used",
++              conversationKey: turn.conversationKey.slice(0, 16),
++              ledgerChars: merged.length,
++              clientChars,
++            }),
++          );
++          turn.fullTranscriptText = merged;
++        }
++      }
++    }
++
++    // Deterministic context compaction now runs INSIDE executeTurnWithLease, after the warm/cold
++    // decision (see the `context_compacted` block there). It used to run here — before a lease and
++    // before the warm lookup — which meant warm turns compacted `fullTranscriptText` that they never
++    // send (they send only `incrementalUserText`), wasting CPU and emitting misleading telemetry.
++    // Moving it after the decision also guarantees a warm→cold fallback (which re-enters
++    // executeTurnWithLease with forceColdReplay) compacts its cold replay exactly once.
++
+     const excluded = new Set<string>();
+     const retriedAuthRefreshKeys = new Set<string>();
+     let totalAuthRefreshRetries = 0;
+@@ -1023,6 +1278,16 @@ export class QuickExecutionEngine {
+     let remainingWaitBudgetMs = 18_000;
+     let retriedSameSlotConnLimit = false;
+     let retriedTransientSameSlot = false;
++    /**
++     * Task-lane (`quick-opus55`) turns occasionally come back completely empty: the upstream
++     * `task_stream` scope answers with no text, no tool calls and no usage. Measured live
++     * 2026-12-04: 1 of 10 sequential requests on one warm thread. The same turn re-sent on the SAME
++     * thread succeeds, so this is a transient upstream hiccup, not a content filter — retried once
++     * here instead of surfacing `empty_response` 502 to the client.
++     */
++    let retriedTaskLaneEmpty = false;
++    // One-shot hint: re-lease the account that was just used (refresh retry / same-slot retry) without affinity.
++    let preferSlotId: string | undefined;
+     let yieldedOutput = false;
+     let hasEmittedClientText = false;
+     let hasEmittedThinking = false;
+@@ -1059,13 +1324,17 @@ export class QuickExecutionEngine {
+         const lease = await keyPool.leaseKeyWithWait(
+           turn.requestedModel,
+           excluded.size > 0 ? excluded : undefined,
+-          turn.conversationKey,
++          // Side calls (sub-agent forks) share the main line's session id but are independent
++          // requests: they must neither follow nor rebind the main conversation's sticky account.
++          turn.sideCall ? undefined : turn.conversationKey,
+           {
+             signal: turn.signal,
+             maxWaitMs: Math.max(0, Math.min(15_000, remainingWaitBudgetMs)),
+             ...(requiredAccountGroup ? { accountGroup: requiredAccountGroup } : {}),
++            ...(preferSlotId ? { preferSlotId } : {}),
+           },
+         );
++        preferSlotId = undefined;
+         remainingWaitBudgetMs = Math.max(0, remainingWaitBudgetMs - (Date.now() - waitStartedAt));
+         // Capture warm-session generation BEFORE reading chatAgentId / awaiting async ops so any
+         // concurrent hot-switch during ensure/resolveModel/rephrase prevents stale WS parking.
+@@ -1404,6 +1673,7 @@ export class QuickExecutionEngine {
+               totalAuthRefreshRetries += 1;
+               try {
+                 await resolveOAuthAccessToken(parsedCred.oauth, true, lease.proxyUrl);
++                preferSlotId = lease.slotId;
+                 if (!turn.stream && yieldedOutput) {
+                   yield resetBufferedNonStreamState();
+                 }
+@@ -1470,6 +1740,24 @@ export class QuickExecutionEngine {
+             finalErr.status !== 504 &&
+             (isProxyOrConnErr || isSessionLifecycleErr);
+ 
++          // Task-lane (`quick-opus55`) empty response: transient upstream hiccup on `task_stream`.
++          // Re-send the SAME turn on the SAME thread once before surfacing a 502 to the client.
++          const isTaskLaneTurn = (() => {
++            const requested = String(turn.requestedModel || "").trim().toLowerCase();
++            return (TASK_LANE_MODEL_IDS as readonly string[]).some((id) => requested === id || requested.startsWith(id));
++          })();
++          if (
++            isTaskLaneTurn &&
++            finalErr.code === "empty_response" &&
++            !retriedTaskLaneEmpty &&
++            canRecoverBeforeText &&
++            !turn.signal?.aborted
++          ) {
++            retriedTaskLaneEmpty = true;
++            preferSlotId = lease.slotId;
++            continue;
++          }
++
+           if (isQuotaErr) {
+             keyPool.reportQuotaExhausted(lease.apiKey, turn.requestedModel, msg);
+           } else if (isConnLimitErr) {
+@@ -1479,6 +1767,9 @@ export class QuickExecutionEngine {
+             const retryAfterMs = retryAfterMatch ? Number(retryAfterMatch[1]) * 1_000 : undefined;
+             keyPool.reportRateLimit(lease.apiKey, retryAfterMs);
+           } else if (isProxyOrConnErr) {
++            // A single-slot pool retries this SAME account, so recording a 2.5-4.5s cooldown would make
++            // the next lease wait on the account's own cooldown before the retry (measured 4.1s of pure
++            // self-inflicted wait). Guarded once here; a duplicate call used to defeat this guard.
+             if (!willRetrySingleSlotTransient) {
+               keyPool.reportTransientError(lease.apiKey);
+             }
+@@ -1526,6 +1817,7 @@ export class QuickExecutionEngine {
+           if (willRetrySingleSlotTransient) {
+             retriedTransientSameSlot = true;
+             excluded.delete(lease.apiKey);
++            preferSlotId = lease.slotId;
+             const waitMs = 400 + Math.floor(Math.random() * 250);
+             await new Promise<void>((resolve) => {
+               const onAbort = () => {
+@@ -1680,15 +1972,53 @@ export class QuickExecutionEngine {
+         }
+       }
+     }
+-    const toolBridgePrompt = buildToolBridgePrompt(turn.tools, turn.toolChoice, {
+-      compactForCustomAgent: hasCustomAgent,
+-      preferClientToolsOverWorkspace: true,
+-      preferLocalToolsStrictly: true,
+-      hasTurnAttachments: hasNonInlineableFiles || (turn.images?.length ?? 0) > 0,
+-      ...(disableParallelToolUse ? { disableParallelToolUse: true } : {}),
+-      ...(effectiveSysPromptWireBytes > 0 ? { systemPromptBytes: effectiveSysPromptWireBytes } : {}),
+-      ...(rawDeclaredToolNames.size > turn.tools.length ? { allDeclaredToolNames: rawDeclaredToolNames } : {}),
+-    });
++    // Outpost local tools are bridge-only: merged into the custom_prompt schema block and the
++    // streaming whitelist below, but `turn.tools` / protocol output stay untouched.
++    // AWS Quick outpost tools win on name collisions; third-party clients only fill the gaps.
++    // Capture the raw outpost list so the executed-name roster includes colliding names too.
++    let discoveredOutpostTools: readonly NormalizedTool[] = [];
++    // A turn with no client tools still gets the outpost tools: a chat-only client has no tool
++    // protocol of its own, and this bridge is exactly what gives it local tools. So the probe is NOT
++    // gated on `turn.tools` here; it is kept cheap by the discovery cache in `outpost-singleton.ts`
++    // (negative caching of failures), because the agent spawn sits in front of every plain-text turn.
++    const resolvedBridgeTools = await resolveBridgeTools(
++      this.config.outpostLocalToolsEnabled,
++      turn.tools,
++      this.localToolsProvider,
++      (outpostTools) => { discoveredOutpostTools = outpostTools; },
++    );
++    // Native gateway tools (run_powershell) need no outpost agent, but only make sense when the
++    // client declared tools at all. A pure-text client has no tool protocol: advertising a tool it
++    // cannot use invites calls the gateway never executes, and enabling the tool loop would buffer
++    // (and delay) its plain text stream. So gate the native tool on `turn.tools` being non-empty.
++    const nativeGatewayTools: readonly NormalizedTool[] =
++      this.config.gatewayPowerShellEnabled && turn.tools.length > 0
++        ? [GATEWAY_POWERSHELL_TOOL]
++        : [];
++    const bridgeTools = nativeGatewayTools.length > 0
++      ? [...nativeGatewayTools, ...resolvedBridgeTools.filter((t) => !nativeGatewayTools.some((n) => n.name === t.name))]
++      : resolvedBridgeTools;
++    // Announce which names the gateway executes, but only when it can actually execute them: a
++    // promise of results that never arrive is worse than no promise. Native tools execute whenever
++    // their own switch is on; outpost tools only when the outpost execute flag is on.
++    const gatewayRunTools = [
++      ...nativeGatewayTools.map((t) => t.name),
++      ...(this.config.outpostLocalToolsExecute === true ? [...outpostToolNames(discoveredOutpostTools, turn.tools)] : []),
++    ];
++    // TOOL_BRIDGE_INJECTION_ENABLED=false sends a pure text request: no tool schemas, no
++    // `<tool_call>` format preference, no gateway announcement. With no bridge prompt the streaming
++    // tool filter is also null, so even an emitted tool_call is not parsed/executed by the gateway.
++    // Used for A/B testing the injection itself; default true keeps the normal local-tool behaviour.
++    const toolBridgePrompt = this.config.toolBridgeInjectionEnabled
++      ? buildToolBridgePrompt(bridgeTools, turn.toolChoice, {
++        compactForCustomAgent: hasCustomAgent,
++        preferLocalToolsStrictly: true,
++        hasTurnAttachments: hasNonInlineableFiles || (turn.images?.length ?? 0) > 0,
++        ...(gatewayRunTools.length > 0 ? { gatewayRunTools } : {}),
++        ...(disableParallelToolUse ? { disableParallelToolUse: true } : {}),
++        ...(effectiveSysPromptWireBytes > 0 ? { systemPromptBytes: effectiveSysPromptWireBytes } : {}),
++      })
++      : "";
+     const pipelineOut = defaultPromptPipeline.run({
+       rawSystemPrompt: turn.systemPrompt,
+       structuredOutputPrompt: turn.structuredOutputPrompt,
+@@ -1707,6 +2037,17 @@ export class QuickExecutionEngine {
+         }),
+       );
+     }
++    // Stage-level fail-open: enhancement stages that threw/timed out were skipped and traced here;
++    // safety stages abort the pipeline before this point (their failure surfaces as a request error).
++    for (const failure of pipelineOut.stageFailures) {
++      console.warn(
++        JSON.stringify({
++          event: "prompt_pipeline_stage_failed",
++          slotId: lease.slotId,
++          ...failure,
++        }),
++      );
++    }
+     const effectiveSystemPromptChars = pipelineOut.effectiveSystemPromptChars;
+     let customPrompt = pipelineOut.customPrompt;
+     let activeEditBranch = turnOpts?.editBranch;
+@@ -1756,6 +2097,60 @@ export class QuickExecutionEngine {
+     let isWarmIncremental = Boolean(activeEditBranch || warmThreadId);
+     let hasThreadAttachments = Boolean(warmHit?.hasThreadAttachments);
+ 
++    // The pre-lease ledger merge only runs when the client sent no incremental line. Almost every
++    // multi-turn request carries one, so a conversation that landed on a different account (warm
++    // lookup is keyed by slot and misses) used to be replayed from the client's possibly trimmed
++    // transcript alone. Now that this turn is confirmed cold, let the ledger restore what the client
++    // dropped. `mergeForReplay` returns its input unchanged once merged, so retries are safe.
++    if (!isWarmIncremental && turn.conversationKey && !turn.sideCall && this.ledger) {
++      const ledgerTurns = this.ledger.turns(turn.conversationKey);
++      if (ledgerTurns.length > 0) {
++        const clientChars = turn.fullTranscriptText.length;
++        const merged = this.ledger.mergeForReplay(turn.conversationKey, turn.fullTranscriptText);
++        if (merged.length > clientChars) {
++          console.warn(
++            JSON.stringify({
++              event: "session_ledger_replay_used",
++              phase: "post_lease_cold",
++              slotId: lease.slotId,
++              conversationKey: turn.conversationKey.slice(0, 16),
++              ledgerChars: merged.length,
++              clientChars,
++            }),
++          );
++          // Compaction of the merged replay is handled by the unified cold-turn compaction below,
++          // so telemetry is recorded once and warm turns never compact text they do not send.
++          turn.fullTranscriptText = merged;
++        }
++      }
++    }
++
++    // Deterministic context compaction — COLD TURNS ONLY. Warm turns send only
++    // `incrementalUserText`, so compacting `fullTranscriptText` on them wasted CPU and emitted
++    // misleading `context_compacted` telemetry for text that was never sent. A warm→cold fallback
++    // re-enters this method with `forceColdReplay`, so `isWarmIncremental` is false and its replay is
++    // compacted here exactly once. Compaction is a BACKSTOP: measured 4.87MB / 9.74MB histories
++    // complete correctly through segmented frames with zero compaction, so early cutting only
++    // deletes context the upstream would have accepted.
++    if (!isWarmIncremental) {
++      const compacted = compactFullTranscript(turn.fullTranscriptText);
++      if (compacted.droppedBlocks > 0 || (compacted.excerptedBlocks ?? 0) > 0) {
++        turn.fullTranscriptText = compacted.text;
++        turn.compactedBlocks = compacted.droppedBlocks;
++        turn.compactedExcerpts = compacted.excerptedBlocks ?? 0;
++        turn.compactedCharsAfter = compacted.charsAfter;
++        console.warn(
++          JSON.stringify({
++            event: "context_compacted",
++            droppedBlocks: compacted.droppedBlocks,
++            excerptedBlocks: compacted.excerptedBlocks ?? 0,
++            charsBefore: compacted.charsBefore,
++            charsAfter: compacted.charsAfter,
++          }),
++        );
++      }
++    }
++
+     let tempReusedDead = false;
+     let reusedWsTrackedActive = false;
+     const onTempReusedDead = () => {
+@@ -1819,7 +2214,33 @@ export class QuickExecutionEngine {
+         activeEditBranch.ws = undefined;
+       }
+     }
+-    let threadId = warmThreadId || crypto.randomUUID();
++    // COLD turns: if this conversation already has a thread on THIS SAME account, resume it instead
++    // of minting a new one — but ONLY when the upstream genuinely keeps thread state (non-incognito).
++    //
++    // Incognito is POD-LOCAL: thread history lives in the RAM of the specific WebSocket connection
++    // (see the `podMemoryByWs` model in test/aws-quick.test.ts, and the `pod-local incognito threadId`
++    // note further down this file). A restart or a dropped socket destroys it, so reusing the id there
++    // buys nothing and risks the server answering from a thread it no longer knows. Cloud (non-incognito)
++    // threads ARE persisted server-side, so resuming one keeps the prompt cache warm.
++    const resumableThreadId =
++      !warmThreadId &&
++      !isWarmIncremental &&
++      !isIncognito &&
++      turn.conversationKey &&
++      !turn.sideCall &&
++      this.ledger
++        ? this.ledger.resumableThreadId(turn.conversationKey, lease.slotId)
++        : undefined;
++    if (resumableThreadId) {
++      console.warn(
++        JSON.stringify({
++          event: "cold_turn_resumed_ledger_thread",
++          slotId: lease.slotId,
++          conversationKey: turn.conversationKey!.slice(0, 16),
++        }),
++      );
++    }
++    let threadId = warmThreadId || resumableThreadId || crypto.randomUUID();
+     let effectiveRootThreadId = rootThreadId || threadId;
+ 
+     // ---- Pluggable execution lane (e.g. TaskLaneStrategy for Opus 5.5) ----
+@@ -1841,6 +2262,7 @@ export class QuickExecutionEngine {
+       turn,
+       customPrompt,
+       hasActiveClientTools,
++      gatewayRunTools,
+       overridePromptText: effectiveOverridePromptText,
+       forceColdReplay: Boolean(turnOpts?.forceColdReplay),
+       runtimeConfig: laneRuntimeConfig,
+@@ -2185,6 +2607,21 @@ export class QuickExecutionEngine {
+         : "cloud";
+ 
+     const hasClientToolsForMeta = turn.tools.length > 0 && turn.toolChoice !== "none";
++    // `fast` (Haiku) cannot reason at all — measured: zero thinking characters at every effort level.
++    // The request is not rejected, but the user must be able to see that the effort they picked did
++    // nothing, instead of assuming `max` is active.
++    if ((selection as { effortRejectedByModel?: boolean }).effortRejectedByModel) {
++      console.warn(
++        JSON.stringify({
++          event: "thinking_effort_ignored_by_model",
++          model: selection.model,
++          agentMode: selection.agentMode,
++          requestedEffort: (selection as { requestedThinkingEffort?: string }).requestedThinkingEffort,
++          appliedEffort: "off",
++          reason: "this model cannot emit reasoning; pick a model whose agentMode is balanced/smart",
++        }),
++      );
++    }
+     const reportedThinkingEffort =
+       resolveEffectiveThinkingEffort({
+         agentMode: selection.agentMode,
+@@ -2227,13 +2664,16 @@ export class QuickExecutionEngine {
+     // Zero-mutation Attempt-1 policy (PK-3 empirical winner: 16/16 = 100%, 99.68/100):
+     // NEVER mutate `user_message.text` on normal Attempt 1; attach one non-stacking transient
+     // formatting note ONLY when Layer 2 actually intercepted a real `cloud_tool_hijack` retry.
+-    const withFastToolReminder = (basePrompt: string): string =>
+-      applyTransientFastRetryHint(basePrompt, turn.tools, {
++    const withFastToolReminder = (basePrompt: string): string => {
++      if (!this.config.toolBridgeInjectionEnabled) return basePrompt;
++      return applyTransientFastRetryHint(basePrompt, turn.tools, {
+         agentMode: selection.agentMode,
+         hasActiveClientTools,
+         isInternalHelperCall: false,
+         isHijackRetry: Boolean(turnOpts?.isHijackRetry),
++        gatewayRunTools,
+       });
++    };
+ 
+     let chunks: string[];
+     let effectiveCustomPrompt: string | null;
+@@ -2396,7 +2836,10 @@ export class QuickExecutionEngine {
+     const allDeclaredToolNames = new Set<string>();
+     const allowedToolNames = new Set<string>();
+     const customToolNames = new Set<string>();
+-    for (const t of turn.tools) {
++    // Use `bridgeTools` (turn tools + merged outpost tools) for the whitelist. The existing
++    // `isToolChoiceNone` / `forcedToolName` guards still apply, so outpost tools never override
++    // an explicit `tool_choice: "none"` or a specific forced tool.
++    for (const t of bridgeTools) {
+       if (t.name) allDeclaredToolNames.add(t.name);
+       if (t.wireName) allDeclaredToolNames.add(t.wireName);
+       if (!isToolChoiceNone) {
+@@ -2591,6 +3034,15 @@ export class QuickExecutionEngine {
+ 
+     yield* runTurnStream({
+       ws,
++      // Names this request actually OFFERED to the model (client tools + gateway-run outpost tools).
++      // The hijack guard needs them: its cloud-tool list contains `folder_list` / `ripgrep` /
++      // `run_python`, which are also our own outpost tool names, so without this set a legitimate
++      // call to a gateway tool was aborted and re-run as if the model had escaped into the cloud.
++      offeredToolNames: new Set(bridgeTools.map((t) => t.name).filter(Boolean)),
++      // The ledger is the only durable copy of this conversation. Without passing it here the turn
++      // runs normally but nothing is ever recorded, so every later replay finds an empty history and
++      // a trimmed client loses everything (reproduced on v0.1.30: turns=0 for every conversation).
++      ledger: this.ledger,
+       isReusedOpenWs,
+       isStandbyWs,
+       alreadyTrackedActive,
+@@ -2620,8 +3072,24 @@ export class QuickExecutionEngine {
+       suppressRoutedHeader: turnOpts?.suppressRoutedHeader,
+       prependThinkingRetrySeparator: turnOpts?.prependThinkingRetrySeparator,
+       guardFastCloudToolHijack:
+-        selection.agentMode === "fast" &&
+-        hasActiveClientTools &&
++        // Holds the first ~600 chars so a bad opening (a cloud-tool invocation OR an
++        // environment-deflection answer) can still be retried before the client sees it. Kept on all
++        // tiers so the deflection retry has something to act on; the buffer is flushed unchanged
++        // whenever nothing matches, so a normal answer is byte-identical.
++        //
++        // Gate on ANY usable toolset, not just client-declared tools. With the outpost channel the
++        // model has 41 gateway-executed tools even when the client declared none, and a deflection
++        // like "I can't read files on your computer" is equally wrong there — the gateway could have
++        // run `folder_list`. Requiring `hasActiveClientTools` left those turns completely unguarded,
++        // which is why the deflection still reached clients on tool-less requests.
++        //
++        // HONEST STATUS: enabling this made the retry FIRE (verified in the log: ~7
++        // "deflecting to cloud/another device" retries in 32 probes), but it did NOT measurably lower
++        // the deflection rate on CLIENT-tool turns — A/B on the same 24-probe battery gave 12/24 with
++        // the retry vs 13/24 without. The model simply answers the same way when asked again. Left
++        // enabled because it is the correct hook for any future correction that does work, and
++        // because it costs nothing.
++        (hasActiveClientTools || bridgeTools.length > 0) &&
+         attachments.length === 0 &&
+         !hasThreadAttachments &&
+         !turnOpts?.isHijackRetry,
+@@ -2631,6 +3099,11 @@ export class QuickExecutionEngine {
+         attachments.length === 0 &&
+         !hasThreadAttachments &&
+         !turnOpts?.isHijackRetry,
++      // `usage_blocked` carries the server's own recovery time; hand it straight to the breaker so the
++      // cooldown matches reality instead of the provisional 5h window.
++      onQuotaBlocked: (resumeInMinutes?: number) => {
++        keyPool?.reportQuotaExhausted(lease.apiKey, turn.requestedModel, "usage_blocked frame", resumeInMinutes);
++      },
+       threadId,
+       effectiveRootThreadId,
+       allowTaskStreamScope: Boolean(laneHandle?.allowTaskStreamScope),
+diff --git a/src/core/turn-stream-runner.ts b/src/core/turn-stream-runner.ts
+index 4d973ad..4c7f84d 100644
+--- a/src/core/turn-stream-runner.ts
++++ b/src/core/turn-stream-runner.ts
+@@ -49,6 +49,15 @@ export { parseRoutedModelThinkingMode, type RoutedModelThinkingMode };
+ export interface RunTurnStreamParams {
+   ws: WebSocket;
+   isReusedOpenWs: boolean;
++  /**
++   * Names this request actually OFFERED to the model (client tools + gateway-run outpost tools).
++   * The hijack guard needs them: its cloud-tool list contains `folder_list` / `ripgrep` /
++   * `run_python`, which are also our own outpost tool names, so without this set a legitimate call
++   * to a gateway tool was aborted and re-run as if the model had escaped into the cloud.
++   */
++  offeredToolNames?: ReadonlySet<string>;
++  /** Local session ledger; the only durable copy of a conversation across accounts/restarts. */
++  ledger?: import("./session-ledger.js").SessionLedger;
+   /** True when `ws` was adopted from the pre-warmed standby pool (enables fast 10s first-response liveness guard). */
+   isStandbyWs?: boolean;
+   /** True when the caller already invoked `warmPool.trackActiveWsStart(slotId)` before OOB uploads. */
+@@ -91,6 +100,11 @@ export interface RunTurnStreamParams {
+   guardFastCloudToolHijack?: boolean;
+   /** Enables early-stop for `smart`/`balanced` if upstream invokes cloud local file tools within the buffered lead window. */
+   guardCloudToolStartEarlyStop?: boolean;
++  /**
++   * Reports an upstream `usage_blocked` frame with the server's own `resume_in_minutes`, so the pool
++   * can cool the account down for exactly that long instead of an arbitrary ladder step.
++   */
++  onQuotaBlocked?: (resumeInMinutes?: number) => void;
+   threadId: string;
+   effectiveRootThreadId: string;
+   /**
+@@ -158,6 +172,7 @@ export async function* runTurnStream(
+     prependThinkingRetrySeparator,
+     guardFastCloudToolHijack,
+     guardCloudToolStartEarlyStop,
++    onQuotaBlocked,
+     threadId,
+     chunks,
+     effectiveCustomPrompt,
+@@ -174,6 +189,7 @@ export async function* runTurnStream(
+     webSearchEnabled,
+     usageTracker,
+     warmPool,
++    offeredToolNames,
+   } = params;
+ 
+   const totalChunks = chunks.length;
+@@ -271,6 +287,21 @@ export async function* runTurnStream(
+     clearIdleTimer();
+     clearStandbyLivenessTimer();
+   };
++  /**
++   * Extra idle allowance granted while upstream reports a BLOCKING summarisation.
++   *
++   * `context_summarization{status:started, blocking:true}` advertises `wait_budget_seconds` (observed
++   * 300) during which upstream legitimately sends nothing else. A single `touchIdleTimer()` is not
++   * enough for that: the timer would simply fire again `idleTimeoutMs` later, in the middle of the
++   * window it was told to expect. Measured with `RUN_IDLE_TIMEOUT_MS=1200` and a 2.6s summarisation
++   * window, the turn still died with "AWS Quick stream idle timed out".
++   *
++   * So a blocking announcement raises the per-frame allowance to the advertised budget (plus slack)
++   * until the matching completion arrives. The cumulative no-output cap is untouched, so a runaway
++   * summarisation still cannot hold a turn forever.
++   */
++  let summarizationGraceMs = 0;
++  const effectiveIdleMs = () => Math.max(idleTimeoutMs, summarizationGraceMs);
+   const touchIdleTimer = () => {
+     if (!idleTimeoutMs || ended) return;
+     clearIdleTimer();
+@@ -283,7 +314,7 @@ export async function* runTurnStream(
+           ws.close();
+         } catch { }
+       }
+-    }, idleTimeoutMs);
++    }, effectiveIdleMs());
+     idleTimer.unref?.();
+   };
+ 
+@@ -1304,12 +1335,252 @@ export async function* runTurnStream(
+         continue;
+       }
+ 
++      // SNCS connector permission prompt. The official client receives it either as a top-level
++      // `permission_request` frame or as a `status` frame whose `payload.type` is `permission_request`
++      // (handlers `R4t` / router), shows an approval card, and answers with a flat `permission_denied`
++      // (or `tool_approval`) frame. The gateway never runs cloud connector tools on the caller's behalf, so
++      // the safe answer is always a denial. Without a reply upstream waits on the approval and the turn
++      // sits silent until the idle timer aborts it; the generic `status` branch below silently drops these.
++      if (evType === "permission_request" || (evType === "status" && payload.type === "permission_request")) {
++        const rawEv = ev as Record<string, unknown>;
++        const pick = (...keys: string[]): string | undefined => {
++          for (const k of keys) {
++            const v = payload[k] ?? rawEv[k];
++            if (typeof v === "string" && v) return v;
++          }
++          return undefined;
++        };
++        const connectorId = pick("connector_id", "connectorId");
++        const actionId = pick("action_id", "actionId");
++        const paramsHash = pick("params_hash", "paramsHash");
++        const toolUseId = pick("call_tool_use_id", "callToolUseId", "tool_use_id", "toolUseId");
++        const agentId = pick("agent_id", "agentId");
++        const conversationId = pick("conversation_id", "conversationId");
++        try {
++          ws.send(
++            encodeFrame({
++              type: "permission_denied",
++              connectorId: connectorId ?? "",
++              actionId: actionId ?? "",
++              sessionId: evThreadId || threadId,
++              ...(paramsHash ? { paramsHash } : {}),
++              ...(agentId ? { agentId } : {}),
++              ...(conversationId ? { conversationId } : {}),
++              ...(toolUseId ? { toolUseId } : {}),
++            }),
++          );
++        } catch (denySendErr) {
++          onWsError(denySendErr instanceof Error ? denySendErr : new Error(String(denySendErr)));
++          return;
++        }
++        console.warn(
++          JSON.stringify({ event: "upstream_permission_request_denied", connectorId, actionId, toolUseId }),
++        );
++        touchIdleTimer();
++        if (checkCumulativeNoOutputCap()) return;
++        continue;
++      }
++
++      // Cloud tool-approval prompt (`approval_requested`, payload `approval_id` / `tool_id` / `tool_name` / `arguments`).
++      // The official client routes it into its approval store and answers with `approval_decision`
++      // (`{ approval_id, decision, session_id }`). The gateway never runs cloud tools on the caller's behalf, so the
++      // safe answer is `denied`; without it upstream waits on the approval and the turn stalls until the idle timer fires.
++      if (evType === "approval_requested" || (evType === "status" && payload.type === "approval_requested")) {
++        const approvalId = typeof payload.approval_id === "string" ? payload.approval_id : "";
++        if (approvalId) {
++          try {
++            ws.send(
++              encodeFrame({
++                type: "approval_decision",
++                payload: { approval_id: approvalId, decision: "denied", session_id: evThreadId || threadId },
++              }),
++            );
++          } catch (denySendErr) {
++            onWsError(denySendErr instanceof Error ? denySendErr : new Error(String(denySendErr)));
++            return;
++          }
++          console.warn(
++            JSON.stringify({
++              event: "upstream_approval_requested_denied",
++              approvalId,
++              toolName: typeof payload.tool_name === "string" ? payload.tool_name : undefined,
++            }),
++          );
++        }
++        touchIdleTimer();
++        if (checkCumulativeNoOutputCap()) return;
++        continue;
++      }
++
++      // Auto-install prompt (`auto_install_request`, payload `request_id` / `session_id` / `agent_id` / `connectors` / `skills` /
++      // `unavailable_connectors` / `signature`). The official client renders an approval card, parks the turn in its
++      // awaiting-response state and answers with `auto_install_decision` carrying the same fields plus `approved`.
++      // The gateway never installs connectors or skills on the caller's behalf, so the answer is always `approved: false`;
++      // without it upstream waits on the decision and the turn stalls until the idle timer fires. Like the client, a frame
++      // that only reports a resolved `decision` or lists nothing to install is ignored.
++      if (evType === "auto_install_request" || (evType === "status" && payload.type === "auto_install_request")) {
++        const resolvedDecision = typeof payload.decision === "string" ? payload.decision : "";
++        const connectors = Array.isArray(payload.connectors) ? payload.connectors : [];
++        const skills = Array.isArray(payload.skills) ? payload.skills : [];
++        const requestId = typeof payload.request_id === "string" ? payload.request_id : "";
++        if ((!resolvedDecision || resolvedDecision === "pending") && (connectors.length > 0 || skills.length > 0)) {
++          try {
++            ws.send(
++              encodeFrame({
++                type: "auto_install_decision",
++                payload: {
++                  request_id: requestId,
++                  session_id:
++                    (typeof payload.session_id === "string" && payload.session_id) || evThreadId || threadId,
++                  agent_id: typeof payload.agent_id === "string" ? payload.agent_id : "",
++                  connectors,
++                  skills,
++                  unavailable_connectors:
++                    typeof payload.unavailable_connectors === "number" ? payload.unavailable_connectors : 0,
++                  signature: typeof payload.signature === "string" ? payload.signature : "",
++                  approved: false,
++                },
++              }),
++            );
++          } catch (denySendErr) {
++            onWsError(denySendErr instanceof Error ? denySendErr : new Error(String(denySendErr)));
++            return;
++          }
++          console.warn(
++            JSON.stringify({
++              event: "upstream_auto_install_request_declined",
++              requestId,
++              connectors: connectors.length,
++              skills: skills.length,
++            }),
++          );
++        }
++        touchIdleTimer();
++        if (checkCumulativeNoOutputCap()) return;
++        continue;
++      }
++
++      // Microsoft Graph consent prompt (`graph_auth_request`, payload `request_id` / `auth_url` / `session_id` / `connector_id`).
++      // The official client renders a consent card, parks the turn until the user acts and answers with `graph_auth_response`
++      // (`{ request_id, session_id, error }`; a refusal carries `error: "cancelled"`). The gateway cannot open a browser consent
++      // window for the caller, so the answer is always a refusal; without it upstream waits on the consent and the turn stalls
++      // until the idle timer fires. Like the client, a frame without `request_id` and `auth_url` is ignored.
++      if (evType === "graph_auth_request" || (evType === "status" && payload.type === "graph_auth_request")) {
++        const requestId = typeof payload.request_id === "string" ? payload.request_id : "";
++        const authUrl = typeof payload.auth_url === "string" ? payload.auth_url : "";
++        if (requestId && authUrl) {
++          try {
++            ws.send(
++              encodeFrame({
++                type: "graph_auth_response",
++                payload: {
++                  request_id: requestId,
++                  session_id: (typeof payload.session_id === "string" && payload.session_id) || evThreadId || threadId,
++                  error: "cancelled",
++                },
++              }),
++            );
++          } catch (denySendErr) {
++            onWsError(denySendErr instanceof Error ? denySendErr : new Error(String(denySendErr)));
++            return;
++          }
++          console.warn(
++            JSON.stringify({
++              event: "upstream_graph_auth_request_declined",
++              requestId,
++              connectorId: typeof payload.connector_id === "string" ? payload.connector_id : undefined,
++            }),
++          );
++        }
++        touchIdleTimer();
++        if (checkCumulativeNoOutputCap()) return;
++        continue;
++      }
++
++      // Quota/latency gate frame (`usage_blocked`, payload `reason` / `resume_in_minutes` / `retry_after`).
++      // The official client parks the turn on this frame and waits for the banner's timer; the gateway
++      // instead has to turn it into a circuit-break with the SAME recovery time the server reported.
++      // Recording it as a generic 429 wasted the information and cooled the account down for an
++      // arbitrary ladder step, so a 3-minute block cost up to 5 hours of capacity.
++      if (evType === "usage_blocked" || evType === "rate_limited" || (evType === "status" && (payload.type === "usage_blocked" || payload.type === "rate_limited"))) {
++        const rawResume = Number(payload.resume_in_minutes ?? payload.retry_after_minutes ?? Number.NaN);
++        const rawRetrySec = Number(payload.retry_after ?? Number.NaN);
++        const resumeInMinutes = Number.isFinite(rawResume) && rawResume > 0
++          ? Math.ceil(rawResume)
++          : Number.isFinite(rawRetrySec) && rawRetrySec > 0
++            ? Math.max(1, Math.ceil(rawRetrySec / 60))
++            : undefined;
++        console.warn(
++          JSON.stringify({
++            event: "upstream_usage_blocked",
++            reason: typeof payload.reason === "string" ? payload.reason : undefined,
++            resumeInMinutes,
++          }),
++        );
++        onQuotaBlocked?.(resumeInMinutes);
++        clearAllStreamTimers();
++        ended = true;
++        push({
++          type: "__error",
++          error: new GatewayError(
++            resumeInMinutes
++              ? `AWS Quick blocked usage on this account; it recovers in ~${resumeInMinutes} min.`
++              : "AWS Quick blocked usage on this account.",
++            402,
++            "quota_exhausted",
++          ),
++        });
++        return;
++      }
++
+       if (evType === "keepalive" || evType === "status" || evType === "_transport_setup_ok") {
+         // Transport-level heartbeats confirm socket liveness (missedPongs already reset),
+         // but must NOT reset the content-progress idleTimer so silent upstream loops still time out.
+         continue;
+       }
+ 
++      // Server-side context summarisation (`context_summarization` / `context_summarized`).
++      //
++      // The official client treats these as first-class progress frames: a `blocking` summarisation
++      // carries `wait_budget_seconds` (observed 300) during which upstream emits NOTHING else and
++      // the recap arrives afterwards. Without this branch a blocking window looks exactly like a
++      // silent stall — the idle timer fires mid-window and aborts a turn upstream was actively
++      // working on (reproduced: "AWS Quick stream idle timed out").
++      //
++      // These frames are genuine server progress, so they raise the idle allowance to the advertised
++      // budget (see `summarizationGraceMs`) and reset the timer, but they are never counted as
++      // assistant output.
++      if (evType === "context_summarization" || evType === "context_summarized") {
++        const opStatus = typeof payload.status === "string" ? payload.status : "";
++        const waitBudget = typeof payload.wait_budget_seconds === "number" ? payload.wait_budget_seconds : 0;
++        if (opStatus === "started" && payload.blocking === true) {
++          // Cap the grace at the turn's own ceiling so a bogus budget cannot extend a turn forever.
++          summarizationGraceMs = Math.min(Math.max(waitBudget * 1_000, idleTimeoutMs), runMaxTimeoutMs);
++          console.warn(
++            JSON.stringify({
++              event: "upstream_context_summarization_blocking",
++              operationId: typeof payload.operation_id === "string" ? payload.operation_id : undefined,
++              waitBudgetSeconds: waitBudget,
++              graceMs: summarizationGraceMs,
++            }),
++          );
++        } else if (opStatus !== "started") {
++          summarizationGraceMs = 0;
++        }
++        touchIdleTimer();
++        continue;
++      }
++
++      // `task_wait_progress` is the official client's "turn is still waiting on a background task" heartbeat:
++      // it re-arms the client watchdog (`task_wait_beat`) while upstream emits nothing else. Treat it as genuine
++      // server progress so a long task wait is not mistaken for a silent stall. It is never assistant output, so
++      // the cumulative no-output cap still bounds a turn that only ever heartbeats.
++      if (evType === "task_wait_progress") {
++        touchIdleTimer();
++        if (checkCumulativeNoOutputCap()) return;
++        continue;
++      }
++
+       if (advancingChunk && evType !== "error" && evType !== "guardrail_blocked") continue;
+       if (activeChunkIndex < totalChunks - 1) {
+         const curIdx = activeChunkIndex;
+@@ -1421,7 +1692,11 @@ export async function* runTurnStream(
+           (guardCloudToolStartEarlyStop && (!turn.stream ? emittedTextChars <= 8_192 : !hasEmittedText));
+         if (
+           !hasEmittedToolCall &&
+-          isCloudLocalHijackTool(cloudToolName) &&
++          // A name this gateway ADVERTISED to the model belongs to OUR tool loop, not to a cloud
++          // hijack — `folder_list` / `ripgrep` / `run_python` appear on both lists. Without
++          // `offeredToolNames` here a legitimate gateway tool call was aborted as a hijack and
++          // re-run, so the tool never executed and the model reported "path not found".
++          isCloudLocalHijackTool(cloudToolName, offeredToolNames) &&
+           canEarlyStopCloudTool
+         ) {
+           abortForCloudToolHijack(
+@@ -1557,6 +1832,11 @@ export async function* runTurnStream(
+         rearmPostUsageIfNeeded();
+       } else if (evType === "turn_usage") {
+         touchIdleTimer();
++        // Upstream reports the real per-call USD cost on `turn_usage.cost_usd` (verified live:
++        // `cost_usd: 0.12740266` for one turn). It was previously dropped, so the gateway could only
++        // account in tokens. Passed through so usage telemetry can report real spend.
++        const rawCostUsd = Number(payload.cost_usd);
++        const costUsd = Number.isFinite(rawCostUsd) && rawCostUsd >= 0 ? rawCostUsd : undefined;
+         const inputTokens = Number(payload.input_tokens || 0);
+         const outputTokens = Number(payload.output_tokens || 0);
+         const cacheReadTokens = Number(payload.cache_read_tokens || 0);
+@@ -1591,6 +1871,7 @@ export async function* runTurnStream(
+           contextWindow,
+           contextPercent: rawContextPercent,
+           ...(resolvedModelId ? { resolvedModel: resolvedModelId } : {}),
++          ...(costUsd !== undefined ? { costUsd } : {}),
+         });
+         if (!proto.hasActiveCloudTools() && (hasEmittedText || usageLimitPrefixBuf.length > 0 || contentFilterPrefixBuf.length > 0 || hijackGuardBuf.length > 0 || outputTokens > 0)) {
+           clearPostUsageTimer();
+@@ -1598,6 +1879,14 @@ export async function* runTurnStream(
+           postUsageTimer = setTimeout(() => finalizeTurn(usageThreadId, false), 20_000);
+         }
+       } else if (evType === "message_complete" || evType === "stream_ended") {
++        // `continuation_expected === true` means the upstream is about to emit ANOTHER step of the
++        // same turn (agentic multi-step / cloud tool loop). Ending here truncated those turns or left
++        // the caller waiting out the 20s post-usage timer. Only `stream_ended` — a real transport
++        // end — closes the turn unconditionally.
++        const continuationExpected = payload?.continuation_expected === true;
++        if (evType === "message_complete" && continuationExpected) {
++          continue;
++        }
+         finalizeTurn(String(ev.thread_id || threadId), evType === "message_complete");
+         return;
+       } else if (evType === "turn_aborted" || evType === "session_end") {
+diff --git a/src/core/types.ts b/src/core/types.ts
+index c3e5e27..47cdbfc 100644
+--- a/src/core/types.ts
++++ b/src/core/types.ts
+@@ -128,6 +128,18 @@ export interface ParsedProtocolTurn {
+   signal?: AbortSignal;
+   /** Client identity (sub-key id or "master"); isolates warm/parked sessions between clients. */
+   scope?: string;
++  // ---- Local customizations: session ledger / compaction telemetry ----
++  /** Pristine copy of `fullTranscriptText` taken BEFORE compaction, so the ledger never stores
++   *  compacted text and a retry never replays a shortened history. */
++  originalTranscriptText?: string;
++  /** Side calls (sub-agent forks) share a conversation id but must not touch the ledger/affinity. */
++  sideCall?: boolean;
++  /** Blocks dropped by the deterministic compactor on this turn (telemetry only). */
++  compactedBlocks?: number;
++  /** Blocks shortened (excerpted) by the compactor on this turn (telemetry only). */
++  compactedExcerpts?: number;
++  /** Character count after compaction (telemetry only). */
++  compactedCharsAfter?: number;
+ }
+ 
+ export interface TurnTokenMetrics {
+@@ -144,6 +156,13 @@ export interface TurnTokenMetrics {
+   reasoningTokens?: number;
+   /** Actual upstream model routed by AWS Quick (e.g. `us.anthropic.claude-sonnet-5-5`). */
+   resolvedModel?: string;
++  /**
++   * Real per-call cost in USD reported by upstream `turn_usage.cost_usd`.
++   *
++   * Present only when the upstream actually sends it; absent for accounts/plans that do not bill
++   * per call. Never inferred from token counts.
++   */
++  costUsd?: number;
+ }
+ 
+ export type GatewayStreamEvent =
+@@ -242,4 +261,19 @@ export interface GatewayConfig {
+   /** Default max in-flight requests per managed client key when the key has no own limit (0 = unlimited). */
+   clientKeyMaxConcurrent: number;
+   maxBodyBytes: number;
++  // ---- Local customizations: headless outpost local tools ----
++  /** Merge discovered headless-outpost local tool schemas into the tool bridge and stream whitelist. */
++  outpostLocalToolsEnabled: boolean;
++  /** Gateway-side execution of model-emitted outpost tool calls with `[TOOL_RESULT]` feedback. */
++  outpostLocalToolsExecute: boolean;
++  /** Max gateway rounds per request while the model keeps emitting outpost tool calls (1-32). */
++  outpostLocalToolMaxRounds: number;
++  /** Master switch for tool-bridge prompt injection (`TOOL_BRIDGE_INJECTION_ENABLED`, default true). */
++  toolBridgeInjectionEnabled: boolean;
++  /** Native gateway tool `run_powershell` (`GATEWAY_POWERSHELL_ENABLED`, default true). */
++  gatewayPowerShellEnabled: boolean;
++  /** How far back the ledger may match a conversation by text overlap (`LEDGER_CONTENT_MATCH_TTL_MS`). */
++  ledgerContentMatchTtlMs: number;
++  /** Same, for the project-scope fallback (`LEDGER_PREFIX_MATCH_TTL_MS`). */
++  ledgerPrefixMatchTtlMs: number;
+ }
+diff --git a/src/server.ts b/src/server.ts
+index 2d15adc..02e07c3 100644
+--- a/src/server.ts
++++ b/src/server.ts
+@@ -47,7 +47,10 @@ import { readPackageVersion } from "./services/update-checker.js";
+ import { UsageLedger } from "./services/usage-ledger.js";
+ import { UsageTracker } from "./services/usage-tracker.js";
+ import { redactSecrets } from "./utils/hash.js";
+-import { classifyClient, sanitizeUserAgent } from "./utils/user-agent.js";
++import { wrapWithLocalToolLoop } from "./core/local-tool-loop.js";
++import { getOutpostLocalToolDefinitions, invokeOutpostLocalTool, resolveRelativeToolPaths } from "./aws-quick/outpost-singleton.js";
++import { extractWorkingDirectory, parseWorkspaceProjectRoots, resolveProjectScope } from "./core/project-scope.js";
++import { classifyClient, isSideCallUserAgent, sanitizeUserAgent } from "./utils/user-agent.js";
+ import { AdminAuthManager, AuthFailureThrottle, clientIpOf, isDirectLoopbackRequest } from "./web/admin-auth.js";
+ import { localizeAdminError, resolveAdminLang } from "./web/admin-i18n.js";
+ import { tryHandleWebAdminRoute } from "./web/admin-routes.js";
+@@ -70,6 +73,8 @@ export interface GatewayServerOptions {
+ }
+ 
+ export interface GatewayServerInstance {
++  /** Requests currently being served (any route). */
++  inflightCount: () => number;
+   server: http.Server;
+   engine: QuickExecutionEngine;
+   keyPool: UpstreamKeyPool;
+@@ -78,7 +83,7 @@ export interface GatewayServerInstance {
+   usageTracker: UsageTracker;
+   usageLedger: UsageLedger;
+   traceLogger: RequestTraceLogger;
+-  close: () => Promise<void>;
++  close: (opts?: { drainMs?: number }) => Promise<void>;
+ }
+ 
+ const SSE_KEEPALIVE_INTERVAL_MS = 10_000;
+@@ -477,7 +482,7 @@ export function createGatewayServer(options: GatewayServerOptions): GatewayServe
+     config,
+     usageTracker,
+     agentFactory: options.agentFactory,
+-    modelListFetcher: options.modelListFetcher
++    modelListFetcher: options.modelListFetcher,
+   });
+   engine.seedObservedModels(
+     traceLogger
+@@ -994,8 +999,25 @@ export function createGatewayServer(options: GatewayServerOptions): GatewayServe
+         const clientAuth = authenticateProtocolClient(req, { checkQuotaCap: true });
+         const body = await readJsonBody(req, res, config.maxBodyBytes);
+         const turn = protocolAdapter.parse(body, req.headers, abortController.signal);
++        // Client side calls (ZCode goal verifier / memory extractor) reuse the main conversation's
++        // session id but carry unrelated prompts; keep them out of the session ledger.
++        if (isSideCallUserAgent(sanitizeUserAgent(req.headers["user-agent"]))) turn.sideCall = true;
+         const clientKeyId = clientAuth.kind === "gateway_key" ? clientAuth.keyId : undefined;
+-        turn.scope = clientKeyId ?? "master";
++        // Token-budget reservation for THIS request, released in the `finally` below. The return value
++        // used to be discarded, so every request's estimate stayed reserved until the 24h window
++        // rolled over: a key with a budget slowly starved itself while appearing to have capacity.
++        let tokenReservationId: string | undefined;
++        // Read on every request (not captured at startup) so a project added in the console applies to
++        // the next turn without a restart — `WORKSPACE_SYNC_ROOTS_JSON` is rewritten by the admin route.
++        turn.scope = resolveProjectScope({
++          roots: parseWorkspaceProjectRoots(process.env.WORKSPACE_SYNC_ROOTS_JSON),
++          baseScope: clientKeyId ?? "master",
++          systemPrompt: turn.systemPrompt,
++          fullTranscriptText: turn.fullTranscriptText,
++          rawBody: body && typeof body === "object" && !Array.isArray(body)
++            ? (body as Record<string,unknown>)
++            : undefined,
++        });
+         if (turn.conversationKey) turn.conversationKey = `${turn.scope}:${turn.conversationKey}`;
+         const concurrencyLimit = clientKeyId ? clientKeys.concurrencyLimitFor(clientKeyId, config.clientKeyMaxConcurrent) : 0;
+         const perIpConcurrencyLimit = clientKeyId ? clientKeys.perIpConcurrencyLimitFor(clientKeyId) : 0;
+@@ -1098,7 +1120,7 @@ export function createGatewayServer(options: GatewayServerOptions): GatewayServe
+               const { thinking: _omittedAdaptiveThinking, ...restBody } = turn.rawBody;
+               turn.rawBody = restBody;
+             }
+-            clientKeys.tryReserveRequest(clientKeyId);
++            tokenReservationId = clientKeys.tryReserveRequest(clientKeyId);
+           } catch (err) {
+             const gwErr = mapSdkError(err);
+             traceLogger.finishError(traceId, gwErr.status, gwErr.message);
+@@ -1137,43 +1159,78 @@ export function createGatewayServer(options: GatewayServerOptions): GatewayServe
+               };
+             },
+           };
+-          const rawEvents = engine.executeTurnWithPool(
+-            turn,
+-            keyPool,
+-            (meta) => {
+-              traceLogger.bindExecutionMeta(traceId, meta);
+-              ledgerMeta.account = meta.accountLabel || meta.maskedKey;
+-              ledgerMeta.execMode = meta.execMode;
+-              ledgerMeta.usedProxy = Boolean(meta.usedProxy);
+-              if (meta.agentMode) routingHeadersState.mode = meta.agentMode;
+-              if (meta.thinkingEffort) routingHeadersState.effort = meta.thinkingEffort;
+-              if (meta.flushEarlyReady === false) {
+-                routingHeadersState.routedModel = undefined;
+-              }
+-              if (meta.resolvedModel) {
+-                routingHeadersState.routedModel = meta.resolvedModel;
+-              } else if (!routingHeadersState.routedModel && meta.agentMode) {
+-                const hinted = engine.getObservedModelHint(meta.slotId || "", meta.agentMode);
+-                if (hinted) routingHeadersState.routedModel = hinted;
+-              }
+-              if (meta.flushEarlyReady !== undefined) {
+-                setFlushEarlyArmed(meta.flushEarlyReady !== false);
++          // Every local-tool round re-enters the engine behind the SAME trace/ledger wrappers so
++          // account selection, routing headers and usage stay consistent across rounds. The loop
++          // owns how many times this factory runs.
++          const createEvents = (turnForRound: typeof turn): AsyncGenerator<GatewayStreamEvent, void, unknown> =>
++            tapStreamWithLedger(
++              tapStreamWithTrace(
++                engine.executeTurnWithPool(
++                  turnForRound,
++                  keyPool,
++                  (meta) => {
++                    traceLogger.bindExecutionMeta(traceId, meta);
++                    traceLogger.recordCompaction(traceId, turnForRound);
++                    ledgerMeta.account = meta.accountLabel || meta.maskedKey;
++                    ledgerMeta.execMode = meta.execMode;
++                    ledgerMeta.usedProxy = Boolean(meta.usedProxy);
++                    if (meta.agentMode) routingHeadersState.mode = meta.agentMode;
++                    if (meta.thinkingEffort) routingHeadersState.effort = meta.thinkingEffort;
++                    if (meta.flushEarlyReady === false) routingHeadersState.routedModel = undefined;
++                    if (meta.resolvedModel) routingHeadersState.routedModel = meta.resolvedModel;
++                    if (meta.flushEarlyReady !== undefined) setFlushEarlyArmed(meta.flushEarlyReady !== false);
++                  },
++                  { accountGroup: clientAuth.accountGroup },
++                ),
++                traceId,
++                clientKeyId,
++              ),
++              {
++                model: turnForRound.requestedModel,
++                key: clientAuth.keyName || "master",
++                ip: recordedIp,
++                ua,
++                protocol: protocolEntry.tag,
++                stream: Boolean(turnForRound.stream),
++                meta: ledgerMeta,
++              },
++            );
++
++          // Gateway-side tool execution loop: when the model emits a tool call block the gateway runs
++          // it against the local outpost and feeds the result back for another round. Discovery is
++          // lazy and only runs when BOTH switches are on, so a disabled deployment never probes.
++          const localToolLoopEnabled =
++            config.outpostLocalToolsEnabled === true && config.outpostLocalToolsExecute === true;
++          const executedToolNames = new Set<string>();
++          if (localToolLoopEnabled) {
++            try {
++              for (const def of await getOutpostLocalToolDefinitions()) {
++                if (def.name?.trim()) executedToolNames.add(def.name.trim());
+               }
+-            },
+-            { accountGroup: clientAuth.accountGroup },
+-          );
+-          const events = tapStreamWithLedger(
+-            tapStreamWithTrace(rawEvents, traceId, clientKeyId),
+-            {
+-              model: turn.requestedModel,
+-              key: clientAuth.keyName || "master",
+-              ip: recordedIp,
+-              ua,
+-              protocol: protocolEntry.tag,
+-              stream: Boolean(turn.stream),
+-              meta: ledgerMeta
++            } catch (err) {
++              console.warn(
++                JSON.stringify({
++                  event: "outpost_local_tools_execute_discovery_failed",
++                  message: redactSecrets(err instanceof Error ? err.message : String(err)).slice(0, 200),
++                }),
++              );
+             }
+-          );
++          }
++          const events = wrapWithLocalToolLoop(turn, {
++            enabled: localToolLoopEnabled && executedToolNames.size > 0,
++            isOutpostTool: (name: string) => executedToolNames.has(name),
++            execute: async (call: { name: string; argsObject: Record<string, unknown> }) => {
++              // Relative paths ("." / "./src") must be resolved against the CLIENT's working
++              // directory. Left alone, the outpost resolves them against its own agent workspace
++              // (`~/.quickwork/sessions/home/workspace`) and every relative call reads the wrong tree.
++              const cwd = extractWorkingDirectory(turn.systemPrompt);
++              const args = cwd
++                ? resolveRelativeToolPaths(call.argsObject, { workingDirectory: cwd })
++                : call.argsObject;
++              return invokeOutpostLocalTool(call.name, args);
++            },
++            createEvents,
++          });
+ 
+           if (turn.stream) {
+             let flushEarly = false;
+@@ -1230,6 +1287,9 @@ export function createGatewayServer(options: GatewayServerOptions): GatewayServe
+           }
+           return;
+         } finally {
++          // Release the token-budget reservation on every exit path (success, error, client abort),
++          // so a failed turn never leaves a phantom reservation consuming the key's budget.
++          clientKeys.releaseTokenBudget(tokenReservationId);
+           releaseConcurrency?.();
+         }
+       }
+@@ -1275,10 +1335,17 @@ export function createGatewayServer(options: GatewayServerOptions): GatewayServe
+   server.requestTimeout = Math.max(120_000, config.runMaxTimeoutMs + 30_000);
+   server.keepAliveTimeout = 65_000;
+ 
++  // Requests currently being served (any route). Used by the drain path and the drain test.
++  let inflightRequests = 0;
++  server.on("request", (_req, res) => {
++    inflightRequests += 1;
++    res.once("close", () => { inflightRequests = Math.max(0, inflightRequests - 1); });
++  });
+   let closePromise: Promise<void> | null = null;
+   return {
+     server,
+     engine,
++    inflightCount: () => inflightRequests,
+     keyPool,
+     clientKeys,
+     modelAccess,
+diff --git a/src/services/request-logger.ts b/src/services/request-logger.ts
+index f28f95a..53b072c 100644
+--- a/src/services/request-logger.ts
++++ b/src/services/request-logger.ts
+@@ -1,5 +1,6 @@
+ import crypto from "node:crypto";
+-import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
++import { chmodSync, existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
++import { renameSyncWithRetry, renameWithRetry } from "../core/fs-rename.js";
+ import fsPromises from "node:fs/promises";
+ import path from "node:path";
+ import type { ParsedProtocolTurn, TurnTokenMetrics } from "../core/types.js";
+@@ -42,6 +43,12 @@ export interface RequestTraceSummary {
+   usedProxy?: boolean;
+   /** Metadata-only boolean: true when warm_incremental failed/was evicted and fell back to cold replay. */
+   warmFallbackToCold?: boolean;
++  /** Whole stale turns dropped by context compaction on this request. Absent = compaction did not run. */
++  compactedBlocks?: number;
++  /** Stale tool results shrunk to head+tail excerpts on this request. */
++  compactedExcerpts?: number;
++  /** Transcript size after compaction; compare with transcriptTotalChars to see how much history the model really received. */
++  compactedCharsAfter?: number;
+   /** Metadata-only count: >0 when execution failed over across upstream accounts on this request. */
+   accountFailoverCount?: number;
+   /** Metadata-only boolean: true when the account had no custom Agent bound and ran on AWS Quick's default SYSTEM assistant. */
+@@ -137,6 +144,52 @@ export class RequestTraceLogger {
+     const priorPrefix = short(turn.priorPrefixHash);
+     const currentPrefix = short(turn.currentInputPrefixHash);
+ 
++    // DIAGNOSTIC: REQUEST_SHAPE_DEBUG=true logs the *shape* of the client's request (field names,
++    // block types, sizes) with no message text, so a real client's protocol usage can be observed
++    // without guessing from source. Point is to answer "what does ZCode actually send that we
++    // silently drop?" — the answer decides what an adaption fix should do.
++    if (process.env.REQUEST_SHAPE_DEBUG === "true") {
++      try {
++        const raw = turn.rawBody as Record<string, unknown>;
++        const sys = raw.system;
++        const messages = raw.messages;
++        const shape = {
++          event: "client_request_shape",
++          protocol,
++          topLevelKeys: Object.keys(raw).sort(),
++          systemKind: Array.isArray(sys) ? `blocks(${sys.length})` : typeof sys,
++          systemBlockTypes: Array.isArray(sys)
++            ? sys.map((b) => (b && typeof b === "object" ? Object.keys(b as object).join("+") : typeof b))
++            : [],
++          messageCount: Array.isArray(messages) ? messages.length : 0,
++          contentBlockTypes: Array.isArray(messages)
++            ? [...new Set(messages.flatMap((mm) => {
++                const c = (mm as { content?: unknown })?.content;
++                if (Array.isArray(c)) return c.map((b) => (b && typeof b === "object" ? String((b as { type?: unknown }).type ?? "?") : typeof b));
++                return [typeof c];
++              }))].sort()
++            : [],
++          toolsCount: Array.isArray(raw.tools) ? raw.tools.length : 0,
++          hasThinking: raw.thinking !== undefined,
++          hasOutputConfig: raw.output_config !== undefined,
++          hasTemperature: raw.temperature !== undefined,
++          hasTopP: raw.top_p !== undefined,
++          hasStopSequences: raw.stop_sequences !== undefined,
++          hasContextManagement: raw.context_management !== undefined,
++          hasMetadata: raw.metadata !== undefined,
++          hasServiceTier: raw.service_tier !== undefined,
++          hasCacheControl: JSON.stringify(sys ?? "").includes("cache_control"),
++          userAgent: clientKeyMeta?.userAgent ?? undefined,
++          fullChars: turn.fullTranscriptText.length,
++          incrementalChars: turn.incrementalUserText?.length ?? null,
++          conversationKeyPrefix: turn.conversationKey?.slice(0, 8),
++        };
++        console.warn(JSON.stringify(shape));
++      } catch {
++        // diagnostics must never break a turn
++      }
++    }
++
+     this.records.set(id, {
+       id,
+       startedAt: new Date(now).toISOString(),
+@@ -228,6 +281,19 @@ export class RequestTraceLogger {
+     }
+   }
+ 
++  /** Content-free: record how much of the transcript compaction removed for this request. */
++  recordCompaction(
++    traceId: string | null,
++    turn: { compactedBlocks?: number; compactedExcerpts?: number; compactedCharsAfter?: number },
++  ): void {
++    if (!traceId || turn.compactedCharsAfter === undefined) return;
++    const rec = this.records.get(traceId);
++    if (!rec) return;
++    rec.compactedBlocks = turn.compactedBlocks ?? 0;
++    rec.compactedExcerpts = turn.compactedExcerpts ?? 0;
++    rec.compactedCharsAfter = turn.compactedCharsAfter;
++  }
++
+   resetTraceProgress(traceId: string | null): void {
+     if (!traceId) return;
+     const rec = this.records.get(traceId);
+@@ -342,7 +408,7 @@ export class RequestTraceLogger {
+       } catch {
+         // Non-POSIX
+       }
+-      renameSync(tmpPath, this.filePath);
++      renameSyncWithRetry(tmpPath, this.filePath);
+     } catch {
+       try {
+         unlinkSync(tmpPath);
+@@ -412,7 +478,7 @@ export class RequestTraceLogger {
+           }
+           return;
+         }
+-        await fsPromises.rename(tmpPath, targetPath);
++        await renameWithRetry(tmpPath, targetPath);
+       })
+       .catch(async () => {
+         try {
+@@ -460,6 +526,13 @@ export class RequestTraceLogger {
+           ...(typeof r.execMode === "string" ? { execMode: r.execMode } : {}),
+           ...(r.usedProxy ? { usedProxy: true } : {}),
+           ...(r.warmFallbackToCold ? { warmFallbackToCold: true } : {}),
++          ...(typeof r.compactedCharsAfter === "number"
++            ? {
++              compactedBlocks: typeof r.compactedBlocks === "number" ? r.compactedBlocks : 0,
++              compactedExcerpts: typeof r.compactedExcerpts === "number" ? r.compactedExcerpts : 0,
++              compactedCharsAfter: r.compactedCharsAfter,
++            }
++            : {}),
+           ...(typeof r.accountFailoverCount === "number" && r.accountFailoverCount > 0
+             ? { accountFailoverCount: r.accountFailoverCount }
+             : {}),
+diff --git a/src/web/admin-auth.ts b/src/web/admin-auth.ts
+index 0243b83..2e82525 100644
+--- a/src/web/admin-auth.ts
++++ b/src/web/admin-auth.ts
+@@ -1,5 +1,6 @@
+ import crypto from "node:crypto";
+-import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
++import { chmodSync, existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
++import { renameSyncWithRetry } from "../core/fs-rename.js";
+ import net from "node:net";
+ import path from "node:path";
+ import type http from "node:http";
+@@ -516,7 +517,7 @@ export class AdminAuthManager {
+           { mode: 0o600 },
+         );
+         try { chmodSync(tmp, 0o600); } catch { }
+-        renameSync(tmp, this.passwordFilePath);
++        renameSyncWithRetry(tmp, this.passwordFilePath);
+         persistedInDataDir = true;
+       } catch {
+         try { unlinkSync(tmp); } catch { }
+diff --git a/src/web/admin-routes.ts b/src/web/admin-routes.ts
+index b878e4e..48acb9f 100644
+--- a/src/web/admin-routes.ts
++++ b/src/web/admin-routes.ts
+@@ -1,4 +1,5 @@
+ import crypto from "node:crypto";
++import fs from "node:fs";
+ import type http from "node:http";
+ import path from "node:path";
+ import {
+@@ -14,7 +15,14 @@ import {
+   softDeleteOAuthSession,
+   startOAuthPkceFlow,
+ } from "../aws-quick/oauth-client.js";
+-import { parseQuickCredential, withSharedOutpostLock } from "../aws-quick/outpost-singleton.js";
++import {
++  allowOutpostFolder,
++  getOutpostAllowedFolders,
++  getOutpostLocalToolDefinitions,
++  invokeOutpostLocalTool,
++  parseQuickCredential,
++  withSharedOutpostLock,
++} from "../aws-quick/outpost-singleton.js";
+ import { listScheduledAgents, TASK_LANE_ANCHOR_DEFAULT_NAME } from "../aws-quick/scheduled-anchor.js";
+ import { listWebCloudSessions } from "../aws-quick/web-client.js";
+ import type { SDKModel } from "../aws-quick/types.js";
+@@ -23,6 +31,10 @@ import {
+   type QuickExecutionEngine,
+ } from "../core/engine.js";
+ import { normalizeAccountGroup, type PoolRoutingSettings, type UpstreamKeyPool } from "../core/key-pool.js";
++import { MAX_OUTPOST_LOCAL_TOOL_ROUNDS, persistEnvKeys } from "../core/config.js";
++import { deriveProjectId } from "../core/project-scope.js";
++import { buildConfigExport, parseConfigExport, type SwitchableSettings } from "../core/config-export.js";
++import { redactSecrets } from "../utils/hash.js";
+ import {
+   GatewayError,
+   parseRoutedModelThinkingMode,
+@@ -32,6 +44,11 @@ import {
+ } from "../core/types.js";
+ import { isRecord } from "../protocols/common.js";
+ import { openAiChatAdapter } from "../protocols/openai.js";
++import {
++  parseWorkspaceSyncRoots,
++  scheduleWorkspaceSyncForAccounts,
++  workspaceSyncHookEnabled,
++} from "../core/workspace-sync-hook.js";
+ import type { ClientGatewayKeyManager } from "../services/client-keys.js";
+ import type { ModelAccessController } from "../services/model-access.js";
+ import {
+@@ -103,6 +120,238 @@ function isUpstreamRecheckAuthRejection(errText: string | undefined): boolean {
+   return RECHECK_AUTH_REJECTION_RE.test(errText) || isPermanentOAuthRevocationError(errText);
+ }
+ 
++/**
++ * True when `folderPath` names a whole drive or filesystem root, which must never be whitelisted
++ * (it would hand the outpost unrestricted filesystem access).
++ *
++ * The check runs on the RESOLVED path, not the typed string: `C:\Users\..\..` arrives at the drive
++ * root while never looking like one, and a purely textual guard lets it through while appearing
++ * strict. Comparing the resolved remainder against the empty string (rather than by length) keeps
++ * single-character directory names like `D:/x` allowed.
++ */
++export function isDriveOrFilesystemRoot(folderPath: string): boolean {
++  const normalized = folderPath.replace(/\\/g, "/");
++  const resolved = path.resolve(folderPath).replace(/\\/g, "/");
++  const parsedRoot = path.parse(path.resolve(folderPath)).root.replace(/\\/g, "/");
++  const isRootOnly = (p: string): boolean => {
++    if (p === "/" || /^[A-Za-z]:\/?$/.test(p)) return true;
++    const rest = p.startsWith(parsedRoot) ? p.slice(parsedRoot.length) : p;
++    return rest.replace(/\/+$/, "") === "";
++  };
++  return (
++    isRootOnly(normalized) ||
++    isRootOnly(resolved) ||
++    /^\/{2,}/.test(normalized) ||
++    (!/^[A-Za-z]:\//.test(normalized) && !normalized.startsWith("/"))
++  );
++}
++
++/**
++ * Switchable-settings bridge used by the portable config export/import endpoints.
++ *
++ * `capture` reads the shared config object + key-pool + model-access state; `apply` writes them back
++ * through the SAME helpers the settings endpoint uses (persistEnvKeys / keyPool.updateSettings), so
++ * an imported document behaves identically to a user setting each field by hand. Context-budget
++ * keys are whitelisted: an import can only touch known compaction knobs.
++ */
++const CONTEXT_BUDGET_ENV_KEYS: Record<string, string> = {
++  triggerChars: "CONTEXT_COMPACT_TRIGGER_CHARS",
++  targetChars: "CONTEXT_COMPACT_TARGET_CHARS",
++  keepBlocks: "CONTEXT_COMPACT_KEEP_BLOCKS",
++  toolExcerptChars: "CONTEXT_COMPACT_TOOL_EXCERPT_CHARS",
++  protectTailBlocks: "CONTEXT_COMPACT_PROTECT_TAIL_BLOCKS",
++  minToolExcerptChars: "CONTEXT_COMPACT_MIN_TOOL_EXCERPT_CHARS",
++};
++
++export function captureSwitchableSettings(
++  config: GatewayConfig,
++  keyPool: UpstreamKeyPool,
++  modelAccess: ModelAccessController,
++): SwitchableSettings {
++  const lb = keyPool.getSettings().lbStrategy;
++  const payload: SwitchableSettings = {
++    lbStrategy: lb,
++    outpostLocalToolsEnabled: config.outpostLocalToolsEnabled === true,
++    outpostLocalToolsExecute: config.outpostLocalToolsExecute === true,
++    outpostLocalToolMaxRounds: config.outpostLocalToolMaxRounds,
++    workspaceSyncEnabled: ["true", "1", "yes"].includes((process.env.WORKSPACE_SYNC_ENABLED || "").trim().toLowerCase()),
++    disabledModels: modelAccess.disabledSnapshot(),
++  };
++  const budget: Record<string, number> = {};
++  for (const [field, envKey] of Object.entries(CONTEXT_BUDGET_ENV_KEYS)) {
++    const raw = process.env[envKey];
++    if (raw !== undefined && /^\d+$/.test(raw.trim())) budget[field] = Number(raw.trim());
++  }
++  if (Object.keys(budget).length > 0) payload.contextBudget = budget;
++  return payload;
++}
++
++export function applySwitchableSettings(
++  payload: SwitchableSettings,
++  config: GatewayConfig,
++  keyPool: UpstreamKeyPool,
++  modelAccess: ModelAccessController,
++): void {
++  const envUpdates: Record<string, string> = {};
++  const patch: Partial<PoolRoutingSettings> = {};
++  if (
++    payload.lbStrategy === "quota-aware" ||
++    payload.lbStrategy === "least-busy" ||
++    payload.lbStrategy === "round-robin"
++  ) {
++    patch.lbStrategy = payload.lbStrategy;
++  }
++
++  const boolEnv = (value: boolean | undefined, configKey: keyof GatewayConfig, envKey: string): void => {
++    if (typeof value !== "boolean") return;
++    (config as unknown as Record<string, unknown>)[configKey as string] = value;
++    process.env[envKey] = String(value);
++    envUpdates[envKey] = String(value);
++  };
++  boolEnv(payload.outpostLocalToolsEnabled, "outpostLocalToolsEnabled", "OUTPOST_LOCAL_TOOLS_ENABLED");
++  boolEnv(payload.outpostLocalToolsExecute, "outpostLocalToolsExecute", "OUTPOST_LOCAL_TOOLS_EXECUTE");
++  if (typeof payload.workspaceSyncEnabled === "boolean") {
++    process.env.WORKSPACE_SYNC_ENABLED = String(payload.workspaceSyncEnabled);
++    envUpdates.WORKSPACE_SYNC_ENABLED = String(payload.workspaceSyncEnabled);
++  }
++  if (Number.isSafeInteger(payload.outpostLocalToolMaxRounds) && payload.outpostLocalToolMaxRounds! >= 1 && payload.outpostLocalToolMaxRounds! <= MAX_OUTPOST_LOCAL_TOOL_ROUNDS) {
++    const rounds = payload.outpostLocalToolMaxRounds!;
++    config.outpostLocalToolMaxRounds = rounds;
++    process.env.OUTPOST_LOCAL_TOOL_MAX_ROUNDS = String(rounds);
++    envUpdates.OUTPOST_LOCAL_TOOL_MAX_ROUNDS = String(rounds);
++  }
++
++  if (payload.contextBudget) {
++    for (const [field, envKey] of Object.entries(CONTEXT_BUDGET_ENV_KEYS)) {
++      const value = payload.contextBudget[field];
++      if (typeof value === "number" && Number.isFinite(value) && value >= 0) {
++        const normalized = String(Math.floor(value));
++        process.env[envKey] = normalized;
++        envUpdates[envKey] = normalized;
++      }
++    }
++  }
++
++  if (Object.keys(envUpdates).length > 0 && !persistEnvKeys(config.envFilePath, envUpdates)) {
++    throw new GatewayError(
++      "Settings were applied for this process, but could not be saved to .env; they will not survive a restart.",
++      500,
++      "persistence_error",
++    );
++  }
++  if (Object.keys(patch).length > 0) keyPool.updateSettings(patch);
++  if (Array.isArray(payload.disabledModels)) modelAccess.setDisabledModels(payload.disabledModels);
++}
++
++/** Accept either an array of `{label,absPath}` or a JSON string; invalid entries are dropped. */
++function parseWorkspaceSyncRootsInput(raw: unknown): Array<{ label: string; absPath: string }> {
++  let parsed: unknown = raw;
++  if (typeof raw === "string") {
++    if (!raw.trim()) return [];
++    try {
++      parsed = JSON.parse(raw);
++    } catch {
++      return [];
++    }
++  }
++  if (!Array.isArray(parsed)) return [];
++  const out: Array<{ label: string; absPath: string }> = [];
++  const seen = new Set<string>();
++  for (const item of parsed) {
++    if (!item || typeof item !== "object") continue;
++    const rec = item as { label?: unknown; absPath?: unknown };
++    const label = typeof rec.label === "string" ? rec.label.trim() : "";
++    const absPath = typeof rec.absPath === "string" ? rec.absPath.trim() : "";
++    if (!label || !absPath) continue;
++    const normalized = absPath.replace(/\\/g, "/");
++    if (isDriveOrFilesystemRoot(absPath)) continue;
++    const key = `${label}\u0000${absPath}`;
++    if (seen.has(key)) continue;
++    seen.add(key);
++    out.push({ label, absPath });
++  }
++  return out;
++}
++
++/**
++ * Resolve the actual directory and reject links anywhere above it. `path.resolve` is purely
++ * lexical, so a junction such as `safe-looking-link -> C:\\` would otherwise turn a "concrete
++ * directory" into a whole-drive whitelist entry.
++ */
++export function assertConcreteOutpostFolder(folderPath: string): void {
++  if (isDriveOrFilesystemRoot(folderPath)) {
++    throw new GatewayError("`path` must be a concrete directory, not a drive or filesystem root.", 400, "invalid_request_error");
++  }
++  // Inspect the typed path before realpath erases the link from the result.
++  const parsedRoot = path.parse(path.resolve(folderPath)).root;
++  let typedCursor = path.resolve(folderPath);
++  while (typedCursor !== parsedRoot) {
++    try {
++      if (fs.lstatSync(typedCursor).isSymbolicLink()) {
++        throw new GatewayError("`path` must not traverse a symbolic link or junction.", 400, "invalid_request_error");
++      }
++    } catch (err) {
++      if (err instanceof GatewayError) throw err;
++      // Missing paths are diagnosed by realpath below.
++      break;
++    }
++    typedCursor = path.dirname(typedCursor);
++  }
++  let resolved: string;
++  try { resolved = fs.realpathSync.native(folderPath); } catch {
++    throw new GatewayError("`path` must name an existing directory.", 400, "invalid_request_error");
++  }
++  if (isDriveOrFilesystemRoot(resolved)) {
++    throw new GatewayError("`path` resolves to a drive or filesystem root.", 400, "invalid_request_error");
++  }
++  const root = path.parse(resolved).root;
++  let cursor = resolved;
++  while (cursor !== root) {
++    try {
++      if (fs.lstatSync(cursor).isSymbolicLink()) {
++        throw new GatewayError("`path` must not traverse a symbolic link or junction.", 400, "invalid_request_error");
++      }
++    } catch (err) {
++      if (err instanceof GatewayError) throw err;
++      throw new GatewayError("`path` could not be verified as a concrete directory.", 400, "invalid_request_error");
++    }
++    cursor = path.dirname(cursor);
++  }
++}
++
++export function adminFeatureSettings(config: GatewayConfig) {
++  const rootsRaw = process.env.WORKSPACE_SYNC_ROOTS_JSON;
++  let roots: Array<{ label: string; absPath: string }> = [];
++  if (typeof rootsRaw === "string" && rootsRaw.trim()) {
++    try {
++      const parsed: unknown = JSON.parse(rootsRaw);
++      if (Array.isArray(parsed)) {
++        roots = parsed
++          .filter((r): r is { label: string; absPath: string } =>
++            !!r && typeof r === "object" &&
++            typeof (r as { label?: unknown }).label === "string" &&
++            typeof (r as { absPath?: unknown }).absPath === "string")
++          .map((r) => ({ label: r.label, absPath: r.absPath }));
++      }
++    } catch {
++      // Ignore malformed roots; UI shows an empty list rather than a broken config.
++    }
++  }
++  const enabledRaw = (process.env.WORKSPACE_SYNC_ENABLED || "").trim().toLowerCase();
++  return {
++    outpostLocalToolsEnabled: config.outpostLocalToolsEnabled === true,
++    outpostLocalToolsExecute: config.outpostLocalToolsExecute === true,
++    outpostLocalToolMaxRounds: config.outpostLocalToolMaxRounds,
++    workspaceSyncEnabled: enabledRaw === "true" || enabledRaw === "1" || enabledRaw === "yes",
++    workspaceSyncRoots: roots,
++    workspaceSyncProjects: roots.map((root) => ({
++      label: root.label,
++      absPath: root.absPath,
++      projectId: deriveProjectId(root),
++    })),
++  };
++}
++
+ /**
+  * Isolated Web Console & Management API handler (`src/web/admin-routes.ts`).
+  * Completely decoupled from the core OpenAI / Claude protocol proxy pipeline (`src/server.ts`).
+@@ -284,11 +533,11 @@ export async function tryHandleWebAdminRoute(
+       settings: {
+         ...keyPool.getSettings(),
+         defaultCustomAgentPrompt: DEFAULT_CODING_AGENT_INSTRUCTIONS,
++        features: adminFeatureSettings(config),
+       },
+       runtime: engine.runtimeStats(),
+       groups: keyPool.listGroupSummaries(clientKeys.countByAccountGroup()),
+-      keyPool: keyPool.statusSnapshot(),
+-      affinities: keyPool.affinitySnapshot()
++      keyPool: keyPool.statusSnapshot()
+     });
+     return true;
+   }
+@@ -318,11 +567,11 @@ export async function tryHandleWebAdminRoute(
+       settings: {
+         ...keyPool.getSettings(),
+         defaultCustomAgentPrompt: DEFAULT_CODING_AGENT_INSTRUCTIONS,
++        features: adminFeatureSettings(config),
+       },
+       runtime: engine.runtimeStats(),
+       groups: keyPool.listGroupSummaries(clientKeys.countByAccountGroup()),
+       keyPool: keyPool.statusSnapshot(),
+-      affinities: keyPool.affinitySnapshot(),
+       gatewaySessionUsage: usageTracker.snapshot()
+     });
+     return true;
+@@ -335,6 +584,124 @@ export async function tryHandleWebAdminRoute(
+   // All `/v1/admin/*` routes below require Admin Auth
+   adminAuth.requireAdminAuth(req, extractClientCredential(req));
+ 
++  // 5b. Portable config export/import. Metadata only — no credentials leave the gateway.
++  if (route === "/v1/admin/config/export" && req.method === "GET") {
++    const doc = buildConfigExport({
++      captureSettings: () => captureSwitchableSettings(config, keyPool, modelAccess),
++      disabledModels: () => modelAccess.disabledSnapshot(),
++    });
++    sendJson(res, 200, doc);
++    return true;
++  }
++
++  if (route === "/v1/admin/config/import" && req.method === "POST") {
++    const body = await readJsonBody(req, config.maxBodyBytes);
++    let doc;
++    try {
++      doc = parseConfigExport(body);
++    } catch (err) {
++      throw new GatewayError(err instanceof Error ? err.message : "Invalid config export.", 400, "invalid_request_error");
++    }
++    // Import applies settings atomically from the caller's perspective: all writes go through the
++    // same validated paths as the settings endpoint.
++    if (Object.keys(doc.settings).length > 0) applySwitchableSettings(doc.settings, config, keyPool, modelAccess);
++    if (Array.isArray(doc.disabledModels)) modelAccess.setDisabledModels(doc.disabledModels);
++    engine.invalidateWarmSessionsAll({ keepStandby: true });
++    sendJson(res, 200, {
++      ok: true,
++      appliedSettings: Object.keys(doc.settings).length > 0,
++      disabledModels: doc.disabledModels.length,
++    });
++    return true;
++  }
++
++  // Local outpost tools. Errors from the outpost are sanitized before being surfaced so that
++  // no instance token / JWT / credential-bearing URL can leak through the admin API.
++  const localOutpostError = (action: string, err: unknown): GatewayError => {
++    const raw = err instanceof Error ? err.message : typeof err === "string" ? err : "";
++    // The outpost client never puts its instance token in error messages, but redact
++    // credential-shaped values (Bearer tokens and key=value secrets) defensively.
++    const detail = raw
++      .replace(/Bearer\s+[A-Za-z0-9._~+/=-]+/gi, "Bearer [redacted]")
++      .replace(/\b(token|jwt|secret|password|authorization)\s*[:=]\s*\S+/gi, "$1=[redacted]")
++      .trim();
++    const safeDetail = detail.length > 300 ? `${detail.slice(0, 300)}…` : detail;
++    return new GatewayError(
++      `Outpost ${action} failed${safeDetail ? `: ${safeDetail}` : "."}`,
++      502,
++      "outpost_unavailable",
++    );
++  };
++
++  if (route.startsWith("/v1/admin/outpost/")) {
++    if (config.outpostLocalToolsEnabled !== true) {
++      throw new GatewayError("Outpost local tools are disabled.", 403, "outpost_tools_disabled");
++    }
++    if (req.method !== "GET" && config.outpostLocalToolsExecute !== true) {
++      throw new GatewayError("Outpost local tool execution is disabled.", 403, "outpost_execution_disabled");
++    }
++  }
++
++  if (route === "/v1/admin/outpost/local-tools" && req.method === "GET") {
++    // `?force=1` bypasses the discovery cache so the console's refresh button really re-probes the
++    // outpost after a restart or an allowed-folder change.
++    const forceRefresh = new URL(req.url || "/", "http://localhost").searchParams.get("force") === "1";
++    let tools;
++    try {
++      tools = await getOutpostLocalToolDefinitions({ forceRefresh });
++    } catch (err) {
++      throw localOutpostError("local tool listing", err);
++    }
++    sendJson(res, 200, { enabled: true, tools });
++    return true;
++  }
++
++  if (route === "/v1/admin/outpost/invoke" && req.method === "POST") {
++    const body = await readJsonBody(req, config.maxBodyBytes);
++    if (!isRecord(body)) throw new GatewayError("JSON object expected.", 400, "invalid_request_error");
++    const toolName = typeof body.tool_name === "string" ? body.tool_name.trim() : "";
++    if (!toolName) throw new GatewayError("`tool_name` must be a non-empty string.", 400, "invalid_request_error");
++    if (!isRecord(body.arguments)) {
++      throw new GatewayError("`arguments` must be a JSON object.", 400, "invalid_request_error");
++    }
++    let result: unknown;
++    try {
++      result = await invokeOutpostLocalTool(toolName, body.arguments);
++    } catch (err) {
++      throw localOutpostError(`local tool '${toolName}' invocation`, err);
++    }
++    sendJson(res, 200, { success: true, result });
++    return true;
++  }
++
++  if (route === "/v1/admin/outpost/allowed-folders" && req.method === "GET") {
++    let result: unknown;
++    try {
++      result = await getOutpostAllowedFolders();
++    } catch (err) {
++      throw localOutpostError("allowed folder listing", err);
++    }
++    sendJson(res, 200, result);
++    return true;
++  }
++
++  if (route === "/v1/admin/outpost/allowed-folders" && req.method === "POST") {
++    const body = await readJsonBody(req, config.maxBodyBytes);
++    if (!isRecord(body)) throw new GatewayError("JSON object expected.", 400, "invalid_request_error");
++    const folderPath = typeof body.path === "string" ? body.path.trim() : "";
++    if (!folderPath) throw new GatewayError("`path` must be a non-empty string.", 400, "invalid_request_error");
++    // Resolve links as well as `..`: a junction to C:\ is just as dangerous as typing C:\.
++    assertConcreteOutpostFolder(folderPath);
++    let result: unknown;
++    try {
++      result = await allowOutpostFolder(folderPath);
++    } catch (err) {
++      throw localOutpostError("allow folder", err);
++    }
++    sendJson(res, 200, { success: true, result });
++    return true;
++  }
++
+   // 5. Routing & Password Settings
+   if (route === "/v1/admin/settings" && req.method === "POST") {
+     const body = await readJsonBody(req, config.maxBodyBytes);
+@@ -343,8 +710,6 @@ export async function tryHandleWebAdminRoute(
+     if (body.lbStrategy === "quota-aware" || body.lbStrategy === "least-busy" || body.lbStrategy === "round-robin") {
+       patch.lbStrategy = body.lbStrategy;
+     }
+-    if (typeof body.sessionAffinityEnabled === "boolean") patch.sessionAffinityEnabled = body.sessionAffinityEnabled;
+-    if (typeof body.sessionAffinityTtlSeconds === "number") patch.sessionAffinityTtlSeconds = body.sessionAffinityTtlSeconds;
+     if (typeof body.autoDisableExhaustedKeys === "boolean") patch.autoDisableExhaustedKeys = body.autoDisableExhaustedKeys;
+     if (typeof body.incognitoMode === "boolean") {
+       patch.incognitoMode = body.incognitoMode;
+@@ -421,6 +786,59 @@ export async function tryHandleWebAdminRoute(
+     if (typeof body.chatAgentId === "string") {
+       patch.chatAgentId = body.chatAgentId;
+     }
++
++    // Feature flags: local tools and workspace sync.
++    // These live in process.env / the .env file rather than the key pool settings.
++    const envUpdates: Record<string, string | undefined> = {};
++    if (typeof body.outpostLocalToolsEnabled === "boolean") {
++      config.outpostLocalToolsEnabled = body.outpostLocalToolsEnabled;
++      process.env.OUTPOST_LOCAL_TOOLS_ENABLED = String(body.outpostLocalToolsEnabled);
++      envUpdates.OUTPOST_LOCAL_TOOLS_ENABLED = String(body.outpostLocalToolsEnabled);
++    }
++    if (typeof body.outpostLocalToolsExecute === "boolean") {
++      config.outpostLocalToolsExecute = body.outpostLocalToolsExecute;
++      process.env.OUTPOST_LOCAL_TOOLS_EXECUTE = String(body.outpostLocalToolsExecute);
++      envUpdates.OUTPOST_LOCAL_TOOLS_EXECUTE = String(body.outpostLocalToolsExecute);
++    }
++    if (body.outpostLocalToolMaxRounds !== undefined) {
++      const raw = body.outpostLocalToolMaxRounds;
++      const rounds = typeof raw === "number" ? raw : typeof raw === "string" && /^\d+$/.test(raw.trim()) ? Number(raw) : Number.NaN;
++      if (!Number.isSafeInteger(rounds) || rounds < 1 || rounds > MAX_OUTPOST_LOCAL_TOOL_ROUNDS) {
++        throw new GatewayError(
++          `outpostLocalToolMaxRounds must be an integer between 1 and ${MAX_OUTPOST_LOCAL_TOOL_ROUNDS}.`,
++          400,
++          "invalid_request_error",
++        );
++      }
++      config.outpostLocalToolMaxRounds = rounds;
++      process.env.OUTPOST_LOCAL_TOOL_MAX_ROUNDS = String(rounds);
++      envUpdates.OUTPOST_LOCAL_TOOL_MAX_ROUNDS = String(rounds);
++    }
++
++    if (typeof body.workspaceSyncEnabled === "boolean") {
++      process.env.WORKSPACE_SYNC_ENABLED = String(body.workspaceSyncEnabled);
++      envUpdates.WORKSPACE_SYNC_ENABLED = String(body.workspaceSyncEnabled);
++    }
++    if (body.workspaceSyncRoots !== undefined) {
++      const parsedRoots = parseWorkspaceSyncRootsInput(body.workspaceSyncRoots);
++      const rootsJson = JSON.stringify(parsedRoots);
++      process.env.WORKSPACE_SYNC_ROOTS_JSON = rootsJson;
++      envUpdates.WORKSPACE_SYNC_ROOTS_JSON = rootsJson;
++    }
++    // Runtime settings and disk settings are separate facts. Reporting success when .env could not
++    // be written makes a user believe the change survives a restart when it will silently revert.
++    let featureSettingsPersisted = true;
++    if (Object.keys(envUpdates).length > 0) {
++      featureSettingsPersisted = persistEnvKeys(config.envFilePath, envUpdates);
++      if (!featureSettingsPersisted) {
++        throw new GatewayError(
++          "Settings were applied for this process, but could not be saved to .env; they will not survive a restart.",
++          500,
++          "persistence_error",
++        );
++      }
++    }
++
+     const prevSettings = keyPool.getSettings();
+     keyPool.updateSettings(patch);
+     const nextSettings = keyPool.getSettings();
+@@ -448,20 +866,16 @@ export async function tryHandleWebAdminRoute(
+     }
+     sendJson(res, 200, {
+       ok: true,
++      settingsPersisted: featureSettingsPersisted,
+       settings: {
+         ...keyPool.getSettings(),
+         defaultCustomAgentPrompt: DEFAULT_CODING_AGENT_INSTRUCTIONS,
++        features: adminFeatureSettings(config),
+       },
+     });
+     return true;
+   }
+ 
+-  if (route === "/v1/admin/affinity/clear" && req.method === "POST") {
+-    keyPool.clearAffinity();
+-    sendJson(res, 200, { ok: true });
+-    return true;
+-  }
+-
+   if (route === "/v1/admin/password" && req.method === "POST") {
+     const body = await readJsonBody(req, 16_384);
+     const newPassword = isRecord(body) && typeof body.newPassword === "string" ? body.newPassword : "";
+@@ -687,6 +1101,7 @@ export async function tryHandleWebAdminRoute(
+       maxRequests: body.maxRequests,
+       maxConcurrent: body.maxConcurrent,
+       perIpMaxConcurrent: body.perIpMaxConcurrent,
++      maxTokenBudget: body.maxTokenBudget,
+       expiresAt: body.expiresAt
+     });
+     if (view.accountGroup) {
+@@ -709,6 +1124,78 @@ export async function tryHandleWebAdminRoute(
+     return true;
+   }
+ 
++  /**
++   * Rotate a client key: create a replacement and move the conversation history across.
++   *
++   * Without this, rotating a leaked key silently orphaned all of that client's state — the scope IS
++   * the key id, so the new key started with zero replayed history, and the user experienced it as
++   * "the gateway forgot everything". Rotation is a CREDENTIAL change, not a change of user. A
++   * brand-new key meant for someone else must NOT inherit anything, which is why this is an
++   * explicit action rather than automatic on create/delete.
++   *
++   * The old key is disabled by default (not deleted): its data has already moved, and keeping the
++   * record lets the operator verify the rotation before removing it.
++   */
++  const clientKeyRotateMatch = /^\/v1\/admin\/client-keys\/(gk_[a-f0-9]+)\/rotate$/.exec(route);
++  if (clientKeyRotateMatch && req.method === "POST") {
++    const oldKeyId = clientKeyRotateMatch[1]!;
++    const existing = clientKeys.listKeys().find((k) => k.id === oldKeyId);
++    if (!existing) throw new GatewayError(`Client key '${oldKeyId}' not found.`, 404, "not_found");
++    const body = await readJsonBody(req, config.maxBodyBytes);
++    if (!isRecord(body)) throw new GatewayError("JSON object expected.", 400, "invalid_request_error");
++    const lang = resolveAdminLang(req);
++    const { view, rawToken } = clientKeys.createKey({
++      name: typeof body.name === "string" && body.name.trim()
++        ? body.name
++        : (lang === "zh" ? `${existing.name}（轮换）` : `${existing.name} (rotated)`),
++      customToken: typeof body.customToken === "string" ? body.customToken : undefined,
++      enabled: true,
++      allowAllModels: existing.allowAllModels,
++      allowedModels: [...existing.allowedModels],
++      accountGroup: existing.accountGroup,
++      maxRequests: existing.maxRequests,
++      maxConcurrent: existing.maxConcurrent,
++      perIpMaxConcurrent: existing.perIpMaxConcurrent,
++      expiresAt: existing.expiresAt,
++    });
++    if (view.accountGroup) keyPool.createGroup(view.accountGroup);
++
++    const migrated = engine.migrateClientScope(oldKeyId, view.id);
++
++    // Disable the old credential unless the caller explicitly keeps it alive. Its data is already
++    // re-pointed, so leaving it enabled would let a leaked key keep working against the same state.
++    const keepOldEnabled = body.keepOldKeyEnabled === true;
++    if (!keepOldEnabled) {
++      clientKeys.updateKey(oldKeyId, { enabled: false });
++    }
++    const removeOld = body.removeOldKey === true;
++    if (removeOld) clientKeys.deleteKey(oldKeyId);
++
++    console.warn(
++      JSON.stringify({
++        event: "client_key_rotated",
++        oldKeyId,
++        newKeyId: view.id,
++        conversationsMoved: migrated.conversations,
++        oldKeyDisabled: !keepOldEnabled,
++        oldKeyRemoved: removeOld,
++      }),
++    );
++
++    sendJson(res, 200, {
++      ok: true,
++      key: view,
++      rawToken,
++      previousKeyId: oldKeyId,
++      migrated,
++      oldKeyDisabled: !keepOldEnabled,
++      oldKeyRemoved: removeOld,
++      clientKeys: clientKeys.listKeys(),
++      groups: keyPool.listGroupSummaries(clientKeys.countByAccountGroup()),
++    });
++    return true;
++  }
++
+   const clientKeyMatch = /^\/v1\/admin\/client-keys\/(gk_[a-f0-9]+)$/.exec(route);
+   if (clientKeyMatch) {
+     const keyId = clientKeyMatch[1]!;
+@@ -739,6 +1226,7 @@ export async function tryHandleWebAdminRoute(
+         ...(body.maxRequests !== undefined ? { maxRequests: body.maxRequests } : {}),
+         ...(body.maxConcurrent !== undefined ? { maxConcurrent: body.maxConcurrent } : {}),
+         ...(body.perIpMaxConcurrent !== undefined ? { perIpMaxConcurrent: body.perIpMaxConcurrent } : {}),
++        ...(body.maxTokenBudget !== undefined ? { maxTokenBudget: body.maxTokenBudget } : {}),
+         ...(body.expiresAt !== undefined ? { expiresAt: body.expiresAt } : {}),
+         ...(body.resetRequests === true ? { resetRequests: true } : {})
+       });
+@@ -817,6 +1305,35 @@ export async function tryHandleWebAdminRoute(
+     }
+   };
+ 
++  // Fire-and-forget: never block / never change the account-add response shape.
++  const scheduleWorkspaceSync = (rawSlotIds: string[]): void => {
++    const roots = parseWorkspaceSyncRoots(process.env.WORKSPACE_SYNC_ROOTS_JSON);
++    if (!workspaceSyncHookEnabled(process.env) || roots.length === 0 || rawSlotIds.length === 0) return;
++    const accountIds = Array.from(new Set(rawSlotIds.map((id) => keyPool.resolveSlotId(id)).filter(Boolean)));
++    if (accountIds.length === 0) return;
++    void scheduleWorkspaceSyncForAccounts({
++      enabled: true,
++      roots,
++      dataDir: config.dataDir,
++      accountIds,
++      getRawKeyByAccountId: (id) => keyPool.allManagedKeys().find((k) => k.slotId === id)?.rawKey,
++      getProxyUrlByAccountId: (id) => keyPool.allManagedKeys().find((k) => k.slotId === id)?.proxyUrl,
++      signal: abortSignal,
++      logger: (ev) => {
++        // Emit only aggregate counters / reason codes — never paths or credentials.
++        const event = typeof ev?.event === "string" ? ev.event : "workspace-sync";
++        const summary = {
++          event,
++          accounts: ev?.accounts,
++          skippedAccounts: ev?.skippedAccounts,
++          reason: ev?.reason,
++          error: typeof ev?.error === "string" ? redactSecrets(String(ev.error)).slice(0, 200) : undefined,
++        };
++        console.error("[workspace-sync]", JSON.stringify(summary));
++      },
++    }).catch(() => undefined);
++  };
++
+   if (route === "/v1/admin/keys" && req.method === "POST") {
+     const body = await readJsonBody(req, config.maxBodyBytes);
+     if (!isRecord(body) || typeof body.apiKey !== "string") {
+@@ -832,6 +1349,7 @@ export async function tryHandleWebAdminRoute(
+       await ctx.syncKeyQuotas({ includeDisabled: false }).catch(() => undefined);
+       scheduleEagerEnsureAgents([keyPool.resolveSlotId(slot.slotId)]);
+     }
++    scheduleWorkspaceSync([slot.slotId]);
+     sendJson(res, 200, {
+       ok: true,
+       slot,
+@@ -965,21 +1483,22 @@ export async function tryHandleWebAdminRoute(
+       );
+     }
+     await ctx.syncKeyQuotas({ includeDisabled: false }).catch(() => undefined);
++    let finalSlotIds = Array.from(new Set(allImportedSlotIds.map((id) => keyPool.resolveSlotId(id))));
+     if (newlyAddedSlotIds.length > 0) {
+       const dedup = keyPool.dedupeImportedOAuthSlots(newlyAddedSlotIds);
+       if (dedup.mergedCount > 0) {
+         updatedCount += dedup.mergedCount;
+         addedCount = Math.max(0, addedCount - dedup.mergedCount);
++        finalSlotIds = Array.from(new Set(finalSlotIds.map((id) => keyPool.resolveSlotId(id))));
+       }
+     }
+     const postSlots = keyPool.statusSnapshot();
+-    const eagerAgentIds = Array.from(new Set(allImportedSlotIds.map((id) => keyPool.resolveSlotId(id)))).filter(
+-      (id) => {
+-        const s = postSlots.find((x) => x.slotId === id);
+-        return Boolean(s && s.enabled && !s.chatAgentId);
+-      },
+-    );
++    const eagerAgentIds = finalSlotIds.filter((id) => {
++      const s = postSlots.find((x) => x.slotId === id);
++      return Boolean(s && s.enabled && !s.chatAgentId);
++    });
+     scheduleEagerEnsureAgents(eagerAgentIds);
++    scheduleWorkspaceSync(finalSlotIds);
+     sendJson(res, 200, {
+       ok: true,
+       imported,
+@@ -1211,6 +1730,7 @@ export async function tryHandleWebAdminRoute(
+           const added = keyPool.addKey(serializeOAuthCredential(oauthCred), true, autoLabel);
+           void ctx.syncKeyQuotas({ includeDisabled: false }).catch(() => undefined);
+           scheduleEagerEnsureAgents([added.slotId]);
++          scheduleWorkspaceSync([added.slotId]);
+         } catch { }
+       },
+     });
+@@ -1265,6 +1785,7 @@ export async function tryHandleWebAdminRoute(
+           );
+           if (enabled) void ctx.syncKeyQuotas({ includeDisabled: false }).catch(() => undefined);
+           scheduleEagerEnsureAgents([added.slotId]);
++          scheduleWorkspaceSync([added.slotId]);
+         } catch { }
+       },
+     });
+@@ -1312,6 +1833,7 @@ export async function tryHandleWebAdminRoute(
+     );
+     if (enabled) await ctx.syncKeyQuotas({ includeDisabled: false }).catch(() => undefined);
+     scheduleEagerEnsureAgents([keyPool.resolveSlotId(slot.slotId)]);
++    scheduleWorkspaceSync([slot.slotId]);
+     sendJson(res, 200, { ok: true, slot, keyPool: keyPool.statusSnapshot() });
+     return true;
+   }
+diff --git a/src/web/dashboard-ui.ts b/src/web/dashboard-ui.ts
+index c32c900..cecaec8 100644
+--- a/src/web/dashboard-ui.ts
++++ b/src/web/dashboard-ui.ts
+@@ -13,6 +13,7 @@ import { DASHBOARD_CLIENT_CREDS_SCRIPT } from "./dashboard/client-creds.js";
+ import { DASHBOARD_CLIENT_VIEWS_SCRIPT } from "./dashboard/client-views.js";
+ import { DASHBOARD_CLIENT_ACCOUNTS_SCRIPT } from "./dashboard/client-accounts.js";
+ import { DASHBOARD_CLIENT_SETTINGS_SCRIPT } from "./dashboard/client-settings.js";
++import { DASHBOARD_CLIENT_ENHANCE_SCRIPT } from "./dashboard/client-enhance.js";
+ 
+ export function renderDashboardHtml(dashboardPath = "/dashboard", nonce = ""): string {
+   const serializedDashPath = JSON.stringify(dashboardPath).replace(/</g, "\\u003c");
+@@ -23,6 +24,7 @@ export function renderDashboardHtml(dashboardPath = "/dashboard", nonce = ""): s
+     DASHBOARD_CLIENT_VIEWS_SCRIPT,
+     DASHBOARD_CLIENT_ACCOUNTS_SCRIPT,
+     DASHBOARD_CLIENT_SETTINGS_SCRIPT,
++    DASHBOARD_CLIENT_ENHANCE_SCRIPT,
+   ].join("\n");
+ 
+   return `<!DOCTYPE html>
+diff --git a/src/web/dashboard/client-core.ts b/src/web/dashboard/client-core.ts
+index 24ef9d7..1a3d57b 100644
+--- a/src/web/dashboard/client-core.ts
++++ b/src/web/dashboard/client-core.ts
+@@ -1045,6 +1045,8 @@ export const DASHBOARD_CLIENT_CORE_SCRIPT = `    function applyTheme(t) {
+ 
+       const usage = data.gatewaySessionUsage || data;
+       const settings = data.settings || {};
++      window.__consoleFeatures = settings.features || null;
++      if (typeof window.__syncAqEnhance === "function") window.__syncAqEnhance(window.__consoleFeatures);
+       window.__globalChatAgentId = settings.chatAgentId || "";
+       const affinities = data.affinities || [];
+       const tot = usage.totals || {};
+diff --git a/src/web/dashboard/client-enhance.ts b/src/web/dashboard/client-enhance.ts
+new file mode 100644
+index 0000000..d2e75c3
+--- /dev/null
++++ b/src/web/dashboard/client-enhance.ts
+@@ -0,0 +1,137 @@
++/**
++ * "AWS Quick 增强" console section: the gateway-local capabilities that are NOT part of upstream
++ * v0.1.32's own UI — local tool autonomy.
++ *
++ * Rendered inside the "路由与亲和策略" pane as one collapsible box (`#aqEnhanceBox`) so the console
++ * keeps upstream's six top-level tabs while still exposing the local features.
++ *
++ * All endpoints used here already exist in `admin-routes.ts`; this module is presentation + wiring
++ * only, no server behaviour is duplicated.
++ */
++export const DASHBOARD_CLIENT_ENHANCE_SCRIPT = `
++    // ── AWS Quick 增强：折叠区开关 ─────────────────────────────────────────────
++    (function wireAqEnhanceCollapse() {
++      const box = $("aqEnhanceBox");
++      const btn = $("aqEnhanceToggleBtn");
++      const body = $("aqEnhanceBody");
++      if (!box || !btn || !body) return;
++      const stored = (() => {
++        try { return localStorage.getItem("aq_enhance_open") === "1"; } catch { return false; }
++      })();
++      function apply(open) {
++        box.classList.toggle("open", open);
++        btn.setAttribute("aria-expanded", open ? "true" : "false");
++        body.style.display = open ? "block" : "none";
++        try { localStorage.setItem("aq_enhance_open", open ? "1" : "0"); } catch {}
++      }
++      apply(stored);
++      btn.onclick = () => apply(!box.classList.contains("open"));
++    })();
++
++    // ── 本地工具自主 ─────────────────────────────────────────────────────────
++    // One switch for the whole capability: discovery, gateway-side execution and the round cap.
++    // The probe only reports HOW MANY tools are available — individual names stay out of the UI.
++    async function aqLoadOutpostTools(force) {
++      const status = $("outpostToolsStatus");
++      const on = $("cfgOutpostToolsEnabled") ? $("cfgOutpostToolsEnabled").checked : false;
++      if (!on) { aqSyncOutpostControls(); return; }
++      if (status) { status.textContent = tr("正在探测…", "Probing..."); status.style.color = "var(--fg-muted)"; }
++      try {
++        const data = await api("/v1/admin/outpost/local-tools" + (force ? "?force=1" : ""));
++        const tools = Array.isArray(data.tools) ? data.tools : [];
++        if (status) {
++          status.textContent = tools.length
++            ? tools.length + tr(" 个工具可用", " tools available")
++            : tr("暂未发现本地工具（本地 agent 可能未就绪）", "No local tools yet (local agent may be unavailable)");
++          status.style.color = tools.length ? "var(--fg-muted)" : "var(--warn, var(--fg-muted))";
++        }
++      } catch (e) {
++        if (status) {
++          status.textContent = tr("探测失败：", "Probe failed: ") + String(e.message || "").slice(0, 120);
++          status.style.color = "var(--err)";
++        }
++      }
++    }
++    function aqFillOutpost(features) {
++      if (!features) return;
++      // Backend keeps two flags (discover / execute); the console shows one. Either one off = off.
++      if ($("cfgOutpostToolsEnabled")) {
++        $("cfgOutpostToolsEnabled").checked =
++          features.outpostLocalToolsEnabled === true && features.outpostLocalToolsExecute === true;
++      }
++      if ($("cfgOutpostMaxRounds") && Number.isSafeInteger(features.outpostLocalToolMaxRounds)) {
++        $("cfgOutpostMaxRounds").value = String(features.outpostLocalToolMaxRounds);
++      }
++      aqSyncOutpostControls();
++    }
++    function aqSyncOutpostControls() {
++      const on = $("cfgOutpostToolsEnabled") ? $("cfgOutpostToolsEnabled").checked : false;
++      if ($("outpostRefreshBtn")) $("outpostRefreshBtn").disabled = !on;
++      if ($("cfgOutpostMaxRounds")) $("cfgOutpostMaxRounds").disabled = !on;
++      const status = $("outpostToolsStatus");
++      if (status && !on) {
++        status.textContent = tr("已关闭：不发现、不代执行本地工具。", "Off: local tools are neither discovered nor executed.");
++        status.style.color = "var(--fg-muted)";
++      }
++    }
++    async function aqSaveOutpost(patch) {
++      try {
++        const res = await api("/v1/admin/settings", { method: "POST", body: JSON.stringify(patch) });
++        const features = (res && (res.features || (res.settings && res.settings.features))) || null;
++        if (features) aqFillOutpost(features);
++        return features;
++      } catch (e) { notify(e.message, true); return null; }
++    }
++    if ($("cfgOutpostToolsEnabled")) {
++      $("cfgOutpostToolsEnabled").onchange = async () => {
++        const on = $("cfgOutpostToolsEnabled").checked;
++        aqSyncOutpostControls();
++        const features = await aqSaveOutpost({ outpostLocalToolsEnabled: on, outpostLocalToolsExecute: on });
++        if (!features) return;
++        notify(on
++          ? tr("已开启本地工具自主：网关发现并代执行本地工具。", "Local tool autonomy enabled: the gateway discovers and runs local tools.")
++          : tr("已关闭本地工具自主。", "Local tool autonomy disabled."));
++        if (on) void aqLoadOutpostTools(true);
++      };
++    }
++    if ($("cfgOutpostMaxRounds")) {
++      let outpostRoundsTimer = null;
++      const commitRounds = () => {
++        const raw = Number($("cfgOutpostMaxRounds").value);
++        const rounds = Number.isFinite(raw) ? Math.max(1, Math.min(32, Math.round(raw))) : 12;
++        $("cfgOutpostMaxRounds").value = String(rounds);
++        void aqSaveOutpost({ outpostLocalToolMaxRounds: rounds });
++      };
++      $("cfgOutpostMaxRounds").addEventListener("input", () => {
++        if (outpostRoundsTimer) clearTimeout(outpostRoundsTimer);
++        outpostRoundsTimer = setTimeout(() => { outpostRoundsTimer = null; commitRounds(); }, 600);
++      });
++      $("cfgOutpostMaxRounds").addEventListener("change", () => {
++        if (outpostRoundsTimer) { clearTimeout(outpostRoundsTimer); outpostRoundsTimer = null; }
++        commitRounds();
++      });
++    }
++    if ($("outpostRefreshBtn")) $("outpostRefreshBtn").onclick = () => void aqLoadOutpostTools(true);
++
++    // console 数据每轮刷新都会带回 features；提供单一入口把开关状态同步到界面。
++    window.__syncAqEnhance = function (features) {
++      aqFillOutpost(features);
++    };
++
++    // 首次渲染：只在折叠区展开时拉数据，避免给每次打开路由页都加请求。
++    (function bootAqEnhance() {
++      const box = $("aqEnhanceBox");
++      if (!box || !box.classList.contains("open")) return;
++      void aqLoadOutpostTools(false);
++    })();
++    document.addEventListener("click", function (ev) {
++      const t = ev.target;
++      if (!t || !t.closest) return;
++      if (!t.closest("#aqEnhanceToggleBtn")) return;
++      window.setTimeout(function () {
++        const box = $("aqEnhanceBox");
++        if (!box || !box.classList.contains("open")) return;
++        void aqLoadOutpostTools(false);
++      }, 30);
++    });
++`;
+diff --git a/src/web/dashboard/client-views.ts b/src/web/dashboard/client-views.ts
+index 1fd429f..ffc4841 100644
+--- a/src/web/dashboard/client-views.ts
++++ b/src/web/dashboard/client-views.ts
+@@ -877,6 +877,7 @@ export const DASHBOARD_CLIENT_VIEWS_SCRIPT = `    // ==================== REQUES
+           '<td class="ops-cell"><div class="ops-stack">' +
+             '<button class="btn-xs" data-click="selectCkForConnect" data-arg="' + esc(k.id) + '">' + esc(tr('接入', 'Connect')) + '</button>' +
+             '<button class="btn-xs" data-click="openEditCkModal" data-arg="' + esc(k.id) + '">' + esc(tr('编辑', 'Edit')) + '</button>' +
++            '<button class="btn-xs" data-click="rotateCk" data-arg="' + esc(k.id) + '" title="' + esc(tr('新建一把密钥，把对话历史迁过去', 'Issue a new key and move the conversation history to it')) + '">' + esc(tr('轮换', 'Rotate')) + '</button>' +
+             (k.maxRequests != null && st.requests > 0 ? '<button class="btn-xs" data-click="resetCkUsedCount" data-arg="' + esc(k.id) + '">' + esc(tr('重置次数', 'Reset')) + '</button>' : '') +
+             '<button class="btn-xs btn-danger" data-click="deleteCk" data-arg="' + esc(k.id) + '">' + esc(tr('删除', 'Delete')) + '</button>' +
+           '</div></td>' +
+@@ -1109,4 +1110,37 @@ export const DASHBOARD_CLIENT_VIEWS_SCRIPT = `    // ==================== REQUES
+         await loadClientKeys();
+       } catch (e) { notify(e.message, true); }
+     };
++
++    /**
++     * Rotate a sub-key: issue a replacement and migrate this key's conversation ledger to it.
++     * Rotating because a key leaked must NOT cost the user their history — that was the original
++     * bug (new key started with zero replay, i.e. "the gateway forgot everything"). The old key is
++     * disabled rather than deleted so the operator can verify first.
++     */
++    window.rotateCk = async (id) => {
++      const target = clientKeysCache.find((k) => k.id === id);
++      const ok = await uiConfirm({
++        title: tr("轮换网关子密钥", "Rotate Gateway Sub-Key"),
++        desc: tr(
++          "将新建一把子密钥，并把「" + (target ? target.name : id) + "」的对话账本迁移过去。旧密钥默认停用（不删除），确认无误后可手动删除。",
++          "A new sub-key will be issued and this key's conversation ledger will move to it. The old key is disabled (not deleted) so you can verify first."
++        ),
++        okText: tr("确认轮换", "Rotate"),
++        danger: false
++      });
++      if (!ok) return;
++      try {
++        const res = await api("/v1/admin/client-keys/" + id + "/rotate", {
++          method: "POST",
++          body: JSON.stringify({}),
++        });
++        const raw = res && res.rawToken ? String(res.rawToken) : "";
++        notify(
++          raw
++            ? tr("已轮换。新密钥：" + raw + "（请立即保存）", "Rotated. New key: " + raw + " (save it now)")
++            : tr("已轮换。", "Rotated.")
++        );
++        await loadClientKeys();
++      } catch (e) { notify(e.message, true); }
++    };
+ `;
+diff --git a/src/web/dashboard/markup.ts b/src/web/dashboard/markup.ts
+index b789b81..7605bdf 100644
+--- a/src/web/dashboard/markup.ts
++++ b/src/web/dashboard/markup.ts
+@@ -682,6 +682,36 @@ export const DASHBOARD_MARKUP = `
+             </div>
+           </div>
+ 
++          <!-- AWS Quick 增强：网关本地能力（本地工具） -->
++          <div class="panel-box adv-collapse-box" id="aqEnhanceBox">
++            <button type="button" class="adv-collapse-hdr" id="aqEnhanceToggleBtn" aria-expanded="false" aria-controls="aqEnhanceBody">
++              <span class="adv-collapse-left">
++                <svg class="adv-collapse-chev" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="9 6 15 12 9 18"/></svg>
++                <span class="adv-collapse-title">AWS Quick增强</span>
++                <span class="adv-collapse-count">1 项</span>
++              </span>
++              <span class="adv-collapse-summary" id="aqEnhanceSummary">本地工具</span>
++            </button>
++            <div class="adv-collapse-body" id="aqEnhanceBody">
++
++              <!-- 本地工具自主 -->
++              <div class="setting-row">
++                <div class="setting-info">
++                  <h3>本地工具自主</h3>
++                  <p>网关自动发现本机可用工具并代替模型执行，结果直接回灌给模型；账号只走流量，不参与工具执行。</p>
++                </div>
++                <div style="display:flex;align-items:center;gap:12px;flex-shrink:0;">
++                  <button type="button" class="btn-xs" id="outpostRefreshBtn">刷新工具</button>
++                  <span id="outpostToolsStatus" class="mono" style="font-size:11.5px;color:var(--fg-muted);white-space:nowrap;">— 个工具</span>
++                  <label for="cfgOutpostMaxRounds" style="font-size:12px;color:var(--fg-muted);">轮次上限</label>
++                  <input id="cfgOutpostMaxRounds" type="number" min="1" max="32" step="1" value="12" style="width:78px;" class="mono" aria-label="代执行轮次上限" />
++                  <label class="switch"><input type="checkbox" id="cfgOutpostToolsEnabled" role="switch" checked aria-label="开启本地工具自主" /><span class="slider"></span></label>
++                </div>
++              </div>
++
++            </div>
++          </div>
++
+           <div class="panel-box">
+             <div class="panel-hdr">
+               <div>
+diff --git a/test/admin-security-round3.test.ts b/test/admin-security-round3.test.ts
+new file mode 100644
+index 0000000..ef2aeb9
+--- /dev/null
++++ b/test/admin-security-round3.test.ts
+@@ -0,0 +1,75 @@
++import assert from "node:assert/strict";
++import fs from "node:fs";
++import http from "node:http";
++import net from "node:net";
++import os from "node:os";
++import path from "node:path";
++import { afterEach, describe, it } from "node:test";
++import { loadConfigFromEnv } from "../src/core/config.js";
++import { GatewayError } from "../src/core/types.js";
++import { ClientGatewayKeyManager } from "../src/services/client-keys.js";
++import { AdminAuthManager } from "../src/web/admin-auth.js";
++import { tryHandleWebAdminRoute, type WebAdminContext } from "../src/web/admin-routes.js";
++
++const dirs: string[] = [];
++afterEach(() => {
++  for (const dir of dirs.splice(0)) fs.rmSync(dir, { recursive: true, force: true });
++});
++
++function tempDir(): string {
++  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "admin-security-round3-"));
++  dirs.push(dir);
++  return dir;
++}
++
++async function callRoute(
++  config: ReturnType<typeof loadConfigFromEnv>,
++  route: string,
++  body: unknown,
++  ctxOverride: Record<string, unknown> = {},
++): Promise<{ status: number; payload: any }> {
++  const dir = tempDir();
++  const adminAuth = new AdminAuthManager({ adminPassword: "test-only-password", dataDir: dir, envFilePath: path.join(dir, ".env") });
++  const token = adminAuth.verifyPasswordAndIssueSession("test-only-password").token;
++  const req = Object.assign(new http.IncomingMessage(new net.Socket()), {
++    method: "POST", url: route, headers: { authorization: `Bearer ${token}` },
++  });
++  let status = 0;
++  let payload: any;
++  const ctx = {
++    config,
++    adminAuth,
++    keyPool: { getSettings: () => ({}), updateSettings() {}, invalidateWarmSessionsAll() {} },
++    extractClientCredential: (request: http.IncomingMessage) => String(request.headers.authorization || "").replace(/^Bearer\s+/i, ""),
++    readJsonBody: async () => body,
++    sendJson: (_res: http.ServerResponse, code: number, data: unknown) => { status = code; payload = data; },
++    ...ctxOverride,
++  } as unknown as WebAdminContext;
++  try {
++    await tryHandleWebAdminRoute(req, {} as http.ServerResponse, route, new AbortController().signal, ctx);
++  } catch (err) {
++    if (!(err instanceof GatewayError)) throw err;
++    status = err.status;
++    payload = { code: err.code, message: err.message };
++  }
++  return { status, payload };
++}
++
++describe("admin security regressions", () => {
++  it("zero is an enforced quota, and malformed limits are rejected", () => {
++    const manager = new ClientGatewayKeyManager({ gatewayTokens: new Set() });
++    const zero = manager.createKey({ name: "zero", maxRequests: 0, maxConcurrent: 0, perIpMaxConcurrent: 0 });
++    assert.equal(zero.view.maxRequests, 0);
++    assert.throws(() => manager.tryReserveRequest(zero.view.id), /maximum request limit/);
++    for (const value of [-1, "5abc", true, 1e309]) {
++      assert.throws(() => manager.createKey({ name: "bad", maxRequests: value }), /non-negative safe integers/);
++    }
++  });
++
++  it("outpost admin routes honor the local-tool switches", async () => {
++    const config = loadConfigFromEnv({ OUTPOST_LOCAL_TOOLS_ENABLED: "false", OUTPOST_LOCAL_TOOLS_EXECUTE: "false" });
++    const listed = await callRoute(config, "/v1/admin/outpost/local-tools", {});
++    assert.equal(listed.status, 403);
++    assert.equal(listed.payload.code, "outpost_tools_disabled");
++  });
++});
+diff --git a/test/allowed-folders-root.test.ts b/test/allowed-folders-root.test.ts
+new file mode 100644
+index 0000000..7a5b45a
+--- /dev/null
++++ b/test/allowed-folders-root.test.ts
+@@ -0,0 +1,61 @@
++import assert from "node:assert/strict";
++import fs from "node:fs";
++import os from "node:os";
++import path from "node:path";
++import { describe, it } from "node:test";
++import { assertConcreteOutpostFolder, isDriveOrFilesystemRoot } from "../src/web/admin-routes.js";
++import { GatewayError } from "../src/core/types.js";
++
++const BS = String.fromCharCode(92);
++
++describe("outpost allowed-folders rejects drive / filesystem roots", () => {
++  // Allowing any of these hands the outpost unrestricted filesystem access, which is a hard
++  // constraint for this gateway (never sync or expose a whole disk by default).
++  for (const root of [
++    `C:${BS}`,
++    "C:/",
++    "C:",
++    "/",
++    "D:/",
++    "//server/share",
++    `${BS}${BS}server${BS}share`,
++    "C:/.", // resolves to the drive root although the string does not look like one
++    `C:${BS}Users${BS}..${BS}..`, // traversal back to the drive root
++    `C:${BS}Windows${BS}..${BS}..`,
++  ]) {
++    it(`rejects ${JSON.stringify(root)}`, () => {
++      assert.equal(isDriveOrFilesystemRoot(root), true);
++    });
++  }
++
++  for (const dir of [
++    `C:${BS}Users`,
++    "C:/Users/user/Desktop",
++    `C:${BS}Users${BS}user${BS}Desktop${BS}sub2`,
++    "D:/x", // single-character dir name: a length-based guard would wrongly reject this
++    `C:${BS}Windows${BS}..${BS}Windows`,
++  ]) {
++    it(`allows ${JSON.stringify(dir)}`, () => {
++      assert.equal(isDriveOrFilesystemRoot(dir), false);
++    });
++  }
++
++  it("rejects relative paths (the outpost resolves them against an unknown cwd)", () => {
++    assert.equal(isDriveOrFilesystemRoot(" relative"), true);
++  });
++
++  it("rejects a symbolic link instead of whitelisting its target", () => {
++    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "allowed-folder-link-"));
++    try {
++      const target = path.join(dir, "target");
++      const link = path.join(dir, "link");
++      fs.mkdirSync(target);
++      fs.symlinkSync(target, link, "junction");
++      assert.throws(() => assertConcreteOutpostFolder(link), GatewayError);
++      assert.throws(() => assertConcreteOutpostFolder(path.join(dir, "missing")), GatewayError);
++      assert.doesNotThrow(() => assertConcreteOutpostFolder(target));
++    } finally {
++      fs.rmSync(dir, { recursive: true, force: true });
++    }
++  });
++});
+diff --git a/test/patch-scripts.test.ts b/test/patch-scripts.test.ts
+new file mode 100644
+index 0000000..a65ac64
+--- /dev/null
++++ b/test/patch-scripts.test.ts
+@@ -0,0 +1,89 @@
++import assert from "node:assert/strict";
++import fs from "node:fs";
++import os from "node:os";
++import path from "node:path";
++import { execFileSync, spawnSync } from "node:child_process";
++import { describe, it } from "node:test";
++
++const ROOT = process.cwd();
++const SCRIPTS = ["scripts/apply-local-patches.mjs", "scripts/verify-patch-restore.mjs"];
++
++function run(repo: string, script: string, args: string[] = []) {
++  return spawnSync(process.execPath, [path.join(repo, script), ...args], {
++    cwd: repo, encoding: "utf8", timeout: 120000,
++  });
++}
++
++function fixture(): string {
++  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "patch-scripts-test-"));
++  for (const rel of SCRIPTS) {
++    const dest = path.join(dir, rel);
++    fs.mkdirSync(path.dirname(dest), { recursive: true });
++    fs.copyFileSync(path.join(ROOT, rel), dest);
++  }
++  execFileSync("git", ["init", "-q"], { cwd: dir });
++  execFileSync("git", ["add", "-A"], { cwd: dir });
++  execFileSync("git", ["-c", "user.email=a@b", "-c", "user.name=t", "commit", "-qm", "fixture"], { cwd: dir });
++  execFileSync("git", ["tag", "v0.1.30"], { cwd: dir });
++  fs.writeFileSync(path.join(dir, "untouched.txt"), "original\n");
++  execFileSync("git", ["add", "untouched.txt"], { cwd: dir });
++  execFileSync("git", ["-c", "user.email=a@b", "-c", "user.name=t", "commit", "-qm", "upstream file"], { cwd: dir });
++  execFileSync("git", ["tag", "v0.1.31"], { cwd: dir });
++  execFileSync("git", ["-c", "user.email=a@b", "-c", "user.name=t", "commit", "--allow-empty", "-qm", "local changes"], { cwd: dir });
++  fs.mkdirSync(path.join(dir, "patches/probe"), { recursive: true });
++  fs.writeFileSync(path.join(dir, "patches/probe/probe.patch"), [
++    "diff --git a/extra.txt b/extra.txt",
++    "new file mode 100644",
++    "--- /dev/null",
++    "+++ b/extra.txt",
++    "@@ -0,0 +1 @@",
++    "+stray",
++    "diff --git a/untouched.txt b/untouched.txt",
++    "--- a/untouched.txt",
++    "+++ b/untouched.txt",
++    "@@ -1 +1 @@",
++    "-original",
++    "+modified-by-patch",
++    "",
++  ].join("\n"));
++  fs.writeFileSync(path.join(dir, "patches/manifest.json"), JSON.stringify({
++    baseline: "v0.1.31",
++    patches: [{ id: "probe", order: 1, type: "patch", file: "probe.patch" }],
++  }));
++  return dir;
++}
++
++describe("patch tooling cannot report a vacuous success", () => {
++  it("rejects a HEAD baseline, catches extra files, and distinguishes applied from applicable", () => {
++    const dir = fixture();
++    try {
++      const head = run(dir, "scripts/verify-patch-restore.mjs", ["HEAD"]);
++      assert.equal(head.status, 2, "HEAD must be rejected as a vacuous baseline");
++
++      const stray = run(dir, "scripts/verify-patch-restore.mjs");
++      assert.equal(stray.status, 1);
++      assert.match(stray.stdout, /补丁额外生成了未声明文件/);
++      assert.match(stray.stdout, /untouched\.txt: 补丁额外修改了未声明的上游文件/);
++
++      // The stray-file probe left this file in the fixture root. An identical untracked addition
++      // is the correct "already present" state for testing the apply/check reporting.
++      fs.writeFileSync(path.join(dir, "extra.txt"), "stray\n");
++      fs.writeFileSync(path.join(dir, "untouched.txt"), "modified-by-patch\n");
++      const apply = run(dir, "scripts/apply-local-patches.mjs");
++      assert.equal(apply.status, 0, apply.stdout + apply.stderr);
++      assert.match(apply.stdout, /已在工作区/);
++
++      const check = run(dir, "scripts/apply-local-patches.mjs", ["--check"]);
++      assert.equal(check.status, 0, check.stdout + check.stderr);
++      assert.match(check.stdout, /已在工作区/);
++      assert.doesNotMatch(check.stdout, /probe\s+.*可应用/);
++      assert.doesNotMatch(check.stdout, /全部 .*已应用且验证通过/);
++
++      const verify = run(dir, "scripts/apply-local-patches.mjs", ["--verify"]);
++      assert.equal(verify.status, 0);
++      assert.match(verify.stdout, /未验证补丁能否重放/);
++    } finally {
++      fs.rmSync(dir, { recursive: true, force: true });
++    }
++  });
++});

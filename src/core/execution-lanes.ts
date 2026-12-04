@@ -1,0 +1,130 @@
+import type { OAuthCredential } from "../aws-quick/oauth-client.js";
+import type { GatewayLane, ModelSelection } from "../aws-quick/types.js";
+import type { ParsedProtocolTurn } from "./types.js";
+
+/**
+ * Runtime switches for pluggable execution lanes (hot-reloadable via Dashboard Settings).
+ */
+export interface ExecutionLaneRuntimeConfig {
+  taskLaneEnabled?: boolean;
+  taskLaneStateful?: boolean;
+}
+
+export interface ExecutionLanePrepareInput {
+  selection: ModelSelection;
+  isOAuthAccount: boolean;
+  oauthCred?: OAuthCredential;
+  effectiveProxy?: string;
+  turn: ParsedProtocolTurn;
+  customPrompt: string | null;
+  hasActiveClientTools: boolean;
+  /**
+   * Names the GATEWAY executes itself this turn (already gated on the execute switches upstream).
+   * A lane that replaces the full bridge prompt with a compact reminder on warm turns repeats this
+   * roster, so the model keeps being told which tools return results.
+   */
+  gatewayRunTools?: readonly string[];
+  overridePromptText?: string;
+  forceColdReplay?: boolean;
+  runtimeConfig?: ExecutionLaneRuntimeConfig;
+}
+
+/**
+ * Per-turn lifecycle handle returned by an `ExecutionLaneStrategy`.
+ * Keeps `QuickExecutionEngine` completely agnostic of lane-specific internals.
+ */
+export interface ExecutionLaneTurnHandle {
+  readonly laneId: GatewayLane;
+  readonly threadId: string;
+  readonly incremental: boolean;
+  readonly allowTaskStreamScope: boolean;
+  readonly customPrompt: string | null;
+  /**
+   * When set, `finalizePromptChunksAndOutOfBandText` folds `effectiveCustomPrompt` into the final
+   * WS message chunk (after OOB `.txt` offloading & multi-chunk splitting) and clears `effectiveCustomPrompt`
+   * so lanes that ignore native `custom_prompt` never lose tool schemas inside OOB archives or early chunks.
+   */
+  readonly inlineCustomPromptMode?: "caller_context" | "raw";
+  readonly overridePromptText?: string;
+  onResolvedModel?(modelId: string): void;
+  onTurnCompleted?(nextPrefixHashes: string[]): void;
+  onTurnError?(err: unknown): void;
+  onTurnFinally?(): void;
+}
+
+/**
+ * Pluggable strategy contract for alternative upstream execution lanes (mirrors
+ * `SystemPromptStrategy` / `ClientProfileRegistry`). Registering or removing a strategy
+ * in `ExecutionLaneRegistry` cleanly enables or uninstalls the lane without modifying
+ * core engine streaming/transport logic.
+ */
+export interface ExecutionLaneStrategy {
+  readonly id: GatewayLane;
+  isEnabled(runtimeConfig?: ExecutionLaneRuntimeConfig): boolean;
+  prepareTurn(input: ExecutionLanePrepareInput): Promise<ExecutionLaneTurnHandle | null>;
+  invalidateAccount?(rawKey: string): number;
+  sweepExpired?(): void;
+  dispose?(): void | Promise<void>;
+}
+
+export class ExecutionLaneRegistry {
+  private readonly strategies = new Map<GatewayLane, ExecutionLaneStrategy>();
+
+  register(strategy: ExecutionLaneStrategy): this {
+    this.strategies.set(strategy.id, strategy);
+    return this;
+  }
+
+  unregister(id: GatewayLane): boolean {
+    const existing = this.strategies.get(id);
+    existing?.dispose?.();
+    return this.strategies.delete(id);
+  }
+
+  get(id: GatewayLane): ExecutionLaneStrategy | undefined {
+    return this.strategies.get(id);
+  }
+
+  isLaneEnabled(id: GatewayLane, runtimeConfig?: ExecutionLaneRuntimeConfig): boolean {
+    const strategy = this.strategies.get(id);
+    if (!strategy) return false;
+    return strategy.isEnabled(runtimeConfig);
+  }
+
+  async prepareTurn(
+    lane: GatewayLane | undefined,
+    input: ExecutionLanePrepareInput,
+  ): Promise<ExecutionLaneTurnHandle | null> {
+    if (!lane || lane === "cloud") return null;
+    const strategy = this.strategies.get(lane);
+    if (!strategy || !strategy.isEnabled(input.runtimeConfig)) return null;
+    return strategy.prepareTurn(input);
+  }
+
+  invalidateAccountAll(rawKey: string): number {
+    let total = 0;
+    for (const strategy of this.strategies.values()) {
+      total += strategy.invalidateAccount?.(rawKey) ?? 0;
+    }
+    return total;
+  }
+
+  sweepAll(): void {
+    for (const strategy of this.strategies.values()) {
+      strategy.sweepExpired?.();
+    }
+  }
+
+  async disposeAll(): Promise<void> {
+    const tasks: Array<Promise<void>> = [];
+    for (const strategy of this.strategies.values()) {
+      const res = strategy.dispose?.();
+      if (res && typeof (res as Promise<void>).then === "function") {
+        tasks.push(res as Promise<void>);
+      }
+    }
+    if (tasks.length > 0) {
+      await Promise.allSettled(tasks);
+    }
+  }
+}

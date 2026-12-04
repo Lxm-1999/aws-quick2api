@@ -23,11 +23,11 @@
 - **免客户端多账号接入**：
   - Web 管理台内置 **2 步 OAuth PKCE 网页授权**（自动发现租户分片、90 天自动续期、自动提取真实邮箱与用户名）。
   - 支持浏览器 `Copy as cURL` 导入 Cookie、JSON 批量导入导出，以及 macOS 本机 `local-outpost` 会话复用。
-  - 账号只承担流量：不再把活跃对话绑定到固定账号，换号后本地账本与记忆库继续保留上下文。
-- **网关侧本地记忆与本地工具**：
-  - `memory-store.json` 保存用户显式要求记住的事实，按网关子 Key 隔离；冷启动/换号时注入网关记忆块，不依赖上游账号或云端线程。
+  - 账号只承担流量：不再把活跃对话绑定到固定账号，换号后本地账本继续保留上下文。
+- **网关侧本地工具**：
   - 内置 headless outpost 本地工具客户端：本机 `/local/list_tools` / `/local/invoke_tool` 实测可列举并执行 41 个工具；管理端提供工具列表、调用与允许目录端点。
   - `OUTPOST_LOCAL_TOOLS_ENABLED=true` 时把发现的本地工具 schema 合并进工具桥接与流式白名单；协议层仍保持 OpenAI / Anthropic 标准输出。
+  - 会话账本按项目路径哈希（`proj_xxx`）锚定：客户端截断历史、重开窗口或轮换子密钥后，同一项目的对话仍能接上之前的上下文。
 - **长上下文与流式稳定性**：
   - 单帧安全上限提升至 **`59.6 KB`**（系统+工具桥接内联槽位 `44 KB`，配合 8 档分级 Schema 压缩 + 按系统提示词实时线层字节动态预算 + 300–700 极端超多 MCP 工具二分截断保底，完整支持 Claude Code `2.1.x` `messages[]` `role: "system"`、`ToolSearch` 延迟加载、`100–350+` 个 MCP 工具、196 KB Auto-Mode 分类器与 Codex CLI `namespace`/`apply_patch` 不切断 JSON）；超长上下文在 OAuth 账号下自动走 AWS Quick **原生带外 `.txt` 附件上传**（动态按真实 UTF-8/JSON 字节密度二分内联，上传同时并行推测拨号 WS 省去 ~1s 握手耗时；60s DLP 轮询校验 + 重型 `>44 KB` 系统提示词下仍保底保留用户最新提问 + 第 2 轮热续传；上传遇 401/429 直接刷新或切号而不静默降级）；非 OAuth 账号按 `≤59.6 KB` 安全分片（内置 45s `turn_usage` 兜底与最高 12 块保护上限）；流式请求超 16 KB 或带工具调用时在获取上游槽位后提前发 `HTTP 200` + `: keepalive` 心跳（Anthropic 协议首帧后发标准 `event: ping`），既保留预租约真实 `429` 状态码又避免 Cloudflare `524` 超时；多段深度思考与云端工具轮次自动重置思考计时，避免长思考任务中途误报 `504`。
   - **11 款主流编码客户端与野生工具链深度兼容**：通过统一声明式档案库原生适配 **Claude Code、Codex CLI、Cursor、Windsurf、Cline、Roo Code、Kilo Code、OpenCode、ZCode（智谱）、DeepSeek Harness（DSH）、Antigravity / Gemini / GitHub Copilot**（及小米 MiMo、Cherry Studio 等三协议客户端）；流式与非流式双路径内置**大小写工具名无歧义自动归一**（如 `Read → read`、`BASH → bash`，根治小写工具客户端报 `unknown tool`）与 **RFC-8259 非法反斜杠自动修复**（自动修复 Bash 正则 `\s`/`\d`/`\w`/`\.` 及常见 Windows 非 JSON 路径转义如 `C:\Users\...`、`src\utils\...`，保证 `JSON.parse` 100% 合法）。
@@ -206,13 +206,6 @@ docker compose pull && docker compose up -d
 | `DISABLE_SELF_UPDATE` | `false` | 设为 `true` 可彻底禁用 Web 管理台一键热更新与回滚接口 |
 | `WORKSPACE_SYNC_ENABLED` / `WORKSPACE_SYNC_ROOTS_JSON` | `false` / `[]` | 显式项目根目录同步到 OAuth 账号上游工作区。默认关闭；必须提供 JSON 数组（如 `[{"label":"666","absPath":"C:/work/666"}]`），绝不扫描盘符/cwd。新账号加入网关时按同一批 roots 自动同步，敏感文件与凭据永不上传 |
 | `OUTPOST_LOCAL_TOOLS_ENABLED` / `OUTPOST_LOCAL_TOOLS_EXECUTE` | `false` / `false` | headless outpost 本地工具：默认只关闭；开启后列举 41 个工具 schema 并可通过网关代执行 `<tool_call>`、回灌 `[TOOL_RESULT]`，不把未知工具名交给 ZCode |
-| `AUX_MODEL_ENABLED` | `false` | 可配置“辅助/内置模型”兜底。默认关闭，不改变现有行为；上游账号只提供流量，当上游报错/限流/模型不可用/工具被拦时，网关仍可用辅助模型完成纯文本回复或本地工具调用，工具与记忆留在网关。辅助模型绝不替代成功的上游回复，`AUX_MODEL_API_KEY` 仅从 env 读取且不会写入日志或响应 |
-| `AUX_MODEL_BASE_URL` / `AUX_MODEL_API_KEY` / `AUX_MODEL_ID` | `""` / `none` / `aux-local` | 辅助模型的 base URL（如 `http://127.0.0.1:11434/v1`）、可选 API Key（默认 `none`，只写入不回显）与模型 ID。未设置 base URL 时兜底自动关闭 |
-| `AUX_MODEL_PROTOCOL` | `openai-chat` | 兜底模型协议：`openai-chat`（POST `{base}/chat/completions`，Bearer Key，`{model,messages,...}`，思考以 `reasoning_effort` 传递）、`openai-responses`（POST `{base}/responses`，Bearer Key，`{model,input,...}`，思考以 `reasoning.effort` 传递）、`anthropic-messages`（POST `{base}/messages`，`x-api-key` + `anthropic-version: 2023-06-01`，`{model,max_messages,max_tokens,messages,thinking?}`，`max_tokens` 始终大于思考预算） |
-| `AUX_MODEL_EFFORT` | `medium` | 兜底模型思考强度：`off` / `low` / `medium` / `high` / `max`。`off` 完全关闭思考；Anthropic 协议下预算依次为 0 / 1024 / 2048 / 4096 / 8192 tokens |
-| `AUX_MODEL_TRIGGER` | `errors` | `errors`（默认，仅上游错误/配额/模型不可用/工具被拦时兜底）或 `always`（先试上游，仍可兜底；不会强制替代上游） |
-| `AUX_MODEL_TIMEOUT_MS` / `AUX_MODEL_MAX_OUTPUT_CHARS` | `60000` / `12000` | 辅助模型请求超时与最多输出到客户端的字符数 |
-| 管理端 | — | 管理台“模型兜底”页可设置以上字段并热切换；`POST /v1/admin/settings` 接受 `auxModelProtocol` / `auxModelEffort` / `auxModelMaxOutputChars` 等字段；`POST /v1/admin/settings/aux-model/test` 使用当前提交的配置（不落盘）按所选协议发最小请求，返回 `{ok,latencyMs,status,model?,error?}`，错误脱敏不回显 Key / base URL |
 
 ---
 

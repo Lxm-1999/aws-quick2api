@@ -2,6 +2,7 @@ import {
   accessSync,
   chmodSync,
   constants as fsConstants,
+  copyFileSync,
   existsSync,
   mkdirSync,
   readFileSync,
@@ -12,11 +13,7 @@ import {
 } from "node:fs";
 import fsPromises from "node:fs/promises";
 import path from "node:path";
-import { defaultAuxChannelSettings, parseAuxChannelSettings, serializeAuxChannelSettings } from "./aux-channel.js";
 import {
-  parseAuxModelEffort,
-  parseAuxModelProtocol,
-  parseAuxModelTrigger,
   parseRoutedModelThinkingMode,
   parseSanitizeClientSystemPromptMode,
   type AutoDisabledState,
@@ -26,6 +23,13 @@ import {
   type SanitizeClientSystemPromptMode,
   type TrustProxyPolicy,
 } from "./types.js";
+
+/**
+ * Hard ceiling on gateway rounds inside one request while the model keeps emitting outpost tool
+ * calls. Real work routinely exceeds a small number (one "review this project" turn asked for 8, 12
+ * and 13 calls), so the ceiling is high enough to be useful and still bounded.
+ */
+export const MAX_OUTPOST_LOCAL_TOOL_ROUNDS = 32;
 
 export function readDotEnvRaw(explicitPath?: string): {
   envFilePath?: string;
@@ -210,50 +214,6 @@ export function normalizeDashboardPath(raw: string | undefined): string {
   return cleaned;
 }
 
-/** Safely decode AUX_MODEL_SETTINGS_JSON; malformed or non-object values degrade to no override. */
-function parseAuxSettingsJson(raw: string | undefined): Record<string, unknown> | undefined {
-  if (!raw || !raw.trim()) return undefined;
-  try {
-    const parsed = JSON.parse(raw);
-    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return undefined;
-    // apiKey is runtime-only: never accept it from serialized settings, only from AUX_MODEL_API_KEY.
-    const { apiKey: _apiKey, ...rest } = parsed as Record<string, unknown>;
-    void _apiKey;
-    return rest;
-  } catch {
-    return undefined;
-  }
-}
-
-/**
- * Build the channel object from flat AUX_MODEL_* env vars (defaults) plus the structured
- * AUX_MODEL_SETTINGS_JSON override. The API key is always taken from AUX_MODEL_API_KEY only.
- */
-function auxChannelFromEnv(env: NodeJS.ProcessEnv) {
-  const defaults = defaultAuxChannelSettings();
-  return parseAuxChannelSettings(parseAuxSettingsJson(env.AUX_MODEL_SETTINGS_JSON), {
-    // Fallback layer only: env wins when set, otherwise the shipped console defaults apply.
-    enabled: parseBoolEnv(env.AUX_MODEL_ENABLED, defaults.enabled),
-    providerType: "",
-    baseUrl: env.AUX_MODEL_BASE_URL?.trim().replace(/\/+$/, "") || defaults.baseUrl,
-    protocol: parseAuxModelProtocol(env.AUX_MODEL_PROTOCOL),
-    modelId: env.AUX_MODEL_ID?.trim() || defaults.modelId,
-    trigger: parseAuxModelTrigger(env.AUX_MODEL_TRIGGER),
-    timeoutMs: Math.max(1, parseIntEnv(env.AUX_MODEL_TIMEOUT_MS, defaults.timeoutMs) || defaults.timeoutMs),
-    // 0 means "never truncate"; parseIntEnv already accepts 0.
-    maxOutputChars: parseIntEnv(env.AUX_MODEL_MAX_OUTPUT_CHARS, defaults.maxOutputChars),
-    apiKey: env.AUX_MODEL_API_KEY?.trim() || "none",
-  });
-}
-
-/**
- * Serialize the merged channel to the value persisted in AUX_MODEL_SETTINGS_JSON. The API key is
- * deliberately excluded by `serializeAuxChannelSettings` — it lives only in AUX_MODEL_API_KEY.
- */
-export function serializeAuxChannelSettingsFromEnv(env: NodeJS.ProcessEnv = process.env): string {
-  return serializeAuxChannelSettings(auxChannelFromEnv(env));
-}
-
 export function loadConfigFromEnv(
   env: NodeJS.ProcessEnv = process.env,
   envFilePath?: string
@@ -281,11 +241,6 @@ export function loadConfigFromEnv(
 
   const resolvedDataDir = resolveGatewayDataDir(env, envFilePath);
 
-  // Flat AUX_MODEL_* env vars remain the source of truth for the API key and provide defaults for
-  // every other field; AUX_MODEL_SETTINGS_JSON overrides them. The parsed channel derives the flat
-  // GatewayConfig fields below so existing callers (aux-model.ts) keep working unchanged.
-  const auxChannel = auxChannelFromEnv(env);
-
   return {
     host: env.HOST?.trim() || "127.0.0.1",
     port: parseIntEnv(env.PORT, 3456) || 3456,
@@ -301,17 +256,11 @@ export function loadConfigFromEnv(
     keyProxies: parseKeyLabels(env.KEY_PROXIES),
     chatAgentId: env.CHAT_AGENT_ID?.trim() || undefined,
     autoEnsureCodingAgent: parseBoolEnv(env.AUTO_ENSURE_CODING_AGENT, true),
-    outpostLocalToolsEnabled: parseBoolEnv(env.OUTPOST_LOCAL_TOOLS_ENABLED, false),
-    outpostLocalToolsExecute: parseBoolEnv(env.OUTPOST_LOCAL_TOOLS_EXECUTE, false),
-    auxModelEnabled: auxChannel.enabled,
-    auxModelBaseUrl: auxChannel.baseUrl,
-    auxModelApiKey: env.AUX_MODEL_API_KEY?.trim() || "none",
-    auxModelProtocol: auxChannel.protocol,
-    auxModelEffort: parseAuxModelEffort(env.AUX_MODEL_EFFORT),
-    auxModelId: auxChannel.modelId,
-    auxModelTrigger: auxChannel.trigger,
-    auxModelTimeoutMs: auxChannel.timeoutMs,
-    auxModelMaxOutputChars: auxChannel.maxOutputChars,
+    // Local tool autonomy: discovery and gateway-side execution are one capability, on by default.
+    // Turning discovery on without execution (or vice versa) never helps an operator, so both flags
+    // default together and the console exposes a single switch for them.
+    outpostLocalToolsEnabled: parseBoolEnv(env.OUTPOST_LOCAL_TOOLS_ENABLED, true),
+    outpostLocalToolsExecute: parseBoolEnv(env.OUTPOST_LOCAL_TOOLS_EXECUTE, true),
     customAgentPrompt: env.CUSTOM_AGENT_PROMPT
       ? env.CUSTOM_AGENT_PROMPT.replace(/\\n/g, "\n").trim() || undefined
       : undefined,
@@ -327,6 +276,19 @@ export function loadConfigFromEnv(
     lbStrategy: parseLbStrategy(env.LB_STRATEGY),
     autoDisableExhaustedKeys: parseBoolEnv(env.AUTO_DISABLE_EXHAUSTED_KEYS, true),
     incognitoMode: parseBoolEnv(env.INCOGNITO, true),
+    // Opus 5.5 task-stream lane (upstream v0.1.32). Opt-in: default OFF.
+    taskLaneEnabled: parseBoolEnv(env.TASK_LANE_ENABLED, false),
+    taskLaneStateful: parseBoolEnv(env.TASK_LANE_STATEFUL, true),
+    sessionAffinityEnabled: parseBoolEnv(env.SESSION_AFFINITY_ENABLED, true),
+    sessionAffinityTtlMs: parseIntEnv(env.SESSION_AFFINITY_TTL_MS, 60 * 60 * 1000) || 60 * 60 * 1000,
+    outpostLocalToolMaxRounds: Math.min(
+      MAX_OUTPOST_LOCAL_TOOL_ROUNDS,
+      Math.max(1, parseIntEnv(env.OUTPOST_LOCAL_TOOL_MAX_ROUNDS, 12) || 12),
+    ),
+    toolBridgeInjectionEnabled: parseBoolEnv(env.TOOL_BRIDGE_INJECTION_ENABLED, true),
+    gatewayPowerShellEnabled: parseBoolEnv(env.GATEWAY_POWERSHELL_ENABLED, true),
+    ledgerContentMatchTtlMs: parseIntEnv(env.LEDGER_CONTENT_MATCH_TTL_MS, 7 * 24 * 60 * 60 * 1000) || 7 * 24 * 60 * 60 * 1000,
+    ledgerPrefixMatchTtlMs: parseIntEnv(env.LEDGER_PREFIX_MATCH_TTL_MS, 7 * 24 * 60 * 60 * 1000) || 7 * 24 * 60 * 60 * 1000,
     envFilePath,
     dataDir: resolvedDataDir,
     usageLedgerFile: env.USAGE_LEDGER_FILE?.trim() || (resolvedDataDir ? path.join(resolvedDataDir, "usage-ledger.json") : undefined),
@@ -374,7 +336,38 @@ function stripEnvNewlines(val: string): string {
   return val.replace(/[\r\n]/g, "");
 }
 
+/**
+ * Snapshot the operator's ORIGINAL `.env` exactly once, before the gateway ever rewrites it.
+ *
+ * Every rewrite is line-preserving and atomic, but "atomic" only protects against a torn file — it
+ * cannot undo a wrong value that the gateway itself wrote (a bad endpoint address, an emptied key
+ * list). Without a snapshot of the pre-gateway state there is nothing to roll back to, and the
+ * operator's own comments plus any hand-tuned values are gone.
+ *
+ * Deliberately done here, inside the single write chokepoint: `persistEnvKeys`,
+ * `persistAdminPasswordToEnvFile` and the pool-state mirror all funnel through this function, so a
+ * new caller cannot forget to take the backup. "Only once" is enforced by existence, not by a flag,
+ * so it also holds across restarts and across entry points.
+ */
+function backupEnvFileOnce(envFilePath: string): void {
+  try {
+    if (!existsSync(envFilePath)) return;
+    const backupPath = path.join(path.dirname(envFilePath), "backups", "env-first-write");
+    if (existsSync(backupPath)) return; // already snapshotted: never overwrite the first version
+    mkdirSync(path.dirname(backupPath), { recursive: true });
+    copyFileSync(envFilePath, backupPath);
+    try {
+      chmodSync(backupPath, 0o600);
+    } catch {
+      // Ignore on platforms/filesystems without POSIX chmod
+    }
+  } catch {
+    // A backup failure must never block the write the caller asked for.
+  }
+}
+
 function writeEnvFileAtomic(envFilePath: string, content: string): void {
+  backupEnvFileOnce(envFilePath);
   const dir = path.dirname(envFilePath);
   mkdirSync(dir, { recursive: true });
   const tmpPath = `${envFilePath}.${process.pid}.tmp`;
@@ -420,18 +413,13 @@ export function buildUpdatedPoolEnvContent(
     lbStrategy: LbStrategy;
     autoDisableExhaustedKeys: boolean;
     incognitoMode?: boolean;
+    taskLaneEnabled?: boolean;
+    taskLaneStateful?: boolean;
+    outpostLocalToolMaxRounds?: number;
+    toolBridgeInjectionEnabled?: boolean;
     autoEnsureCodingAgent?: boolean;
     outpostLocalToolsEnabled?: boolean;
     outpostLocalToolsExecute?: boolean;
-    auxModelEnabled?: boolean;
-    auxModelBaseUrl?: string;
-    auxModelProtocol?: string;
-    auxModelEffort?: string;
-    auxModelId?: string;
-    auxModelTrigger?: string;
-    auxModelTimeoutMs?: number;
-    auxModelMaxOutputChars?: number;
-    auxModelSettingsJson?: string;
     workspaceSyncEnabled?: boolean;
     workspaceSyncRootsJson?: string;
     customAgentPrompt?: string;
@@ -453,6 +441,12 @@ export function buildUpdatedPoolEnvContent(
     ...(typeof state.incognitoMode === "boolean"
       ? { INCOGNITO: String(state.incognitoMode) }
       : {}),
+    ...(typeof state.taskLaneEnabled === "boolean"
+      ? { TASK_LANE_ENABLED: String(state.taskLaneEnabled) }
+      : {}),
+    ...(typeof state.taskLaneStateful === "boolean"
+      ? { TASK_LANE_STATEFUL: String(state.taskLaneStateful) }
+      : {}),
     ...(typeof state.autoEnsureCodingAgent === "boolean"
       ? { AUTO_ENSURE_CODING_AGENT: String(state.autoEnsureCodingAgent) }
       : {}),
@@ -461,34 +455,6 @@ export function buildUpdatedPoolEnvContent(
       : {}),
     ...(typeof state.outpostLocalToolsExecute === "boolean"
       ? { OUTPOST_LOCAL_TOOLS_EXECUTE: String(state.outpostLocalToolsExecute) }
-      : {}),
-    ...(typeof state.auxModelEnabled === "boolean"
-      ? { AUX_MODEL_ENABLED: String(state.auxModelEnabled) }
-      : {}),
-    ...(typeof state.auxModelBaseUrl === "string"
-      ? { AUX_MODEL_BASE_URL: stripEnvNewlines(state.auxModelBaseUrl) }
-      : {}),
-    // AUX_MODEL_API_KEY is deliberately absent here — it is written only by persistEnvKeys.
-    ...(typeof state.auxModelProtocol === "string"
-      ? { AUX_MODEL_PROTOCOL: stripEnvNewlines(state.auxModelProtocol) }
-      : {}),
-    ...(typeof state.auxModelEffort === "string"
-      ? { AUX_MODEL_EFFORT: stripEnvNewlines(state.auxModelEffort) }
-      : {}),
-    ...(typeof state.auxModelId === "string"
-      ? { AUX_MODEL_ID: stripEnvNewlines(state.auxModelId) }
-      : {}),
-    ...(typeof state.auxModelTrigger === "string"
-      ? { AUX_MODEL_TRIGGER: stripEnvNewlines(state.auxModelTrigger) }
-      : {}),
-    ...(typeof state.auxModelTimeoutMs === "number" && Number.isFinite(state.auxModelTimeoutMs)
-      ? { AUX_MODEL_TIMEOUT_MS: String(Math.max(1, Math.floor(state.auxModelTimeoutMs))) }
-      : {}),
-    ...(typeof state.auxModelMaxOutputChars === "number" && Number.isFinite(state.auxModelMaxOutputChars)
-      ? { AUX_MODEL_MAX_OUTPUT_CHARS: String(Math.max(1, Math.floor(state.auxModelMaxOutputChars))) }
-      : {}),
-    ...(typeof state.auxModelSettingsJson === "string"
-      ? { AUX_MODEL_SETTINGS_JSON: stripEnvNewlines(state.auxModelSettingsJson) }
       : {}),
     ...(typeof state.workspaceSyncEnabled === "boolean"
       ? { WORKSPACE_SYNC_ENABLED: String(state.workspaceSyncEnabled) }
@@ -590,6 +556,10 @@ export async function mirrorPoolConfigToEnvFileAsync(
     const content = await fsPromises.readFile(envFilePath, "utf8");
     const cleaned = buildUpdatedPoolEnvContent(content, state);
     if (cleaned === content) return true;
+    // This async mirror is the DEFAULT write path for pool-state changes, so it must take the same
+    // one-time snapshot as the sync path — otherwise an upgrade that already has a pool-state.json
+    // would rewrite `.env` for the first time here, with no pre-gateway copy to roll back to.
+    backupEnvFileOnce(envFilePath);
     await fsPromises.writeFile(tmpPath, cleaned, { encoding: "utf8", mode: 0o600 });
     try { await fsPromises.chmod(tmpPath, 0o600); } catch { }
     try {

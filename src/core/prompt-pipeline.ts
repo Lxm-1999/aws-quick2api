@@ -1,8 +1,7 @@
 import {
   jsonStringUtf8Bytes,
-  MAX_INLINE_CUSTOM_PROMPT_BYTES,
   MIN_FINAL_TEXT_ROOM_BYTES,
-  resolveInlineCustomPromptCap,
+  MAX_INLINE_CUSTOM_PROMPT_BYTES,
 } from "./media-utils.js";
 import {
   defaultSystemPromptStrategyRegistry,
@@ -38,6 +37,8 @@ export interface PromptPipelineContext {
   sysText: string;
   /** Trace of stages that actually modified `sysText` or `structuredOutputPrompt`, for observability & telemetry. */
   appliedStages: string[];
+  /** Runtime stage failures/timeouts, always recorded instead of silently swallowed. */
+  stageFailures: PromptStageFailure[];
   /** Non-empty when compaction reduced an overflowing/bloated system prompt. */
   compactionEvent?: {
     reason: "ide_boilerplate_trimmed" | "whitelist_ide_diet" | "single_frame_budget";
@@ -117,7 +118,7 @@ function applySingleFrameBudgetToContext(ctx: PromptPipelineContext): void {
   // needed. `resolveInlineCustomPromptCap` returns the relaxed ceiling only when the client actually
   // sends a prompt that large, so ordinary callers keep the conservative limit.
   const beforeTotalBytes = measureTotal();
-  const capBytes = resolveInlineCustomPromptCap(beforeTotalBytes);
+  const capBytes = MAX_INLINE_CUSTOM_PROMPT_BYTES;
   if (beforeTotalBytes <= capBytes) return;
 
   const beforeSysBytes = ctx.sysText ? jsonStringUtf8Bytes(ctx.sysText) : 0;
@@ -147,11 +148,13 @@ function applySingleFrameBudgetToContext(ctx: PromptPipelineContext): void {
     }
   }
 
-  // If sysText still pushes total above ceiling (e.g. non-sys parts were large so maxSysBytes floored at 2048),
-  // tighten sysText down to the remaining available headroom.
-  if (measureTotal() > MAX_INLINE_CUSTOM_PROMPT_BYTES && ctx.sysText) {
+  // If sysText still pushes total above the ceiling (e.g. non-sys parts were large so maxSysBytes
+  // floored at 2048), tighten sysText down to the remaining headroom. Use the SAME `capBytes` as the
+  // first gate: a fixed 44KB here used to re-compress a prompt the relaxed cap (57KB) had already
+  // admitted, cutting 50KB system prompts down to ~41KB on every request.
+  if (measureTotal() > capBytes && ctx.sysText) {
     const nonSysBytes = jsonStringUtf8Bytes([ctx.structuredOutputPrompt, ctx.toolBridgePrompt].filter(Boolean).join("\n\n")) + 128;
-    const tightSysBudget = Math.max(512, MAX_INLINE_CUSTOM_PROMPT_BYTES - nonSysBytes);
+    const tightSysBudget = Math.max(512, capBytes - nonSysBytes);
     const tighter = compactOverflowingSystemPromptForCustomSlot(ctx.sysText, tightSysBudget);
     if (tighter !== ctx.sysText) {
       ctx.sysText = tighter;
@@ -177,27 +180,116 @@ function applySingleFrameBudgetToContext(ctx: PromptPipelineContext): void {
   }
 }
 
+/**
+ * `enhancement` stages are best-effort: a throw/timeout is traced and skipped so one bad stage
+ * never takes down the request. `safety` stages are mandatory: a failure rejects the request
+ * rather than sending unprocessed text upstream.
+ */
+export type PromptStageFailurePolicy = "enhancement" | "safety";
+
 export interface PromptPipelineStage {
   readonly name: string;
   readonly phase: "pre_sanitize" | "sanitize" | "budget";
   readonly enabled: (ctx: PromptPipelineContext) => boolean;
   readonly apply: (ctx: PromptPipelineContext) => void;
+  /** Defaults to `enhancement`; safety-critical stages must opt into `safety`. */
+  readonly failurePolicy?: PromptStageFailurePolicy;
+}
+
+export interface PromptStageFailure {
+  readonly stage: string;
+  readonly policy: PromptStageFailurePolicy;
+  readonly reason: "threw" | "timeout";
+  readonly message: string;
+  readonly durationMs: number;
 }
 
 export interface PromptPipelineResult {
   customPrompt: string | null;
   effectiveSystemPromptChars: number;
   appliedStages: string[];
+  stageFailures: PromptStageFailure[];
   compactionEvent?: PromptPipelineContext["compactionEvent"];
+}
+
+/** Default wall-clock cap per stage; a stage that exceeds it is treated as a failure. */
+export const DEFAULT_PROMPT_STAGE_TIMEOUT_MS = 50;
+
+function nowMs(): number {
+  return typeof performance !== "undefined" && typeof performance.now === "function"
+    ? performance.now()
+    : Date.now();
 }
 
 export class PromptPipeline {
   private readonly stages: PromptPipelineStage[] = [];
   private readonly stageNames = new Set<string>();
   private readonly strategyRegistry: SystemPromptStrategyRegistry;
+  private readonly stageTimeoutMs: number;
 
-  constructor(strategyRegistry: SystemPromptStrategyRegistry = defaultSystemPromptStrategyRegistry) {
+  constructor(
+    strategyRegistry: SystemPromptStrategyRegistry = defaultSystemPromptStrategyRegistry,
+    opts: { stageTimeoutMs?: number } = {},
+  ) {
     this.strategyRegistry = strategyRegistry;
+    this.stageTimeoutMs = Number.isFinite(opts.stageTimeoutMs) && opts.stageTimeoutMs! > 0
+      ? opts.stageTimeoutMs!
+      : DEFAULT_PROMPT_STAGE_TIMEOUT_MS;
+  }
+
+  /**
+   * Apply one stage with full snapshot rollback. Enhancement failures are traced and skipped;
+   * safety failures abort the pipeline so nothing unprocessed reaches the upstream.
+   * Synchronous stages cannot be pre-empted mid-call, so a slow stage is detected after it returns
+   * and recorded as a timeout rather than silently accepted.
+   */
+  private applyStage(stage: PromptPipelineStage, ctx: PromptPipelineContext): void {
+    const policy = stage.failurePolicy ?? "enhancement";
+    const snapSys = ctx.sysText;
+    const snapStruct = ctx.structuredOutputPrompt;
+    const snapCompaction = ctx.compactionEvent;
+    const started = nowMs();
+    try {
+      stage.apply(ctx);
+      const durationMs = nowMs() - started;
+      // Budget stages (compaction) are CORRECTNESS-critical and are deliberately NOT timed:
+      // squeezing a 196KB prompt into the 44KB custom_prompt slot routinely takes longer than the
+      // 50ms enhancement budget, and rolling a completed compaction back leaves the prompt over
+      // budget (measured: 196KB Auto-Mode prompt stayed at 54728B instead of compacting).
+      const timed = stage.phase !== "budget";
+      if (timed && durationMs > this.stageTimeoutMs) {
+        ctx.sysText = snapSys;
+        ctx.structuredOutputPrompt = snapStruct;
+        ctx.compactionEvent = snapCompaction;
+        ctx.stageFailures.push({
+          stage: stage.name,
+          policy,
+          reason: "timeout",
+          message: `stage exceeded ${this.stageTimeoutMs}ms`,
+          durationMs,
+        });
+        if (policy === "safety") throw new Error(`PromptPipeline safety stage '${stage.name}' timed out.`);
+      }
+    } catch (err) {
+      ctx.sysText = snapSys;
+      ctx.structuredOutputPrompt = snapStruct;
+      ctx.compactionEvent = snapCompaction;
+      if (!ctx.stageFailures.some((f) => f.stage === stage.name && f.reason === "timeout")) {
+        ctx.stageFailures.push({
+          stage: stage.name,
+          policy,
+          reason: "threw",
+          message: err instanceof Error ? err.message : String(err),
+          durationMs: nowMs() - started,
+        });
+      }
+      if (policy === "safety") {
+        throw Object.assign(
+          new Error(`PromptPipeline safety stage '${stage.name}' failed: ${err instanceof Error ? err.message : String(err)}`),
+          { stageFailure: ctx.stageFailures[ctx.stageFailures.length - 1] },
+        );
+      }
+    }
   }
 
   registerStage(stage: PromptPipelineStage): this {
@@ -251,11 +343,15 @@ export class PromptPipeline {
         slotId: input.slotId,
         sysText: stripped.sysText,
         appliedStages: ["strip_system_prompt"],
+        stageFailures: [],
       };
       if (!input.disabledStages?.has("single_frame_budget_compact")) {
         const beforeSys = stripCtx.sysText;
         const beforeStruct = stripCtx.structuredOutputPrompt;
-        applySingleFrameBudgetToContext(stripCtx);
+        this.applyStage(
+          { name: "single_frame_budget_compact", phase: "budget", enabled: () => true, apply: applySingleFrameBudgetToContext },
+          stripCtx,
+        );
         if (stripCtx.sysText !== beforeSys || stripCtx.structuredOutputPrompt !== beforeStruct) {
           stripCtx.appliedStages.push("single_frame_budget_compact");
         }
@@ -275,6 +371,7 @@ export class PromptPipeline {
         customPrompt: parts.length > 0 ? parts.join("\n\n") : null,
         effectiveSystemPromptChars,
         appliedStages: stripCtx.appliedStages,
+        stageFailures: stripCtx.stageFailures,
         ...(stripCtx.compactionEvent ? { compactionEvent: stripCtx.compactionEvent } : {}),
       };
     }
@@ -290,6 +387,7 @@ export class PromptPipeline {
       slotId: input.slotId,
       sysText: rawSys,
       appliedStages: [],
+      stageFailures: [],
     };
 
     if (ctx.sysText || ctx.structuredOutputPrompt || ctx.toolBridgePrompt) {
@@ -298,7 +396,7 @@ export class PromptPipeline {
         if (!stage.enabled(ctx)) continue;
         const beforeSys = ctx.sysText;
         const beforeStruct = ctx.structuredOutputPrompt;
-        stage.apply(ctx);
+        this.applyStage(stage, ctx);
         if (ctx.sysText !== beforeSys || ctx.structuredOutputPrompt !== beforeStruct) {
           ctx.appliedStages.push(stage.name);
         }
@@ -321,6 +419,7 @@ export class PromptPipeline {
       customPrompt: parts.length > 0 ? parts.join("\n\n") : null,
       effectiveSystemPromptChars,
       appliedStages: ctx.appliedStages,
+      stageFailures: ctx.stageFailures,
       ...(ctx.compactionEvent ? { compactionEvent: ctx.compactionEvent } : {}),
     };
   }
@@ -407,7 +506,7 @@ export function createDefaultPromptPipeline(
         const total = jsonStringUtf8Bytes(
           [ctx.sysText, ctx.structuredOutputPrompt, ctx.toolBridgePrompt].filter(Boolean).join("\n\n"),
         );
-        return total > resolveInlineCustomPromptCap(total);
+        return total > MAX_INLINE_CUSTOM_PROMPT_BYTES;
       },
       apply: (ctx) => {
         applySingleFrameBudgetToContext(ctx);
@@ -440,17 +539,28 @@ export function stripTransientRetryHint(prompt: string): string {
 export function applyTransientFastRetryHint(
   basePrompt: string,
   tools: readonly NormalizedTool[],
-  opts: { agentMode: string; hasActiveClientTools: boolean; isInternalHelperCall: boolean; isHijackRetry: boolean },
+  opts: {
+    agentMode: string;
+    hasActiveClientTools: boolean;
+    isInternalHelperCall: boolean;
+    isHijackRetry: boolean;
+    /** Names the gateway executes itself; repeated in the retry note so an "environment unavailable" deflection is corrected with facts. */
+    gatewayRunTools?: readonly string[];
+  },
 ): string {
   if (!basePrompt || !opts.isHijackRetry) return basePrompt;
   // NOTE: this used to be `fast`-only. The same hijack-retry path now also covers environment
   // deflection on `smart`/`balanced` (see `flushHijackGuardBuffer`), and a retry that carries no
   // corrective text would just reproduce the same answer. The reminder is appended to the
   // outbound prompt AFTER prefix hashing, so warm cache hits are unaffected.
-  if (!opts.hasActiveClientTools || opts.isInternalHelperCall) {
+  //
+  // `!hasActiveClientTools` no longer bails out: with the outpost channel the model still has tools
+  // to call (gateway-executed), so a deflection on such a turn is corrected the same way. The note
+  // is built from `tools`, which already contains turn tools + merged outpost tools.
+  if (opts.isInternalHelperCall || tools.length === 0) {
     return basePrompt;
   }
   const cleanBase = stripTransientRetryHint(basePrompt);
-  const note = buildFastClientToolPromptReminder(tools, true);
+  const note = buildFastClientToolPromptReminder(tools, true, opts.gatewayRunTools);
   return note ? `${cleanBase}\n\n${note}` : cleanBase;
 }

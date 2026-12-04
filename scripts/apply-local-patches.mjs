@@ -37,6 +37,12 @@ function sh(cmd, opts = {}) {
   }
 }
 
+// On Windows `core.autocrlf=true` checks files out as CRLF while git archive/patches stay LF, so
+// `git apply` fails on every text file even though the content matches. Ignoring whitespace makes
+// the check line-ending agnostic; the authoritative byte-level test lives in
+// scripts/verify-patch-restore.mjs, which exports the tree with LF intact.
+const APPLY = "git apply --ignore-whitespace -p1";
+
 const manifest = JSON.parse(fs.readFileSync(MANIFEST, "utf8"));
 const patches = [...manifest.patches].sort((a, b) => a.order - b.order);
 
@@ -44,9 +50,13 @@ console.log(`\n本地补丁集 (基线 ${manifest.baseline}) — 共 ${patches.l
 
 let failed = 0;
 const failures = [];
+// "Already present" and "verified as applicable" are different outcomes. The old summary called
+// both "已应用且验证通过", so a no-op --check looked like a successful restore rehearsal.
+const outcomes = { applied: 0, already: 0, pending: 0 };
 
 for (const p of patches) {
   const label = `${String(p.order).padStart(2, "0")} ${p.id}`;
+  let patchOutcome;
 
   // 1) copy-type patches: create missing files; never clobber local edits. When the destination
   // already exists, compare contents — a silent skip hides the fact that the copy has drifted from
@@ -76,6 +86,8 @@ for (const p of patches) {
     if (drifted.length) {
       // Report, do not overwrite: the working tree may legitimately be ahead of the copy. The point
       // is that a drifted copy cannot restore these files after an upstream upgrade.
+      failed += 1;
+      failures.push(`${p.id}:drifted`);
       console.log(`  ${"".padEnd(22)} ${Y}副本与源码不一致 ${drifted.length} 个${X} ${D}${drifted.join(", ")}${X}`);
       console.log(`  ${"".padEnd(22)} ${D}升级前请从源码重拷：cp <src> patches/${p.id}/<file>${X}`);
     }
@@ -91,24 +103,42 @@ for (const p of patches) {
       let allOk = true;
       for (const patchFile of patchFiles) {
         const name = path.basename(patchFile);
-        const already = sh(`git apply --reverse --check -p1 "${patchFile}" 2>&1`).ok;
-        if (already) continue;
-        const dry = sh(`git apply --check -p1 "${patchFile}" 2>&1`);
+        // Forward check FIRST. The old order tested `--reverse --check` first and treated success as
+        // "already applied, skip": since the working tree usually already contains the change, every
+        // patch was reported 可应用 without ever proving it applies. "Can be reverted" is not "can be
+        // applied" — and once HEAD contains the change, it proves nothing at all. Use
+        // scripts/verify-patch-restore.mjs (clean upstream tree) for the real answer.
+        const dry = sh(`${APPLY} --check "${patchFile}" 2>&1`);
+        if (dry.ok) patchOutcome = "pending";
         if (!dry.ok) {
+          // Distinguish "already in the working tree" (normal after consolidation) from "broken".
+          const already = sh(`${APPLY} --reverse --check "${patchFile}" 2>&1`).ok;
+          if (already) {
+            patchOutcome = "already";
+            console.log(`  ${label.padEnd(22)} ${D}改动已在工作区（未验证能否重放）${X}`);
+            continue;
+          }
           console.log(`  ${label.padEnd(22)} ${R}与当前源码不符${X} ${D}${name}: ${dry.out.split("\n")[0]}${X}`);
           allOk = false;
           break;
         }
-        if (CHECK_ONLY) continue;
-        const res = sh(`git apply -p1 "${patchFile}" 2>&1`);
+        if (CHECK_ONLY) {
+          patchOutcome = "pending";
+          continue;
+        }
+        const res = sh(`${APPLY} "${patchFile}" 2>&1`);
         if (!res.ok) {
           console.log(`  ${label.padEnd(22)} ${R}应用失败${X} ${D}${name}: ${res.out.split("\n")[0]}${X}`);
           allOk = false;
           break;
         }
+        patchOutcome = "applied";
       }
       if (allOk) {
-        console.log(`  ${label.padEnd(22)} ${G}${CHECK_ONLY ? "可应用" : "已应用"}${X}`);
+        if (patchOutcome !== "already" && patchOutcome !== "pending") patchOutcome = "applied";
+        if (patchOutcome !== "already") {
+          console.log(`  ${label.padEnd(22)} ${G}${CHECK_ONLY ? "可应用" : "已应用"}${X}`);
+        }
       } else {
         failed += 1;
         failures.push(p.id);
@@ -116,7 +146,7 @@ for (const p of patches) {
     }
   }
 
-  // 3) verify commands — the real gate. A patch can apply cleanly and still be inert.
+  // 3) verify commands — implementation assertions, not proof that a patch was applied or replayed.
   for (const v of p.verify || []) {
     const r = sh(v);
     if (!r.ok) {
@@ -124,13 +154,24 @@ for (const p of patches) {
       failed += 1; failures.push(`${p.id}:verify`);
     }
   }
+
+  if (p.type === "patch" && patchOutcome) outcomes[patchOutcome] += 1;
 }
 
 console.log("=".repeat(64));
-if (failed === 0) {
-  console.log(`${G}全部 ${patches.length} 项补丁已应用且验证通过${X}\n`);
+if (failed > 0) {
+  console.log(`${Y}${failed} 项需要人工处理：${failures.join(", ")}${X}`);
+  console.log(`${D}提示：单个补丁失败不影响其它功能域，按 manifest 的 desc 定位后手工修正即可。${X}\n`);
+  process.exit(1);
+}
+if (VERIFY_ONLY) {
+  console.log(`${G}全部 ${patches.length} 项实现断言通过（未验证补丁能否重放）${X}\n`);
   process.exit(0);
 }
-console.log(`${Y}${failed} 项需要人工处理：${failures.join(", ")}${X}`);
-console.log(`${D}提示：单个补丁失败不影响其它功能域，按 manifest 的 desc 定位后手工修正即可。${X}\n`);
-process.exit(1);
+if (outcomes.applied + outcomes.already + (CHECK_ONLY ? outcomes.pending : 0) === 0) {
+  console.log(`${Y}没有补丁可应用，也没有补丁已存在${X}\n`);
+  process.exit(1);
+}
+console.log(`${G}补丁可应用 ${outcomes.applied} 项${X}，${D}已在工作区 ${outcomes.already} 项${X}${CHECK_ONLY ? `，${D}待应用 ${outcomes.pending} 项${X}` : ""}`);
+console.log(`${D}实现断言全部通过；${CHECK_ONLY ? "实际重放" : "干净上游基线重放"}请运行 node scripts/verify-patch-restore.mjs${X}\n`);
+process.exit(0);

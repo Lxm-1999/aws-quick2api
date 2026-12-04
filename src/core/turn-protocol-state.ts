@@ -23,6 +23,8 @@ export interface RawTurnUsagePayload {
   contextWindow: number;
   contextPercent: number;
   resolvedModel?: string;
+  /** Real per-call USD cost from upstream `turn_usage.cost_usd` (absent = not billed per call). */
+  costUsd?: number;
 }
 
 /**
@@ -54,6 +56,7 @@ export class TurnProtocolTracker {
   private maxContextWindow = 0;
   private maxContextPercent = 0;
   private resolvedModel: string | undefined;
+  private cumulativeCostUsd: number | undefined;
 
   observeTransport(ev: Record<string, unknown>): void {
     const tr = ev._transport;
@@ -175,6 +178,11 @@ export class TurnProtocolTracker {
     this.cumulativeOutputTokens += u.outputTokens;
     this.maxTotalTokens = Math.max(this.maxTotalTokens, computedTotal);
     this.maxContextPercent = Math.max(this.maxContextPercent, computedPercent);
+    // Real USD spend, summed across the internal steps of this turn. Upstream reports it per
+    // `turn_usage` frame; absent means "not billed per call", never "zero".
+    if (typeof u.costUsd === "number" && Number.isFinite(u.costUsd) && u.costUsd >= 0) {
+      this.cumulativeCostUsd = (this.cumulativeCostUsd ?? 0) + u.costUsd;
+    }
     return true;
   }
 
@@ -205,6 +213,7 @@ export class TurnProtocolTracker {
       ...(this.maxContextWindow > 0 ? { contextWindow: this.maxContextWindow } : {}),
       contextPercent: this.maxContextPercent,
       ...(this.resolvedModel ? { resolvedModel: this.resolvedModel } : {}),
+      ...(this.cumulativeCostUsd !== undefined ? { costUsd: this.cumulativeCostUsd } : {}),
     };
   }
 

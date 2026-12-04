@@ -66,6 +66,17 @@ export function safeStringEquals(a: string, b: string): boolean {
   return crypto.timingSafeEqual(digestA, digestB);
 }
 
+/**
+ * Deterministic short hex digest, truncated to `len` chars.
+ *
+ * Backs the local conversation-key (`anc_...`, `hdr_...`) and project-scope (`proj_...`) ids.
+ * Truncation keeps ids readable in logs while staying long enough that a cross-conversation
+ * collision is not a practical concern.
+ */
+export function shortHash(raw: string, len = 16): string {
+  return crypto.createHash("sha256").update(raw).digest("hex").slice(0, Math.max(1, len));
+}
+
 export function normalizeBaseModelId(modelId: string): string {
   let raw = modelId.trim().toLowerCase();
   // Strip leading aggregator/provider prefixes (e.g. `[aws]-`, `quick/`, `amazon-quick/`) BEFORE
@@ -408,13 +419,17 @@ type LogicalDialogGroup =
  * Supports BOTH pure multi-turn conversations and multi-turn tool-calling sessions
  * (Claude Code, Codex CLI, Witan, etc.), and intentionally ignores volatile `systemPrompt`
  * mutations because every warm turn still delivers the latest `custom_prompt` to AWS Quick.
+ *
+ * `systemPrompt` and `toolNamesSignature` stay in the signature because callers still compute them
+ * for other purposes (telemetry, ledger keys); neither contributes to the hash. See the seed comment
+ * in the body for why the tool list must not participate.
  */
 export function computeDialogPrefixHashes(params: {
   systemPrompt: string;
   toolNamesSignature: string;
   items: readonly HashableDialogItem[];
 }): ComputedDialogPrefix {
-  const { toolNamesSignature, items } = params;
+  const { items } = params;
   if (items.length === 0) {
     return {};
   }
@@ -452,7 +467,17 @@ export function computeDialogPrefixHashes(params: {
     return {};
   }
 
-  let runningHash = computeConversationHash([`TOOLS:${toolNamesSignature}`]);
+  // Tool names are deliberately NOT part of the running hash, mirroring the `systemPrompt` decision
+  // above and for the same reason: every warm turn re-sends the latest `custom_prompt`, and that is
+  // exactly where the tool bridge schemas live (`turn-frame-builder.ts` sets `custom_prompt` on the
+  // final chunk of a warm incremental turn too). Seeding the chain with `TOOLS:<sig>` meant any tool
+  // add/remove — Claude Code's ToolSearch, skills, MCP hot-plug — changed every downstream hash, so
+  // `warmPool.lookup` missed and the whole conversation cold-replayed. That is a self-inflicted
+  // 60s+ TTFT on a request the gateway can answer incrementally.
+  //
+  // Correctness on tool changes is preserved by the prompt, not the hash: the next frame carries the
+  // new schema block regardless of which thread it lands on.
+  let runningHash = computeConversationHash(["DIALOG:"]);
   let priorPrefixHash: string | undefined;
   let incrementalUserText: string | undefined;
   let incrementalImages: NormalizedImage[] | undefined;

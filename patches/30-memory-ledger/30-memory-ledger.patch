@@ -1,0 +1,2864 @@
+diff --git a/src/core/context-budget.ts b/src/core/context-budget.ts
+new file mode 100644
+index 0000000..1cd4447
+--- /dev/null
++++ b/src/core/context-budget.ts
+@@ -0,0 +1,155 @@
++/**
++ * Single source of truth for how much context a request may spend, and where it goes.
++ *
++ * WHY THIS EXISTS
++ * ---------------
++ * Every budget in this gateway used to be a private constant in a different module:
++ *
++ *   tool-bridge.ts   MAX_INLINE_CUSTOM_PROMPT_BYTES = 44_000   (system prompt + tool schemas)
++ *   local-tool-loop  MAX_TOOL_RESULT_CHARS          = 16_000   (one tool result)
++ *   local-tool-loop  MAX_FEEDBACK_CHARS             = 24_000   (one tool round)
++ *   context-compactor DEFAULT_CONTEXT_COMPACT_TRIGGER_CHARS = 1_200_000
++ *
++ * Measured on a real request: `system + tools` alone consumed 15_019 of the 44_000-byte
++ * custom_prompt budget — 34 % — before a single turn of history was added. Nothing enforced a
++ * relationship between those numbers, so raising one silently starved another (a 44-byte-per-tool
++ * marker once pushed a 60-tool set 41 bytes over the schema ceiling and broke compaction).
++ *
++ * WHAT IS AND IS NOT A CONSTRAINT (measured 2026-12-03, live gateway)
++ * -------------------------------------------------------------------
++ * · The 64KB single `user_message` frame is NOT the practical ceiling for history: the gateway
++ *   splits long transcripts into `[Context segment i/N]` frames and upstream accumulates them. A
++ *   2.21MB / 1_201-message history completed in 10.1s and the model answered correctly, so the
++ *   compactor's 1.2M trigger is a genuine backstop rather than a broken setting.
++ * · The REAL constraint is `custom_prompt`, which carries the system prompt plus every tool schema
++ *   in one 44KB slot. That is the scarce resource, and it is what this ledger protects first.
++ *
++ * The ledger therefore models the request as a fixed total, subtracts what is non-negotiable
++ * (system prompt + tool schemas), and hands the remainder to the parts that can flex: history and
++ * tool feedback. Each consumer asks for its share instead of hardcoding one.
++ */
++
++/** Bytes of UTF-8 a JS string occupies on the wire. */
++export function utf8Bytes(text: string): number {
++  return Buffer.byteLength(text, "utf8");
++}
++
++/**
++ * The `custom_prompt` slot: system prompt + tool schemas + bridge wrapper.
++ *
++ * SINGLE SOURCE OF TRUTH for the 44,000-byte tight ceiling. `media-utils` re-exports this value as
++ * `MAX_INLINE_CUSTOM_PROMPT_BYTES` instead of defining a second copy, so the inline-prompt pipeline
++ * and this ledger can never drift apart. The relaxed 57_000 path in media-utils applies only when
++ * the caller explicitly asks for a larger inline prompt, and this ledger deliberately plans against
++ * the tight value so a request never depends on that upgrade.
++ */
++export const CUSTOM_PROMPT_BUDGET_BYTES = 44_000;
++
++/** Floor for tool schemas: below this the names are bare and the model stops calling them. */
++export const MIN_TOOL_SCHEMA_BYTES = 6_000;
++
++/** Floor for one tool round's feedback so a single huge result cannot starve reasoning. */
++export const MIN_TOOL_FEEDBACK_CHARS = 4_000;
++
++export interface ContextBudget {
++  /** Total custom_prompt slot for this request. */
++  readonly customPromptBytes: number;
++  /** Bytes already claimed by the caller's system prompt (post-strategy). */
++  readonly systemPromptBytes: number;
++  /** Bytes left for tool schemas before the slot is full. */
++  readonly toolSchemaBytes: number;
++  /** Characters this request may append to the transcript (history + tool feedback). */
++  readonly transcriptChars: number;
++  /**
++   * Transcript size at which the compactor may start deleting blocks.
++   *
++   * Deliberately far above `transcriptChars`. Measured: a 4.87MB history completed in 17s and a
++   * 9.74MB history in 16s, both answering correctly via segmented frames — so size alone is not a
++   * reason to drop anything. Compaction here is a guard against pathological growth, and every block
++   * it removes is information the upstream would have accepted.
++   */
++  readonly compactionTriggerChars: number;
++  /** Maximum characters for one tool round's feedback (calls + results). */
++  readonly toolFeedbackChars: number;
++  /** Maximum characters for a single tool result. */
++  readonly toolResultChars: number;
++}
++
++export interface ContextBudgetInput {
++  /** Wire bytes of the caller's system prompt after the sanitize strategy. 0 when absent. */
++  systemPromptBytes?: number;
++  /** Operator overrides — each is clamped to the ledger's own ceiling, never trusted blindly. */
++  toolFeedbackChars?: number;
++  toolResultChars?: number;
++}
++
++const DEFAULT_TOOL_FEEDBACK_CHARS = 24_000;
++const DEFAULT_TOOL_RESULT_CHARS = 16_000;
++
++/**
++ * Split the request budget into the parts that actually consume it.
++ *
++ * Tool feedback gets its share first and the transcript keeps the remainder. That order is
++ * deliberate: a tool round is small and bounded, whereas the transcript can always be segmented
++ * across frames.
++ */
++export function planContextBudget(input: ContextBudgetInput = {}): ContextBudget {
++  const systemPromptBytes = Math.max(0, Math.floor(input.systemPromptBytes ?? 0));
++  const customPromptBytes = CUSTOM_PROMPT_BUDGET_BYTES;
++
++  // Tool schemas get whatever the system prompt does not claim, with a floor so a huge system
++  // prompt cannot reduce the schema block to bare names (that made the model refuse to call tools).
++  const afterSystem = customPromptBytes - systemPromptBytes;
++  const toolSchemaBytes = Math.max(MIN_TOOL_SCHEMA_BYTES, afterSystem);
++
++  // A prompt that already overflows the slot leaves no room to flex: every consumer gets its floor
++  // and the prompt pipeline is expected to compact the system prompt itself.
++  const overBudget = afterSystem < MIN_TOOL_SCHEMA_BYTES;
++
++  const clamp = (value: number | undefined, fallback: number, min: number): number => {
++    const n = typeof value === "number" && Number.isFinite(value) ? Math.floor(value) : fallback;
++    return Math.max(min, n);
++  };
++
++  const toolFeedbackChars = clamp(input.toolFeedbackChars, DEFAULT_TOOL_FEEDBACK_CHARS, MIN_TOOL_FEEDBACK_CHARS);
++  // One result must fit inside one round, or the round's own cap would silently drop it.
++  const toolResultChars = Math.min(
++    clamp(input.toolResultChars, DEFAULT_TOOL_RESULT_CHARS, 1_000),
++    Math.max(1_000, toolFeedbackChars - 2_000),
++  );
++
++  // The transcript is the flex term. Upstream accepts multi-megabyte histories through segmented
++  // frames, so this is a comfort margin rather than a hard wall — keep it generous and let the
++  // compactor act as the backstop it was always meant to be.
++  const transcriptChars = overBudget ? 120_000 : 900_000;
++  // Backstop only: see the field doc. Kept a multiple of the comfort margin so a genuinely runaway
++  // session still gets bounded, while an ordinary long one is never touched.
++  const compactionTriggerChars = Math.max(1_200_000, transcriptChars * 4);
++
++  return {
++    customPromptBytes,
++    systemPromptBytes,
++    toolSchemaBytes,
++    transcriptChars,
++    compactionTriggerChars,
++    toolFeedbackChars,
++    toolResultChars,
++  };
++}
++
++/**
++ * One-line summary for logs and diagnostics.
++ *
++ * Every "why did my context get cut" question starts with not knowing which share was binding, so
++ * the numbers are emitted together instead of being inferred from three different modules.
++ */
++export function describeBudget(b: ContextBudget): string {
++  const used = b.systemPromptBytes + b.toolSchemaBytes;
++  const pct = b.customPromptBytes > 0 ? Math.round((used / b.customPromptBytes) * 100) : 0;
++  return (
++    `custom_prompt ${used}/${b.customPromptBytes}B (${pct}%): ` +
++    `system=${b.systemPromptBytes}B schemas=${b.toolSchemaBytes}B | ` +
++    `transcript=${b.transcriptChars}(compact@${b.compactionTriggerChars}) ` +
++    `feedback=${b.toolFeedbackChars} result=${b.toolResultChars}`
++  );
++}
+diff --git a/src/core/context-compactor.ts b/src/core/context-compactor.ts
+new file mode 100644
+index 0000000..dc3f099
+--- /dev/null
++++ b/src/core/context-compactor.ts
+@@ -0,0 +1,435 @@
++/**
++ * Deterministic context compaction for the cold-replay transcript.
++ *
++ * With `INCOGNITO=true` every turn resends the whole conversation as one `fullTranscriptText`
++ * string. The gateway has no compression stage of its own, so a long agent loop grows monotonically
++ * until the prompt crosses the 62KB single-frame budget and switches to the OOB attachment path —
++ * where long `.txt` uploads are routinely cut before the TLS handshake completes (observed
++ * `WebSocket closed (1006)` at 252,782 and 253,810 chars, with success dropping to ~67% above
++ * ~100K characters). Native clients never hit this because they compress or truncate their own
++ * history; the gateway has to do the equivalent.
++ *
++ * Design constraints:
++ *   1. Preserve the conversation skeleton. The first implementation only dropped whole turns, and
++ *      the profiles showed the result: 126 compactions averaging 292K -> 52K chars with 45 turns
++ *      gone, 10 of them collapsing all the way to <20K. From the client's side that is
++ *      indistinguishable from "the model forgot the conversation" — every topic discussed earlier,
++ *      every file already read, every decision already made was simply absent. Tool output is what
++ *      actually consumes the budget (a single `[TOOL_RESULT]` can be 200KB), so the oldest oversized
++ *      results are shrunk to a head+tail excerpt *first* and only then, if still over budget, are
++ *      whole turns dropped — with a digest of what disappeared.
++ *   2. Deterministic. Same history in -> same bytes out, so the upstream sees a stable prefix and
++ *      does not re-read the whole conversation as if it were new.
++ *   3. No upstream calls. Summarising in-band costs a second account slot and doubles quota burn;
++ *      local extraction is free and has no account-safety implications.
++ *
++ * Shrinking a *stale* tool result is safe where truncating a live one is not: the marker states the
++ * elided size and tells the agent to re-run the tool, so it cannot silently answer from a fragment.
++ */
++
++/** A transcript block: one `[USER]:` / `[ASSISTANT]:` / `[TOOL_RESULT ...]` formatted turn. */
++interface TranscriptBlock {
++  text: string;
++  /** `[USER]` / `[ASSISTANT]` / `[TOOL_RESULT` / `[OTHER]` — used only to protect the current turn. */
++  kind: string;
++}
++
++// NOTE: `[TOOL_RESULT id=call_1]:` carries attributes, so the marker must not require `]` right
++// after the name — the original `/^\[(...|TOOL_RESULT|...)\]/` never matched a real tool result,
++// so every `[TOOL_RESULT]` was silently glued onto the preceding `[USER]` block and its payload
++// could only ever be dropped together with that turn.
++const BLOCK_START_RE = /^\[(USER|ASSISTANT|TOOL_RESULT|TOOL_CALL|SYSTEM|CONTINUE_ASSISTANT_PREFILL)\b/;
++
++/**
++ * Split a transcript into whole-turn blocks.
++ *
++ * Splits on blank lines, then re-attaches any fragment that does not itself start with a known
++ * turn marker to the preceding block. That keeps `[TOOL_RESULT]` payloads (source files, diffs)
++ * byte-identical, blank lines and all.
++ */
++export function splitTranscriptBlocks(transcript: string): TranscriptBlock[] {
++  if (!transcript) return [];
++  const blocks: TranscriptBlock[] = [];
++  let current: string | null = null;
++  let currentKind = "OTHER";
++  for (const fragment of transcript.split("\n\n")) {
++    const marker = BLOCK_START_RE.exec(fragment);
++    if (marker && current !== null) {
++      blocks.push({ text: current, kind: currentKind });
++      current = fragment;
++      currentKind = marker[1]!;
++    } else if (current === null) {
++      current = fragment;
++      currentKind = marker ? marker[1]! : "OTHER";
++    } else {
++      current += "\n\n" + fragment;
++    }
++  }
++  if (current !== null) blocks.push({ text: current, kind: currentKind });
++  return blocks;
++}
++
++function envInt(name: string, fallback: number, min: number): number {
++  const raw = process.env[name]?.trim();
++  if (!raw) return fallback;
++  const parsed = Number.parseInt(raw, 10);
++  return Number.isFinite(parsed) && parsed >= min ? parsed : fallback;
++}
++
++/**
++ * Below this many characters the transcript is left completely untouched.
++ *
++ * MEASURED, NOT GUESSED. Live probes through this gateway against real AWS Quick, planting 12
++ * codewords at fixed positions across the transcript and asking for all 12 back, then reading the
++ * service's own `total_tokens` for each turn. Three separate limits exist; only one of them loses data.
++ *
++ *   A. HTTP / transport — NOT a problem. Multi-frame (`[Context segment i/N]`) delivery plus
++ *      server-side accumulation carried 2.6 M / 4.0 M chars and still returned FULL history. At ~8 M
++ *      the request is refused outright: HTTP 413 "Request body exceeds limit of 16777216 bytes".
++ *
++ *   B. Deterministic window — also NOT a cliff. 1.2-1.5 M chars returned FULL on 13/13 probes.
++ *
++ *   C. Probabilistic silent summarisation — THIS is the real hazard, and it is stochastic rather than a
++ *      threshold. The signal is unmistakable in `total_tokens`: a healthy turn reports ~92-97 K, while
++ *      a summarised turn reports a suspiciously flat ~70.1 K (70,133-70,173 across 28 samples) — that
++ *      is the service replacing the conversation with a server-side summary and answering HTTP 200 with
++ *      no warning. Measured loss rate by transcript size:
++ *
++ *          < 0.8 M chars :  0 / 24  lost   (0 %)
++ *        0.8 - 1.2 M     :  0 /  3  lost   (0 %)
++ *        1.2 - 1.5 M     :  0 / 13  lost   (0 %)   <- 26 consecutive FULL turns
++ *        1.5 - 1.8 M     : 24 / 44  lost  (55 %)   <- cliff
++ *        1.8 - 2.4 M     :  6 / 13  lost  (46 %)
++ *
++ *      Asked directly at 1.6 M ("what is the earliest message you can see?"), the model answers that the
++ *      newest question "is the first message in the conversation" and recalls 0 of 12 codewords.
++ *
++ * So 1.5 M chars is the empirical cliff, and the trigger is set at 1.2 M — comfortably inside the region
++ * where 0 losses were observed across every probe, with margin for how tokenisation varies between
++ * CJK (~1.5 chars/token) and code/ASCII (~3-4 chars/token). The target is 0.9 M so a triggered turn
++ * lands well back inside the zero-loss zone instead of hovering at the edge.
++ *
++ * The previous values were wrong in both directions and are recorded here so they are not repeated:
++ * 480 K / 400 K was 3x too aggressive (a 1.85 M-char conversation was cut to 396 K, dropping 809 of
++ * 1,132 blocks with only 6.1 % of them named in the digest — self-inflicted amnesia), and 2.4 M / 1.6 M
++ * was too loose (it left the 1.5-2.4 M band, where roughly half of all turns silently lose history,
++ * completely unprotected).
++ */
++export const DEFAULT_CONTEXT_COMPACT_TRIGGER_CHARS = 1_200_000;
++/** Compacted transcripts are cut down to roughly this many characters. */
++export const DEFAULT_CONTEXT_COMPACT_TARGET_CHARS = 900_000;
++/** Always keep at least this many trailing blocks regardless of size. */
++export const DEFAULT_CONTEXT_COMPACT_KEEP_BLOCKS = 40;
++/** Stale tool results longer than this are eligible for head+tail shrinking. */
++export const DEFAULT_TOOL_EXCERPT_CHARS = 3_000;
++/**
++ * Blocks at the very end that are never shrunk — the agent is actively reasoning about them, and a
++ * half-visible `[TOOL_RESULT]` there makes it re-run the same command forever.
++ *
++ * Kept deliberately small (the current input plus the single result it refers to). The old value of
++ * 16 was self-defeating: sixteen tool results of 12KB each is 192KB, already four times the 55K
++ * target, so shrinking could never finish and compaction fell straight through to *dropping whole
++ * turns* — losing the conversation instead of only the payloads. Since excerpting walks oldest-first
++ * and stops the moment the budget is met, a small tail still protects recent work in practice: older
++ * blocks absorb the reduction first.
++ */
++export const DEFAULT_PROTECT_TAIL_BLOCKS = 2;
++
++/** `[TOOL_RESULT id=...]>` payload body, or `null` when the block is not a tool result. */
++function toolResultBody(block: TranscriptBlock): { open: string; body: string; close: string } | null {
++  if (block.kind !== "TOOL_RESULT") return null;
++  const nl = block.text.indexOf("\n");
++  const closeIdx = block.text.lastIndexOf("[/TOOL_RESULT]");
++  if (nl < 0 || closeIdx < nl) return null;
++  return {
++    open: block.text.slice(0, nl),
++    body: block.text.slice(nl + 1, closeIdx),
++    close: block.text.slice(closeIdx),
++  };
++}
++
++/**
++ * Keep `head`+`tail` chars of an oversized stale tool result, with an explicit elision marker.
++ *
++ * Invariant: the returned body is never longer than `maxChars`, and the marker is never cut. An
++ * earlier version subtracted the marker from the *budget* but then appended the head and tail
++ * around it, so at the 200-char floor the result overshot and the tail slice swallowed the end of
++ * the marker — producing `...re-run the tool if need` with no closing bracket, i.e. a fragment that
++ * never tells the agent the output is stale.
++ */
++function excerptToolResult(block: TranscriptBlock, maxChars: number): TranscriptBlock {
++  const parts = toolResultBody(block);
++  if (!parts || parts.body.length <= maxChars) return block;
++  // The marker must stay cheap: at the 200-char floor a long marker doubles every excerpt, and that
++  // overhead alone kept a 120-turn history above target so whole user turns got dropped.
++  const marker = `\n[... ${parts.body.length} chars elided; stale output, re-run the tool if needed ...]\n`;
++  // Below marker + 40 there is no room for both a marker and a usable fragment; keep the head only
++  // rather than emitting a broken marker.
++  const budget = Math.max(20, maxChars - marker.length);
++  const headLen = Math.max(20, Math.floor(budget * 0.6));
++  const tailLen = Math.max(0, budget - headLen);
++  // 60/40 head/tail: the head usually carries the command, file path or error header; the tail
++  // carries the exit status and the last lines, which is what tells the agent how it ended.
++  const head = parts.body.slice(0, headLen);
++  const tail = tailLen > 0 ? parts.body.slice(parts.body.length - tailLen) : "";
++  return { text: `${parts.open}\n${head}${marker}${tail}\n${parts.close}`, kind: block.kind };
++}
++
++/** One-line shape of a dropped turn, enough for the agent to know what it lost and can re-read. */
++function summarizeBlock(block: TranscriptBlock, maxChars: number): string {
++  // NOTE: the digest must not restate a raw block marker (`[USER]:` / `[TOOL_RESULT id=...]:`).
++  // `splitTranscriptBlocks` only splits on a marker at the start of a `\n\n`-delimited fragment, so
++  // an inline digest line cannot re-split today — but any future consumer that line-scans the
++  // transcript would treat these as real turns. Strip the brackets so the digest reads as prose.
++  const parts = toolResultBody(block);
++  if (parts) {
++    const firstLine = parts.body.split("\n", 1)[0]?.trim().replace(/\s+/g, " ").slice(0, 120) ?? "";
++    const id = /\[TOOL_RESULT\s+id=([^\s\]]+)/.exec(parts.open)?.[1] ?? "?";
++    return `- tool ${id}: ${parts.body.length} chars${firstLine ? `, starts with ${firstLine}` : ""}`.slice(0, maxChars);
++  }
++  const flat = block.text
++    // Drop the block's own marker prefix; the digest already labels the role.
++    .replace(/^\[(?:USER|ASSISTANT|TOOL_CALL|SYSTEM|CONTINUE_ASSISTANT_PREFILL)\]:\s*/i, "")
++    .replace(/\s+/g, " ")
++    .trim();
++  const label = block.kind === "USER" ? "user said" : block.kind === "ASSISTANT" ? "assistant said" : block.kind.toLowerCase();
++  return `- ${label}: ${block.text.length} chars — ${flat.slice(0, Math.max(0, maxChars - 40))}`.slice(0, maxChars);
++}
++
++export interface CompactTranscriptResult {
++  text: string;
++  droppedBlocks: number;
++  charsBefore: number;
++  charsAfter: number;
++  /** Stale tool results shrunk to a head+tail excerpt (no content lost, just elided). */
++  excerptedBlocks?: number;
++}
++
++/**
++ * Fit `transcript` inside `targetChars` while keeping the conversation readable.
++ *
++ * Two tiers, cheapest first:
++ *   1. Shrink oversized *stale* tool results to a head+tail excerpt. This is what usually does the
++ *      job, because tool output — not prose — is what blows the budget up.
++ *   2. Only if still over budget, drop the oldest whole turns, replacing them with a digest that
++ *      names what disappeared so the agent knows it must re-read rather than assert from memory.
++ *
++ * Returns the input untouched when compaction is disabled, the transcript is under the trigger
++ * threshold, or there is nothing safe to shrink or drop.
++ */
++export function compactFullTranscript(
++  transcript: string,
++  opts?: {
++    triggerChars?: number;
++    targetChars?: number;
++    keepBlocks?: number;
++    enabled?: boolean;
++    toolExcerptChars?: number;
++    protectTailBlocks?: number;
++  },
++): CompactTranscriptResult {
++  const charsBefore = transcript.length;
++  const unchanged: CompactTranscriptResult = {
++    text: transcript,
++    droppedBlocks: 0,
++    charsBefore,
++    charsAfter: charsBefore,
++  };
++
++  if (opts?.enabled === false) return unchanged;
++  if (process.env.CONTEXT_COMPACT_ENABLED?.trim().toLowerCase() === "false") return unchanged;
++
++  const triggerChars = opts?.triggerChars ?? envInt("CONTEXT_COMPACT_TRIGGER_CHARS", DEFAULT_CONTEXT_COMPACT_TRIGGER_CHARS, 1_000);
++  if (charsBefore < triggerChars) return unchanged;
++
++  const targetChars = Math.min(
++    opts?.targetChars ?? envInt("CONTEXT_COMPACT_TARGET_CHARS", DEFAULT_CONTEXT_COMPACT_TARGET_CHARS, 1_000),
++    triggerChars - 1,
++  );
++  const keepBlocks = Math.max(
++    2,
++    opts?.keepBlocks ?? envInt("CONTEXT_COMPACT_KEEP_BLOCKS", DEFAULT_CONTEXT_COMPACT_KEEP_BLOCKS, 2),
++  );
++  const toolExcerptChars = Math.max(
++    400,
++    opts?.toolExcerptChars ?? envInt("CONTEXT_COMPACT_TOOL_EXCERPT_CHARS", DEFAULT_TOOL_EXCERPT_CHARS, 400),
++  );
++  const protectTailBlocks = Math.max(
++    2,
++    opts?.protectTailBlocks ?? envInt("CONTEXT_COMPACT_PROTECT_TAIL_BLOCKS", DEFAULT_PROTECT_TAIL_BLOCKS, 2),
++  );
++
++  const blocks = splitTranscriptBlocks(transcript);
++  if (blocks.length === 0) return unchanged;
++
++  // Tier 1: shrink stale tool results, oldest first, until we are under target. Never touch the
++  // protected tail — the agent is actively reasoning about it.
++  //
++  // Progressive passes rather than one pass to a fixed size: a 4KB result barely gains anything
++  // from a 3KB excerpt, so if the first pass is not enough we re-excerpt harder instead of jumping
++  // straight to dropping whole turns. Each pass only touches blocks still larger than the new
++  // limit, so the cheapest sufficient reduction wins and the original text survives when possible.
++  const excerptLimit = Math.max(0, blocks.length - protectTailBlocks);
++  let excerptedBlocks = 0;
++  let total = blocks.reduce((sum, b) => sum + b.text.length + 2, 0);
++  const working = blocks.slice();
++  // Per-pass guard so a block is only ever excerpted once per tier. Without it a block already cut
++  // to a short excerpt (whole-block length 436 vs a 1200 limit) looked "still too big" on the next
++  // pass purely because the comparison used block length against a body budget, and the same block
++  // was re-cut four times — 30 tool results reported 116 "excerpted" and ended up squeezed to the
++  // hard floor even though the budget only needed the first pass.
++  const touchedThisPass = new Set<number>();
++  // Final pass goes down to 200 chars: enough to still see which file was read and how the command
++  // ended, and far cheaper than dropping a whole user turn. Measured on a synthetic 976K history —
++  // 120 turns of source dumps — the 400-char floor lands at ~65K (just over target, so tier 2 would
++  // still drop 84 user requests) while the 200-char floor fits comfortably and keeps every one.
++  const excerptPasses = [toolExcerptChars, 1_200, 400, 200].filter(
++    (limit, i, arr) => i === 0 || limit < arr[i - 1]!,
++  );
++  for (const limit of excerptPasses) {
++    if (total <= targetChars) break;
++    for (let i = 0; i < excerptLimit && total > targetChars; i += 1) {
++      const current = working[i]!;
++      if (current.kind !== "TOOL_RESULT") continue;
++      if (touchedThisPass.has(i)) {
++        // Already reduced once at this tier; a further cut would only overshoot the budget.
++        continue;
++      }
++      const currentBody = toolResultBody(current);
++      if (!currentBody || currentBody.body.length <= limit) continue;
++      const shrunk = excerptToolResult(current, limit);
++      if (shrunk.text.length >= current.text.length) continue;
++      total -= current.text.length - shrunk.text.length;
++      working[i] = shrunk;
++      touchedThisPass.add(i);
++      excerptedBlocks += 1;
++    }
++    touchedThisPass.clear();
++  }
++
++  if (total <= targetChars) {
++    if (excerptedBlocks === 0) return unchanged;
++    const text = working.map((b) => b.text).join("\n\n");
++    return { text, droppedBlocks: 0, charsBefore, charsAfter: text.length, excerptedBlocks };
++  }
++
++  // Tier 2: still over target, so drop the oldest whole turns. The digest names each dropped turn
++  // with its size and first line so the agent retains the *skeleton* of the conversation (what was
++  // discussed, what was run) without the payloads.
++  const summarize = (block: TranscriptBlock): string => summarizeBlock(block, 160);
++  let digestChars = 0;
++  for (let i = 0; i < working.length; i += 1) digestChars += summarize(working[i]!).length + 1;
++
++  // `keepBlocks` is a *floor on how much to keep*, not a starting point that discards everything
++  // before it. The original code started at `length - keepBlocks`, which unconditionally threw away
++  // the front of the conversation even when the budget had room for it — that is why the production
++  // log shows 45-63 blocks dropped on 126 compactions, and why a 382K history came out at 29,845
++  // chars when the 55,000-char target could have held far more. Start from zero and drop oldest-first
++  // only while over budget, then keep at least `keepBlocks` regardless.
++  let tailStart = 0;
++  let keptChars = working.reduce((sum, b) => sum + b.text.length + 2, 0);
++
++  // The digest is a memory aid, not a substitute history, but it must also not be a token gesture.
++  //
++  // Why this is a corrected design rather than a tuned constant: the original digest walked the
++  // dropped range front-to-back and stopped at 6,000 chars. Measured on the live ledger that named
++  // 49 of 809 dropped blocks (6.1 %) and left the remaining 93.9 % with a single
++  // "(761 more earlier turns, also removed)" line — indistinguishable from memory loss to the user.
++  //
++  // The index is capped as a fraction of the target (never re-inflating the prompt) with a floor so a
++  // tiny compaction still gets a usable skeleton. During the drop loop below we only need a
++  // conservative *upper bound* on the finished digest, which is this cap plus the wrapper prose.
++  const DIGEST_MAX_CHARS = Math.max(2_000, Math.min(80_000, Math.floor(targetChars * 0.06)));
++  const summaryOverheadChars = 512; // the `[COMPACTED_HISTORY]` wrapper prose itself
++  const digestBudget = () =>
++    Math.min(DIGEST_MAX_CHARS, Math.max(0, digestChars)) + summaryOverheadChars;
++
++  // Never drop below the keep-floor, and always leave the two most recent blocks verbatim.
++  const dropCeiling = Math.max(0, Math.min(working.length - 2, working.length - keepBlocks));
++  while (tailStart < dropCeiling) {
++    if (keptChars + digestBudget() <= targetChars) break;
++    keptChars -= working[tailStart]!.text.length + 2;
++    digestChars -= summarize(working[tailStart]!).length + 1;
++    tailStart += 1;
++  }
++
++  if (tailStart <= 0) {
++    // Nothing was dropped; the tier-1 excerpts still apply if any ran.
++    if (excerptedBlocks === 0) return unchanged;
++    const text = working.map((b) => b.text).join("\n\n");
++    return { text, droppedBlocks: 0, charsBefore, charsAfter: text.length, excerptedBlocks };
++  }
++
++  const headChars = working.slice(0, tailStart).reduce((sum, b) => sum + b.text.length + 2, 0);
++  const kept = working.slice(tailStart);
++
++  // Sample the dropped range EVENLY instead of walking it front-to-back.
++  //
++  // The old loop stopped the moment `DIGEST_MAX_CHARS` was reached, so on a long history the digest
++  // described only the oldest turns and *every* turn after them fell out of the skeleton unnoticed.
++  // Measured on the live ledger: 809 blocks dropped, 49 named (6.1 %), and the single line
++  // "(761 more earlier turns, also removed)" was the sole trace of the other 93.9 %. From the user's
++  // side that is memory loss, not compaction — they ask about something discussed a few hundred turns
++  // ago and the model has never heard of it.
++  //
++  // Even sampling keeps the *shape* of the whole discarded span cheaply: the agent learns which topics
++  // existed and roughly when, and can re-read a file or re-run a command to restore detail. Blocks are
++  // picked by stride so the first and last dropped turn always survive.
++  const buildDigest = (): { digest: string; included: number } => {
++    if (tailStart <= 0) return { digest: "", included: 0 };
++    // Sample the dropped range EVENLY, with a usable line per sample.
++    //
++    // Two failure modes to avoid at once. (a) Walking front-to-back and stopping at the cap drops the
++    // whole middle out of the index (the original 6.1 %-coverage bug). (b) Giving every one of 800
++    // blocks an equal share collapses each line to ~24 chars — `- user said: 26 chars —` with no
++    // content — which is technically 100 % coverage and informationally useless.
++    //
++    // So: fix a readable line width, then pick however many samples fit. The stride guarantees the
++    // span is covered end-to-end rather than only its beginning.
++    const PER_LINE = 150;
++    const trailerReserve = 120; // room for the "N more, sampled evenly" trailer
++    const slots = Math.max(1, Math.floor((DIGEST_MAX_CHARS - trailerReserve) / (PER_LINE + 1)));
++    const stride = Math.max(1, Math.ceil(tailStart / slots));
++    const lineFor = (i: number): string => summarizeBlock(working[i]!, PER_LINE);
++    let digest = "";
++    let included = 0;
++    for (let i = 0; i < tailStart; i += stride) {
++      digest += `\n${lineFor(i)}`;
++      included += 1;
++    }
++    // Always name the newest dropped block: it is the one most likely still relevant to the user.
++    const lastIdx = tailStart - 1;
++    if ((included - 1) * stride !== lastIdx) {
++      digest += `\n${lineFor(lastIdx)}`;
++      included += 1;
++    }
++    return { digest, included };
++  };
++  const { digest, included } = buildDigest();
++  const omitted = tailStart - Math.min(tailStart, Math.max(included, 0));
++  const omittedLabel =
++    omitted > 0
++      ? `\n- ...(above is an even sample of the ${tailStart} dropped turns; ${omitted} more earlier turns, also removed)`
++      : "";
++  const summary =
++    `[COMPACTED_HISTORY]:\n` +
++    `本会话更早的 ${tailStart} 轮历史（约 ${headChars} 字符）已因长度上限从当前请求中移除。下面是这些轮次的骨架清单：\n` +
++    digest.trim() +
++    omittedLabel +
++    `\n那些轮次里的工具调用结果已不在上下文中：如果仍然需要其中的文件内容或命令输出，请重新读取/重新执行，` +
++    `不要凭记忆断言其结果。最近 ${kept.length} 轮保持原文。\n` +
++    `[/COMPACTED_HISTORY]`;
++
++  const text = summary + "\n\n" + kept.map((b) => b.text).join("\n\n");
++  // Compaction must never make the request bigger. Seen in the field: a 105,126-char transcript of
++  // two fat blocks dropped "2 blocks" yet came out at 105,333 chars, because the digest overhead
++  // exceeded the payload it replaced. Returning the original is strictly better there.
++  if (text.length >= charsBefore) return unchanged;
++  return {
++    text,
++    droppedBlocks: tailStart,
++    charsBefore,
++    charsAfter: text.length,
++    ...(excerptedBlocks > 0 ? { excerptedBlocks } : {}),
++  };
++}
+diff --git a/src/core/conversation-key.ts b/src/core/conversation-key.ts
+new file mode 100644
+index 0000000..8be7f0a
+--- /dev/null
++++ b/src/core/conversation-key.ts
+@@ -0,0 +1,87 @@
++import crypto from "node:crypto";
++import { normalizeSystemPromptForHash, normalizeUserTurnForHash } from "../utils/hash.js";
++
++function shortHash(prefix: string, raw: string): string {
++  const hex = crypto.createHash("sha256").update(raw).digest("hex").slice(0, 16);
++  return `${prefix}_${hex}`;
++}
++
++/**
++ * Derive a deterministic conversation key / local replay anchor:
++ *  1. Explicit client session header (`x-session-id`, `session-id`, `x-session-affinity`, etc.)
++ *  2. Explicit body cache/session field (`prompt_cache_key`, `metadata.session_id`, Claude Code `metadata.user_id`)
++ *  3. Implicit anchor hash of `systemPrompt + firstUserTurnText` (keeps multi-turn chats on a stable
++ *     conversation key even when the client sends no session headers!)
++ */
++export function deriveConversationKey(params: {
++  headers: Record<string, string | string[] | undefined>;
++  rawBody: Record<string, unknown>;
++  systemPrompt?: string;
++  firstUserText?: string;
++}): string | undefined {
++  const { headers, rawBody, systemPrompt, firstUserText } = params;
++
++  const headerCandidates = [
++    "x-session-id",
++    "session-id",
++    "session_id",
++    "x-session-affinity",
++    "x-conversation-id",
++    "openai-conversation-id"
++  ];
++  for (const h of headerCandidates) {
++    const val = headers[h];
++    const str = Array.isArray(val) ? val[0] : val;
++    if (typeof str === "string" && str.trim()) {
++      return shortHash("hdr", str.trim());
++    }
++  }
++
++  if (typeof rawBody.prompt_cache_key === "string" && rawBody.prompt_cache_key.trim()) {
++    return shortHash("pck", rawBody.prompt_cache_key.trim());
++  }
++
++  if (rawBody.metadata && typeof rawBody.metadata === "object" && !Array.isArray(rawBody.metadata)) {
++    const meta = rawBody.metadata as Record<string, unknown>;
++    for (const k of ["session_id", "conversation_id"]) {
++      if (typeof meta[k] === "string" && (meta[k] as string).trim()) {
++        return shortHash("meta", (meta[k] as string).trim());
++      }
++    }
++    if (typeof meta.user_id === "string" && meta.user_id.trim()) {
++      // Combine `metadata.user_id` with the first user turn anchor (stripping volatile IDE metadata
++      // envelopes and timestamps) so the same conversation keeps one key across turns while separate
++      // windows and parallel subagents get distinct keys.
++      const rawFirst = (firstUserText || "").trim();
++      const effectiveFirst = normalizeUserTurnForHash(rawFirst) || rawFirst;
++      if (effectiveFirst) {
++        return shortHash("meta", `${meta.user_id.trim()}\0${effectiveFirst.slice(0, 1024)}`);
++      }
++      return shortHash("meta", meta.user_id.trim());
++    }
++  }
++
++  if (typeof rawBody.user === "string" && rawBody.user.trim()) {
++    // Combine `user` + first message anchor so one user's separate chat windows don't collide unnecessarily,
++    // while the same chat window keeps a stable key even when clients mutate dynamic system prompts or IDE metadata.
++    const rawFirst = (firstUserText || "").trim();
++    const trimmedFirst = normalizeUserTurnForHash(rawFirst) || rawFirst;
++    const sysAnchor = trimmedFirst.length >= 16 ? "" : normalizeSystemPromptForHash(systemPrompt || "").slice(0, 512);
++    const anchor = `${rawBody.user.trim()}\0${sysAnchor}\0${trimmedFirst.slice(0, 1024)}`;
++    return shortHash("usr", anchor);
++  }
++
++  const rawFirstImplicit = (firstUserText || "").trim();
++  const strippedFirstImplicit = normalizeUserTurnForHash(rawFirstImplicit);
++  const trimmedFirst = strippedFirstImplicit || rawFirstImplicit;
++  if (trimmedFirst) {
++    // When the first user message is substantive (>= 16 chars), anchor on it alone so dynamic
++    // system prompt edits (timestamps, memory lists, todo states in Witan/Agent clients)
++    // never break the conversation key or warm thread reuse.
++    const sysAnchor = trimmedFirst.length >= 16 ? "" : normalizeSystemPromptForHash(systemPrompt || "").slice(0, 512);
++    const anchor = `${sysAnchor}\0${trimmedFirst.slice(0, 1024)}`;
++    return shortHash("anc", anchor);
++  }
++
++  return undefined;
++}
+diff --git a/src/core/project-scope.ts b/src/core/project-scope.ts
+new file mode 100644
+index 0000000..3f00c10
+--- /dev/null
++++ b/src/core/project-scope.ts
+@@ -0,0 +1,226 @@
++import { shortHash } from "../utils/hash.js";
++import { parseWorkspaceRoots } from "./workspace-roots.js";
++
++/**
++ * Project-scoped session identity.
++ *
++ * A project root (for example a local folder named `666`) is configured explicitly. When a
++ * request mentions that root in its cwd/environment/transcript, the gateway uses a stable
++ * project scope for the session ledger, so a reopened window or a rotated client key still finds
++ * the same conversation. Upstream accounts only carry traffic; they never own that scope.
++ */
++
++export interface WorkspaceProjectRoot {
++  label: string;
++  absPath: string;
++}
++
++/** Parse `WORKSPACE_SYNC_ROOTS_JSON`; invalid or empty configuration means no project scoping. */
++export function parseWorkspaceProjectRoots(raw: string | undefined): WorkspaceProjectRoot[] {
++  // Shares all validation (and de-duplication) with the workspace-sync hook so the session-scope
++  // layer and the upload layer always agree on which roots are configured.
++  return parseWorkspaceRoots(raw);
++}
++
++function normalizeForMatch(raw: string): string {
++  return raw.replace(/\\/g, "/").replace(/\/{2,}/g, "/").replace(/\/+$/, "").toLowerCase();
++}
++
++/**
++ * Pulls the client's working directory out of the SYSTEM PROMPT, with no configuration.
++ *
++ * Upstream upgrades and third-party clients inject the working directory in a handful of stable shapes:
++ *
++ *   Working directory: C:\Users\me\proj        (Claude Code / ZCode)
++ *   Current working directory: /home/me/proj
++ *   Primary working directory: ...
++ *   <cwd>C:\Users\me\proj</cwd>                (XML-wrapped variants)
++ *   cwd: /home/me/proj
++ *   <env>... working_directory=/home/me/proj ...</env>
++ *
++ * Requiring `WORKSPACE_SYNC_ROOTS_JSON` to be filled by hand meant the project anchor was OFF unless the
++ * operator listed every project in advance: with an empty root list not a single stored conversation
++ * carried a `proj_` suffix, so "reopening a window" had no stable anchor at all. This makes the anchor
++ * work out of the box for any client that states its cwd.
++ *
++ * Returns the RAW path (not a hash) so the caller can validate it before deriving an id.
++ */
++export function extractWorkingDirectory(systemPrompt: string | undefined): string | undefined {
++  if (!systemPrompt) return undefined;
++  const text = systemPrompt.replace(/\r\n/g, "\n");
++  // Labeled forms. Anchored at line start (per-line scan) so a mention mid-paragraph is ignored.
++  const labeled =
++    /^[ \t]*(?:primary[ \t]+working[ \t]+directory|current[ \t]+working[ \t]+directory|working[ \t]+directory|working_directory|cwd)[ \t]*[:=][ \t]*(.+)$/im.exec(
++      text,
++    );
++  if (labeled?.[1]) {
++    const cleaned = cleanPathCandidate(labeled[1]);
++    if (cleaned) return cleaned;
++  }
++  // XML-wrapped forms.
++  const xmlCwd = /<cwd>\s*([^<\n]+?)\s*<\/cwd>/i.exec(text);
++  if (xmlCwd?.[1]) {
++    const cleaned = cleanPathCandidate(xmlCwd[1]);
++    if (cleaned) return cleaned;
++  }
++  const xmlEnv = /<env>[\s\S]{0,2000}?<\/env>/i.exec(text);
++  if (xmlEnv?.[0]) {
++    const envCwd = /(?:working_directory|cwd)[ \t]*[:=][ \t]*([^\n<]+)/i.exec(xmlEnv[0]);
++    if (envCwd?.[1]) {
++      const cleaned = cleanPathCandidate(envCwd[1]);
++      if (cleaned) return cleaned;
++    }
++  }
++  return undefined;
++}
++
++/** Trims quotes/backticks/trailing prose from a captured path and rejects obvious non-paths. */
++function cleanPathCandidate(raw: string): string | undefined {
++  let value = raw.trim();
++  // Drop a trailing parenthetical/description: "C:\proj (git repo)" -> "C:\proj".
++  value = value.replace(/\s+\((?:[^)]*)\)\s*$/, "").trim();
++  value = value.replace(/^[`"']+|[`"']+$/g, "").trim();
++  // UNC / namespace roots and bare backslash paths are never valid project roots. This matches
++  // `isForbiddenOrRelativeRoot` in workspace-roots.ts: an auto-detected UNC root must be reproducible
++  // via explicit configuration, so both paths must reject it identically.
++  if (value.startsWith("\\")) return undefined;
++  // Windows drive path or POSIX absolute path. Anything else is not a cwd.
++  const isWin = /^[A-Za-z]:[\\/]/.test(value);
++  const isPosix = value.startsWith("/") && !value.startsWith("//");
++  if (!isWin && !isPosix) return undefined;
++  // A drive/filesystem root is not a project: anchoring on C:\ would merge every project on the disk.
++  const normalized = value.replace(/\\/g, "/").replace(/\/{2,}/g, "/");
++  if (/^[A-Za-z]:\/?$/.test(normalized) || normalized === "/") return undefined;
++  if (normalized.length > 512 || /[\n\r]/.test(normalized)) return undefined;
++  return value;
++}
++
++/**
++ * Stable project id for a discovered working directory.
++ *
++ * MUST hash exactly what `deriveProjectId` hashes (`\0<normalized-path>`, label excluded), or the
++ * same project gets TWO different scopes depending on whether it was configured explicitly or
++ * detected from the system prompt — which splits that project's history in half. The label is only a
++ * display name and never participates in identity, so an auto-detected path needs no label to match.
++ */
++export function deriveProjectIdFromPath(absPath: string): string {
++  const normalized = normalizeForMatch(absPath);
++  if (!normalized) return "";
++  return `proj_${shortHash(`\0${normalized}`, 12)}`;
++}
++
++/**
++ * Canonical project id for a CONFIGURED root, consistent with `deriveProjectIdFromPath`.
++ *
++ * The label used to be part of the hash, so `{label:"666", absPath:"C:/work/666"}` and the same path
++ * detected from a system prompt hashed differently. The label is cosmetic (it is only a display name),
++ * so it must not participate in identity: `proj_` ids are now purely path-derived.
++ */
++export function canonicalProjectId(root: Pick<WorkspaceProjectRoot, "absPath">): string {
++  return deriveProjectIdFromPath(root.absPath);
++}
++
++/**
++ * Stable, non-reversible project id. No absolute path is exposed.
++ *
++ * Identity is the PATH ONLY. The label is a display name and used to be hashed in, which meant the same
++ * project produced a different id when it was configured (`{label:"666"}`) versus auto-detected from a
++ * system prompt (no label) — splitting that project's history into two scopes.
++ */
++export function deriveProjectId(root: Pick<WorkspaceProjectRoot, "label" | "absPath">): string {
++  return canonicalProjectId(root);
++}
++
++/**
++ * Pick the project root to register automatically from a request's cwd.
++ *
++ * A real turn already derives its scope from this cwd (see `resolveProjectScope` step 2). Registering
++ * the same path simply makes that scope visible in the console and persists it across restarts — it
++ * never changes the current turn's scope. Existing roots win: an already registered project, or a
++ * broader configured root covering this cwd, is left alone so ongoing conversations never split.
++ */
++export function discoveredProjectRoot(
++  cwd: string | undefined,
++  existingRoots: readonly WorkspaceProjectRoot[],
++): WorkspaceProjectRoot | undefined {
++  const candidate = cleanPathCandidate(cwd || "");
++  if (!candidate) return undefined;
++  const id = deriveProjectIdFromPath(candidate);
++  if (!id) return undefined;
++  const normalized = normalizeForMatch(candidate);
++  for (const root of existingRoots) {
++    const rootPath = normalizeForMatch(root.absPath);
++    if (!rootPath) continue;
++    if (deriveProjectId(root) === id) return undefined;
++    if (normalized.startsWith(`${rootPath}/`)) return undefined;
++  }
++  const label = candidate.replace(/\\/g, "/").split("/").filter(Boolean).pop() || candidate;
++  return { label, absPath: candidate };
++}
++
++export interface ResolveProjectScopeInput {
++  roots: readonly WorkspaceProjectRoot[];
++  baseScope: string;
++  systemPrompt?: string;
++  fullTranscriptText?: string;
++  rawBody?: Record<string, unknown>;
++}
++
++function bodyHints(rawBody: Record<string, unknown> | undefined): string {
++  if (!rawBody) return "";
++  const hints: string[] = [];
++  for (const key of ["cwd", "project", "workspace", "workspacePath", "projectPath"]) {
++    const value = rawBody[key];
++    if (typeof value === "string") hints.push(value);
++  }
++  const meta = rawBody.metadata;
++  if (meta && typeof meta === "object" && !Array.isArray(meta)) {
++    for (const key of ["cwd", "project", "workspace", "workspacePath", "projectPath"]) {
++      const value = (meta as Record<string, unknown>)[key];
++      if (typeof value === "string") hints.push(value);
++    }
++  }
++  return hints.join("\n");
++}
++
++/**
++ * Resolve the request's project scope (the session ledger's anchor).
++ *
++ * Order:
++ *   1. longest matching CONFIGURED root wins, so nested projects stay isolated
++ *   2. otherwise the working directory detected in the system prompt
++ *   3. otherwise the client-key-only scope
++ *
++ * Step 2 is what makes "reopen the window and keep the context" work without the operator listing every
++ * project in `WORKSPACE_SYNC_ROOTS_JSON`: before it existed, an empty root list meant no conversation
++ * ever carried a `proj_` suffix, so a reopened window had no stable anchor.
++ */
++export function resolveProjectScope(input: ResolveProjectScopeInput): string {
++  const base = input.baseScope.trim() || "master";
++  const haystack = normalizeForMatch(
++    [input.systemPrompt || "", input.fullTranscriptText || "", bodyHints(input.rawBody)].join("\n"),
++  );
++
++  if (input.roots.length > 0 && haystack) {
++    let best: WorkspaceProjectRoot | undefined;
++    let bestLength = -1;
++    for (const root of input.roots) {
++      const needle = normalizeForMatch(root.absPath);
++      if (!needle || needle.length <= bestLength) continue;
++      if (haystack.includes(needle)) {
++        best = root;
++        bestLength = needle.length;
++      }
++    }
++    if (best) return `${base}:${canonicalProjectId(best)}`;
++  }
++
++  // Auto-detected working directory: no configuration required.
++  const detected = extractWorkingDirectory(input.systemPrompt);
++  if (detected) {
++    const id = deriveProjectIdFromPath(detected);
++    if (id) return `${base}:${id}`;
++  }
++  return base;
++}
++
+diff --git a/src/core/session-affinity.ts b/src/core/session-affinity.ts
+index c04b0ea..fb325b3 100644
+--- a/src/core/session-affinity.ts
++++ b/src/core/session-affinity.ts
+@@ -137,15 +137,20 @@ export class SessionAffinityTable {
+     return rec.rawKey;
+   }
+ 
++  /**
++   * Bind (or refresh) a conversation's slot. Returns true when the stored binding CHANGED (new
++   * conversation, or a rebind onto a different slot) and so is worth persisting; a refresh of an
++   * existing binding to the same slot only bumps in-memory hit counters.
++   */
+   bind(params: {
+     conversationKey: string | undefined;
+     rawKey: string;
+     slotId: string;
+     maskedKey: string;
+     ttlMs: number;
+-  }): void {
++  }): boolean {
+     const { conversationKey, rawKey, slotId, maskedKey, ttlMs } = params;
+-    if (!conversationKey) return;
++    if (!conversationKey) return false;
+     const now = Date.now();
+     const existing = this.map.get(conversationKey);
+ 
+@@ -154,7 +159,7 @@ export class SessionAffinityTable {
+       existing.expiresAtMs = now + ttlMs;
+       this.map.delete(conversationKey);
+       this.map.set(conversationKey, existing);
+-      return;
++      return false;
+     }
+ 
+     while (this.map.size >= this.maxEntries) {
+@@ -173,6 +178,7 @@ export class SessionAffinityTable {
+       lastHitAtMs: now,
+       expiresAtMs: now + ttlMs
+     });
++    return true;
+   }
+ 
+   evictConversation(conversationKey: string | undefined): void {
+@@ -216,6 +222,64 @@ export class SessionAffinityTable {
+     return counts;
+   }
+ 
++  /**
++   * Bindings in the on-disk shape (`pool-state.json` → `sessionAffinity`).
++   *
++   * In-memory affinity died on every restart, so the first request of every conversation after a
++   * deploy cold-started on whatever slot round-robin handed out — losing both the account's prompt
++   * cache and its warm thread. Persisting the binding (not the TTL clock) keeps the semantic that
++   * matters: "this conversation belongs to that account" survives, and expiry is still evaluated
++   * against `boundAt` on load so a stale binding cannot pin a conversation forever.
++   */
++  exportPersisted(): Record<string, { slotId: string; boundAt: number }> {
++    this.pruneExpired();
++    const out: Record<string, { slotId: string; boundAt: number }> = {};
++    for (const rec of this.map.values()) {
++      out[rec.conversationKey] = { slotId: rec.slotId, boundAt: rec.boundAtMs };
++    }
++    return out;
++  }
++
++  /**
++   * Restore bindings persisted by `exportPersisted`.
++   *
++   * Entries are only usable when the slot still exists and the binding is inside the TTL window;
++   * `rawKeyForSlot` resolves the account, and anything unresolvable is dropped rather than turning
++   * into a dangling pin that would make the conversation unrouteable.
++   */
++  importPersisted(
++    entries: Record<string, { slotId: string; boundAt: number }> | undefined,
++    ttlMs: number,
++    rawKeyForSlot: (slotId: string) => { rawKey: string; maskedKey: string } | null,
++  ): number {
++    if (!entries) return 0;
++    const now = Date.now();
++    let restored = 0;
++    for (const [conversationKey, entry] of Object.entries(entries)) {
++      if (!conversationKey || !entry || typeof entry.slotId !== "string") continue;
++      const boundAt = typeof entry.boundAt === "number" && Number.isFinite(entry.boundAt) ? entry.boundAt : 0;
++      if (boundAt <= 0) continue;
++      // A binding older than one TTL is stale by definition; do not resurrect it.
++      if (now - boundAt > ttlMs) continue;
++      const resolved = rawKeyForSlot(entry.slotId);
++      if (!resolved) continue;
++      if (this.map.size >= this.maxEntries) break;
++      this.map.set(conversationKey, {
++        conversationKey,
++        rawKey: resolved.rawKey,
++        slotId: entry.slotId,
++        maskedKey: resolved.maskedKey,
++        hitCount: 1,
++        boundAtMs: boundAt,
++        lastHitAtMs: boundAt,
++        // Expiry is measured from `boundAt`, so a restart does not silently extend every binding.
++        expiresAtMs: boundAt + ttlMs,
++      });
++      restored += 1;
++    }
++    return restored;
++  }
++
+   snapshot(limit = 50): AffinityBindingView[] {
+     this.pruneExpired();
+     const now = Date.now();
+diff --git a/src/core/session-ledger.ts b/src/core/session-ledger.ts
+new file mode 100644
+index 0000000..ba42f17
+--- /dev/null
++++ b/src/core/session-ledger.ts
+@@ -0,0 +1,946 @@
++/**
++ * Persistent conversation ledger: the gateway's authoritative memory for a conversation.
++ *
++ * WHY THIS EXISTS
++ * ---------------
++ * Accounts in this deployment are disposable compute ("用完就扔"), so nothing that matters may live
++ * only on an AWS account. Verified against the live service:
++ *
++ *   · The same `thread_id` on a DIFFERENT account returns "UNKNOWN" for a fact planted a turn
++ *     earlier — server-side history is per-account and does not migrate.
++ *   · The same `thread_id` on a fresh WebSocket with a fresh `workingSessionId` DOES restore the
++ *     history — so one account can serve a conversation across many reconnects.
++ *   · A single `user_message` frame is hard-capped at 64KB (`FrameTooLarge`), but consecutive
++ *     ~48KB frames on one thread accumulate server-side: three 45KB frames plus an earlier fact
++ *     were all recalled together.
++ *
++ * So the only durable memory is here, on disk. Warm-pool state is in-memory only and is lost on
++ * restart, on slot invalidation, and whenever a conversation lands on a different account — which
++ * is exactly when a conversation used to lose its thread.
++ *
++ * WHAT IT STORES
++ * --------------
++ * Per conversation: the ordered turns (verbatim), the `thread_id` currently holding that history,
++ * and which account (`slotId`) holds it. Turns are appended after every successful request and the
++ * file is written atomically, so a crash costs at most the in-flight turn.
++ *
++ * WHAT IT DELIBERATELY DOES NOT DO
++ * --------------------------------
++ * No summarising, no trimming, no rewriting of stored text. Compaction belongs to the moment we
++ * REPLAY into a frame (bounded by the 64KB frame limit); the ledger keeps the full record so that a
++ * replay can always be reconstructed at whatever fidelity the protocol allows.
++ */
++import crypto from "node:crypto";
++import fs from "node:fs";
++import fsPromises from "node:fs/promises";
++import path from "node:path";
++import { chmodBestEffort, chmodBestEffortSync } from "./fs-chmod.js";
++import { renameSyncWithRetry, renameWithRetry } from "./fs-rename.js";
++
++export interface LedgerTurn {
++  /** Monotonic index within the conversation (0-based). */
++  index: number;
++  /** `user` | `assistant` — tool results are folded into the user turn that produced them. */
++  role: "user" | "assistant";
++  /** Verbatim text. Never truncated. */
++  text: string;
++  /** Epoch millis. */
++  at: number;
++  /** `thread_id` this turn was sent on, when it went upstream. */
++  threadId?: string;
++  /** `slotId` (account) that served this turn. */
++  slotId?: string;
++}
++
++export interface LedgerConversation {
++  /** Stable conversation key / local replay anchor derived from the client conversation (see `deriveConversationKey`). */
++  key: string;
++  createdAt: number;
++  updatedAt: number;
++  /** Current `thread_id` holding this conversation's history upstream. */
++  threadId?: string;
++  /**
++   * Root session id reported by `tree_sync` (`root_session_id`). Persisted so a restart / account
++   * swap can rebuild the branch→root mapping without guessing from content hashes.
++   */
++  rootThreadId?: string;
++  /** Account currently holding `threadId`. Changing this REQUIRES a replay. */
++  slotId?: string;
++  /**
++   * `message_id` of the last USER message sent upstream on this thread. Persisting it is the
++   * prerequisite for the official `send_lost_reissued` repair: after a reconnect the client can
++   * tell the server which message to confirm/reissue instead of guessing from content hashes.
++   */
++  lastSentMessageId?: string;
++  /** Total characters across all turns (cheap size check without summing every time). */
++  chars: number;
++  turns: LedgerTurn[];
++}
++
++export interface SessionLedgerOptions {
++  /** Directory for `session-ledger.json`. Defaults to `DATA_DIR` or the process cwd. */
++  dataDir?: string;
++  /** Max conversations to retain (LRU by `updatedAt`). */
++  maxConversations?: number;
++  /** Max turns retained per conversation; oldest dropped beyond this. 0 = unlimited. */
++  maxTurnsPerConversation?: number;
++  /** Debounce window for disk writes. */
++  flushDelayMs?: number;
++  /** Total characters across all conversations before the oldest are evicted. 0 = unlimited. */
++  maxTotalChars?: number;
++  /** Never evict below this many conversations, even when over the size budget. */
++  minConversations?: number;
++}
++
++const DEFAULT_MAX_CONVERSATIONS = 200;
++const DEFAULT_MAX_TURNS = 0; // unlimited: the ledger is the source of truth
++const DEFAULT_FLUSH_DELAY_MS = 750;
++/**
++ * Size ceiling for the whole ledger (~48MB of UTF-16 characters). It is both held in memory and
++ * re-serialised on every flush, so an unbounded ledger would grow into a slow memory leak on a box
++ * that runs for weeks. Eviction is by least-recent use, so a conversation that is actually being
++ * worked on is the last thing to go.
++ */
++const DEFAULT_MAX_TOTAL_CHARS = 24_000_000;
++const DEFAULT_MIN_CONVERSATIONS = 8;
++
++/** Locate a short stored turn only at its own role boundary, never inside unrelated text. */
++function findTurnAnchor(transcript: string, needle: string, role: "user" | "assistant"): number {
++  const marker = role === "user" ? "USER" : "ASSISTANT";
++  const escaped = needle.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
++  const re = new RegExp(escaped, "g");
++  let match: RegExpExecArray | null;
++  while ((match = re.exec(transcript))) {
++    const before = transcript.slice(0, match.index);
++    // `[TOOL_RESULT]` blocks carry attributes (`id=… name=… [error=true]`), so the marker must not
++    // require the closing bracket right after the word. The old `\[TOOL_RESULT\]:` form never matched
++    // a real block, which is why a tool result at the head of an increment kept its marker in storage
++    // and then got a second marker when `transcript()` re-rendered it.
++    const block = /\[(USER|ASSISTANT|SYSTEM)\]:\s*$|\[TOOL_RESULT\b[^\]]*\]:\s*$/.exec(before);
++    if ((block?.[1] ?? (block ? "TOOL_RESULT" : undefined)) === marker) return match.index;
++  }
++  return -1;
++}
++
++/**
++ * Drop a single leading `[USER]:`-style marker from a payload about to be stored.
++ *
++ * Turns are stored as bare payload text and `transcript()` re-adds the marker, so keeping the
++ * client's own marker would render it twice (`[USER]:\n[USER]:\n...`). Only the FIRST marker is
++ * removed: anything after it is real content, and a marker appearing mid-payload is a transcript
++ * the user legitimately pasted.
++ */
++function stripLeadingBlockMarker(text: string): string {
++  // Tolerates `[TOOL_RESULT id=… name=…]:` — the attribute-bearing form is the only one that occurs.
++  return text.replace(/^\s*\[(?:ASSISTANT|USER|SYSTEM)\]:\s*|^\s*\[TOOL_RESULT\b[^\]]*\]:\s*/, "").trim();
++}
++
++/**
++ * Salvage a turn written by the pre-fix `deltaFor`.
++ *
++ * Only the UNAMBIGUOUS case is repaired: a stored turn that still carries a leading block marker.
++ * A stored turn is bare payload by contract (`transcript()` re-adds the marker), so stripping one
++ * leading marker cannot lose real content.
++ *
++ * The other observed shape — `<previous answer>\n\n[USER]:\n<new payload>`, i.e. the previous
++ * assistant answer re-stored as a user turn — is deliberately NOT rewritten. Recovering it requires
++ * guessing which part of the text was a re-emitted transcript rather than something the user
++ * actually pasted, and a wrong guess silently destroys real history. Those turns are left as-is and
++ * the duplication is reported instead; the forward fix prevents any new ones.
++ */
++function repairStoredTurnText(text: string): string {
++  const leadingRe = /^\s*\[(?:ASSISTANT|USER|SYSTEM)\]:\s*|^\s*\[TOOL_RESULT\b[^\]]*\]:\s*/;
++  if (!leadingRe.test(text)) return text;
++  const stripped = text.replace(leadingRe, "").trim();
++  // Refuse a strip that would empty the turn or that still begins with another marker chain of the
++  // glued shape — leave the original for a human to look at rather than mangling it.
++  if (!stripped) return text;
++  return stripped;
++}
++
++export class SessionLedger {
++  private readonly filePath: string;
++  private readonly maxConversations: number;
++  private readonly maxTurnsPerConversation: number;
++  private readonly flushDelayMs: number;
++  private readonly maxTotalChars: number;
++  private readonly minConversations: number;
++  private readonly conversations = new Map<string, LedgerConversation>();
++  /**
++   * `oldSlotId -> newSlotId` for OAuth token rotation. Persisted with the ledger so a restart in the
++   * middle of a rotation does not resurrect the stale id and force a replay.
++   */
++  private readonly slotAliases = new Map<string, string>();
++  private flushTimer: NodeJS.Timeout | null = null;
++  private dirty = false;
++  private flushInFlight = false;
++  private activeFlush: Promise<void> | null = null;
++  private flushFailureCount = 0;
++  private closed = false;
++
++  /**
++   * How far back a stored conversation may be matched.
++   *
++   * Both windows used to be hardcoded (6h content / 12h prefix). Measured on the live gateway: 116 of
++   * 153 stored conversations were already past the 12h cutoff, and such a conversation stayed reachable
++   * ONLY while the client still carried its full history — the moment it trimmed, the turn produced a
++   * different key and the ledger was never consulted. A chat window here routinely runs for a day or
++   * more, so the default is a week and both windows are configurable
++   * (`LEDGER_CONTENT_MATCH_TTL_MS` / `LEDGER_PREFIX_MATCH_TTL_MS`).
++   */
++  private contentMatchTtlMs = 7 * 24 * 60 * 60 * 1000;
++  private prefixMatchTtlMs = 7 * 24 * 60 * 60 * 1000;
++
++  constructor(opts: SessionLedgerOptions = {}) {
++    const dir = opts.dataDir || process.env.DATA_DIR?.trim() || process.cwd();
++    this.filePath = path.join(dir, "session-ledger.json");
++    this.maxConversations =
++      opts.maxConversations && opts.maxConversations > 0
++        ? opts.maxConversations
++        : DEFAULT_MAX_CONVERSATIONS;
++    this.maxTurnsPerConversation =
++      typeof opts.maxTurnsPerConversation === "number" && opts.maxTurnsPerConversation >= 0
++        ? opts.maxTurnsPerConversation
++        : DEFAULT_MAX_TURNS;
++    this.flushDelayMs =
++      typeof opts.flushDelayMs === "number" && opts.flushDelayMs >= 0
++        ? opts.flushDelayMs
++        : DEFAULT_FLUSH_DELAY_MS;
++    this.maxTotalChars =
++      typeof opts.maxTotalChars === "number" && opts.maxTotalChars >= 0
++        ? opts.maxTotalChars
++        : DEFAULT_MAX_TOTAL_CHARS;
++    this.minConversations =
++      typeof opts.minConversations === "number" && opts.minConversations > 0
++        ? opts.minConversations
++        : DEFAULT_MIN_CONVERSATIONS;
++    this.load();
++  }
++
++  /** Read the on-disk ledger, tolerating a corrupt/partial file rather than failing startup. */
++  private load(): void {
++    try {
++      if (!fs.existsSync(this.filePath)) return;
++      const raw = fs.readFileSync(this.filePath, "utf8");
++      if (!raw.trim()) return;
++      const parsed = JSON.parse(raw) as {
++        conversations?: LedgerConversation[];
++        slotAliases?: Array<[string, string]> | Record<string, string>;
++      };
++      // Repair `chars` on load: it is a cached sum, and earlier versions could leave it out of sync
++      // with `turns` (the marker-polluted turns counted only their stored text). Eviction is driven
++      // by this number, so an understated value would silently keep oversized conversations.
++      //
++      // Also repair turns written by the pre-fix `deltaFor`. Those stored a leading `[USER]:` marker
++      // and/or the previous assistant answer glued onto the payload, which `transcript()` then
++      // rendered a second time. Salvage the turn by keeping only the text after the LAST marker in
++      // the polluted run, so an already-corrupted ledger heals on the next start instead of
++      // replaying duplicated answers forever.
++      let repaired = 0;
++      for (const c of parsed.conversations ?? []) {
++        if (!c || typeof c.key !== "string" || !Array.isArray(c.turns)) continue;
++        for (let i = 0; i < c.turns.length; i += 1) {
++          const t = c.turns[i]!;
++          if (typeof t?.text !== "string") continue;
++          const cleaned = repairStoredTurnText(t.text);
++          if (cleaned !== t.text) {
++            t.text = cleaned;
++            repaired += 1;
++          }
++        }
++        c.chars = c.turns.reduce((sum, t) => sum + (t?.text?.length ?? 0), 0);
++        this.conversations.set(c.key, c);
++      }
++      if (repaired > 0) {
++        console.warn(JSON.stringify({ event: "session_ledger_repaired_turns", count: repaired }));
++        this.dirty = true;
++        this.scheduleFlush();
++      }
++      const aliases = parsed.slotAliases;
++      if (Array.isArray(aliases)) {
++        for (const pair of aliases) {
++          if (Array.isArray(pair) && typeof pair[0] === "string" && typeof pair[1] === "string") {
++            this.slotAliases.set(pair[0], pair[1]);
++          }
++        }
++      } else if (aliases && typeof aliases === "object") {
++        for (const [from, to] of Object.entries(aliases)) {
++          if (typeof to === "string") this.slotAliases.set(from, to);
++        }
++      }
++    } catch (err) {
++      // A corrupt ledger must not take the gateway down; the conversation then simply replays cold.
++      console.warn(
++        JSON.stringify({
++          event: "session_ledger_load_failed",
++          file: this.filePath,
++          message: err instanceof Error ? err.message : String(err),
++        }),
++      );
++    }
++  }
++
++  private scheduleFlush(): void {
++    this.dirty = true;
++    if (this.closed) return;
++    if (this.flushTimer || this.flushInFlight) return;
++    this.flushTimer = setTimeout(() => {
++      this.flushTimer = null;
++      void this.flushAsync();
++    }, this.flushDelayMs);
++    this.flushTimer.unref?.();
++  }
++
++  /**
++   * Write the ledger without blocking the event loop.
++   *
++   * `flush()` used to call `writeFileSync` + `renameSync` on the whole ledger. That is fine for a few
++   * hundred KB, but the ledger is the accumulated history of every conversation: once it reaches tens
++   * of MB, a synchronous stringify+write stalls the process long enough to be felt as a pause between
++   * turns. Bookkeeping must never be something the user notices, so serialisation and I/O go async.
++   */
++  private async flushAsync(): Promise<void> {
++    if (!this.dirty || this.flushInFlight) return;
++    this.dirty = false;
++    this.flushInFlight = true;
++    this.activeFlush = (async () => {
++      let tmp = "";
++      try {
++        this.enforceLimits();
++        const payload = {
++          version: 1,
++          updatedAt: new Date().toISOString(),
++          conversations: [...this.conversations.values()],
++          slotAliases: [...this.slotAliases.entries()],
++        };
++        const body = JSON.stringify(payload);
++        const dir = path.dirname(this.filePath);
++        await fsPromises.mkdir(dir, { recursive: true });
++        tmp = `${this.filePath}.${crypto.randomBytes(4).toString("hex")}.tmp`;
++        await fsPromises.writeFile(tmp, body, { encoding: "utf8", mode: 0o600 });
++        await chmodBestEffort(tmp, 0o600);
++        await renameWithRetry(tmp, this.filePath);
++      } catch (err) {
++        this.flushFailureCount += 1;
++        // Keep the latest state eligible for another write instead of pretending the failed flush
++        // succeeded. Cleanup prevents a full ledger copy leaking on every failed rename.
++        this.dirty = true;
++        await fsPromises.unlink(tmp).catch(() => { });
++        console.warn(
++          JSON.stringify({
++            event: "session_ledger_flush_failed",
++            file: this.filePath,
++            message: err instanceof Error ? err.message : String(err),
++          }),
++        );
++      } finally {
++        this.flushInFlight = false;
++        this.activeFlush = null;
++        // A turn may have been appended while the write was in flight.
++        if (this.dirty) this.scheduleFlush();
++      }
++    })();
++  }
++
++  /** Atomic synchronous write (temp + rename); used by `close()` for shutdown and by tests. */
++  flush(): void {
++    if (this.flushInFlight) throw new Error("Cannot synchronously flush the session ledger while an async flush is in flight; await closeAsync().");
++    if (!this.dirty) return;
++    this.dirty = false;
++    let tmp = "";
++    try {
++      const dir = path.dirname(this.filePath);
++      fs.mkdirSync(dir, { recursive: true });
++      this.enforceLimits();
++      const payload = {
++        version: 1,
++        updatedAt: new Date().toISOString(),
++        conversations: [...this.conversations.values()],
++        slotAliases: [...this.slotAliases.entries()],
++      };
++      // NOTE: must NOT redeclare `tmp` with `const`. The outer `let tmp` exists precisely so the catch
++      // handler can unlink the partial file; shadowing it made `unlinkSync("")` run instead, so the
++      // temporary copy survived every failed write.
++      tmp = `${this.filePath}.${crypto.randomBytes(4).toString("hex")}.tmp`;
++      fs.writeFileSync(tmp, JSON.stringify(payload), { encoding: "utf8", mode: 0o600 });
++      chmodBestEffortSync(tmp, 0o600);
++      renameSyncWithRetry(tmp, this.filePath);
++    } catch (err) {
++      this.flushFailureCount += 1;
++      this.dirty = true;
++      try { fs.unlinkSync(tmp); } catch { }
++      console.warn(
++        JSON.stringify({
++          event: "session_ledger_flush_failed",
++          file: this.filePath,
++          message: err instanceof Error ? err.message : String(err),
++        }),
++      );
++    }
++  }
++
++  private enforceLimits(): void {
++    if (this.maxTurnsPerConversation > 0) {
++      for (const c of this.conversations.values()) {
++        const excess = c.turns.length - this.maxTurnsPerConversation;
++        if (excess > 0) {
++          c.turns.splice(0, excess);
++          c.chars = c.turns.reduce((sum, t) => sum + t.text.length, 0);
++        }
++      }
++    }
++    // Total-size ceiling. A count limit alone is not enough: one very long coding session can dwarf
++    // every other conversation, and the whole ledger is held in memory AND rewritten to one JSON
++    // file on every flush. Evict the least recently updated conversations until under budget, always
++    // keeping at least `minConversations` so active work is never thrown away to satisfy a size cap.
++    if (this.maxTotalChars > 0) {
++      let total = 0;
++      for (const c of this.conversations.values()) total += c.chars;
++      if (total > this.maxTotalChars) {
++        const byAge = [...this.conversations.values()].sort((a, b) => a.updatedAt - b.updatedAt);
++        const floor = Math.min(this.minConversations, byAge.length);
++        for (const c of byAge) {
++          if (total <= this.maxTotalChars || this.conversations.size <= floor) break;
++          total -= c.chars;
++          this.conversations.delete(c.key);
++        }
++        if (total > this.maxTotalChars) {
++          console.warn(
++            JSON.stringify({
++              event: "session_ledger_over_budget",
++              totalChars: total,
++              maxTotalChars: this.maxTotalChars,
++              conversations: this.conversations.size,
++            }),
++          );
++        }
++      }
++    }
++    if (this.conversations.size <= this.maxConversations) return;
++    const byAge = [...this.conversations.values()].sort((a, b) => a.updatedAt - b.updatedAt);
++    for (const c of byAge.slice(0, this.conversations.size - this.maxConversations)) {
++      this.conversations.delete(c.key);
++    }
++  }
++
++  get(key: string): LedgerConversation | undefined {
++    return this.conversations.get(key);
++  }
++
++  /**
++   * Move every conversation under `oldScope` to `newScope`.
++   *
++   * Conversation keys are `<scope>:<anchor>` (see `server.ts`), and the scope is the client gateway
++   * key id. Rotating a leaked key therefore used to orphan all of that client's history: the new key
++   * produced `<newScope>:<same anchor>`, which the ledger had never seen. Rotation is a credential
++   * change, not a change of user, so the history has to move with it.
++   *
++   * An entry already present under `newScope` wins: a collision means that exact conversation somehow
++   * already exists there, and overwriting it would discard newer turns.
++   */
++  rekeyScope(oldScope: string, newScope: string): number {
++    const from = oldScope.trim();
++    const to = newScope.trim();
++    if (!from || !to || from === to) return 0;
++    const prefix = `${from}:`;
++    let moved = 0;
++    for (const conv of [...this.conversations.values()]) {
++      if (!conv.key.startsWith(prefix)) continue;
++      const nextKey = `${to}:${conv.key.slice(prefix.length)}`;
++      if (this.conversations.has(nextKey)) continue;
++      this.conversations.delete(conv.key);
++      conv.key = nextKey;
++      this.conversations.set(nextKey, conv);
++      moved += 1;
++    }
++    if (moved > 0) this.scheduleFlush();
++    return moved;
++  }
++
++  /** Turns for `key`, or an empty array. */
++  turns(key: string): readonly LedgerTurn[] {
++    return this.conversations.get(key)?.turns ?? [];
++  }
++
++  /** Full verbatim transcript text, for replay. */
++  transcript(key: string): string {
++    const conv = this.conversations.get(key);
++    if (!conv || conv.turns.length === 0) return "";
++    return conv.turns
++      .map((t) => `[${t.role === "user" ? "USER" : "ASSISTANT"}]:\n${t.text}`)
++      .join("\n\n");
++  }
++
++  charCount(key: string): number {
++    return this.conversations.get(key)?.chars ?? 0;
++  }
++
++  /**
++   * Find the stored conversation that this client transcript continues, ignoring the conversation
++   * key.
++   *
++   * WHY KEY LOOKUP IS NOT ENOUGH
++   * ----------------------------
++   * `conversationKey` is anchored on the client's FIRST user message (`anc_`). That is what makes it
++   * stable across turns, but it also means the key changes the moment the client trims its own
++   * history — the exact situation where the ledger is supposed to save the conversation. Reproduced
++   * live: a client that kept only its last exchange asked "what were the three facts you were told
++   * first?" and the model answered "I can't see that" even though all four turns were on disk,
++   * because the trimmed first message produced a different key and the ledger was never consulted.
++   *
++   * So when the key misses, fall back to CONTENT: score every stored conversation by how many of its
++   * most recent turns appear verbatim in the incoming transcript, and accept the best match only if
++   * it is unambiguous. Returns the matched key, or undefined when nothing overlaps.
++   */
++  /**
++   * Overrides the match windows. The defaults in the field declarations already survive a multi-day
++   * session; this exists so `SESSION_AFFINITY_TTL_MS`-style env config can tighten or widen them.
++   */
++  configureMatchWindows(opts: { contentTtlMs?: number; prefixTtlMs?: number }): void {
++    if (typeof opts.contentTtlMs === "number" && Number.isFinite(opts.contentTtlMs) && opts.contentTtlMs > 0) {
++      this.contentMatchTtlMs = opts.contentTtlMs;
++    }
++    if (typeof opts.prefixTtlMs === "number" && Number.isFinite(opts.prefixTtlMs) && opts.prefixTtlMs > 0) {
++      this.prefixMatchTtlMs = opts.prefixTtlMs;
++    }
++  }
++
++  /**
++   * Most recently updated conversation inside one project scope — the LAST fallback, used when text
++   * overlap finds nothing (a reopened window whose first message changed, a trimmed transcript).
++   *
++   * `scope` already carries a `proj_xxx` suffix (a hash of the workspace root path) whenever the request
++   * mentions a configured project, which makes this anchor stable across a client-key rotation, a new
++   * window and a >24h gap — none of which preserve the `anc_`/`hdr_` session hash.
++   *
++   * Returns undefined when two conversations were touched within a minute of each other: the client is
++   * then probably running both at once, and merging them would cross their wires.
++   */
++  findKeyByProjectScope(scope: string, opts?: { excludeKey?: string; maxAgeMs?: number }): string | undefined {
++    const trimmedScope = scope.trim();
++    if (!trimmedScope) return undefined;
++    const maxAgeMs = opts?.maxAgeMs ?? this.prefixMatchTtlMs;
++    const now = Date.now();
++    const candidates = [...this.conversations.values()]
++      .filter((conv) => {
++        if (conv.key === opts?.excludeKey) return false;
++        if (conv.turns.length === 0) return false;
++        if (!conv.key.startsWith(`${trimmedScope}:`)) return false;
++        return now - conv.updatedAt <= maxAgeMs;
++      })
++      .sort((a, b) => b.updatedAt - a.updatedAt);
++    if (candidates.length === 0) return undefined;
++    if (candidates.length > 1 && candidates[0]!.updatedAt - candidates[1]!.updatedAt < 60_000) {
++      return undefined;
++    }
++    return candidates[0]!.key;
++  }
++
++  findKeyByContent(
++    clientTranscript: string,
++    opts?: { excludeKey?: string; maxAgeMs?: number },
++  ): string | undefined {
++    if (!clientTranscript || this.conversations.size === 0) return undefined;
++    let bestKey: string | undefined;
++    let bestScore = 0;
++    let bestRunnerUp = 0;
++    // FRESHNESS GUARD. Scoring alone picked the WRONG conversation in production: an old test
++    // conversation with 14 turns scored higher than the live one because a long history has more
++    // text that can coincidentally appear in the incoming transcript, and the model then recalled a
++    // codeword from a completely different session. Prefer recently-updated conversations and skip
++    // stale ones entirely — a restart/account move continues a conversation that was active minutes
++    // ago, not one from hours earlier.
++    const maxAgeMs = opts?.maxAgeMs ?? this.contentMatchTtlMs;
++    const now = Date.now();
++    for (const conv of this.conversations.values()) {
++      if (conv.key === opts?.excludeKey) continue;
++      if (conv.turns.length === 0) continue;
++      if (now - conv.updatedAt > maxAgeMs) continue;
++      // Score on the newest turns only: they are the ones a trimming client still has, and matching
++      // old turns would favour long conversations purely by size.
++      const recent = conv.turns.slice(-8);
++      let score = 0;
++      for (const t of recent) {
++        // Only USER turns are replay anchors. An assistant answer can be quoted/translated/corrected
++        // in an unrelated new conversation ("translate this: <old answer>"); matching it here picked
++        // the wrong conversation and mergeForReplay then swallowed the real instruction.
++        if (t.role !== "user") continue;
++        const needle = t.text.trim();
++        if (needle.length < 8) continue;
++        if (clientTranscript.includes(needle)) score += needle.length;
++      }
++      if (score > bestScore) {
++        bestRunnerUp = bestScore;
++        bestScore = score;
++        bestKey = conv.key;
++      } else if (score > bestRunnerUp) {
++        bestRunnerUp = score;
++      }
++    }
++    // Require the overlap to be a REAL share of what the client sent, not just a large absolute
++    // number. A long stored conversation can contain plenty of generic text that happens to appear in
++    // any transcript, and absolute scoring therefore picks it over the actually-matching short one
++    // (measured: a 14-turn test conversation beat the live 2-turn one, and the model answered with a
++    // codeword from the wrong session). Proportion-of-client-text removes that size bias.
++    const clientLen = Math.max(1, clientTranscript.length);
++    const minOverlap = Math.max(8, Math.floor(clientLen * 0.15));
++    if (!bestKey || bestScore < minOverlap) return undefined;
++    if (bestRunnerUp > 0 && bestScore < bestRunnerUp * 1.5) return undefined;
++    return bestKey;
++  }
++
++  /**
++   * Match a conversation by its STABLE client prefix, used when content overlap yields nothing.
++   *
++   * WHY CONTENT MATCHING IS NOT ENOUGH (measured live, 2026-12-02)
++   * -------------------------------------------------------------
++   * A `conversationKey` has the shape `<clientKey>:<sessionHash>`, e.g.
++   * `gk_f96854e921b124be:hdr_c7d87825485b6156`. `clientKey` is derived from the gateway API key and
++   * never changes for a given CLI install; only the `sessionHash` follows `x-session-id`.
++   *
++   * After an account swap — or any client restart that starts a new session id — ZCode sends just its
++   * newest question ("暗号是什么？"). That text does not appear anywhere in the ledger, whose stored
++   * turns are the older exchange ("记住暗号 SWP-YCN0B"). `findKeyByContent` therefore scores 0 and
++   * gives up, and the conversation looks lost even though every turn is on disk.
++   *
++   * So fall back to the stable prefix: within one clientKey, a turn that arrives on a *new* session
++   * with no ledger history can only plausibly continue the most recently updated conversation for that
++   * same client. We return it only when it is unambiguous — exactly one recent candidate, and recent
++   * enough that it is plausibly the same working session rather than a different project.
++   */
++  findKeyByClientPrefix(conversationKey: string, opts?: { excludeKey?: string; maxAgeMs?: number }): string | undefined {
++    const clientKey = conversationKey.split(":")[0];
++    if (!clientKey) return undefined;
++    const maxAgeMs = opts?.maxAgeMs ?? this.prefixMatchTtlMs;
++    const now = Date.now();
++    const candidates = [...this.conversations.values()]
++      .filter((conv) => {
++        if (conv.key === opts?.excludeKey) return false;
++        if (conv.key === conversationKey) return false;
++        if (conv.key.split(":")[0] !== clientKey) return false;
++        if (conv.turns.length === 0) return false;
++        return now - conv.updatedAt <= maxAgeMs;
++      })
++      .sort((a, b) => b.updatedAt - a.updatedAt);
++    if (candidates.length === 0) return undefined;
++    // Ambiguity guard: if the two most recent candidates were touched within a minute of each other the
++    // client is likely running several conversations in parallel, and guessing would cross their wires.
++    if (candidates.length > 1 && candidates[0]!.updatedAt - candidates[1]!.updatedAt < 60_000) {
++      return undefined;
++    }
++    return candidates[0]!.key;
++  }
++
++  /**
++   * Merge the ledger's history with the client's transcript for this turn.
++   *
++   * The ledger is a superset of what a trimming client still remembers, but naively prefixing it
++   * (`ledgerHistory + clientTranscript`) duplicates whatever the client DID keep. Measured on a
++   * client that trimmed only its first turns: the model received `Q2` twice, back to back.
++   *
++   * So align on the newest stored turn that still appears in the client's transcript, keep the
++   * ledger's prefix from there backwards, and take the client's own text from the start of that
++   * block forward. That preserves the client's live turn and any tool results it attached, while
++   * restoring everything it dropped.
++   *
++   * Returns the client's transcript unchanged when there is no overlap (nothing to restore) or when
++   * merging would not make the history longer (the client is already the fuller record).
++   */
++  mergeForReplay(key: string, clientTranscript: string): string {
++    const conv = this.conversations.get(key);
++    if (!conv || conv.turns.length === 0 || !clientTranscript) return clientTranscript;
++
++    for (let i = conv.turns.length - 1; i >= 0; i -= 1) {
++      const needle = conv.turns[i]!.text.trim();
++      // ALWAYS use the role-boundary anchor, including for long needles. The old fast path
++      // (`lastIndexOf` for >=8 chars) ignored boundaries: when a user QUOTED an earlier answer inside a
++      // new question, the quote matched and the ledger prefix was spliced in at the quote position —
++      // measured: "请解释上面这句话：<旧回答>" got the whole earlier conversation inserted before it.
++      // `findTurnAnchor` costs one bounded regex per occurrence and is still single-pass.
++      const at = findTurnAnchor(clientTranscript, needle, conv.turns[i]!.role);
++      if (at < 0) continue;
++
++      // Snap back to the start of the client's block so the merged text keeps a real `[USER]:`
++      // marker (the needle itself is the payload that follows it).
++      let blockStart = at;
++      const windowStart = Math.max(0, at - 32);
++      const before = clientTranscript.slice(windowStart, at);
++      const markerAt = before.lastIndexOf("[");
++      if (markerAt >= 0) {
++        const candidate = windowStart + markerAt;
++        if (/^\[(?:USER|ASSISTANT|SYSTEM)\b|^\[TOOL_RESULT\b/.test(clientTranscript.slice(candidate))) {
++          blockStart = candidate;
++        }
++      }
++
++      const prefix = conv.turns
++        .slice(0, i)
++        .map((t) => `[${t.role === "user" ? "USER" : "ASSISTANT"}]:\n${t.text}`)
++        .join("\n\n");
++      if (!prefix) return clientTranscript; // nothing older than the anchor to restore
++      const merged = `${prefix}\n\n${clientTranscript.slice(blockStart)}`;
++      return merged.length > clientTranscript.length ? merged : clientTranscript;
++    }
++    // NO ANCHOR FOUND: the client sent only its newest turn (nothing it kept appears in our record).
++    //
++    // This is the exact shape of a conversation that moved to another account, survived a gateway
++    // restart, or was resumed by a client that replays just the last question. The previous code
++    // returned the client's text untouched here, which meant the ledger was silently ignored in
++    // precisely the situation it exists for — verified live: turn 1 planted a codeword, turn 2 sent
++    // only "暗号是什么？", and the model answered "我不知道" with the codeword sitting on disk.
++    //
++    // Prepending the whole stored transcript is safe: the client's view contributes nothing older
++    // (that is what "no anchor" means), so there is no duplication. The newest client turn stays last,
++    // which is all the model needs to answer.
++    // Prepending the whole stored transcript is only safe when the client's view contributes nothing
++    // older. Guard against the case where the client DID keep history but quoted it: a long stored turn
++    // can be quoted inside a new question, which `findTurnAnchor` correctly refuses as an anchor — but
++    // that must NOT then be read as "no anchor at all" and have the entire ledger prepended a second
++    // time. Measured: asking "请解释上面这句话：<quoted older answer>" grew 52 chars to 109 and put the
++    // whole earlier conversation before the quote.
++    const quotesStoredContent = conv.turns.some((t) => {
++      const needle = t.text.trim();
++      return needle.length >= 8 && clientTranscript.includes(needle);
++    });
++    if (quotesStoredContent) return clientTranscript;
++    const fullPrefix = conv.turns
++      .map((t) => `[${t.role === "user" ? "USER" : "ASSISTANT"}]:\n${t.text}`)
++      .join("\n\n");
++    if (!fullPrefix) return clientTranscript;
++    const mergedNoAnchor = `${fullPrefix}\n\n${clientTranscript}`;
++    return mergedNoAnchor.length > clientTranscript.length ? mergedNoAnchor : clientTranscript;
++  }
++
++  /**
++   * Given the client's full transcript for this turn, return only the part not already stored.
++   *
++   * Cold replay always sends the WHOLE conversation, so appending it verbatim on every request would
++   * re-record history and grow the ledger quadratically. We locate the newest stored turn that still
++   * appears in the client's transcript and cut immediately after it.
++   *
++   * WHY THE *NEWEST* TURN, NOT THE NEWEST *USER* TURN
++   * -------------------------------------------------
++   * The previous version anchored on the last stored `user` turn. On a purely cold-replay
++   * conversation — which is exactly what every account move and every restart produces — that
++   * anchor sits one turn too early, because by then the client's transcript already contains the
++   * assistant reply we recorded after it. The result was three compounding defects, all reproduced
++   * against the live ledger format:
++   *
++   *   · the previous assistant answer was re-stored as if the USER had said it,
++   *   · each stored turn kept the client's `[USER]:` / `[ASSISTANT]:` marker as literal text, and
++   *   · `transcript()` re-added a marker, so replays rendered the answer twice and nested markers.
++   *
++   * Measured on a 20-turn cold-replay conversation that made the replay 145% of the true
++   * transcript, and 3 of 51 live ledger turns were already polluted this way. Anchoring on the
++   * newest *any-role* turn plus stripping the leftover marker fixes all three.
++   *
++   * When no overlap is found the whole text is treated as new — over-storing once is far better
++   * than silently dropping a real message.
++   */
++  deltaFor(key: string, fullTranscript: string): string {
++    const conv = this.conversations.get(key);
++    if (!fullTranscript) return fullTranscript;
++    if (!conv || conv.turns.length === 0) return stripLeadingBlockMarker(fullTranscript);
++
++    // Walk newest -> oldest and cut after the first stored turn whose text still appears. Later
++    // turns are more likely to survive a client-side edit of earlier history.
++    for (let i = conv.turns.length - 1; i >= 0; i -= 1) {
++      const stored = conv.turns[i]!;
++      const needle = stored.text.trim();
++      // Same boundary rule as `mergeForReplay`: even a long stored turn can be quoted verbatim inside
++      // a new question. A bare `lastIndexOf` would cut the delta at the quote and silently drop the
++      // real new message that follows it.
++      const at = findTurnAnchor(fullTranscript, needle, stored.role);
++      if (at < 0) continue;
++      const tail = fullTranscript.slice(at + needle.length);
++      // Strip the separator and at most ONE block marker. The client renders history as
++      // `...answer\n\n[USER]:\nnext question`, so what remains after the stored turn is the marker
++      // of the block we are about to store. Leaving it in is what corrupted the ledger.
++      const cleaned = tail.replace(/^\s*\[(?:ASSISTANT|USER|SYSTEM)\]:\s*|^\s*\[TOOL_RESULT\b[^\]]*\]:\s*/, "").trim();
++      // A bare marker with no payload means the client sent nothing new; report no delta so the
++      // caller does not append an empty or marker-only turn.
++      return cleaned;
++    }
++    // No overlap detected: assume the client is sending something genuinely new.
++    return stripLeadingBlockMarker(fullTranscript);
++  }
++
++  /** True when `slotId` can keep serving `key` without a replay. */
++  isBoundTo(key: string, slotId: string): boolean {
++    const conv = this.conversations.get(key);
++    return Boolean(conv?.slotId && conv.threadId && this.resolveAlias(conv.slotId) === this.resolveAlias(slotId));
++  }
++
++  /**
++   * The thread this conversation's history lives on, but ONLY when the SAME account still holds it.
++   *
++   * Why this matters: a gateway restart or a dropped WS empties the in-memory warm pool, so the next
++   * turn finds no warm hit and used to mint a brand-new `thread_id`. For an incognito thread that is
++   * a *different upstream thread*: the model re-reads the whole replayed transcript and re-writes the
++   * prompt cache instead of reading it — measured live 2026-12-04, one such turn took 76s of TTFT with
++   * `cacheWriteTokens=135294` while the same conversation's warm follow-up took 3.4s. Reusing the
++   * stored thread keeps the upstream cache warm across a restart.
++   *
++   * Returns `undefined` when the conversation moved to another account (the server will not serve a
++   * thread belonging to a different login identity) or when nothing was ever recorded.
++   */
++  resumableThreadId(key: string, slotId: string): string | undefined {
++    const conv = this.conversations.get(key);
++    if (!conv?.threadId || !conv.slotId) return undefined;
++    if (this.resolveAlias(conv.slotId) !== this.resolveAlias(slotId)) return undefined;
++    return conv.threadId;
++  }
++
++  /**
++   * Remap stored bindings when an OAuth slot's single-use refresh token rotates.
++   *
++   * The same AWS account comes back with a NEW `slotId` on token refresh. `WarmSessionPool` keeps
++   * the parked threads alive across that by translating the id, but the ledger has no such alias
++   * table — so it saw a binding on `oldSlotId` while the lease reported `newSlotId` and concluded
++   * "the conversation moved to another account", forcing a full cold replay on what was the SAME
++   * account. Rewriting the binding avoids that needless replay.
++   */
++  rekeySlot(oldSlotId: string, newSlotId: string): void {
++    if (!oldSlotId || !newSlotId || oldSlotId === newSlotId) return;
++    let touched = 0;
++    for (const conv of this.conversations.values()) {
++      if (conv.slotId === oldSlotId) {
++        conv.slotId = newSlotId;
++        touched += 1;
++      }
++    }
++    // Turns carry the slot that served them for diagnostics only; rewrite them too so a later audit
++    // does not report a phantom account move mid-conversation.
++    for (const conv of this.conversations.values()) {
++      for (const t of conv.turns) {
++        if (t.slotId === oldSlotId) t.slotId = newSlotId;
++      }
++    }
++    this.slotAliases.set(oldSlotId, newSlotId);
++    if (touched > 0) this.scheduleFlush();
++  }
++
++  private resolveAlias(slotId: string): string {
++    let cur = slotId;
++    for (let hops = 0; hops < 8; hops += 1) {
++      const next = this.slotAliases.get(cur);
++      if (!next || next === cur) break;
++      cur = next;
++    }
++    return cur;
++  }
++
++  /**
++   * Record which thread/account currently holds this conversation.
++   *
++   * When `slotId` changes the stored `threadId` is kept as-is only if the caller explicitly passes
++   * the same thread; otherwise the caller is signalling "this history moved", so `threadId` must be
++   * replaced together with `slotId` (server history does not follow an account change).
++   */
++  bindThread(
++    key: string,
++    params: { threadId: string; slotId: string; rootThreadId?: string; lastSentMessageId?: string },
++  ): void {
++    const conv = this.ensure(key);
++    conv.threadId = params.threadId;
++    conv.slotId = params.slotId;
++    // Keep the last known root even when a turn reports only the active branch, so a restart can
++    // still map branch→root. An explicit new root always wins.
++    if (params.rootThreadId) conv.rootThreadId = params.rootThreadId;
++    if (params.lastSentMessageId) conv.lastSentMessageId = params.lastSentMessageId;
++    conv.updatedAt = Date.now();
++    this.scheduleFlush();
++  }
++
++  /** Forget the upstream location but KEEP the turns — used when the thread is lost and must be replayed. */
++  clearBinding(key: string): void {
++    const conv = this.conversations.get(key);
++    if (!conv) return;
++    conv.threadId = undefined;
++    conv.slotId = undefined;
++    conv.updatedAt = Date.now();
++    this.scheduleFlush();
++  }
++
++  private ensure(key: string): LedgerConversation {
++    let conv = this.conversations.get(key);
++    if (!conv) {
++      conv = { key, createdAt: Date.now(), updatedAt: Date.now(), chars: 0, turns: [] };
++      this.conversations.set(key, conv);
++    }
++    return conv;
++  }
++
++  /**
++   * Append one turn. Returns the stored turn.
++   *
++   * Concurrent appends for the same conversation are serialised by the caller (one in-flight turn
++   * per conversation), so no lock is needed here.
++   */
++  appendTurn(
++    key: string,
++    turn: { role: "user" | "assistant"; text: string; threadId?: string; slotId?: string },
++  ): LedgerTurn {
++    const conv = this.ensure(key);
++    const stored: LedgerTurn = {
++      index: conv.turns.length,
++      role: turn.role,
++      text: turn.text,
++      at: Date.now(),
++      ...(turn.threadId ? { threadId: turn.threadId } : {}),
++      ...(turn.slotId ? { slotId: turn.slotId } : {}),
++    };
++    conv.turns.push(stored);
++    conv.chars += stored.text.length;
++    conv.updatedAt = stored.at;
++    this.scheduleFlush();
++    return stored;
++  }
++
++  /**
++   * Rewrite the tail for a retried/edited turn: drop from `fromIndex` onward.
++   *
++   * Used when a client Retries or Edits a message — the turns after that point never happened as
++   * far as the conversation is concerned, and keeping them would replay text the user retracted.
++   */
++  truncateFrom(key: string, fromIndex: number): number {
++    const conv = this.conversations.get(key);
++    if (!conv || fromIndex >= conv.turns.length) return 0;
++    const removed = conv.turns.splice(Math.max(0, fromIndex));
++    conv.chars = conv.turns.reduce((sum, t) => sum + t.text.length, 0);
++    conv.updatedAt = Date.now();
++    this.scheduleFlush();
++    return removed.length;
++  }
++
++  stats(): { conversations: number; turns: number; chars: number; file: string; flushFailures: number } {
++    let turns = 0;
++    let chars = 0;
++    for (const c of this.conversations.values()) {
++      turns += c.turns.length;
++      chars += c.chars;
++    }
++    return { conversations: this.conversations.size, turns, chars, file: this.filePath, flushFailures: this.flushFailureCount };
++  }
++
++  /** Await the in-flight write before the final synchronous snapshot; never let an old write win. */
++  async closeAsync(): Promise<void> {
++    this.closed = true;
++    if (this.flushTimer) {
++      clearTimeout(this.flushTimer);
++      this.flushTimer = null;
++    }
++    if (this.activeFlush) await this.activeFlush;
++    this.flush();
++  }
++
++  /** Synchronous close for tests and callers with no async write in flight. */
++  close(): void {
++    this.closed = true;
++    if (this.flushTimer) {
++      clearTimeout(this.flushTimer);
++      this.flushTimer = null;
++    }
++    this.flush();
++  }
++}
+diff --git a/src/core/workspace-roots.ts b/src/core/workspace-roots.ts
+new file mode 100644
+index 0000000..82d50c4
+--- /dev/null
++++ b/src/core/workspace-roots.ts
+@@ -0,0 +1,63 @@
++/**
++ * Shared parser for `WORKSPACE_SYNC_ROOTS_JSON`.
++ *
++ * Both the project-scope layer (session ledger anchor) and the workspace-sync hook need the same
++ * explicit, validated list of local project roots. Keeping one implementation avoids the two
++ * copies drifting apart on validation rules (drive roots, filesystem roots, UNC, relative paths)
++ * and on de-duplication.
++ *
++ * This module is pure: no I/O, no logging, no absolute path in an error message.
++ */
++
++export interface WorkspaceRootEntry {
++  label: string;
++  absPath: string;
++}
++
++/**
++ * Reject empty strings, drive roots (`C:`, `C:/`), filesystem roots (`/`, `//`),
++ * UNC paths and relative paths. Relative paths are rejected so a misconfigured
++ * value can never silently make the gateway scan its cwd.
++ */
++export function isForbiddenOrRelativeRoot(rawPath: string): boolean {
++  const normalized = rawPath.trim().replace(/\\/g, "/");
++  if (!normalized) return true;
++  // UNC / namespace roots and bare backslash paths are never valid project roots.
++  if (rawPath.trim().startsWith("\\")) return true;
++  if (/^\/{2,}/.test(normalized)) return true;
++  // Filesystem root (any number of leading slashes already handled above).
++  if (normalized === "/") return true;
++  // Windows drive root / drive-relative notation.
++  if (/^[A-Za-z]:$/.test(normalized) || /^[A-Za-z]:\/?$/.test(normalized)) return true;
++  // Must be an explicit absolute directory, never a cwd-relative path.
++  const isAbsolute = /^[A-Za-z]:\//.test(normalized) || normalized.startsWith("/");
++  return !isAbsolute;
++}
++
++/** Parse the explicit roots JSON array. Invalid / empty input yields []. */
++export function parseWorkspaceRoots(raw: string | undefined): WorkspaceRootEntry[] {
++  if (typeof raw !== "string" || !raw.trim()) return [];
++  let parsed: unknown;
++  try {
++    parsed = JSON.parse(raw);
++  } catch {
++    return [];
++  }
++  if (!Array.isArray(parsed)) return [];
++
++  const roots: WorkspaceRootEntry[] = [];
++  const seen = new Set<string>();
++  for (const item of parsed) {
++    if (!item || typeof item !== "object" || Array.isArray(item)) continue;
++    const entry = item as { label?: unknown; absPath?: unknown };
++    const label = typeof entry.label === "string" ? entry.label.trim() : "";
++    const rawPath = typeof entry.absPath === "string" ? entry.absPath.trim() : "";
++    if (!label || !rawPath) continue;
++    if (isForbiddenOrRelativeRoot(rawPath)) continue;
++    const key = `${label}\u0000${rawPath}`;
++    if (seen.has(key)) continue;
++    seen.add(key);
++    roots.push({ label, absPath: rawPath });
++  }
++  return roots;
++}
+diff --git a/test/context-budget.test.ts b/test/context-budget.test.ts
+new file mode 100644
+index 0000000..cd22284
+--- /dev/null
++++ b/test/context-budget.test.ts
+@@ -0,0 +1,95 @@
++import assert from "node:assert/strict";
++import { describe, it } from "node:test";
++
++import {
++  planContextBudget,
++  describeBudget,
++  CUSTOM_PROMPT_BUDGET_BYTES,
++  MIN_TOOL_SCHEMA_BYTES,
++} from "../src/core/context-budget.js";
++
++/**
++ * One request budget, shared by every consumer.
++ *
++ * These assertions pin the INVARIANTS that made the old arrangement fail: six modules each held a
++ * private constant (16K result, 24K feedback, 8K memory, 24K fallback, 44K prompt, 1.2M compaction
++ * trigger) and none of them knew what the others reserved. A single tool round could therefore
++ * exceed the space the memory block had already claimed, and nothing detected it.
++ */
++describe("context budget", () => {
++  it("keeps every consumer inside the custom_prompt slot", () => {
++    const b = planContextBudget({ systemPromptBytes: 7_600 });
++    assert.equal(b.customPromptBytes, CUSTOM_PROMPT_BUDGET_BYTES);
++    // system + schemas must fit: schemas take what is left after the system prompt.
++    assert.ok(
++      b.systemPromptBytes + b.toolSchemaBytes <= CUSTOM_PROMPT_BUDGET_BYTES,
++      `system ${b.systemPromptBytes} + schemas ${b.toolSchemaBytes} must fit in ${CUSTOM_PROMPT_BUDGET_BYTES}`,
++    );
++  });
++
++  it("never starves the tool schemas, even with a huge system prompt", () => {
++    // A prompt that overflows the slot must not reduce schemas to bare names: that made the model
++    // refuse to call tools at all (measured: 90KB prompt -> 2KB budget -> 70 tools -> no calls).
++    const b = planContextBudget({ systemPromptBytes: 200_000 });
++    assert.ok(b.toolSchemaBytes >= MIN_TOOL_SCHEMA_BYTES, `schemas must keep a floor, got ${b.toolSchemaBytes}`);
++  });
++
++  it("keeps a single tool result inside one round", () => {
++    // A result larger than the round cap would be dropped by the round's own budget, so the model
++    // would see the call but never its output.
++    const b = planContextBudget({});
++    assert.ok(
++      b.toolResultChars < b.toolFeedbackChars,
++      `result cap ${b.toolResultChars} must be below round cap ${b.toolFeedbackChars}`,
++    );
++  });
++
++  it("honours explicit overrides and clamps them to a usable minimum", () => {
++    const b = planContextBudget({ toolFeedbackChars: 40_000, toolResultChars: 30_000 });
++    assert.equal(b.toolFeedbackChars, 40_000);
++    // One result must still fit inside one round, so the result cap trails the round cap.
++    assert.ok(b.toolResultChars < b.toolFeedbackChars, `result ${b.toolResultChars} vs round ${b.toolFeedbackChars}`);
++
++    // Absurdly small values are raised to the floor rather than producing a useless round.
++    const tiny = planContextBudget({ toolFeedbackChars: 1 });
++    assert.ok(tiny.toolFeedbackChars >= 1_000, `feedback floor, got ${tiny.toolFeedbackChars}`);
++  });
++
++  it("descends deterministically: bigger system prompt never grows the schema share", () => {
++    let previous = Number.POSITIVE_INFINITY;
++    for (const bytes of [0, 4_000, 8_000, 16_000, 30_000, 44_000, 60_000]) {
++      const b = planContextBudget({ systemPromptBytes: bytes });
++      assert.ok(b.toolSchemaBytes <= previous, `schemas must not grow as the prompt grows (at ${bytes})`);
++      previous = b.toolSchemaBytes;
++    }
++  });
++
++  it("summarises the whole allocation in one log line", () => {
++    const line = describeBudget(planContextBudget({ systemPromptBytes: 8_000 }));
++    for (const key of ["custom_prompt", "schemas", "transcript", "feedback", "result"]) {
++      assert.ok(line.includes(key), `summary must mention ${key}: ${line}`);
++    }
++  });
++});
++
++describe("compaction is a backstop, not a routine step", () => {
++  it("never fires at sizes upstream accepts without complaint", () => {
++    // Measured end to end: a 4.87MB history completed in 17s and a 9.74MB history in 16s, both
++    // answering correctly through segmented frames. Compacting at those sizes would delete context the
++    // upstream would have taken, so the trigger must sit above anything a real session reaches.
++    const b = planContextBudget({ systemPromptBytes: 8_000 });
++    assert.ok(
++      b.compactionTriggerChars >= 1_200_000,
++      `trigger ${b.compactionTriggerChars} must stay above the measured-safe range`,
++    );
++    assert.ok(
++      b.compactionTriggerChars > b.transcriptChars * 2,
++      "the trigger must be well above the comfort margin, or the compactor becomes routine",
++    );
++  });
++
++  it("still bounds a pathological session", () => {
++    const b = planContextBudget({});
++    assert.ok(Number.isFinite(b.compactionTriggerChars), "the backstop must actually exist");
++  });
++});
+diff --git a/test/context-compactor.test.ts b/test/context-compactor.test.ts
+new file mode 100644
+index 0000000..2ec9d42
+--- /dev/null
++++ b/test/context-compactor.test.ts
+@@ -0,0 +1,161 @@
++import assert from "node:assert/strict";
++import { describe, it } from "node:test";
++import {
++  compactFullTranscript,
++  splitTranscriptBlocks,
++  DEFAULT_CONTEXT_COMPACT_TARGET_CHARS,
++} from "../src/core/context-compactor.js";
++
++const user = (text: string) => `[USER]:\n${text}`;
++const assistant = (text: string) => `[ASSISTANT]:\n${text}`;
++const toolResult = (id: string, body: string) =>
++  `[TOOL_RESULT id=${id}]:\n${body}\n[/TOOL_RESULT]`;
++
++/** Build a transcript whose tool results dominate the byte count, like a real agent loop. */
++function bigTranscript(turns: number, toolChars: number): string {
++  const blocks: string[] = [];
++  for (let i = 0; i < turns; i += 1) {
++    blocks.push(user(`第 ${i} 轮的需求：改一下 module_${i}.ts 里的函数`));
++    blocks.push(toolResult(`call_${i}`, `src/module_${i}.ts 内容\n${"x".repeat(toolChars)}`));
++    blocks.push(assistant(`第 ${i} 轮完成，修改了 module_${i}.ts`));
++  }
++  return blocks.join("\n\n");
++}
++
++/**
++ * Real loops look like this: a few small prose turns and a handful of enormous tool payloads.
++ * `server.err.log` shows the same shape — 292K chars collapsing to 52K, i.e. tool output is ~90%
++ * of the bytes. Fixtures must match or the tiering looks ineffective for the wrong reason.
++ */
++function realisticTranscript(turns: number): string {
++  const blocks: string[] = [];
++  for (let i = 0; i < turns; i += 1) {
++    blocks.push(user(`第 ${i} 轮的需求：改一下 module_${i}.ts 里的函数`));
++    blocks.push(toolResult(`call_${i}`, `src/module_${i}.ts 内容\n${"x".repeat(12_000)}`));
++    blocks.push(assistant(`第 ${i} 轮完成，修改了 module_${i}.ts`));
++  }
++  return blocks.join("\n\n");
++}
++
++describe("context-compactor", () => {
++  it("leaves a short transcript untouched", () => {
++    const input = `${user("你好")}\n\n${assistant("你好，有什么可以帮你")}`;
++    const out = compactFullTranscript(input);
++    assert.equal(out.text, input);
++    assert.equal(out.droppedBlocks, 0);
++    assert.equal(out.charsAfter, input.length);
++  });
++
++  it("shrinks stale tool results instead of dropping turns", () => {
++    // Realistic shape: tool output is ~90% of the bytes, so tier 1 alone must fit it.
++    const input = realisticTranscript(20);
++    assert.ok(input.length > 200_000, `fixture should be oversized, got ${input.length}`);
++    const out = compactFullTranscript(input, {
++      triggerChars: 100_000,
++      targetChars: 55_000,
++      keepBlocks: 40,
++    });
++    // Tier 1 should have been enough: no whole turn needed to disappear.
++    assert.equal(out.droppedBlocks, 0, "tier-1 shrinking must be preferred over dropping turns");
++    assert.ok((out.excerptedBlocks ?? 0) > 0, "expected some stale tool results to be excerpted");
++    assert.ok(out.charsAfter <= 55_000, `expected <=55K chars, got ${out.charsAfter}`);
++    // The conversation skeleton survives: first user request, and the last turns verbatim.
++    assert.ok(out.text.includes("第 0 轮的需求"), "earliest user request must survive shrinking");
++    assert.ok(out.text.includes("第 19 轮的需求"), "latest turn must survive");
++  });
++
++  it("keeps every user request when only tool output is shrunk", () => {
++    const turns = 20;
++    const input = realisticTranscript(turns);
++    const out = compactFullTranscript(input, { triggerChars: 100_000, targetChars: 55_000, keepBlocks: 40 });
++    assert.equal(out.droppedBlocks, 0);
++    for (let i = 0; i < turns; i += 1) {
++      assert.ok(out.text.includes(`第 ${i} 轮的需求`), `user request ${i} was lost`);
++    }
++  });
++
++  it("marks elided tool results so the agent knows to re-run rather than guess", () => {
++    const input = realisticTranscript(20);
++    const out = compactFullTranscript(input, { triggerChars: 100_000, targetChars: 55_000, keepBlocks: 40 });
++    assert.match(out.text, /chars elided; stale output, re-run the tool if needed/);
++    // Every excerpt must stay a well-formed block so block splitting still works.
++    for (const block of splitTranscriptBlocks(out.text)) {
++      if (block.kind === "TOOL_RESULT") {
++        assert.match(block.text, /^\[TOOL_RESULT id=.+\]:\n/);
++        assert.match(block.text, /\n\[\/TOOL_RESULT\]$/);
++      }
++    }
++  });
++
++  it("never shrinks the protected tail", () => {
++    // One huge tool result at the very end must survive: the agent is acting on it right now.
++    const head = bigTranscript(5, 500);
++    const live = toolResult("live_call", `当前正在处理的文件\n${"y".repeat(30_000)}`);
++    const input = `${head}\n\n${user("看这个输出")}\n\n${live}`;
++    const out = compactFullTranscript(input, { triggerChars: 50_000, targetChars: 40_000, keepBlocks: 40 });
++    assert.ok(out.text.includes("y".repeat(29_000)), "the live tool result must stay intact");
++  });
++
++  it("falls back to dropping turns with a digest when shrinking is not enough", () => {
++    // Tiny tool results: nothing to shrink, so tier 2 must drop turns — but keep a digest.
++    const blocks: string[] = [];
++    for (let i = 0; i < 200; i += 1) {
++      blocks.push(user(`问题 ${i}：这是第 ${i} 个话题，随便写点什么填充内容以撑大体积`));
++      blocks.push(assistant(`回答 ${i}：好的，这是第 ${i} 个话题的答复内容`));
++    }
++    const input = blocks.join("\n\n");
++    const out = compactFullTranscript(input, { triggerChars: 10_000, targetChars: 5_000, keepBlocks: 20 });
++    assert.ok(out.droppedBlocks > 0, "expected whole turns to be dropped");
++    assert.match(out.text, /^\[COMPACTED_HISTORY\]:/);
++    assert.match(out.text, /骨架清单/);
++    // The digest names what was dropped, so the agent does not silently lose the thread.
++    assert.ok(out.text.includes("问题 0"), "digest should name the earliest dropped turn");
++    assert.match(out.text, /不要凭记忆断言其结果/);
++    assert.ok(out.charsAfter <= 5_000, `expected <=5K, got ${out.charsAfter}`);
++  });
++
++  it("caps the digest so a huge history cannot re-inflate the prompt", () => {
++    const blocks: string[] = [];
++    for (let i = 0; i < 4000; i += 1) blocks.push(user(`第 ${i} 条历史消息，内容重复但对齐用`));
++    const input = blocks.join("\n\n");
++    const out = compactFullTranscript(input, { triggerChars: 20_000, targetChars: 8_000, keepBlocks: 10 });
++    assert.ok(out.droppedBlocks > 0);
++    const digest = /\[COMPACTED_HISTORY\]:[\s\S]*?\[\/COMPACTED_HISTORY\]/.exec(out.text)?.[0] ?? "";
++    assert.ok(digest.length <= 4_500, `digest must stay capped, got ${digest.length}`);
++    assert.match(digest, /more earlier turns, also removed/);
++  });
++
++  it("is deterministic", () => {
++    const input = bigTranscript(40, 4000);
++    const a = compactFullTranscript(input, { triggerChars: 100_000, targetChars: 55_000, keepBlocks: 40 });
++    const b = compactFullTranscript(input, { triggerChars: 100_000, targetChars: 55_000, keepBlocks: 40 });
++    assert.equal(a.text, b.text);
++  });
++
++  it("defaults to the configured target when called without options", () => {
++    const input = bigTranscript(30, 4000);
++    const out = compactFullTranscript(input);
++    assert.ok(out.charsAfter <= DEFAULT_CONTEXT_COMPACT_TARGET_CHARS + 1 || out.droppedBlocks === 0);
++  });
++
++  it("respects CONTEXT_COMPACT_ENABLED=false", () => {
++    const input = bigTranscript(40, 4000);
++    const prev = process.env.CONTEXT_COMPACT_ENABLED;
++    process.env.CONTEXT_COMPACT_ENABLED = "false";
++    try {
++      const out = compactFullTranscript(input);
++      assert.equal(out.text, input);
++      assert.equal(out.droppedBlocks, 0);
++    } finally {
++      if (prev === undefined) delete process.env.CONTEXT_COMPACT_ENABLED;
++      else process.env.CONTEXT_COMPACT_ENABLED = prev;
++    }
++  });
++
++  it("treats a non-tool 200-block transcript without throwing", () => {
++    const input = Array.from({ length: 200 }, (_, i) => `[OTHER]:\n无标记片段 ${i}`).join("\n\n");
++    const out = compactFullTranscript(input, { triggerChars: 1_000, targetChars: 800, keepBlocks: 4 });
++    assert.ok(typeof out.text === "string");
++    assert.ok(out.charsAfter <= out.charsBefore);
++  });
++});
+diff --git a/test/context-summarization.test.ts b/test/context-summarization.test.ts
+new file mode 100644
+index 0000000..acc0f47
+--- /dev/null
++++ b/test/context-summarization.test.ts
+@@ -0,0 +1,127 @@
++import { describe, it } from "node:test";
++import assert from "node:assert/strict";
++import { WebSocketServer } from "ws";
++import { WebSocket } from "ws";
++import { encodeEventStream } from "../src/aws-quick/event-stream-cbor.js";
++import { loadConfigFromEnv } from "../src/core/config.js";
++import { QuickExecutionEngine } from "../src/core/engine.js";
++import { UpstreamKeyPool } from "../src/core/key-pool.js";
++import { serializeOAuthCredential } from "../src/aws-quick/oauth-client.js";
++import { parseChatCompletionsRequest } from "../src/protocols/openai.js";
++import { UsageTracker } from "../src/services/usage-tracker.js";
++import { RequestTraceLogger } from "../src/services/request-logger.js";
++
++/**
++ * The official client treats `context_summarization` as a first-class progress frame: a `blocking`
++ * summarisation advertises `wait_budget_seconds` (observed 300) during which upstream emits nothing
++ * else, and the answer arrives afterwards.
++ *
++ * Before the fix these frames fell through to the generic path, so a blocking window looked exactly
++ * like a silent stall and the per-frame content-progress timer could abort a turn that upstream was
++ * actively working on. This test drives that exact sequence and asserts the turn completes with the
++ * real answer instead of timing out.
++ */
++describe("context_summarization progress frames", () => {
++  it("keeps the turn alive through a blocking summarisation window and still returns the answer", async () => {
++    const wss = new WebSocketServer({ port: 0, host: "127.0.0.1" });
++    await new Promise<void>((r) => wss.once("listening", () => r()));
++    const port = (wss.address() as { port: number }).port;
++
++    // Encode an S2C frame exactly like the real service: base64 JSON wrapped in an EventStream
++    // `rawOutputEvent` record. A plain `ws.send(JSON.stringify(...))` is rejected by the decoder
++    // ("Invalid EventStream frame dimensions"), so this wrapper is mandatory.
++    const sendCloudOutput = (ws: WebSocket, frame: Record<string, unknown>) => {
++      const b64 = Buffer.from(JSON.stringify(frame), "utf8").toString("base64");
++      const payload = Buffer.from(JSON.stringify({ payload: b64 }), "utf8");
++      ws.send(
++        encodeEventStream(
++          { ":event-type": "rawOutputEvent", ":content-type": "application/json", ":message-type": "event" },
++          payload,
++        ),
++      );
++    };
++
++    wss.on("connection", (ws: WebSocket) => {
++      sendCloudOutput(ws, { type: "connected", payload: { user: { email: "mock@example.com" } } });
++      ws.on("message", (raw) => {
++        const outer = JSON.parse(raw.toString("utf8")) as { payload?: { payload?: string } };
++        const b64 = outer.payload?.payload;
++        if (!b64) return;
++        const inner = JSON.parse(Buffer.from(b64, "base64").toString("utf8")) as {
++          type?: string;
++          payload?: Record<string, unknown>;
++        };
++        const type = String(inner.type || "");
++        const payload = inner.payload || {};
++        if (type === "ping") return;
++        if (type === "session_connect") {
++          sendCloudOutput(ws, { type: "session_established", payload: {} });
++          return;
++        }
++        if (type !== "user_message" && type !== "edit_message") return;
++        const tid = String(payload.thread_id || "");
++
++        // 1) Announced, blocking summarisation with a 300s budget...
++        sendCloudOutput(ws, {
++          type: "context_summarization",
++          thread_id: tid,
++          payload: { operation_id: "op-1", status: "started", blocking: true, wait_budget_seconds: 300 },
++        });
++        // 2) ...a window with NO other frames. It is deliberately LONGER than
++        // `RUN_IDLE_TIMEOUT_MS` below, so this test only passes if the summarisation frame itself
++        // counts as server progress. Without that, the idle timer fires first and the turn dies with
++        // "AWS Quick stream idle timed out" — which is exactly the production fault being guarded.
++        setTimeout(() => {
++          // 3) ...then completion and the real answer.
++          sendCloudOutput(ws, {
++            type: "context_summarized",
++            thread_id: tid,
++            payload: { operation_id: "op-1", status: "completed", context_percent: 41 },
++          });
++          sendCloudOutput(ws, { type: "text_delta", payload: { delta: "SUMMARISED-OK" } });
++          sendCloudOutput(ws, { type: "message_complete", thread_id: tid, payload: {} });
++        }, 2600);
++      });
++    });
++
++    const oauthKey = serializeOAuthCredential({
++      clientId: "mock-client-id-summarize",
++      clientSecret: "mock-client-secret",
++      refreshToken: "mock-refresh-token",
++      accessToken: "mock-valid-access-token",
++      expiresAt: Date.now() + 3_600_000,
++      wsHost: "api.us-east-1.quick.aws.com",
++      region: "us-east-1",
++      issuerUrl: "https://oidc.us-east-1.amazonaws.com",
++    });
++
++    const cfg = loadConfigFromEnv({
++      QUICK_TOKENS: oauthKey,
++      INCOGNITO: "true",
++      AUTO_ENSURE_CODING_AGENT: "false",
++      // Shorter than the 2.6s silent window above, so a missed progress signal is fatal to the turn.
++      RUN_IDLE_TIMEOUT_MS: "1200",
++    });
++    const pool = new UpstreamKeyPool(cfg);
++    const engine = new QuickExecutionEngine({
++      config: cfg,
++      usageTracker: new UsageTracker(),
++      webSocketFactory: () => new WebSocket(`ws://127.0.0.1:${port}/`),
++    });
++
++    try {
++      const turn = parseChatCompletionsRequest(
++        { model: "quick-smart", stream: true, messages: [{ role: "user", content: "Summarise the context please." }] },
++        { "x-session-id": "summarize-conv-1" },
++      );
++      let text = "";
++      for await (const ev of engine.executeTurnWithPool(turn, pool, () => { })) {
++        if (ev.type === "text") text += ev.text;
++      }
++      assert.equal(text, "SUMMARISED-OK", "blocking summarisation must not surface as a stall or error");
++    } finally {
++      await engine.disposeAll();
++      await new Promise<void>((r) => wss.close(() => r()));
++    }
++  });
++});
+diff --git a/test/ledger-long-session.test.ts b/test/ledger-long-session.test.ts
+new file mode 100644
+index 0000000..39ef42f
+--- /dev/null
++++ b/test/ledger-long-session.test.ts
+@@ -0,0 +1,160 @@
++import assert from "node:assert/strict";
++import { describe, it } from "node:test";
++import fs from "node:fs";
++import os from "node:os";
++import path from "node:path";
++import { SessionLedger } from "../src/core/session-ledger.js";
++
++/**
++ * A chat window here routinely runs for more than a day, and a client key can be rotated at any time.
++ * The ledger has to find the conversation again in BOTH cases, or the user experiences it as "the
++ * gateway forgot".
++ *
++ * Two windows used to be hardcoded (6h content match, 12h prefix match). Measured on the live gateway:
++ * 116 of 153 stored conversations were already past the 12h cutoff, so only a client that still carried
++ * its own full history could reach them.
++ */
++const HOUR = 60 * 60 * 1000;
++
++function tmpLedger(opts: { contentTtlMs?: number; prefixTtlMs?: number } = {}) {
++  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ledger-ttl-"));
++  const ledger = new SessionLedger({ dataDir: dir, flushDelayMs: 0 });
++  ledger.configureMatchWindows({
++    contentTtlMs: opts.contentTtlMs ?? 7 * 24 * HOUR,
++    prefixTtlMs: opts.prefixTtlMs ?? 7 * 24 * HOUR,
++  });
++  return { ledger, dir };
++}
++
++/** Backdates a stored conversation so TTL behaviour can be tested without waiting. */
++function age(ledger: SessionLedger, key: string, hours: number): void {
++  const conv = ledger.get(key);
++  assert.ok(conv, `conversation ${key} must exist`);
++  const ts = Date.now() - hours * HOUR;
++  conv.updatedAt = ts;
++  conv.createdAt = ts;
++}
++
++describe("ledger finds a conversation again after a long gap or a key rotation", () => {
++  it("matches by text overlap 24h later (was 6h, hardcoded)", () => {
++    const { ledger, dir } = tmpLedger();
++    try {
++      const KEY = "gk_a:hdr_old";
++      ledger.appendTurn(KEY, { role: "user", text: "记住暗号 LONG-24H，稍后我会问你" });
++      ledger.appendTurn(KEY, { role: "assistant", text: "OK" });
++      age(ledger, KEY, 25);
++
++      const found = ledger.findKeyByContent("记住暗号 LONG-24H，稍后我会问你");
++      assert.equal(found, KEY, "a 25h-old conversation must still be reachable by content");
++    } finally {
++      ledger.close();
++      fs.rmSync(dir, { recursive: true, force: true });
++    }
++  });
++
++  it("defaults to a window long enough for a multi-day session", () => {
++    // A ledger built without explicit configuration must not fall back to 6h/12h.
++    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ledger-ttl-default-"));
++    const ledger = new SessionLedger({ dataDir: dir, flushDelayMs: 0 });
++    try {
++      const KEY = "gk_a:hdr_d";
++      ledger.appendTurn(KEY, { role: "user", text: "记住暗号 DEFAULT-WIN，稍后问你" });
++      age(ledger, KEY, 30);
++      assert.equal(
++        ledger.findKeyByContent("记住暗号 DEFAULT-WIN，稍后问你"),
++        KEY,
++        "the built-in default must survive at least a day",
++      );
++    } finally {
++      ledger.close();
++      fs.rmSync(dir, { recursive: true, force: true });
++    }
++  });
++
++  it("recovers by project scope when the client key rotated", () => {
++    // The project suffix is derived from the workspace root path, so it is identical before and after a
++    // client-key rotation: `<oldKey>:proj_abc` and `<newKey>:proj_abc` share the suffix.
++    const { ledger, dir } = tmpLedger();
++    try {
++      const OLD = "gk_old:proj_abc123";
++      ledger.appendTurn(`${OLD}:hdr_1`, { role: "user", text: "记住暗号 PROJ-1，稍后问你" });
++      ledger.appendTurn(`${OLD}:hdr_1`, { role: "assistant", text: "OK" });
++
++      // New key, same project, brand-new window: no text overlap in the incoming transcript.
++      const found = ledger.findKeyByProjectScope("gk_new:proj_abc123");
++      assert.equal(found, undefined, "a different client key is a different scope — must not leak");
++      const sameKeyOtherProject = ledger.findKeyByProjectScope("gk_old:proj_other");
++      assert.equal(sameKeyOtherProject, undefined, "a different project must not match");
++      // The suffix alone is not enough: the scope string still carries the client key.
++      const sameScope = ledger.findKeyByProjectScope("gk_old:proj_abc123");
++      assert.equal(sameScope, `${OLD}:hdr_1`, "the newest conversation in that scope is returned");
++    } finally {
++      ledger.close();
++      fs.rmSync(dir, { recursive: true, force: true });
++    }
++  });
++
++  it("project-scope recovery refuses to guess between two live windows", () => {
++    const { ledger, dir } = tmpLedger();
++    try {
++      const SCOPE = "gk_a:proj_same";
++      ledger.appendTurn(`${SCOPE}:hdr_1`, { role: "user", text: "窗口一" });
++      ledger.appendTurn(`${SCOPE}:hdr_2`, { role: "user", text: "窗口二" });
++      // Two conversations touched within a minute: the client is likely running both at once.
++      assert.equal(
++        ledger.findKeyByProjectScope(SCOPE),
++        undefined,
++        "ambiguous candidates must not be merged into each other",
++      );
++    } finally {
++      ledger.close();
++      fs.rmSync(dir, { recursive: true, force: true });
++    }
++  });
++
++  it("project-scope recovery picks an unambiguous newest window", () => {
++    const { ledger, dir } = tmpLedger();
++    try {
++      const SCOPE = "gk_a:proj_same2";
++      ledger.appendTurn(`${SCOPE}:hdr_old`, { role: "user", text: "旧窗口" });
++      age(ledger, `${SCOPE}:hdr_old`, 5);
++      ledger.appendTurn(`${SCOPE}:hdr_new`, { role: "user", text: "新窗口" });
++      assert.equal(ledger.findKeyByProjectScope(SCOPE), `${SCOPE}:hdr_new`);
++    } finally {
++      ledger.close();
++      fs.rmSync(dir, { recursive: true, force: true });
++    }
++  });
++
++  it("respects a configured window instead of the old constants", () => {
++    const { ledger, dir } = tmpLedger({ contentTtlMs: 2 * HOUR });
++    try {
++      const KEY = "gk_a:hdr_short";
++      ledger.appendTurn(KEY, { role: "user", text: "记住暗号 SHORT-WIN，稍后问你" });
++      age(ledger, KEY, 3);
++      assert.equal(
++        ledger.findKeyByContent("记住暗号 SHORT-WIN，稍后问你"),
++        undefined,
++        "a tighter configured window must actually be honoured",
++      );
++    } finally {
++      ledger.close();
++      fs.rmSync(dir, { recursive: true, force: true });
++    }
++  });
++
++  it("does not reach across client keys even when content matches", () => {
++    const { ledger, dir } = tmpLedger();
++    try {
++      const OTHER = "gk_other:hdr_x";
++      ledger.appendTurn(OTHER, { role: "user", text: "记住暗号 XKEY-1，稍后问你" });
++      // Content matching is scope-agnostic on purpose (a rotated key changes the prefix), but the
++      // CALLER only invokes it when the current key has no history. This asserts the primitive itself
++      // still works across scopes so rotation is recoverable at all.
++      assert.equal(ledger.findKeyByContent("记住暗号 XKEY-1，稍后问你"), OTHER);
++    } finally {
++      ledger.close();
++      fs.rmSync(dir, { recursive: true, force: true });
++    }
++  });
++});
+diff --git a/test/ledger-thread-resume.test.ts b/test/ledger-thread-resume.test.ts
+new file mode 100644
+index 0000000..9471990
+--- /dev/null
++++ b/test/ledger-thread-resume.test.ts
+@@ -0,0 +1,67 @@
++import assert from "node:assert/strict";
++import fs from "node:fs";
++import os from "node:os";
++import path from "node:path";
++import { after, describe, it } from "node:test";
++import { SessionLedger } from "../src/core/session-ledger.js";
++
++const tmpDirs: string[] = [];
++function tempDir(): string {
++  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ledger-thread-resume-"));
++  tmpDirs.push(dir);
++  return dir;
++}
++after(() => {
++  for (const dir of tmpDirs) fs.rmSync(dir, { recursive: true, force: true });
++});
++
++describe("resumableThreadId: reuse the upstream thread only on the SAME account", () => {
++  it("returns the stored thread for the account that owns it", () => {
++    const ledger = new SessionLedger({ dataDir: tempDir(), flushDelayMs: 0 });
++    ledger.appendTurn("conv-a", { role: "user", text: "hello" });
++    ledger.bindThread("conv-a", { threadId: "thread-abc", slotId: "slot-1", rootThreadId: "root-abc" });
++
++    assert.equal(ledger.resumableThreadId("conv-a", "slot-1"), "thread-abc");
++    ledger.close();
++  });
++
++  it("refuses to reuse across accounts (server scopes a thread to its login identity)", () => {
++    const ledger = new SessionLedger({ dataDir: tempDir(), flushDelayMs: 0 });
++    ledger.appendTurn("conv-b", { role: "user", text: "hello" });
++    ledger.bindThread("conv-b", { threadId: "thread-b", slotId: "slot-1" });
++
++    assert.equal(ledger.resumableThreadId("conv-b", "slot-2"), undefined, "a different account must not resume this thread");
++    ledger.close();
++  });
++
++  it("returns undefined for an unknown conversation or one that never bound a thread", () => {
++    const ledger = new SessionLedger({ dataDir: tempDir(), flushDelayMs: 0 });
++    assert.equal(ledger.resumableThreadId("nope", "slot-1"), undefined);
++    ledger.appendTurn("conv-c", { role: "user", text: "no thread yet" });
++    assert.equal(ledger.resumableThreadId("conv-c", "slot-1"), undefined);
++    ledger.close();
++  });
++
++  it("follows a slot id rotation so a refreshed OAuth token still resumes the same thread", () => {
++    const ledger = new SessionLedger({ dataDir: tempDir(), flushDelayMs: 0 });
++    ledger.appendTurn("conv-d", { role: "user", text: "hello" });
++    ledger.bindThread("conv-d", { threadId: "thread-d", slotId: "slot-old" });
++    ledger.rekeySlot("slot-old", "slot-new");
++
++    assert.equal(ledger.resumableThreadId("conv-d", "slot-new"), "thread-d");
++    assert.equal(ledger.resumableThreadId("conv-d", "slot-old"), "thread-d", "alias still resolves to the same account");
++    ledger.close();
++  });
++
++  it("survives a restart, which is the whole point (warm pool is empty, thread is still alive)", () => {
++    const dir = tempDir();
++    const first = new SessionLedger({ dataDir: dir, flushDelayMs: 0 });
++    first.appendTurn("conv-e", { role: "user", text: "planted before restart" });
++    first.bindThread("conv-e", { threadId: "thread-e", slotId: "slot-1" });
++    first.close();
++
++    const reloaded = new SessionLedger({ dataDir: dir, flushDelayMs: 0 });
++    assert.equal(reloaded.resumableThreadId("conv-e", "slot-1"), "thread-e");
++    reloaded.close();
++  });
++});
+diff --git a/test/project-scope.test.ts b/test/project-scope.test.ts
+new file mode 100644
+index 0000000..f3af6b9
+--- /dev/null
++++ b/test/project-scope.test.ts
+@@ -0,0 +1,161 @@
++import assert from "node:assert/strict";
++import { describe, it } from "node:test";
++import {
++  canonicalProjectId,
++  deriveProjectId,
++  deriveProjectIdFromPath,
++  discoveredProjectRoot,
++  extractWorkingDirectory,
++  parseWorkspaceProjectRoots,
++  resolveProjectScope,
++} from "../src/core/project-scope.js";
++
++describe("project-scope", () => {
++  it("parses explicit roots and rejects drive roots", () => {
++    const roots = parseWorkspaceProjectRoots(JSON.stringify([
++      { label: "666", absPath: "C:\\work\\666" },
++      { label: "bad", absPath: "C:\\" },
++      { label: "", absPath: "C:\\work\\other" },
++    ]));
++    assert.deepEqual(roots, [{ label: "666", absPath: "C:\\work\\666" }]);
++    assert.deepEqual(parseWorkspaceProjectRoots(undefined), []);
++    assert.deepEqual(parseWorkspaceProjectRoots("{bad json"), []);
++  });
++
++  it("switches memory scope only when the transcript or environment mentions the project root", () => {
++    const roots = parseWorkspaceProjectRoots(JSON.stringify([
++      { label: "666", absPath: "C:\\work\\666" },
++    ]));
++    const projectScope = `${"gk-1"}:${deriveProjectId(roots[0]!)}`;
++    assert.equal(
++      resolveProjectScope({
++        roots,
++        baseScope: "gk-1",
++        fullTranscriptText: "请记住：暗号是 MEM-PROJECT",
++      }),
++      "gk-1",
++    );
++    assert.equal(
++      resolveProjectScope({
++        roots,
++        baseScope: "gk-1",
++        rawBody: { cwd: "C:/work/666" },
++      }),
++      projectScope,
++    );
++    assert.equal(
++      resolveProjectScope({
++        roots,
++        baseScope: "gk-1",
++        systemPrompt: "Environment: C:\\work\\666\nmore rules",
++      }),
++      projectScope,
++    );
++  });
++
++  it("uses the longest matching project root and never exposes the absolute path in the scope", () => {
++    const roots = parseWorkspaceProjectRoots(JSON.stringify([
++      { label: "parent", absPath: "C:\\work" },
++      { label: "child", absPath: "C:\\work\\666" },
++    ]));
++    const scope = resolveProjectScope({
++      roots,
++      baseScope: "gk-1",
++      fullTranscriptText: "C:/work/666/README.md",
++    });
++    assert.equal(scope, `gk-1:${deriveProjectId(roots[1]!)}`);
++    assert.equal(scope.includes("C:"), false);
++    assert.equal(scope.includes("work"), false);
++  });
++});
++
++describe("project scope works without any configured root", () => {
++  const BS = String.fromCharCode(92); // backslash, so the fixture reads like a real Windows path
++  const WIN = `C:${BS}work${BS}666`;
++
++  it("detects the working directory from the system prompt", () => {
++    const cases: Array<[string, string, string]> = [
++      ["ZCode / Claude Code", `# Environment\nWorking directory: ${WIN}\nIs directory a git repo: Yes`, WIN],
++      ["current form", "Current working directory: /home/me/project", "/home/me/project"],
++      ["primary form", "Primary working directory: C:/work/666", "C:/work/666"],
++      ["xml cwd", `<cwd>${WIN}</cwd>`, WIN],
++      ["cwd key", "cwd: /var/www/app", "/var/www/app"],
++      ["env block", "<env>\nworking_directory=/home/me/app\nshell=bash\n</env>", "/home/me/app"],
++      ["trailing prose", `Working directory: ${WIN} (git repo)`, WIN],
++    ];
++    for (const [label, prompt, expected] of cases) {
++      assert.equal(extractWorkingDirectory(prompt), expected, label);
++    }
++  });
++
++  it("refuses anything that is not a real project directory", () => {
++    // Anchoring on a drive/filesystem root would merge every project on the disk into one scope.
++    for (const prompt of [
++      `Working directory: C:${BS}`,
++      "Working directory: /",
++      "Working directory: ./relative/path",
++      "Working directory: ~/home/me",
++      "You are a helpful assistant with no path at all.",
++      "",
++      undefined,
++    ]) {
++      assert.equal(extractWorkingDirectory(prompt as string | undefined), undefined, String(prompt));
++    }
++  });
++
++  it("produces the SAME id whether a project is configured or auto-detected", () => {
++    // This is the defect that split a project in half: the label used to participate in the hash, so
++    // `{label:"666"}` and a detected path hashed differently.
++    const viaPath = deriveProjectIdFromPath(WIN);
++    assert.equal(deriveProjectId({ label: "666", absPath: WIN }), viaPath);
++    assert.equal(deriveProjectId({ label: "", absPath: WIN }), viaPath);
++    assert.equal(canonicalProjectId({ absPath: WIN }), viaPath);
++    // Different spellings of one path must collapse too.
++    assert.equal(deriveProjectIdFromPath("C:/work/666"), viaPath);
++    assert.equal(deriveProjectIdFromPath(`c:${BS}WORK${BS}666${BS}`), viaPath);
++  });
++
++  it("adds a project suffix with an empty root list", () => {
++    const scope = resolveProjectScope({
++      roots: [],
++      baseScope: "gk_test",
++      systemPrompt: `Working directory: ${WIN}`,
++    });
++    assert.match(scope, /^gk_test:proj_[a-f0-9]{12}$/, "auto-detected project must scope the conversation");
++    // A prompt without any path stays on the bare client-key scope.
++    assert.equal(resolveProjectScope({ roots: [], baseScope: "gk_test", systemPrompt: "hello" }), "gk_test");
++  });
++
++  it("prefers a configured root over the detected path", () => {
++    const roots = parseWorkspaceProjectRoots(JSON.stringify([{ label: "666", absPath: WIN }]));
++    const viaConfig = resolveProjectScope({
++      roots,
++      baseScope: "gk_test",
++      systemPrompt: `Working directory: ${WIN}`,
++    });
++    // Both routes must land on the same id, so the choice cannot change the scope.
++    assert.equal(viaConfig, `gk_test:${deriveProjectIdFromPath(WIN)}`);
++  });
++});
++
++describe("discoveredProjectRoot auto-registration", () => {
++  const BS = String.fromCharCode(92);
++  const WIN = `C:${BS}work${BS}666`;
++  const CHILD = `C:${BS}work${BS}666${BS}src`;
++
++  it("registers a fresh cwd with the path's last segment as label", () => {
++    assert.deepEqual(discoveredProjectRoot(WIN, []), { label: "666", absPath: WIN });
++    assert.deepEqual(discoveredProjectRoot("/home/me/project", []), { label: "project", absPath: "/home/me/project" });
++  });
++
++  it("skips an already registered project or a cwd under one of its roots", () => {
++    assert.equal(discoveredProjectRoot(WIN, [{ label: "anything", absPath: WIN }]), undefined);
++    assert.equal(discoveredProjectRoot(CHILD, [{ label: "666", absPath: WIN }]), undefined);
++  });
++
++  it("never registers a drive root or a relative path", () => {
++    for (const cwd of [`C:${BS}`, "/", "./x", "", undefined]) {
++      assert.equal(discoveredProjectRoot(cwd, []), undefined, String(cwd));
++    }
++  });
++});

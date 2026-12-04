@@ -10,7 +10,7 @@ import {
   type TurnTokenMetrics
 } from "../core/types.js";
 import { computeDialogPrefixHashes, extractFirstUserTurnText, type HashableDialogItem } from "../utils/hash.js";
-import { deriveConversationKey } from "../core/conversation-key.js";
+import { deriveConversationAffinityKey } from "../core/session-affinity.js";
 import { parseStopSequences } from "../core/stop-sequence-matcher.js";
 import { formatHistoryToolCall } from "../core/tool-bridge.js";
 import { resolveKnownModelId, resolveModelSelection } from "../services/model-catalog.js";
@@ -385,6 +385,7 @@ export function parseAnthropicMessagesRequest(
   const rawSystemPrompt = flattenAnthropicSystem(body.system);
   const midConversationSystemParts: string[] = [];
   const { customTools: tools, nativeSdkTools } = parseAnthropicTools(body.tools);
+  const takenToolLowerNames = new Set(tools.map((t) => t.name.trim().toLowerCase()));
   const toolChoice = parseAnthropicToolChoice(body.tool_choice);
 
   const items: AnthropicTurnLine[] = [];
@@ -471,7 +472,7 @@ export function parseAnthropicMessagesRequest(
         const id = typeof block.id === "string" ? block.id : "";
         const name = typeof block.name === "string" ? block.name : "";
         if (id || name) toolCallRefs.push({ id, name });
-        toolUseLines.push(formatHistoryToolCall(name, block.input ?? {}, id));
+        toolUseLines.push(formatHistoryToolCall(name, block.input ?? {}, id, takenToolLowerNames));
       } else if (bType === "tool_result") {
         const toolUseId = typeof block.tool_use_id === "string" ? block.tool_use_id.trim() : "";
         const isError = block.is_error === true;
@@ -560,9 +561,9 @@ export function parseAnthropicMessagesRequest(
   });
 
   // Ambient reminders (`<total_tokens>N tokens left</total_tokens>`, TodoWrite nudges) arrive as a fresh
-  // `role:"system"` turn on almost every step and differ only by their numbers. Merging them all grows the
-  // system prompt monotonically until the single-frame budget truncates the MIDDLE of it, which is where the
-  // client's real rules live. Only the newest reminder of each shape carries information; keep that one.
+  // `role:"system"` turn on almost every step and differ only by their numbers. Merging them all grows
+  // the system prompt monotonically until the single-frame budget truncates the MIDDLE of it, which is
+  // where the client's real rules live. Only the newest reminder of each shape carries information.
   const dedupedMidParts = (() => {
     const seen = new Set<string>();
     const kept: string[] = [];
@@ -603,7 +604,7 @@ export function parseAnthropicMessagesRequest(
     items
   });
 
-  const conversationKey = deriveConversationKey({
+  const conversationKey = deriveConversationAffinityKey({
     headers,
     rawBody,
     systemPrompt,
@@ -654,9 +655,6 @@ const MAX_USAGE_WATERMARK_ENTRIES = 512;
 const USAGE_WATERMARK_TTL_MS = 60 * 60 * 1000;
 
 function watermarkKeyForTurn(turn: ParsedProtocolTurn): string | undefined {
-  // Side calls (sub-agent forks) share the main line's key but carry a much smaller prompt; letting
-  // them touch the watermark would look like a client compaction and reset the main context meter.
-  if (turn.sideCall) return undefined;
   const convKey = turn.conversationKey?.trim();
   if (!convKey) return undefined;
   const canonicalModel = resolveKnownModelId(turn.requestedModel) ?? turn.requestedModel.trim().toLowerCase();

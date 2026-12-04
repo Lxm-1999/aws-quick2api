@@ -14,6 +14,8 @@ usage-ledger.json
 usage-ledger.json.*
 request-traces.json
 request-traces.json.*
+# Live-client monitoring output (scripts/monitor-mimo-60min.mjs): runtime data, never source.
+mimo-60min-report.jsonl
 pool-state.json
 pool-state.json.*
 model-access.json
@@ -29,6 +31,7 @@ data/
 # Logs & OS files
 *.log
 *.tmp
+tmp-test-*.txt
 .DS_Store
 Thumbs.db
 *-star
@@ -40,6 +43,8 @@ session-ledger.json.bak-*
 pool-state.backup-*.json
 session-ledger.backup-*
 tmp-redeploy.sh
+# first-write snapshot of .env (contains upstream credentials); never commit
+backups/
 
 # local scratch dir with admin tokens, request bodies and asar dumps
 .local-fixes/
@@ -48,3 +53,10 @@ tmp-redeploy.sh
 scripts/live-swap-probe.mjs
 memory-store.json
 memory-store.json.*
+
+# Scratch research data used by live end-to-end runs; never part of the source tree.
+research/
+
+# Isolated verification builds (tsc output + baseline logs); never part of the source tree.
+.zcode-verify/
+.dbg/

@@ -144,8 +144,10 @@ function isDotEnvFile(name: string): boolean {
 }
 
 function hasSensitiveSubstring(lower: string): boolean {
-  // Exact sensitive file names with wildcard suffixes (e.g. pool-state.json.bak).
-  if (/^(?:pool-state\.json|session-ledger\.json|gateway-keys\.json|account-identities\.json)(?:\.|$)/.test(lower)) {
+  // State files AND every backup/copy of them. Matching only `<name>.` or end-of-string let
+  // `pool-state-backup.json` through — that file carries real `oauth:` credentials and would have
+  // been uploaded to an upstream account. Anything that STARTS with one of these names is skipped.
+  if (/^(?:pool-state|session-ledger|gateway-keys|account-identities|memory-store|model-access|usage-ledger|request-traces|profiles|admin-password|admin-session)(?:[.\-_]|$)/.test(lower)) {
     return true;
   }
   return SENSITIVE_SUBSTRINGS.some((fragment) => lower.includes(fragment));

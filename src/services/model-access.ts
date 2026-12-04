@@ -1,5 +1,5 @@
-import { chmodSync, existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
-import { renameSyncWithRetry } from "../core/fs-rename.js";
+import { existsSync, readFileSync } from "node:fs";
+import { atomicWriteTextSync } from "../core/atomic-store.js";
 import path from "node:path";
 import type { SDKModel } from "../aws-quick/types.js";
 import { persistDisabledModelsToEnvFile } from "../core/config.js";
@@ -9,6 +9,7 @@ import { normalizeBaseModelId as normalizeCanonicalBaseModelId } from "../utils/
 import {
   DEFAULT_MODEL,
   resolveEffectiveCapabilityModelId,
+  resolveGateModelIds,
   resolveKnownModelId,
   resolveModelSelection,
 } from "./model-catalog.js";
@@ -107,8 +108,21 @@ export class ModelAccessController {
     if (resolveKnownModelId(rawModel)) {
       try {
         const { selection } = resolveModelSelection(rawModel, rawBody ?? {});
-        const effectiveId = resolveEffectiveCapabilityModelId(selection);
-        if (this.isCanonicalDisabled(effectiveId)) return effectiveId;
+        // Check the named real-model entry AS WELL AS its legacy bucket: gating on the real id alone
+        // let a caller escape `DISABLED_MODELS=quick-smart-think` by naming
+        // `us.anthropic.claude-sonnet-5-think` instead.
+        //
+        // EXCEPT when the resolver already downgraded an implicit `adaptive+omitted` request: there the
+        // `-think` bucket is exactly what the gateway is trying to avoid, and `server.ts` relies on this
+        // check FAILING so it can fall back to the base bucket. Reporting the downgraded-away id here
+        // turned a designed fallback into a hard 403 ("implicit adaptive+omitted must fall back to
+        // quick-smart instead of 403 when quick-smart-think is disabled").
+        const ids = selection.implicitAdaptiveOmitted
+          ? [resolveEffectiveCapabilityModelId({ model: selection.model, agentMode: selection.agentMode, thinkingEffort: selection.thinkingEffort })]
+          : resolveGateModelIds(selection);
+        for (const id of ids) {
+          if (this.isCanonicalDisabled(id)) return id;
+        }
       } catch {
         // Unknown model handling happens in assertModelExists
       }
@@ -224,12 +238,9 @@ export class ModelAccessController {
 
     const sorted = [...this.disabledSet].sort();
     if (this.stateFilePath) {
-      const dir = path.dirname(this.stateFilePath);
-      const tmp = `${this.stateFilePath}.${process.pid}.tmp`;
       try {
-        mkdirSync(dir, { recursive: true, mode: 0o700 });
-        writeFileSync(
-          tmp,
+        atomicWriteTextSync(
+          this.stateFilePath,
           `${JSON.stringify(
             {
               version: 1,
@@ -242,12 +253,8 @@ export class ModelAccessController {
             null,
             2,
           )}\n`,
-          { mode: 0o600 },
         );
-        try { chmodSync(tmp, 0o600); } catch { }
-        renameSyncWithRetry(tmp, this.stateFilePath);
       } catch (err) {
-        try { unlinkSync(tmp); } catch { }
         console.warn("[model-access] Failed to persist model-access.json:", err instanceof Error ? err.message : String(err));
       }
     } else {
@@ -258,5 +265,33 @@ export class ModelAccessController {
 
   disabledSnapshot(): string[] {
     return [...this.disabledSet].sort();
+  }
+
+  /**
+   * Replace the whole disabled set directly (used by configuration profiles, where the full catalog
+   * is deliberately not required). Existing think-variant overrides are cleared so the new list is
+   * authoritative. Persists through the same path as batch updates.
+   */
+  setDisabledModels(models: readonly string[]): { disabledCount: number; disabledModels: string[] } {
+    this.disabledSet.clear();
+    this.explicitlyEnabledThink.clear();
+    for (const id of models) {
+      const norm = normalizeBaseModelId(id);
+      if (norm) this.disabledSet.add(norm);
+    }
+    const sorted = [...this.disabledSet].sort();
+    if (this.stateFilePath) {
+      try {
+        atomicWriteTextSync(
+          this.stateFilePath,
+          `${JSON.stringify({ version: 1, disabledModels: sorted, updatedAt: new Date().toISOString() }, null, 2)}\n`,
+        );
+      } catch (err) {
+        console.warn("[model-access] Failed to persist model-access.json:", err instanceof Error ? err.message : String(err));
+      }
+    } else {
+      persistDisabledModelsToEnvFile(this.envFilePath, sorted);
+    }
+    return { disabledCount: sorted.length, disabledModels: sorted };
   }
 }

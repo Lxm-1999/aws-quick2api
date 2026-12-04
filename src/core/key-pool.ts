@@ -1,7 +1,6 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import { renameSyncWithRetry } from "./fs-rename.js";
 import {
   evictOAuthTokenCache,
   isAccountSuspendedError,
@@ -27,6 +26,7 @@ import {
   PoolStateWriter,
   type PersistedPoolState,
 } from "./pool-state-store.js";
+import { SessionAffinityTable, type AffinityBindingView } from "./session-affinity.js";
 import {
   GatewayError,
   parseRoutedModelThinkingMode,
@@ -77,8 +77,10 @@ export interface KeySlotStatus {
   apiPoolExhausted: boolean;
   autoPoolExhausted: boolean;
   activeInflight: number;
+  stickySessions: number;
   cooldownRemainingMs: number;
   totalSelected: number;
+  affinityHits: number;
   rateLimitHits: number;
   quotaExhaustedHits: number;
   authErrors: number;
@@ -115,6 +117,7 @@ interface InternalKeySlot {
   connLimitCooldownUntil: number;
   consecutiveRateLimits: number;
   selected: number;
+  affinityHits: number;
   rateLimits: number;
   quotaExhaustedHits: number;
   authErrors: number;
@@ -141,6 +144,7 @@ export interface KeyLease {
   group?: string;
   proxyUrl?: string;
   chatAgentId?: string;
+  viaAffinity: boolean;
   markSuccess: () => void;
   release: () => void;
 }
@@ -174,8 +178,12 @@ export function normalizeAccountGroup(raw: string | undefined | null): string | 
 
 export interface PoolRoutingSettings {
   lbStrategy: LbStrategy;
+  sessionAffinityEnabled: boolean;
+  sessionAffinityTtlSeconds: number;
   autoDisableExhaustedKeys: boolean;
   incognitoMode: boolean;
+  taskLaneEnabled: boolean;
+  taskLaneStateful: boolean;
   autoEnsureCodingAgent: boolean;
   customAgentPrompt?: string;
   sanitizeClientSystemPrompt: SanitizeClientSystemPromptMode;
@@ -297,10 +305,15 @@ export class UpstreamKeyPool {
   private readonly slotIdAliases = new Map<string, string>();
   private migratedFromEnvAt?: string;
   private readonly savedIdentities: Record<string, { userEmail?: string; displayName?: string }> = Object.create(null);
+  readonly affinityTable = new SessionAffinityTable();
 
   private lbStrategy: LbStrategy;
+  private sessionAffinityEnabled: boolean;
+  private sessionAffinityTtlMs: number;
   private autoDisableExhaustedKeys: boolean;
   private incognitoMode: boolean;
+  private taskLaneEnabled: boolean;
+  private taskLaneStateful: boolean;
   private autoEnsureCodingAgent: boolean;
   private customAgentPrompt?: string;
   private sanitizeClientSystemPrompt: SanitizeClientSystemPromptMode;
@@ -322,6 +335,7 @@ export class UpstreamKeyPool {
     | "keyAutoDisabled"
     | "keyCooldownMs"
     | "lbStrategy"
+    | "sessionAffinityEnabled"
     | "autoDisableExhaustedKeys"
     | "incognitoMode"
     | "envFilePath"
@@ -331,6 +345,9 @@ export class UpstreamKeyPool {
     | "chatAgentId"
     | "keyChatAgentIds"
     | "autoEnsureCodingAgent"
+    | "sessionAffinityTtlMs"
+    | "taskLaneEnabled"
+    | "taskLaneStateful"
     | "customAgentPrompt"
     | "sanitizeClientSystemPrompt"
     | "showRoutedModelInThinking"
@@ -345,8 +362,15 @@ export class UpstreamKeyPool {
       config.rateLimitCooldownMaxMs ?? DEFAULT_RATE_LIMIT_COOLDOWN_MAX_MS,
     );
     this.lbStrategy = config.lbStrategy;
+    this.sessionAffinityEnabled = config.sessionAffinityEnabled;
+    this.sessionAffinityTtlMs =
+      typeof config.sessionAffinityTtlMs === "number" && config.sessionAffinityTtlMs > 0
+        ? config.sessionAffinityTtlMs
+        : 60 * 60 * 1000;
     this.autoDisableExhaustedKeys = config.autoDisableExhaustedKeys;
     this.incognitoMode = config.incognitoMode !== false;
+    this.taskLaneEnabled = config.taskLaneEnabled === true;
+    this.taskLaneStateful = config.taskLaneStateful !== false;
     this.autoEnsureCodingAgent = config.autoEnsureCodingAgent !== false;
     this.customAgentPrompt = config.customAgentPrompt?.trim() || undefined;
     this.sanitizeClientSystemPrompt = parseSanitizeClientSystemPromptMode(config.sanitizeClientSystemPrompt);
@@ -372,8 +396,16 @@ export class UpstreamKeyPool {
     if (persistedState) {
       // Authoritative runtime state from `${dataDir}/pool-state.json`
       this.lbStrategy = persistedState.lbStrategy;
+      this.sessionAffinityEnabled = persistedState.sessionAffinityEnabled;
+      this.sessionAffinityTtlMs = persistedState.sessionAffinityTtlMs;
       this.autoDisableExhaustedKeys = persistedState.autoDisableExhaustedKeys;
       this.incognitoMode = persistedState.incognitoMode;
+      if (typeof persistedState.taskLaneEnabled === "boolean") {
+        this.taskLaneEnabled = persistedState.taskLaneEnabled;
+      }
+      if (typeof persistedState.taskLaneStateful === "boolean") {
+        this.taskLaneStateful = persistedState.taskLaneStateful;
+      }
       this.autoEnsureCodingAgent = persistedState.autoEnsureCodingAgent;
       this.customAgentPrompt = persistedState.customAgentPrompt.trim() || undefined;
       this.sanitizeClientSystemPrompt = parseSanitizeClientSystemPromptMode(persistedState.sanitizeClientSystemPrompt);
@@ -559,6 +591,23 @@ export class UpstreamKeyPool {
       this.persist();
     }
 
+    // Restore persisted conversation→account bindings last: the slot list must exist first so each
+    // binding can resolve to a live account. A binding whose slot was removed, or whose boundAt is
+    // past the TTL, is dropped by `importPersisted` rather than kept as a dangling pin.
+    if (persistedState?.sessionAffinity && this.sessionAffinityEnabled) {
+      const restored = this.affinityTable.importPersisted(
+        persistedState.sessionAffinity,
+        this.sessionAffinityTtlMs,
+        (slotId) => {
+          const slot = this.slots.find((s) => s.slotId === slotId);
+          return slot ? { rawKey: slot.rawKey, maskedKey: slot.maskedKey } : null;
+        },
+      );
+      if (restored > 0) {
+        console.info(JSON.stringify({ event: "session_affinity_restored", bindings: restored }));
+      }
+    }
+
     this.unsubscribeOAuthRotation = onOAuthRefreshTokenRotated((ev) => {
       this.rotateOAuthRefreshToken(ev.clientId, ev.rotatedRefreshToken, ev.accessToken, ev.expiresAt);
     });
@@ -572,7 +621,12 @@ export class UpstreamKeyPool {
 
   async flushStateAsync(): Promise<void> {
     if (this.poolStateWriter) {
-      await this.poolStateWriter.flushAsync();
+      // Affinity bindings change on the hot path (every new conversation) and are intentionally NOT
+      // written per request — persisting on each lease would rewrite the whole pool file constantly.
+      // So an explicit flush has to snapshot the CURRENT state, not just drain whatever was already
+      // queued: otherwise a caller that flushes right after leasing (or the shutdown path) writes a
+      // file with no affinity at all.
+      await this.poolStateWriter.flushAsync(this.buildPersistedState());
     }
   }
 
@@ -710,6 +764,7 @@ export class UpstreamKeyPool {
         this.emitSlotInvalidated(oldSlotId);
       }
     }
+    this.affinityTable.rekeyEntries(oldRawKey, newRawKey, newSlotId, newMaskedKey);
     evictQuotaCachesForKey(oldRawKey);
   }
 
@@ -798,6 +853,7 @@ export class UpstreamKeyPool {
       connLimitCooldownUntil: 0,
       consecutiveRateLimits: 0,
       selected: 0,
+      affinityHits: 0,
       rateLimits: 0,
       quotaExhaustedHits: 0,
       authErrors: 0,
@@ -837,7 +893,7 @@ export class UpstreamKeyPool {
       fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
       const tmp = `${this.identityFilePath}.tmp.${process.pid}`;
       fs.writeFileSync(tmp, JSON.stringify(this.savedIdentities, null, 2), { encoding: "utf8", mode: 0o600 });
-      renameSyncWithRetry(tmp, this.identityFilePath);
+      fs.renameSync(tmp, this.identityFilePath);
     } catch {
       // Non-fatal persistence failure
     }
@@ -888,8 +944,15 @@ export class UpstreamKeyPool {
       keyAddedAt,
       keyAutoDisabled,
       lbStrategy: this.lbStrategy,
+      sessionAffinityEnabled: this.sessionAffinityEnabled,
+      sessionAffinityTtlMs: this.sessionAffinityTtlMs,
+      // Persisted so a restart does not cold-start every conversation on a random account: the
+      // binding is cheap to store and expensive to lose (prompt cache + warm thread live on the slot).
+      sessionAffinity: this.affinityTable.exportPersisted(),
       autoDisableExhaustedKeys: this.autoDisableExhaustedKeys,
       incognitoMode: this.incognitoMode,
+      taskLaneEnabled: this.taskLaneEnabled,
+      taskLaneStateful: this.taskLaneStateful,
       autoEnsureCodingAgent: this.autoEnsureCodingAgent,
       customAgentPrompt: this.customAgentPrompt ?? "",
       sanitizeClientSystemPrompt: this.sanitizeClientSystemPrompt,
@@ -909,8 +972,12 @@ export class UpstreamKeyPool {
   getSettings(): PoolRoutingSettings {
     return {
       lbStrategy: this.lbStrategy,
+      sessionAffinityEnabled: this.sessionAffinityEnabled,
+      sessionAffinityTtlSeconds: Math.round(this.sessionAffinityTtlMs / 1000),
       autoDisableExhaustedKeys: this.autoDisableExhaustedKeys,
       incognitoMode: this.incognitoMode,
+      taskLaneEnabled: this.taskLaneEnabled,
+      taskLaneStateful: this.taskLaneStateful,
       autoEnsureCodingAgent: this.autoEnsureCodingAgent,
       ...(this.customAgentPrompt ? { customAgentPrompt: this.customAgentPrompt } : {}),
       sanitizeClientSystemPrompt: this.sanitizeClientSystemPrompt,
@@ -921,11 +988,24 @@ export class UpstreamKeyPool {
 
   updateSettings(patch: Partial<PoolRoutingSettings>): void {
     if (patch.lbStrategy) this.lbStrategy = patch.lbStrategy;
+    if (typeof patch.sessionAffinityEnabled === "boolean") {
+      this.sessionAffinityEnabled = patch.sessionAffinityEnabled;
+      if (!patch.sessionAffinityEnabled) this.affinityTable.clearAll();
+    }
+    if (typeof patch.sessionAffinityTtlSeconds === "number" && patch.sessionAffinityTtlSeconds >= 10) {
+      this.sessionAffinityTtlMs = patch.sessionAffinityTtlSeconds * 1000;
+    }
     if (typeof patch.autoDisableExhaustedKeys === "boolean") {
       this.autoDisableExhaustedKeys = patch.autoDisableExhaustedKeys;
     }
     if (typeof patch.incognitoMode === "boolean") {
       this.incognitoMode = patch.incognitoMode;
+    }
+    if (typeof patch.taskLaneEnabled === "boolean") {
+      this.taskLaneEnabled = patch.taskLaneEnabled;
+    }
+    if (typeof patch.taskLaneStateful === "boolean") {
+      this.taskLaneStateful = patch.taskLaneStateful;
     }
     if (typeof patch.autoEnsureCodingAgent === "boolean") {
       this.autoEnsureCodingAgent = patch.autoEnsureCodingAgent;
@@ -1084,6 +1164,7 @@ export class UpstreamKeyPool {
       if (s.group === name) {
         s.group = undefined;
         ungroupedSlots += 1;
+        this.affinityTable.evictAllForKey(s.rawKey);
         this.emitSlotInvalidated(s.slotId);
       }
     }
@@ -1164,10 +1245,11 @@ export class UpstreamKeyPool {
     return this.isSlotEligibleForPool(slot, pool, Date.now());
   }
 
-  leaseSpecificKey(rawKey: string): KeyLease {
+  leaseSpecificKey(rawKey: string, viaAffinity = false): KeyLease {
     const slot = this.slots.find((s) => s.rawKey === rawKey);
     if (slot) {
       slot.selected += 1;
+      if (viaAffinity) slot.affinityHits += 1;
       slot.activeInflight += 1;
     }
     let released = false;
@@ -1193,6 +1275,7 @@ export class UpstreamKeyPool {
       get chatAgentId() {
         return slot?.chatAgentId;
       },
+      viaAffinity,
       markSuccess: () => {
         if (slot) {
           slot.consecutiveRateLimits = 0;
@@ -1265,7 +1348,7 @@ export class UpstreamKeyPool {
 
   /**
    * Lease an optimal upstream AWS Quick credential after client authentication has already succeeded.
-   * Always selects from the managed pool; caller tokens are never used upstream.
+   * Always selects from the managed pool (1h sticky affinity); caller tokens are never used upstream.
    */
   leaseKey(
     requestedModel = "auto",
@@ -1301,7 +1384,7 @@ export class UpstreamKeyPool {
     requestedModel = "auto",
     excludeKeys?: ReadonlySet<string>,
     conversationKey?: string,
-    opts?: { maxWaitMs?: number; signal?: AbortSignal; accountGroup?: string | null; preferSlotId?: string },
+    opts?: { maxWaitMs?: number; signal?: AbortSignal; accountGroup?: string | null },
   ): Promise<KeyLease> {
     this.reviveCycleResetAccounts();
     let activeGroup = opts?.accountGroup ? opts.accountGroup.trim() || undefined : undefined;
@@ -1361,7 +1444,7 @@ export class UpstreamKeyPool {
         (s) => s.cooldownUntil === 0 && s.activeInflight < this.maxInflightPerSlot,
       );
       if (hasCapacity) {
-        return this.pickFromPool(requestedModel, excludeKeys, conversationKey, activeGroup, opts?.preferSlotId);
+        return this.pickFromPool(requestedModel, excludeKeys, conversationKey, activeGroup);
       }
 
       // If no account has inflight capacity (or all are briefly cooling down), check wait budget.
@@ -1460,7 +1543,6 @@ export class UpstreamKeyPool {
     excludeKeys?: ReadonlySet<string>,
     conversationKey?: string,
     accountGroup?: string | null,
-    preferSlotId?: string,
   ): KeyLease {
     const now = Date.now();
     const targetPool = classifyModelQuotaPool(requestedModel);
@@ -1473,23 +1555,55 @@ export class UpstreamKeyPool {
       if (s.connLimitCooldownUntil > 0 && s.connLimitCooldownUntil <= now) s.connLimitCooldownUntil = 0;
     }
 
-    // Explicit same-account retry hint (OAuth refresh retry / transient same-slot retry). Independent of session
-    // affinity: the refreshed token or the one-shot retry must land on the account that was just used.
-    if (preferSlotId) {
-      const resolvedPreferred = this.resolveSlotId(preferSlotId);
-      const preferred = scopedSlots.find((s) => s.slotId === resolvedPreferred);
-      if (
-        preferred &&
-        !excludeKeys?.has(preferred.rawKey) &&
-        this.isSlotEligibleForPool(preferred, targetPool, now) &&
-        preferred.activeInflight < this.maxInflightPerSlot
-      ) {
-        return this.leaseSpecificKey(preferred.rawKey);
+    // Step 1: Check Sticky Session Affinity first!
+    // Strictly enforce group membership: if the sticky slot no longer belongs to `requiredGroup`,
+    // evict affinity immediately so cross-group fallback is impossible.
+    if (this.sessionAffinityEnabled && conversationKey) {
+      const stickyRawKey = this.affinityTable.lookup(conversationKey, this.sessionAffinityTtlMs);
+      if (stickyRawKey && !excludeKeys?.has(stickyRawKey)) {
+        const stickySlot = scopedSlots.find((s) => s.rawKey === stickyRawKey);
+        const onlyBriefConnBackoff =
+          stickySlot !== undefined &&
+          stickySlot.enabled &&
+          !this.isSlotPoolExhausted(stickySlot, targetPool) &&
+          stickySlot.cooldownUntil > now &&
+          stickySlot.connLimitCooldownUntil >= stickySlot.cooldownUntil;
+
+        if (stickySlot && this.isSlotEligibleForPool(stickySlot, targetPool, now)) {
+          if (stickySlot.activeInflight < this.maxInflightPerSlot) {
+            return this.leaseSpecificKey(stickySlot.rawKey, true);
+          }
+          const spareCandidates = scopedSlots.filter(
+            (s) =>
+              s !== stickySlot &&
+              !excludeKeys?.has(s.rawKey) &&
+              this.isSlotEligibleForPool(s, targetPool, now) &&
+              s.activeInflight < this.maxInflightPerSlot,
+          );
+          if (spareCandidates.length > 0) {
+            const borrowed = this.pickBestCandidate(spareCandidates, targetPool, requiredGroup);
+            return this.bindAndLease(borrowed, conversationKey);
+          }
+          return this.leaseSpecificKey(stickySlot.rawKey, true);
+        } else if (onlyBriefConnBackoff && stickySlot) {
+          const spareCandidates = scopedSlots.filter(
+            (s) =>
+              s !== stickySlot &&
+              !excludeKeys?.has(s.rawKey) &&
+              this.isSlotEligibleForPool(s, targetPool, now) &&
+              s.activeInflight < this.maxInflightPerSlot,
+          );
+          if (spareCandidates.length > 0) {
+            const borrowed = this.pickBestCandidate(spareCandidates, targetPool, requiredGroup);
+            return this.bindAndLease(borrowed, conversationKey);
+          }
+          // Fall through without evicting sticky affinity
+        } else {
+          // Bound account is exhausted, in long rate-limit cooldown, disabled, or moved out of group -> break affinity cleanly!
+          this.affinityTable.evictConversation(conversationKey);
+        }
       }
     }
-
-    // Session affinity removed: accounts are only a traffic pipe, so every request is routed purely by
-    // load / quota / cooldown. Conversation memory lives in the gateway-side local memory store instead.
 
     const enabledSlots = scopedSlots.filter((s) => s.enabled && !excludeKeys?.has(s.rawKey));
     if (enabledSlots.length === 0) {
@@ -1531,7 +1645,7 @@ export class UpstreamKeyPool {
     }
 
     const picked = this.pickBestCandidate(candidates, targetPool, requiredGroup);
-    return this.leaseSpecificKey(picked.rawKey);
+    return this.bindAndLease(picked, conversationKey);
   }
 
   private pickBestCandidate(
@@ -1602,6 +1716,25 @@ export class UpstreamKeyPool {
     return chosen;
   }
 
+  private bindAndLease(slot: InternalKeySlot, conversationKey?: string): KeyLease {
+    if (this.sessionAffinityEnabled && conversationKey) {
+      const bound = this.affinityTable.bind({
+        conversationKey,
+        rawKey: slot.rawKey,
+        slotId: slot.slotId,
+        maskedKey: slot.maskedKey,
+        ttlMs: this.sessionAffinityTtlMs
+      });
+      // Persist the binding (debounced). A binding is only written when something else happens to
+      // persist pool state, so a process killed before that lost every conversation's slot and each
+      // one cold-replayed its history onto a random account after the restart. Debounce coalesces a
+      // burst of new conversations into one write, and the `.env` mirror is skipped: bindings are
+      // high-frequency runtime state, not a structural edit.
+      if (bound) this.persist({ mirrorToEnv: false });
+    }
+    return this.leaseSpecificKey(slot.rawKey, false);
+  }
+
   private nextRoundRobin(candidates: InternalKeySlot[], scopeKey = "__global__"): InternalKeySlot {
     const n = this.slots.length;
     const curRr = (this.rrIndexByGroup.get(scopeKey) ?? 0) % Math.max(1, n);
@@ -1618,7 +1751,7 @@ export class UpstreamKeyPool {
   /**
    * Brief non-escalating backoff for AWS Quick's per-account 5-WS concurrency ceiling
    * (`LimitExceededException: Too many active connections. Maximum allowed: 5`).
-   * Does NOT escalate exponential cooldown (60s-300s).
+   * Does NOT escalate exponential cooldown (60s-300s) and does NOT evict sticky affinity.
    */
   reportConnLimit(rawKey: string, backoffMs = DEFAULT_CONN_LIMIT_COOLDOWN_MS): void {
     const slot = this.findSlotByRawKeyOrClientId(rawKey);
@@ -1631,7 +1764,8 @@ export class UpstreamKeyPool {
 
   /**
    * Brief non-escalating jittered backoff for transient upstream 502/503 or residential-proxy
-   * TCP/TLS hiccups. Does NOT escalate to 30s-300s rate-limit penalty.
+   * TCP/TLS hiccups. Does NOT escalate to 30s-300s rate-limit penalty and does NOT wipe all
+   * sticky sessions on the account (elastic sticky borrowing handles failover cleanly).
    */
   reportTransientError(rawKey: string, baseBackoffMs = DEFAULT_CONN_LIMIT_COOLDOWN_MS): void {
     const slot = this.findSlotByRawKeyOrClientId(rawKey);
@@ -1683,16 +1817,19 @@ export class UpstreamKeyPool {
         : Math.min(ceilingMs, Math.max(1_000, jittered));
     const until = now + effectiveBackoff;
     if (until > slot.cooldownUntil) slot.cooldownUntil = until;
+    this.affinityTable.evictAllForKey(slot.rawKey);
   }
 
   /**
    * Circuit breaker when an account runs out of money/quota mid-flight!
+   * Evicts sticky sessions from Account A so they seamlessly rebind to Account B,
    * marks the affected pool exhausted, and auto-disables Account A if configured!
    */
-  reportQuotaExhausted(rawKey: string, _requestedModel: string, reasonDetail?: string): void {
+  reportQuotaExhausted(rawKey: string, _requestedModel: string, reasonDetail?: string, resumeInMinutes?: number): void {
     const slot = this.findSlotByRawKeyOrClientId(rawKey);
     if (!slot) return;
     slot.quotaExhaustedHits += 1;
+    this.affinityTable.evictAllForKey(slot.rawKey);
 
     // On AWS Quick, hitting the 5h burst window or monthly 10h pool blocks ALL models on the account.
     // Mark both pools exhausted and set a provisional 5h recovery window unless monthly is already known 0%,
@@ -1702,7 +1839,17 @@ export class UpstreamKeyPool {
     slot.lastRuntimeQuotaTripAt = now;
     slot.autoPoolExhausted = true;
     slot.apiPoolExhausted = true;
-    if (!monthlyAlreadyZero) {
+    // An upstream-reported `usage_blocked` carries the server's OWN recovery time. Using it directly
+    // beats both the 5h provisional window and the fixed backoff ladder: the official client probes
+    // `profile/usage` and cools down for `resume_in_minutes + 1`, which is exact rather than guessed.
+    // Only trusted when it is a sane positive number; otherwise fall through to the provisional path.
+    const reportedResumeMs =
+      typeof resumeInMinutes === "number" && Number.isFinite(resumeInMinutes) && resumeInMinutes > 0
+        ? now + Math.ceil(resumeInMinutes) * 60_000
+        : Number.NaN;
+    if (Number.isFinite(reportedResumeMs)) {
+      slot.autoResetAtMs = reportedResumeMs;
+    } else if (!monthlyAlreadyZero) {
       const provisional5h = now + 5 * 60 * 60 * 1000;
       if (!slot.autoResetAtMs || slot.autoResetAtMs > provisional5h || slot.autoResetAtMs <= now) {
         slot.autoResetAtMs = provisional5h;
@@ -1761,6 +1908,7 @@ export class UpstreamKeyPool {
       } else if (isPermanentRevocation) {
         slot.authPermanentlyRevoked = true;
       }
+      this.affinityTable.evictAllForKey(slot.rawKey);
       evictQuotaCachesForKey(slot.rawKey, { preserveRecentErrorMs: FORCE_REFRESH_MIN_INTERVAL_MS });
       return;
     }
@@ -1784,6 +1932,7 @@ export class UpstreamKeyPool {
     }
 
     slot.authErrors += 1;
+    this.affinityTable.evictAllForKey(slot.rawKey);
 
     // Tiered auth circuit-breaker: for OAuth accounts where OIDC refresh still works (not a
     // permanent `invalid_grant` revocation and not an explicit 403 account ban), absorb a single
@@ -1909,7 +2058,14 @@ export class UpstreamKeyPool {
     );
 
     const rawAutoExhausted = autoRem !== null && autoRem <= 0;
-    const rawApiExhausted = apiRem !== null && apiRem <= 0;
+    // Monthly pool at 0% does NOT mean the account is spent: `overage_monthly` is the overflow
+    // window that keeps serving after the included 10h pool is gone. The official client encodes
+    // exactly this exception (`spentAllowance()`: monthly exhausted but overage left → not spent).
+    // Marking it exhausted produced `quota_exhausted` (429) for accounts that could still answer —
+    // a false circuit-break that silently removed healthy accounts from the pool.
+    const overageRem = quota.overageMonthlyPool?.remainingPercent ?? null;
+    const overageHasCapacity = overageRem !== null && overageRem > 0;
+    const rawApiExhausted = apiRem !== null && apiRem <= 0 && !overageHasCapacity;
     // Guard against upstream `/auth/usage-summary` eventual-consistency lag right after a runtime
     // WS usage-limit trip: within 5 minutes of a live trip, never clear exhaustion or re-enable
     // from a stale >0% summary (still allow refining `autoResetAtMs` from `resume_in_minutes`).
@@ -1955,6 +2111,7 @@ export class UpstreamKeyPool {
       slot.autoDisabledReason = slot.apiPoolExhausted
         ? "Auto-disabled: Monthly 10h pool reached 0%"
         : "Auto-disabled: Session burst pool reached 0%";
+      this.affinityTable.evictAllForKey(slot.rawKey);
       this.emitSlotInvalidated(slot.slotId);
       this.persist({ mirrorToEnv: false });
       this.wakeWaitersIfPoolDepleted();
@@ -2162,12 +2319,13 @@ export class UpstreamKeyPool {
           (existing.chatAgentId || "") !== prevAgent ||
           groupChanged
         ) {
+          if (groupChanged || !enabled) this.affinityTable.evictAllForKey(existing.rawKey);
           this.emitSlotInvalidated(existing.slotId);
         }
         this.persist();
         if (enabled) this.notifySlotAvailable(existing, this.maxInflightPerSlot);
         if (groupChanged || !enabled) this.wakeWaitersIfPoolDepleted();
-        return { slot: this.toSlotStatus(existing), replaced: true, previousSlotId };
+        return { slot: this.toSlotStatus(existing, this.affinityTable.countBySlot()), replaced: true, previousSlotId };
       }
     } else if (normalized.startsWith("oauth:")) {
       const oauthCred = parseOAuthCredential(normalized);
@@ -2230,12 +2388,13 @@ export class UpstreamKeyPool {
             (existing.chatAgentId || "") !== prevAgent ||
             groupChanged
           ) {
+            if (groupChanged || !enabled) this.affinityTable.evictAllForKey(existing.rawKey);
             this.emitSlotInvalidated(existing.slotId);
           }
           this.persist();
           if (enabled) this.notifySlotAvailable(existing, this.maxInflightPerSlot);
           if (groupChanged || !enabled) this.wakeWaitersIfPoolDepleted();
-          return { slot: this.toSlotStatus(existing), replaced: true, previousSlotId };
+          return { slot: this.toSlotStatus(existing, this.affinityTable.countBySlot()), replaced: true, previousSlotId };
         }
       }
     }
@@ -2268,13 +2427,14 @@ export class UpstreamKeyPool {
         (slot.chatAgentId || "") !== prevAgent ||
         directGroupChanged)
     ) {
+      if (directGroupChanged || !enabled) this.affinityTable.evictAllForKey(slot.rawKey);
       this.emitSlotInvalidated(slot.slotId);
     }
     this.persist();
     if (enabled) this.notifySlotAvailable(slot, this.maxInflightPerSlot);
     if (existingDirect && (directGroupChanged || !enabled)) this.wakeWaitersIfPoolDepleted();
     return {
-      slot: this.toSlotStatus(slot),
+      slot: this.toSlotStatus(slot, this.affinityTable.countBySlot()),
       replaced: Boolean(existingDirect),
       ...(previousDirectId ? { previousSlotId: previousDirectId } : {}),
     };
@@ -2318,6 +2478,7 @@ export class UpstreamKeyPool {
           this.seenEnvKeyHashes.add(hashEnvKeyForSeedTracking(oldSlot.rawKey));
           const oldCid = parseOAuthCredential(oldSlot.rawKey)?.clientId;
           if (oldCid && oldCid !== newId.clientId) evictOAuthTokenCache(oldCid);
+          this.affinityTable.rekeyEntries(oldSlot.rawKey, newSlot.rawKey, newSlot.slotId, newSlot.maskedKey);
           this.quotaProbeCooldownBySlot.delete(oldSlot.slotId);
           this.lastAuthFailureBySlot.delete(oldSlot.slotId);
           this.lastRateLimitEscalatedBySlot.delete(oldSlot.slotId);
@@ -2389,6 +2550,7 @@ export class UpstreamKeyPool {
       if ((slot.group || "") !== (nextGroup || "")) {
         slot.group = nextGroup;
         groupChanged = true;
+        this.affinityTable.evictAllForKey(slot.rawKey);
         shouldInvalidateSlot = true;
       }
     }
@@ -2421,6 +2583,7 @@ export class UpstreamKeyPool {
       } else {
         slot.autoDisabledReason = undefined;
         slot.autoDisabledKind = undefined;
+        this.affinityTable.evictAllForKey(slot.rawKey);
         shouldInvalidateSlot = true;
         mustDropStandby = true;
       }
@@ -2435,7 +2598,7 @@ export class UpstreamKeyPool {
     if (groupChanged || patch.enabled === false) {
       this.wakeWaitersIfPoolDepleted();
     }
-    return this.toSlotStatus(slot);
+    return this.toSlotStatus(slot, this.affinityTable.countBySlot());
   }
 
   removeKey(rawSlotId: string): void {
@@ -2450,6 +2613,7 @@ export class UpstreamKeyPool {
         const cid = parseOAuthCredential(removed.rawKey)?.clientId;
         if (cid) evictOAuthTokenCache(cid);
       }
+      this.affinityTable.evictAllForKey(removed.rawKey);
       this.quotaProbeCooldownBySlot.delete(removed.slotId);
       this.lastAuthFailureBySlot.delete(removed.slotId);
       this.lastRateLimitEscalatedBySlot.delete(removed.slotId);
@@ -2461,7 +2625,15 @@ export class UpstreamKeyPool {
     this.wakeWaitersIfPoolDepleted();
   }
 
-  private toSlotStatus(slot: InternalKeySlot): KeySlotStatus {
+  affinitySnapshot(limit = 50): AffinityBindingView[] {
+    return this.affinityTable.snapshot(limit);
+  }
+
+  clearAffinity(): void {
+    this.affinityTable.clearAll();
+  }
+
+  private toSlotStatus(slot: InternalKeySlot, stickyCounts: Map<string, number>): KeySlotStatus {
     const rem = Math.max(0, slot.cooldownUntil - Date.now());
     const resolvedRegion =
       slot.region ||
@@ -2493,8 +2665,10 @@ export class UpstreamKeyPool {
       apiPoolExhausted: slot.apiPoolExhausted,
       autoPoolExhausted: slot.autoPoolExhausted,
       activeInflight: slot.activeInflight,
+      stickySessions: stickyCounts.get(slot.slotId) ?? 0,
       cooldownRemainingMs: rem,
       totalSelected: slot.selected,
+      affinityHits: slot.affinityHits,
       rateLimitHits: slot.rateLimits,
       quotaExhaustedHits: slot.quotaExhaustedHits,
       authErrors: slot.authErrors,
@@ -2512,6 +2686,7 @@ export class UpstreamKeyPool {
 
   statusSnapshot(): KeySlotStatus[] {
     this.reviveCycleResetAccounts();
-    return this.slots.map((s) => this.toSlotStatus(s));
+    const stickyCounts = this.affinityTable.countBySlot();
+    return this.slots.map((s) => this.toSlotStatus(s, stickyCounts));
   }
 }

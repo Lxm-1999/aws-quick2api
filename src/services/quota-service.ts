@@ -36,6 +36,14 @@ export interface QuickPlanQuotaView {
     usedPercent: number | null;
     remainingPercent: number | null;
   };
+  /**
+   * Overflow window that keeps serving after the monthly pool reaches 0%. Present only when
+   * upstream reports it. `null` means "upstream said nothing" (never treat that as "no overage").
+   */
+  overageMonthlyPool?: {
+    usedPercent: number | null;
+    remainingPercent: number | null;
+  } | null;
   overallIncludedPlan: {
     usedPercent: number | null;
     remainingPercent: number | null;
@@ -264,6 +272,29 @@ async function fetchSingleAwsQuickQuota(
 
       const resetEpoch = typeof usage.monthly?.resets_at === "number" ? usage.monthly.resets_at : undefined;
       const billingCycleEnd = resetEpoch ? new Date(resetEpoch * 1000).toISOString() : undefined;
+
+      // Third window. `undefined` (upstream silent) must stay distinguishable from "reported 0":
+      // only an EXPLICIT remaining value can rescue an account from being marked exhausted.
+      const overageMonthlyPool = (() => {
+        const ov = usage.overage_monthly;
+        if (!ov || typeof ov !== "object") return undefined;
+        const remDirect = typeof ov.remaining === "number" && Number.isFinite(ov.remaining) ? ov.remaining : null;
+        const ovLimit = typeof ov.limit === "number" && ov.limit > 0 ? ov.limit : null;
+        const ovUsed = typeof ov.used === "number" && Number.isFinite(ov.used) ? ov.used : null;
+        const remPct =
+          remDirect !== null
+            ? ovLimit !== null
+              ? Math.min(100, Math.round((remDirect / ovLimit) * 1000) / 10)
+              : null
+            : ovLimit !== null && ovUsed !== null
+              ? Math.max(0, Math.min(100, Math.round(((ovLimit - ovUsed) / ovLimit) * 1000) / 10))
+              : null;
+        if (remPct === null && ovLimit === null) return undefined;
+        return {
+          usedPercent: remPct === null ? null : Math.max(0, Math.round((100 - remPct) * 10) / 10),
+          remainingPercent: remPct,
+        };
+      })();
       const daysRemainingInCycle = resetEpoch
         ? Math.max(0, Math.ceil((resetEpoch * 1000 - now) / 86_400_000))
         : undefined;
@@ -309,6 +340,7 @@ async function fetchSingleAwsQuickQuota(
             usedPercent: monPct,
             remainingPercent: Math.max(0, Math.round((100 - monPct) * 10) / 10),
           },
+          ...(overageMonthlyPool ? { overageMonthlyPool } : {}),
           overallIncludedPlan: {
             usedPercent: monPct,
             remainingPercent: Math.max(0, Math.round((100 - monPct) * 10) / 10),

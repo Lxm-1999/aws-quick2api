@@ -12,12 +12,9 @@ import {
   loadConfigFromEnv,
   loadDotEnv,
 } from "./core/config.js";
-import { getOutpostLocalToolDefinitions, invokeOutpostLocalTool } from "./aws-quick/outpost-singleton.js";
 import { QuickExecutionEngine, mapSdkError, type AgentFactory } from "./core/engine.js";
 import { UpstreamKeyPool } from "./core/key-pool.js";
-import { wrapWithLocalToolLoop } from "./core/local-tool-loop.js";
-import { parseWorkspaceProjectRoots, resolveProjectScope } from "./core/project-scope.js";
-import { GatewayError, type GatewayConfig, type GatewayStreamEvent, type ParsedProtocolTurn } from "./core/types.js";
+import { GatewayError, type GatewayConfig, type GatewayStreamEvent } from "./core/types.js";
 import {
   anthropicMessagesAdapter,
   estimateAnthropicTokens,
@@ -34,11 +31,13 @@ import { ModelAccessController } from "./services/model-access.js";
 import {
   contextWindowForModel,
   DEFAULT_MODEL_CREATED_UNIX,
+  filterTaskLaneModels,
   formatOpenAiModelList,
   listLiveModels,
   resolveEffectiveCapabilityModelId,
   resolveKnownModelId,
   resolveModelSelection,
+  TASK_LANE_MODEL_IDS,
   type ResolvedModelSelection,
 } from "./services/model-catalog.js";
 import { fetchAllAccountQuotas } from "./services/quota-service.js";
@@ -48,6 +47,9 @@ import { readPackageVersion } from "./services/update-checker.js";
 import { UsageLedger } from "./services/usage-ledger.js";
 import { UsageTracker } from "./services/usage-tracker.js";
 import { redactSecrets } from "./utils/hash.js";
+import { wrapWithLocalToolLoop } from "./core/local-tool-loop.js";
+import { getOutpostLocalToolDefinitions, invokeOutpostLocalTool, resolveRelativeToolPaths } from "./aws-quick/outpost-singleton.js";
+import { extractWorkingDirectory, parseWorkspaceProjectRoots, resolveProjectScope } from "./core/project-scope.js";
 import { classifyClient, isSideCallUserAgent, sanitizeUserAgent } from "./utils/user-agent.js";
 import { AdminAuthManager, AuthFailureThrottle, clientIpOf, isDirectLoopbackRequest } from "./web/admin-auth.js";
 import { localizeAdminError, resolveAdminLang } from "./web/admin-i18n.js";
@@ -71,6 +73,8 @@ export interface GatewayServerOptions {
 }
 
 export interface GatewayServerInstance {
+  /** Requests currently being served (any route). */
+  inflightCount: () => number;
   server: http.Server;
   engine: QuickExecutionEngine;
   keyPool: UpstreamKeyPool;
@@ -79,9 +83,6 @@ export interface GatewayServerInstance {
   usageTracker: UsageTracker;
   usageLedger: UsageLedger;
   traceLogger: RequestTraceLogger;
-  /** Number of HTTP requests currently being served. */
-  inflightCount: () => number;
-  /** `drainMs > 0` waits up to that long for in-flight requests before cutting connections (default 0 = immediate). */
   close: (opts?: { drainMs?: number }) => Promise<void>;
 }
 
@@ -449,7 +450,6 @@ async function pipeSseStream(
 
 export function createGatewayServer(options: GatewayServerOptions): GatewayServerInstance {
   const { config } = options;
-  const workspaceProjectRoots = parseWorkspaceProjectRoots(process.env.WORKSPACE_SYNC_ROOTS_JSON);
   const adminAuth = new AdminAuthManager(config);
   const clientKeys = new ClientGatewayKeyManager(config);
   const protocolAuthThrottle = new AuthFailureThrottle();
@@ -482,7 +482,7 @@ export function createGatewayServer(options: GatewayServerOptions): GatewayServe
     config,
     usageTracker,
     agentFactory: options.agentFactory,
-    modelListFetcher: options.modelListFetcher
+    modelListFetcher: options.modelListFetcher,
   });
   engine.seedObservedModels(
     traceLogger
@@ -515,9 +515,21 @@ export function createGatewayServer(options: GatewayServerOptions): GatewayServe
 
   /** Reject unknown base model ids with 404 before any account-pool / spend-guard logic runs. Does not touch pool scheduling state. */
   async function assertModelExists(requestedModel: string, accountGroup?: string | null): Promise<void> {
-    const canonical = resolveKnownModelId(requestedModel);
+    const taskLaneEnabled = keyPool.getSettings().taskLaneEnabled;
+    const canonical = resolveKnownModelId(requestedModel, { taskLaneEnabled });
     if (!canonical) {
       throw new GatewayError(`Model '${requestedModel}' not found.`, 404, "model_not_found", "model");
+    }
+    if (
+      !taskLaneEnabled &&
+      (TASK_LANE_MODEL_IDS as readonly string[]).includes(canonical)
+    ) {
+      throw new GatewayError(
+        `Model '${requestedModel}' is not enabled on this gateway.`,
+        404,
+        "model_not_found",
+        "model",
+      );
     }
     if (!options.modelListFetcher) return;
     const probeKey =
@@ -783,13 +795,7 @@ export function createGatewayServer(options: GatewayServerOptions): GatewayServe
 
   const activeByClientKey = new Map<string, number>();
   const activeByClientKeyIp = new Map<string, number>();
-  // Requests currently being served (any route). `close({ drainMs })` waits on this before cutting connections.
-  let inflightRequests = 0;
   const server = http.createServer({ maxHeaderSize: 16_384 }, async (req, res) => {
-    inflightRequests += 1;
-    res.once("close", () => {
-      inflightRequests -= 1;
-    });
     const route = normalizeRoutePath(req.url);
     const adminSurface = isAdminSurfaceRoute(route, config.dashboardPath);
 
@@ -905,7 +911,9 @@ export function createGatewayServer(options: GatewayServerOptions): GatewayServe
             ? keyPool.peekKeyForCatalog(clientAuth.accountGroup)
             : "";
         const models = await listLiveModels(catalogKey, options.modelListFetcher);
-        const globallyEnabled = modelAccess.filterOpenAiModels(formatOpenAiModelList(models));
+        const globallyEnabled = modelAccess.filterOpenAiModels(
+          formatOpenAiModelList(filterTaskLaneModels(models, keyPool.getSettings().taskLaneEnabled))
+        );
         const permittedForKey = clientKeys.filterModelsForClient(clientAuth, globallyEnabled);
         if (isAnthropicCaller(req)) {
           const data = permittedForKey.map(anthropicModelEntry);
@@ -935,11 +943,12 @@ export function createGatewayServer(options: GatewayServerOptions): GatewayServe
             ? keyPool.peekKeyForCatalog(clientAuth.accountGroup)
             : "";
         const rawModels = await listLiveModels(catalogKey, options.modelListFetcher);
-        const canonicalId = resolveKnownModelId(targetId);
+        const taskLaneEnabled = keyPool.getSettings().taskLaneEnabled;
+        const canonicalId = resolveKnownModelId(targetId, { taskLaneEnabled });
         if (!canonicalId) {
           throw new GatewayError(`Model '${targetId}' not found.`, 404, "model_not_found", "model");
         }
-        const models = formatOpenAiModelList(rawModels);
+        const models = formatOpenAiModelList(filterTaskLaneModels(rawModels, taskLaneEnabled));
         // Variant/alias ids such as `quick-balanced[effort=high]` or `quick/claude-opus-4-6-high` are accepted by POST; accept them here too.
         const found =
           models.find((m) => m.id === targetId) ??
@@ -950,7 +959,9 @@ export function createGatewayServer(options: GatewayServerOptions): GatewayServe
         if (!found) {
           throw new GatewayError(`Model '${targetId}' not found.`, 404, "model_not_found", "model");
         }
-        const { selection: detailSelection } = resolveModelSelection(targetId, {});
+        const { selection: detailSelection } = resolveModelSelection(targetId, {}, undefined, {
+          taskLaneEnabled: keyPool.getSettings().taskLaneEnabled,
+        });
         const effectiveDetailId = resolveEffectiveCapabilityModelId(detailSelection);
         modelAccess.assertModelAllowed(canonicalId);
         modelAccess.assertModelAllowed(effectiveDetailId);
@@ -969,11 +980,14 @@ export function createGatewayServer(options: GatewayServerOptions): GatewayServe
             ? (body as { model?: unknown }).model
             : undefined;
         if (typeof rawCountModel === "string" && rawCountModel.trim()) {
-          const canonicalModelId = resolveKnownModelId(rawCountModel) ?? rawCountModel;
+          const taskLaneEnabled = keyPool.getSettings().taskLaneEnabled;
+          const canonicalModelId = resolveKnownModelId(rawCountModel, { taskLaneEnabled }) ?? rawCountModel;
           await assertModelExists(canonicalModelId, clientAuth.accountGroup);
           const countBodyObj =
             body && typeof body === "object" && !Array.isArray(body) ? (body as Record<string, unknown>) : {};
-          const { selection: countSelection } = resolveModelSelection(rawCountModel, countBodyObj);
+          const { selection: countSelection } = resolveModelSelection(rawCountModel, countBodyObj, undefined, {
+            taskLaneEnabled,
+          });
           enforceModelAccessWithAdaptiveFallback(clientAuth, canonicalModelId, countSelection, countBodyObj);
         }
         sendJson(res, 200, { input_tokens: estimateAnthropicTokens(body) }, { allowCors: true });
@@ -989,14 +1003,19 @@ export function createGatewayServer(options: GatewayServerOptions): GatewayServe
         // session id but carry unrelated prompts; keep them out of the session ledger.
         if (isSideCallUserAgent(sanitizeUserAgent(req.headers["user-agent"]))) turn.sideCall = true;
         const clientKeyId = clientAuth.kind === "gateway_key" ? clientAuth.keyId : undefined;
-        const baseScope = clientKeyId ?? "master";
+        // Token-budget reservation for THIS request, released in the `finally` below. The return value
+        // used to be discarded, so every request's estimate stayed reserved until the 24h window
+        // rolled over: a key with a budget slowly starved itself while appearing to have capacity.
+        let tokenReservationId: string | undefined;
+        // Read on every request (not captured at startup) so a project added in the console applies to
+        // the next turn without a restart — `WORKSPACE_SYNC_ROOTS_JSON` is rewritten by the admin route.
         turn.scope = resolveProjectScope({
-          roots: workspaceProjectRoots,
-          baseScope,
+          roots: parseWorkspaceProjectRoots(process.env.WORKSPACE_SYNC_ROOTS_JSON),
+          baseScope: clientKeyId ?? "master",
           systemPrompt: turn.systemPrompt,
           fullTranscriptText: turn.fullTranscriptText,
           rawBody: body && typeof body === "object" && !Array.isArray(body)
-            ? (body as Record<string, unknown>)
+            ? (body as Record<string,unknown>)
             : undefined,
         });
         if (turn.conversationKey) turn.conversationKey = `${turn.scope}:${turn.conversationKey}`;
@@ -1085,9 +1104,12 @@ export function createGatewayServer(options: GatewayServerOptions): GatewayServe
             : null;
           let reqSelection: ResolvedModelSelection;
           try {
-            const canonicalModelId = resolveKnownModelId(turn.requestedModel) ?? turn.requestedModel;
+            const taskLaneEnabled = keyPool.getSettings().taskLaneEnabled;
+            const canonicalModelId = resolveKnownModelId(turn.requestedModel, { taskLaneEnabled }) ?? turn.requestedModel;
             await assertModelExists(canonicalModelId, clientAuth.accountGroup);
-            reqSelection = resolveModelSelection(turn.requestedModel, turn.rawBody).selection;
+            reqSelection = resolveModelSelection(turn.requestedModel, turn.rawBody, undefined, {
+              taskLaneEnabled,
+            }).selection;
             const { fallbackToBase } = enforceModelAccessWithAdaptiveFallback(
               clientAuth,
               canonicalModelId,
@@ -1098,7 +1120,7 @@ export function createGatewayServer(options: GatewayServerOptions): GatewayServe
               const { thinking: _omittedAdaptiveThinking, ...restBody } = turn.rawBody;
               turn.rawBody = restBody;
             }
-            clientKeys.tryReserveRequest(clientKeyId);
+            tokenReservationId = clientKeys.tryReserveRequest(clientKeyId);
           } catch (err) {
             const gwErr = mapSdkError(err);
             traceLogger.finishError(traceId, gwErr.status, gwErr.message);
@@ -1137,10 +1159,10 @@ export function createGatewayServer(options: GatewayServerOptions): GatewayServe
               };
             },
           };
-          // Every local-tool round must re-enter the engine with the SAME trace / ledger /
-          // onExecMeta / routingHeaders wrappers so account selection, headers and usage stay
-          // consistent across rounds. The loop owns how many times this factory is called.
-          const createEvents = (turnForRound: ParsedProtocolTurn): AsyncGenerator<GatewayStreamEvent, void, unknown> =>
+          // Every local-tool round re-enters the engine behind the SAME trace/ledger wrappers so
+          // account selection, routing headers and usage stay consistent across rounds. The loop
+          // owns how many times this factory runs.
+          const createEvents = (turnForRound: typeof turn): AsyncGenerator<GatewayStreamEvent, void, unknown> =>
             tapStreamWithLedger(
               tapStreamWithTrace(
                 engine.executeTurnWithPool(
@@ -1154,18 +1176,9 @@ export function createGatewayServer(options: GatewayServerOptions): GatewayServe
                     ledgerMeta.usedProxy = Boolean(meta.usedProxy);
                     if (meta.agentMode) routingHeadersState.mode = meta.agentMode;
                     if (meta.thinkingEffort) routingHeadersState.effort = meta.thinkingEffort;
-                    if (meta.flushEarlyReady === false) {
-                      routingHeadersState.routedModel = undefined;
-                    }
-                    if (meta.resolvedModel) {
-                      routingHeadersState.routedModel = meta.resolvedModel;
-                    } else if (!routingHeadersState.routedModel && meta.agentMode) {
-                      const hinted = engine.getObservedModelHint(meta.slotId || "", meta.agentMode);
-                      if (hinted) routingHeadersState.routedModel = hinted;
-                    }
-                    if (meta.flushEarlyReady !== undefined) {
-                      setFlushEarlyArmed(meta.flushEarlyReady !== false);
-                    }
+                    if (meta.flushEarlyReady === false) routingHeadersState.routedModel = undefined;
+                    if (meta.resolvedModel) routingHeadersState.routedModel = meta.resolvedModel;
+                    if (meta.flushEarlyReady !== undefined) setFlushEarlyArmed(meta.flushEarlyReady !== false);
                   },
                   { accountGroup: clientAuth.accountGroup },
                 ),
@@ -1179,17 +1192,20 @@ export function createGatewayServer(options: GatewayServerOptions): GatewayServe
                 ua,
                 protocol: protocolEntry.tag,
                 stream: Boolean(turnForRound.stream),
-                meta: ledgerMeta
-              }
+                meta: ledgerMeta,
+              },
             );
+
+          // Gateway-side tool execution loop: when the model emits a tool call block the gateway runs
+          // it against the local outpost and feeds the result back for another round. Discovery is
+          // lazy and only runs when BOTH switches are on, so a disabled deployment never probes.
           const localToolLoopEnabled =
             config.outpostLocalToolsEnabled === true && config.outpostLocalToolsExecute === true;
-          // Resolved at most once per request; discovery is lazy (no probe when disabled).
-          const outpostToolNames = new Set<string>();
+          const executedToolNames = new Set<string>();
           if (localToolLoopEnabled) {
             try {
               for (const def of await getOutpostLocalToolDefinitions()) {
-                if (def.name?.trim()) outpostToolNames.add(def.name.trim());
+                if (def.name?.trim()) executedToolNames.add(def.name.trim());
               }
             } catch (err) {
               console.warn(
@@ -1201,9 +1217,18 @@ export function createGatewayServer(options: GatewayServerOptions): GatewayServe
             }
           }
           const events = wrapWithLocalToolLoop(turn, {
-            enabled: localToolLoopEnabled && outpostToolNames.size > 0,
-            isOutpostTool: (name) => outpostToolNames.has(name),
-            execute: async (call) => invokeOutpostLocalTool(call.name, call.argsObject),
+            enabled: localToolLoopEnabled && executedToolNames.size > 0,
+            isOutpostTool: (name: string) => executedToolNames.has(name),
+            execute: async (call: { name: string; argsObject: Record<string, unknown> }) => {
+              // Relative paths ("." / "./src") must be resolved against the CLIENT's working
+              // directory. Left alone, the outpost resolves them against its own agent workspace
+              // (`~/.quickwork/sessions/home/workspace`) and every relative call reads the wrong tree.
+              const cwd = extractWorkingDirectory(turn.systemPrompt);
+              const args = cwd
+                ? resolveRelativeToolPaths(call.argsObject, { workingDirectory: cwd })
+                : call.argsObject;
+              return invokeOutpostLocalTool(call.name, args);
+            },
             createEvents,
           });
 
@@ -1262,6 +1287,9 @@ export function createGatewayServer(options: GatewayServerOptions): GatewayServe
           }
           return;
         } finally {
+          // Release the token-budget reservation on every exit path (success, error, client abort),
+          // so a failed turn never leaves a phantom reservation consuming the key's budget.
+          clientKeys.releaseTokenBudget(tokenReservationId);
           releaseConcurrency?.();
         }
       }
@@ -1307,45 +1335,40 @@ export function createGatewayServer(options: GatewayServerOptions): GatewayServe
   server.requestTimeout = Math.max(120_000, config.runMaxTimeoutMs + 30_000);
   server.keepAliveTimeout = 65_000;
 
+  // Requests currently being served (any route). Used by the drain path and the drain test.
+  let inflightRequests = 0;
+  server.on("request", (_req, res) => {
+    inflightRequests += 1;
+    res.once("close", () => { inflightRequests = Math.max(0, inflightRequests - 1); });
+  });
+  let closePromise: Promise<void> | null = null;
   return {
     server,
     engine,
+    inflightCount: () => inflightRequests,
     keyPool,
     clientKeys,
     modelAccess,
     usageTracker,
     usageLedger,
     traceLogger,
-    inflightCount: () => inflightRequests,
-    /**
-     * `drainMs > 0`: stop accepting new connections, then give streaming requests up to `drainMs` to finish
-     * on their own before the connections are cut. Default 0 keeps the previous immediate teardown.
-     */
-    close: async (closeOpts?: { drainMs?: number }) => {
-      const drainMs = Math.max(0, closeOpts?.drainMs ?? 0);
-      const closed = new Promise<void>((resolve) => server.close(() => resolve()));
-      if (drainMs > 0) {
-        server.closeIdleConnections?.();
-        const deadline = Date.now() + drainMs;
-        while (inflightRequests > 0 && Date.now() < deadline) {
-          await new Promise<void>((resolve) => setTimeout(resolve, 50));
-          server.closeIdleConnections?.();
-        }
-        if (inflightRequests > 0) {
-          console.warn(JSON.stringify({ event: "gateway_drain_timeout", inflight: inflightRequests, drainMs }));
-        }
+    close: () => {
+      if (!closePromise) {
+        closePromise = (async () => {
+          closeAllOAuthServers();
+          await engine.disposeAll();
+          server.closeAllConnections?.();
+          await new Promise<void>((resolve) => server.close(() => resolve()));
+          await keyPool.flushStateAsync().catch(() => { });
+          await keyPool.flushEnvMirrorAsync().catch(() => { });
+          keyPool.dispose();
+          clientKeys.flushStatsToDisk();
+          usageLedger.flush();
+          await traceLogger.flushAsync().catch(() => { });
+          traceLogger.flush();
+        })();
       }
-      closeAllOAuthServers();
-      await engine.disposeAll();
-      server.closeAllConnections?.();
-      await closed;
-      await keyPool.flushStateAsync().catch(() => { });
-      await keyPool.flushEnvMirrorAsync().catch(() => { });
-      keyPool.dispose();
-      clientKeys.flushStatsToDisk();
-      usageLedger.flush();
-      await traceLogger.flushAsync().catch(() => { });
-      traceLogger.flush();
+      return closePromise;
     }
   };
 }
@@ -1533,11 +1556,18 @@ if (isMain) {
     console.error(JSON.stringify({ event: "uncaught_exception", message: redactSecrets(err.message) }));
   });
 
-  const shutdown = async (sig: string) => {
+  let shutdownPromise: Promise<void> | null = null;
+  const shutdown = (sig: string) => {
+    if (shutdownPromise) return shutdownPromise;
     console.log(JSON.stringify({ event: "gateway_shutdown", signal: sig }));
-    const envDrain = Number.parseInt(process.env.SHUTDOWN_DRAIN_MS || "", 10);
-    await instance.close({ drainMs: Number.isFinite(envDrain) && envDrain >= 0 ? envDrain : 8_000 });
-    process.exit(0);
+    shutdownPromise = (async () => {
+      try {
+        await instance.close();
+      } finally {
+        process.exit(0);
+      }
+    })();
+    return shutdownPromise;
   };
 
   process.on("SIGINT", () => void shutdown("SIGINT"));

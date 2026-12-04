@@ -26,7 +26,6 @@ import {
   type OutboundEditBranch,
 } from "./turn-frame-builder.js";
 import { TurnProtocolTracker } from "./turn-protocol-state.js";
-import type { SessionLedger } from "./session-ledger.js";
 import {
   GatewayError,
   parseRoutedModelThinkingMode,
@@ -50,6 +49,15 @@ export { parseRoutedModelThinkingMode, type RoutedModelThinkingMode };
 export interface RunTurnStreamParams {
   ws: WebSocket;
   isReusedOpenWs: boolean;
+  /**
+   * Names this request actually OFFERED to the model (client tools + gateway-run outpost tools).
+   * The hijack guard needs them: its cloud-tool list contains `folder_list` / `ripgrep` /
+   * `run_python`, which are also our own outpost tool names, so without this set a legitimate call
+   * to a gateway tool was aborted and re-run as if the model had escaped into the cloud.
+   */
+  offeredToolNames?: ReadonlySet<string>;
+  /** Local session ledger; the only durable copy of a conversation across accounts/restarts. */
+  ledger?: import("./session-ledger.js").SessionLedger;
   /** True when `ws` was adopted from the pre-warmed standby pool (enables fast 10s first-response liveness guard). */
   isStandbyWs?: boolean;
   /** True when the caller already invoked `warmPool.trackActiveWsStart(slotId)` before OOB uploads. */
@@ -92,8 +100,18 @@ export interface RunTurnStreamParams {
   guardFastCloudToolHijack?: boolean;
   /** Enables early-stop for `smart`/`balanced` if upstream invokes cloud local file tools within the buffered lead window. */
   guardCloudToolStartEarlyStop?: boolean;
+  /**
+   * Reports an upstream `usage_blocked` frame with the server's own `resume_in_minutes`, so the pool
+   * can cool the account down for exactly that long instead of an arbitrary ladder step.
+   */
+  onQuotaBlocked?: (resumeInMinutes?: number) => void;
   threadId: string;
   effectiveRootThreadId: string;
+  /**
+   * Task lane (`scheduled-*` threads) gets `scope: "task_stream"` on every upstream frame.
+   * Those frames are dropped as foreign by default, so the lane must explicitly opt in.
+   */
+  allowTaskStreamScope?: boolean;
   chunks: string[];
   effectiveCustomPrompt: string | null;
   attachments: QuickAttachment[];
@@ -107,15 +125,10 @@ export interface RunTurnStreamParams {
   /** Most recently observed upstream resolved model for this slot/agentMode (real `turn_usage` telemetry). */
   observedModelHint?: string;
   onResolvedModel?: (modelId: string) => void;
+  onTurnCompleted?: (nextPrefixHashes: string[]) => void;
   webSearchEnabled: boolean;
   usageTracker: UsageTracker;
   warmPool: WarmSessionPool;
-  /**
-   * Durable conversation record. `warmPool` only keeps thread locations in memory, so on restart /
-   * slot invalidation / account switch the conversation used to lose its thread entirely. The ledger
-   * holds the verbatim turns and current (thread, account) binding so history survives all three.
-   */
-  ledger?: SessionLedger;
 }
 
 /**
@@ -159,6 +172,7 @@ export async function* runTurnStream(
     prependThinkingRetrySeparator,
     guardFastCloudToolHijack,
     guardCloudToolStartEarlyStop,
+    onQuotaBlocked,
     threadId,
     chunks,
     effectiveCustomPrompt,
@@ -175,7 +189,7 @@ export async function* runTurnStream(
     webSearchEnabled,
     usageTracker,
     warmPool,
-    ledger,
+    offeredToolNames,
   } = params;
 
   const totalChunks = chunks.length;
@@ -608,33 +622,6 @@ export async function* runTurnStream(
     if (!hijackGuardBuf) return false;
     const flushed = hijackGuardBuf;
     hijackGuardBuf = "";
-    // ENVIRONMENT-DEFLECTION RETRY.
-    //
-    // `isLikelySoftRefusal` already contains patterns for this exact failure ("no device is
-    // connected", "I don't have access to a local device/machine/terminal", "I'm actually AWS
-    // Quick"), and `cloudWorkspaceHijacked` is computed from them — but that flag was only ever
-    // used to decide whether to PARK the thread. Nothing acted on it, so a reply that tells the
-    // user to open the AWS Quick desktop app was streamed to the client verbatim. Measured on the
-    // live gateway: 50-70 % of open-ended capability questions ("can you read files on my
-    // computer?") produced exactly that, which is the single most user-visible defect in this
-    // deployment.
-    //
-    // Only fires while nothing has been emitted yet (the buffer exists precisely to make that
-    // possible) and never for a turn that already produced a tool call, so a normal answer is
-    // untouched. The retry re-runs the same account/turn with `isHijackRetry`, which appends the
-    // escalated tool-format reminder — the same recovery path that already fixes cloud-tool hijacks.
-    if (
-      !hasEmittedText &&
-      !hasEmittedToolCall &&
-      turn.tools.length > 0 &&
-      turn.toolChoice !== "none" &&
-      isLikelySoftRefusal(flushed)
-    ) {
-      abortForCloudToolHijack(
-        `AWS Quick ${selection.agentMode} mode answered a tool-capability question by deflecting to cloud/another device instead of using the client tools.`,
-      );
-      return true;
-    }
     flushPendingRoutedThinking();
     return emitAssistantTextChunk(flushed);
   };
@@ -837,6 +824,40 @@ export async function* runTurnStream(
     }
     flushStopMatcherTail();
     if (ended) return;
+    const finalMetrics = proto.buildFinalMetrics();
+    const hasVisibleOutput =
+      hasEmittedText ||
+      assistantOutputText.length > 0 ||
+      completedStreamToolCalls.length > 0;
+    if (!hasVisibleOutput && !sawRealThinking && (!finalMetrics || finalMetrics.outputTokens <= 0)) {
+      console.warn(
+        JSON.stringify({
+          event: "empty_upstream_turn",
+          slotId,
+          hasUsage: proto.hasUsage(),
+          outputTokens: finalMetrics?.outputTokens ?? 0,
+          sawRealThinking,
+        }),
+      );
+      let reclaimedPrimaryOnEmpty = false;
+      if (allowParkWs && warmPool.isPrimarySharedWs(slotId, ws)) {
+        reclaimedPrimaryOnEmpty = warmPool.releaseUntouchedWs(slotId, ws);
+      }
+      wsParked = reclaimedPrimaryOnEmpty;
+      ended = true;
+      push({
+        type: "__error",
+        error: new GatewayError(
+          "AWS Quick returned an empty response with no text, tool calls, or usage.",
+          502,
+          "empty_response",
+        ),
+      });
+      if (!reclaimedPrimaryOnEmpty) {
+        safeCloseWs();
+      }
+      return;
+    }
     if (pendingLateRoutingCorrection) {
       const corrected = pendingLateRoutingCorrection;
       pendingLateRoutingCorrection = null;
@@ -902,95 +923,51 @@ export async function* runTurnStream(
         }
       }
       if (nextHashes.length > 0) {
+        params.onTurnCompleted?.(nextHashes);
         ws.off("message", onWsMessage);
         ws.off("error", onWsError);
         ws.off("close", onWsClose);
-        // Persist this exchange BEFORE parking the thread. The ledger is the only durable copy:
-        // `warmPool.park()` keeps its mapping in memory and loses it on restart, on slot
-        // invalidation, and whenever the conversation lands on a different account (verified: the
-        // same `thread_id` on another account returns "UNKNOWN"). Without this, a long conversation
-        // loses its history the first time it is forced onto a new account.
-        if (ledger && turn.conversationKey && !turn.sideCall) {
-          try {
-            // Store only what THIS turn adds. `fullTranscriptText` is the entire conversation, so
-            // appending it verbatim would re-store every earlier turn on every request and the
-            // ledger would grow quadratically (observed: one 2-turn chat recorded 81 chars of
-            // history as a single 81-char "turn" containing the whole transcript).
-            const turnText = isWarmIncremental
-              ? (turn.incrementalUserText ?? "")
-              : ledger.deltaFor(
-                  turn.conversationKey,
-                  turn.originalTranscriptText ?? turn.fullTranscriptText ?? "",
-                );
-            if (turnText.trim()) {
-              ledger.appendTurn(turn.conversationKey, {
-                role: "user",
-                text: turnText,
-                threadId: effectiveFinishThreadId,
-                slotId,
-              });
-              if (assistantOutputText.trim()) {
-                ledger.appendTurn(turn.conversationKey, {
-                  role: "assistant",
-                  text: assistantOutputText,
-                  threadId: effectiveFinishThreadId,
-                  slotId,
-                });
+        if (!params.allowTaskStreamScope) {
+          // Guard `editKey` registration against theoretical shared-API-key Turn-1 collisions:
+          // only enable native `edit_message` Retry/Edit when the caller supplies an explicit session
+          // identifier (`hdr_`/`pck_`/`meta_`/`usr_`, i.e. not implicit first-message `anc_`) OR the
+          // conversation already spans >= 2 completed prior assistant turns.
+          const hasExplicitSessionKey = Boolean(turn.conversationKey) && !/(?:^|:)anc_/.test(turn.conversationKey!);
+          const allowEditKey = hasExplicitSessionKey || (turn.priorAssistantTurns ?? 0) >= 2;
+          parkedForReuse = warmPool.park({
+            scope: turn.scope,
+            conversationKey: turn.conversationKey,
+            slotId,
+            isIncognito,
+            ...(chatAgentId ? { chatAgentId } : {}),
+            ...(warmGeneration !== undefined ? { expectedGeneration: warmGeneration } : {}),
+            prefixHashes: nextHashes,
+            ...(totalChunks === 1 && lastSentMessageId && turn.priorPrefixHash && !isInternalHelperCall && allowEditKey
+              ? { editPrefixHash: turn.priorPrefixHash, lastUserMessageId: lastSentMessageId }
+              : {}),
+            threadId: effectiveFinishThreadId,
+            rootThreadId: effectiveRootThreadId,
+            priority: isWarmIncremental || turn.estimatedInputTokens >= 1_500 ? 2 : 1,
+            ...(hasThreadAttachments || attachments.length > 0 ? { hasAttachments: true } : {}),
+            ...(allowParkWs
+              ? {
+                ws,
+                outpostId,
+                encodeFrame,
+                sharedHandleMeta: {
+                  decodeFrame,
+                  surfaceType,
+                  appVersion,
+                  surfaceName,
+                  ...(actorArn ? { actorArn } : {}),
+                },
+                apiKey,
+                proxyUrl,
+                lastAckSeq: proto.getLastAckSequence(),
               }
-              ledger.bindThread(turn.conversationKey, {
-                threadId: effectiveFinishThreadId,
-                slotId,
-              });
-            }
-          } catch (ledgerErr) {
-            // Never let bookkeeping break a turn the client already received.
-            console.warn(
-              JSON.stringify({
-                event: "session_ledger_append_failed",
-                message: ledgerErr instanceof Error ? ledgerErr.message : String(ledgerErr),
-              }),
-            );
-          }
+              : {}),
+          });
         }
-        // Guard `editKey` registration against theoretical shared-API-key Turn-1 collisions:
-        // only enable native `edit_message` Retry/Edit when the caller supplies an explicit session
-        // identifier (`hdr_`/`pck_`/`meta_`/`usr_`, i.e. not implicit first-message `anc_`) OR the
-        // conversation already spans >= 2 completed prior assistant turns.
-        const hasExplicitSessionKey = Boolean(turn.conversationKey) && !/(?:^|:)anc_/.test(turn.conversationKey!);
-        const allowEditKey = hasExplicitSessionKey || (turn.priorAssistantTurns ?? 0) >= 2;
-        parkedForReuse = warmPool.park({
-          scope: turn.scope,
-          conversationKey: turn.conversationKey,
-          slotId,
-          isIncognito,
-          ...(chatAgentId ? { chatAgentId } : {}),
-          ...(warmGeneration !== undefined ? { expectedGeneration: warmGeneration } : {}),
-          prefixHashes: nextHashes,
-          ...(totalChunks === 1 && lastSentMessageId && turn.priorPrefixHash && !isInternalHelperCall && allowEditKey
-            ? { editPrefixHash: turn.priorPrefixHash, lastUserMessageId: lastSentMessageId }
-            : {}),
-          threadId: effectiveFinishThreadId,
-          rootThreadId: effectiveRootThreadId,
-          priority: isWarmIncremental || turn.estimatedInputTokens >= 1_500 ? 2 : 1,
-          ...(hasThreadAttachments || attachments.length > 0 ? { hasAttachments: true } : {}),
-          ...(allowParkWs
-            ? {
-              ws,
-              outpostId,
-              encodeFrame,
-              sharedHandleMeta: {
-                decodeFrame,
-                surfaceType,
-                appVersion,
-                surfaceName,
-                ...(actorArn ? { actorArn } : {}),
-              },
-              apiKey,
-              proxyUrl,
-              lastAckSeq: proto.getLastAckSequence(),
-            }
-            : {}),
-        });
       }
     }
     let reclaimedPrimary = false;
@@ -1304,7 +1281,7 @@ export async function* runTurnStream(
       const evType = String(ev.type || "");
       const payload = (ev.payload && typeof ev.payload === "object" ? ev.payload : {}) as Record<string, unknown>;
       const evScope = typeof ev.scope === "string" ? ev.scope.trim() : "";
-      if (evScope === "task_stream") {
+      if (evScope === "task_stream" && !params.allowTaskStreamScope) {
         continue;
       }
       const evThreadId = typeof ev.thread_id === "string" ? ev.thread_id.trim() : "";
@@ -1363,7 +1340,7 @@ export async function* runTurnStream(
       // (handlers `R4t` / router), shows an approval card, and answers with a flat `permission_denied`
       // (or `tool_approval`) frame. The gateway never runs cloud connector tools on the caller's behalf, so
       // the safe answer is always a denial. Without a reply upstream waits on the approval and the turn
-      // sits silent until the idle timer aborts it; the old `status` branch below silently dropped these.
+      // sits silent until the idle timer aborts it; the generic `status` branch below silently drops these.
       if (evType === "permission_request" || (evType === "status" && payload.type === "permission_request")) {
         const rawEv = ev as Record<string, unknown>;
         const pick = (...keys: string[]): string | undefined => {
@@ -1520,6 +1497,42 @@ export async function* runTurnStream(
         continue;
       }
 
+      // Quota/latency gate frame (`usage_blocked`, payload `reason` / `resume_in_minutes` / `retry_after`).
+      // The official client parks the turn on this frame and waits for the banner's timer; the gateway
+      // instead has to turn it into a circuit-break with the SAME recovery time the server reported.
+      // Recording it as a generic 429 wasted the information and cooled the account down for an
+      // arbitrary ladder step, so a 3-minute block cost up to 5 hours of capacity.
+      if (evType === "usage_blocked" || evType === "rate_limited" || (evType === "status" && (payload.type === "usage_blocked" || payload.type === "rate_limited"))) {
+        const rawResume = Number(payload.resume_in_minutes ?? payload.retry_after_minutes ?? Number.NaN);
+        const rawRetrySec = Number(payload.retry_after ?? Number.NaN);
+        const resumeInMinutes = Number.isFinite(rawResume) && rawResume > 0
+          ? Math.ceil(rawResume)
+          : Number.isFinite(rawRetrySec) && rawRetrySec > 0
+            ? Math.max(1, Math.ceil(rawRetrySec / 60))
+            : undefined;
+        console.warn(
+          JSON.stringify({
+            event: "upstream_usage_blocked",
+            reason: typeof payload.reason === "string" ? payload.reason : undefined,
+            resumeInMinutes,
+          }),
+        );
+        onQuotaBlocked?.(resumeInMinutes);
+        clearAllStreamTimers();
+        ended = true;
+        push({
+          type: "__error",
+          error: new GatewayError(
+            resumeInMinutes
+              ? `AWS Quick blocked usage on this account; it recovers in ~${resumeInMinutes} min.`
+              : "AWS Quick blocked usage on this account.",
+            402,
+            "quota_exhausted",
+          ),
+        });
+        return;
+      }
+
       if (evType === "keepalive" || evType === "status" || evType === "_transport_setup_ok") {
         // Transport-level heartbeats confirm socket liveness (missedPongs already reset),
         // but must NOT reset the content-progress idleTimer so silent upstream loops still time out.
@@ -1530,9 +1543,9 @@ export async function* runTurnStream(
       //
       // The official client treats these as first-class progress frames: a `blocking` summarisation
       // carries `wait_budget_seconds` (observed 300) during which upstream emits NOTHING else and
-      // the recap arrives afterwards. We previously fell through to the generic path, so a blocking
-      // window looked exactly like a silent stall — the idle timer fired mid-window and aborted a
-      // turn upstream was actively working on (reproduced: "AWS Quick stream idle timed out").
+      // the recap arrives afterwards. Without this branch a blocking window looks exactly like a
+      // silent stall — the idle timer fires mid-window and aborts a turn upstream was actively
+      // working on (reproduced: "AWS Quick stream idle timed out").
       //
       // These frames are genuine server progress, so they raise the idle allowance to the advertised
       // budget (see `summarizationGraceMs`) and reset the timer, but they are never counted as
@@ -1679,7 +1692,11 @@ export async function* runTurnStream(
           (guardCloudToolStartEarlyStop && (!turn.stream ? emittedTextChars <= 8_192 : !hasEmittedText));
         if (
           !hasEmittedToolCall &&
-          isCloudLocalHijackTool(cloudToolName) &&
+          // A name this gateway ADVERTISED to the model belongs to OUR tool loop, not to a cloud
+          // hijack — `folder_list` / `ripgrep` / `run_python` appear on both lists. Without
+          // `offeredToolNames` here a legitimate gateway tool call was aborted as a hijack and
+          // re-run, so the tool never executed and the model reported "path not found".
+          isCloudLocalHijackTool(cloudToolName, offeredToolNames) &&
           canEarlyStopCloudTool
         ) {
           abortForCloudToolHijack(
@@ -1815,6 +1832,11 @@ export async function* runTurnStream(
         rearmPostUsageIfNeeded();
       } else if (evType === "turn_usage") {
         touchIdleTimer();
+        // Upstream reports the real per-call USD cost on `turn_usage.cost_usd` (verified live:
+        // `cost_usd: 0.12740266` for one turn). It was previously dropped, so the gateway could only
+        // account in tokens. Passed through so usage telemetry can report real spend.
+        const rawCostUsd = Number(payload.cost_usd);
+        const costUsd = Number.isFinite(rawCostUsd) && rawCostUsd >= 0 ? rawCostUsd : undefined;
         const inputTokens = Number(payload.input_tokens || 0);
         const outputTokens = Number(payload.output_tokens || 0);
         const cacheReadTokens = Number(payload.cache_read_tokens || 0);
@@ -1849,6 +1871,7 @@ export async function* runTurnStream(
           contextWindow,
           contextPercent: rawContextPercent,
           ...(resolvedModelId ? { resolvedModel: resolvedModelId } : {}),
+          ...(costUsd !== undefined ? { costUsd } : {}),
         });
         if (!proto.hasActiveCloudTools() && (hasEmittedText || usageLimitPrefixBuf.length > 0 || contentFilterPrefixBuf.length > 0 || hijackGuardBuf.length > 0 || outputTokens > 0)) {
           clearPostUsageTimer();
@@ -1856,6 +1879,14 @@ export async function* runTurnStream(
           postUsageTimer = setTimeout(() => finalizeTurn(usageThreadId, false), 20_000);
         }
       } else if (evType === "message_complete" || evType === "stream_ended") {
+        // `continuation_expected === true` means the upstream is about to emit ANOTHER step of the
+        // same turn (agentic multi-step / cloud tool loop). Ending here truncated those turns or left
+        // the caller waiting out the 20s post-usage timer. Only `stream_ended` — a real transport
+        // end — closes the turn unconditionally.
+        const continuationExpected = payload?.continuation_expected === true;
+        if (evType === "message_complete" && continuationExpected) {
+          continue;
+        }
         finalizeTurn(String(ev.thread_id || threadId), evType === "message_complete");
         return;
       } else if (evType === "turn_aborted" || evType === "session_end") {

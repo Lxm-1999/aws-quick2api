@@ -70,11 +70,26 @@ export async function withSharedOutpostLock<T>(fn: (outpost: OutpostHandle) => P
 }
 
 /** Normalized local tool definitions exposed by the shared outpost agent. */
-export async function getOutpostLocalToolDefinitions(): Promise<NormalizedTool[]> {
-  return withSharedOutpostLock(async (outpost) => {
-    const response: OutpostLocalToolsResponse = await outpost.listLocalTools();
-    return normalizeOutpostToolDefinitions(response.tools);
-  });
+export async function getOutpostLocalToolDefinitions(
+  options?: { forceRefresh?: boolean },
+): Promise<NormalizedTool[]> {
+  return sharedOutpostToolCache().get(options);
+}
+
+/**
+ * Run a LOCAL-tool request against the shared agent.
+ *
+ * Deliberately NOT under `withSharedOutpostLock`. That mutex exists to serialise
+ * `setImportedToken()` + `getSncsSession()`, because two token-mode requests could otherwise swap
+ * credentials mid-flight and mix accounts. Local tool traffic never touches either: every `/local/*`
+ * request authenticates with the agent's own `instanceToken`, fixed at spawn. Serialising it anyway
+ * queued every local call behind one global mutex — measured 2026-12-03: a single `run_python` with a
+ * 4s sleep held it for 10.9s and two concurrent `list_tools` each waited 10.59s.
+ * `getSharedOutpost()` coalesces concurrent starts on its own, so no extra guard is needed here.
+ */
+async function withSharedOutpostForLocalTool<T>(fn: (outpost: OutpostHandle) => Promise<T>): Promise<T> {
+  const outpost = await getSharedOutpost();
+  return fn(outpost);
 }
 
 /** Invokes a local tool through the shared outpost agent. */
@@ -82,17 +97,17 @@ export async function invokeOutpostLocalTool(
   toolName: string,
   args: Record<string, unknown>,
 ): Promise<unknown> {
-  return withSharedOutpostLock((outpost) => outpost.invokeLocalTool(toolName, args));
+  return withSharedOutpostForLocalTool((outpost) => outpost.invokeLocalTool(toolName, args));
 }
 
 /** Returns the folders the shared outpost agent is allowed to access. */
 export async function getOutpostAllowedFolders(): Promise<unknown> {
-  return withSharedOutpostLock((outpost) => outpost.getAllowedFolders());
+  return withSharedOutpostForLocalTool((outpost) => outpost.getAllowedFolders());
 }
 
 /** Allows a local folder on the shared outpost agent. */
 export async function allowOutpostFolder(folderPath: string): Promise<unknown> {
-  return withSharedOutpostLock((outpost) => outpost.allowLocalFolder(folderPath));
+  return withSharedOutpostForLocalTool((outpost) => outpost.allowLocalFolder(folderPath));
 }
 
 export function stopSharedOutpost(): void {
@@ -152,4 +167,131 @@ export function parseQuickCredential(rawKey: string): {
     return { mode: "token", wsHost: wsHost.trim(), jwt: (jwt || "").trim(), outpostId: outpostId?.trim() };
   }
   return { mode: "token", jwt: trimmed };
+}
+
+/**
+ * Argument keys that carry a filesystem path. Relative values (dot, dot-slash) must be resolved
+ * against the real cwd before dispatch; otherwise the outpost resolves them against its own
+ * workspace directory and every relative call lands in the wrong folder.
+ */
+const PATH_ARG_KEYS: readonly string[] = ["path", "file_path", "source", "destination", "src", "dest", "folder_path", "directory", "cwd"];
+
+export function resolveRelativeToolPaths(
+  args: Record<string, unknown>,
+  opts?: { workingDirectory?: string; allowedFolders?: readonly string[] },
+): Record<string, unknown> {
+  const cwd = opts?.workingDirectory?.trim();
+  if (!cwd) return args;
+  // Only use a working directory the agent is actually allowed to read; pointing at one that will be
+  // rejected just moves the failure from "not found" to "not allowed".
+  const allowed = opts?.allowedFolders?.map((f) => f.replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase());
+  if (allowed && allowed.length > 0) {
+    const normalizedCwd = cwd.replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase();
+    if (!allowed.some((f) => normalizedCwd === f || normalizedCwd.startsWith(`${f}/`))) return args;
+  }
+  let changed = false;
+  const next: Record<string, unknown> = { ...args };
+  const rewritten: string[] = [];
+  for (const [key, value] of Object.entries(args)) {
+    if (typeof value !== "string") continue;
+    if (!PATH_ARG_KEYS.includes(key)) continue;
+    if (value === "." || value === "./" || value === ".\\") {
+      next[key] = cwd;
+      changed = true;
+      rewritten.push(`${key}=${value}->${cwd}`);
+    } else if (/^\.\.[\\/]/.test(value)) {
+      // Never resolve `..` against a directory the caller did not name: it escapes the workspace.
+      continue;
+    } else if (/^\.\//.test(value) || /^\.\\/.test(value)) {
+      next[key] = `${cwd.replace(/[\\/]+$/, "")}/${value.slice(2)}`;
+      changed = true;
+      rewritten.push(`${key}=${value}->${next[key]}`);
+    }
+  }
+  if (changed) {
+    // Logged because this rewrite is invisible to the model: when a path silently resolves somewhere
+    // else, the trace is the only way to tell whether the gateway or the agent chose the target.
+    console.warn(JSON.stringify({ event: "outpost_relative_path_resolved", rewritten }));
+  }
+  return changed ? next : args;
+}
+
+/**
+ * Tiny TTL cache factory for outpost tool discovery.
+ *
+ * Discovery takes ~10.5s on a cold agent and ordinary requests must not pay it, so results are
+ * cached briefly. `invalidate()` forces the next call to re-probe (used by the console's
+ * "re-discover" button and after an allowed-folder change).
+ */
+export function createOutpostLocalToolCache(
+  loader: () => Promise<NormalizedTool[]>,
+  ttlMs = 5_000,
+  failureTtlMs = 0,
+): {
+  get(options?: { forceRefresh?: boolean }): Promise<NormalizedTool[]>;
+  invalidate(): void;
+  /** Test/diagnostics hook: how many times the loader actually ran. */
+  loadCount(): number;
+} {
+  let cache: { tools: NormalizedTool[]; expiresAt: number } | null = null;
+  let failure: { error: unknown; expiresAt: number } | null = null;
+  let inFlight: Promise<NormalizedTool[]> | null = null;
+  let loads = 0;
+  return {
+    invalidate() { cache = null; failure = null; inFlight = null; },
+    loadCount() { return loads; },
+    async get(options) {
+      // `forceRefresh` drops the CACHE but must NOT drop an in-flight load: the agent binds a fixed
+      // outpost port, so a second concurrent spawn dies with `OSError errno 10048` (address in use)
+      // and the whole discovery fails even though a healthy probe is already running. Coalescing onto
+      // the in-flight promise is what keeps concurrent callers on one agent process.
+      if (options?.forceRefresh) {
+        cache = null;
+        failure = null;
+      }
+      if (inFlight) return inFlight;
+      if (failure && failure.expiresAt > Date.now()) throw failure.error;
+      if (cache && cache.expiresAt > Date.now()) return cache.tools;
+      loads += 1;
+      inFlight = (async () => {
+        try {
+          const tools = await loader();
+          cache = { tools, expiresAt: Date.now() + ttlMs };
+          failure = null;
+          return tools;
+        } catch (err) {
+          // Remember a failure briefly. A failed spawn costs ~7.5s (the agent exits on the fixed port
+          // or stays down), and without this every request paid it again: one transient retry turned
+          // into 16s, and each turn of a tool loop re-probed before dialing upstream. The console's
+          // "re-discover" (`forceRefresh`) and `invalidate()` both bypass it, and it expires on its own.
+          if (failureTtlMs > 0) failure = { error: err, expiresAt: Date.now() + failureTtlMs };
+          throw err;
+        } finally { inFlight = null; }
+      })();
+      return inFlight;
+    },
+  };
+}
+let sharedCache: ReturnType<typeof createOutpostLocalToolCache> | undefined;
+
+const OUTPOST_DISCOVERY_FAILURE_TTL_MS = 15_000;
+
+/** Lazily built shared cache that probes the agent through the serialized outpost lock. */
+function sharedOutpostToolCache(): ReturnType<typeof createOutpostLocalToolCache> {
+  if (!sharedCache) {
+    sharedCache = createOutpostLocalToolCache(() =>
+      withSharedOutpostLock(async (outpost) => {
+        const response: OutpostLocalToolsResponse = await outpost.listLocalTools();
+        return normalizeOutpostToolDefinitions(response.tools);
+      }),
+      5_000,
+      OUTPOST_DISCOVERY_FAILURE_TTL_MS,
+    );
+  }
+  return sharedCache;
+}
+
+/** Drop the shared discovery cache so the next read re-probes the agent. */
+export function invalidateOutpostLocalToolCache(): void {
+  sharedCache?.invalidate();
 }

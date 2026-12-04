@@ -1,0 +1,2647 @@
+diff --git a/src/core/config-export.ts b/src/core/config-export.ts
+new file mode 100644
+index 0000000..2371dc9
+--- /dev/null
++++ b/src/core/config-export.ts
+@@ -0,0 +1,96 @@
++/**
++ * Portable gateway configuration export/import.
++ *
++ * The export is a **metadata-only** snapshot: no upstream credentials or gateway sub-key tokens are
++ * ever included. Secrets stay in their own stores and are deliberately not restorable from a config
++ * file — an exported bundle may be shared or committed without leaking credentials. What IS portable:
++ * switchable runtime settings and model permissions.
++ */
++import { isRecord } from "../protocols/common.js";
++
++export const CONFIG_EXPORT_VERSION = 1;
++
++/**
++ * Switchable runtime settings. Mirrors the shape the export/import endpoints capture and apply; the
++ * two must stay field-for-field compatible.
++ */
++export interface SwitchableSettings {
++  lbStrategy?: string;
++  outpostLocalToolsEnabled?: boolean;
++  outpostLocalToolsExecute?: boolean;
++  outpostLocalToolMaxRounds?: number;
++  workspaceSyncEnabled?: boolean;
++  disabledModels?: string[];
++  contextBudget?: Record<string, number>;
++}
++
++export interface ConfigExportDocument {
++  schemaVersion: number;
++  exportedAt: string;
++  /** Switchable runtime settings. */
++  settings: SwitchableSettings;
++  /** Disabled model ids (model permissions). */
++  disabledModels: string[];
++}
++
++function sanitizePayload(raw: unknown): SwitchableSettings {
++  if (!isRecord(raw)) return {};
++  const out: SwitchableSettings = {};
++  const str = (v: unknown): string | undefined => (typeof v === "string" && v.trim() ? v : undefined);
++  const bool = (v: unknown): boolean | undefined => (typeof v === "boolean" ? v : undefined);
++  const num = (v: unknown): number | undefined =>
++    typeof v === "number" && Number.isFinite(v) && v >= 0 ? Math.floor(v) : undefined;
++  const ls = str(raw.lbStrategy); if (ls !== undefined) out.lbStrategy = ls;
++  for (const k of ["outpostLocalToolsEnabled", "outpostLocalToolsExecute", "workspaceSyncEnabled"] as const) {
++    const v = bool(raw[k]); if (v !== undefined) out[k] = v;
++  }
++  for (const k of ["outpostLocalToolMaxRounds"] as const) {
++    const v = num(raw[k]); if (v !== undefined) out[k] = v;
++  }
++  if (Array.isArray(raw.disabledModels)) {
++    out.disabledModels = raw.disabledModels.filter((m): m is string => typeof m === "string" && Boolean(m.trim()));
++  }
++  if (isRecord(raw.contextBudget)) {
++    const budget: Record<string, number> = {};
++    for (const [k, v] of Object.entries(raw.contextBudget)) {
++      if (!k || k === "__proto__" || k === "constructor" || k === "prototype") continue;
++      const n = num(v); if (n !== undefined) budget[k] = n;
++    }
++    out.contextBudget = budget;
++  }
++  return out;
++}
++
++/** Validate and normalize an untrusted import body into a safe document. */
++export function parseConfigExport(raw: unknown): ConfigExportDocument {
++  if (!isRecord(raw)) throw new Error("Config export must be a JSON object.");
++  if (raw.schemaVersion !== CONFIG_EXPORT_VERSION) {
++    throw new Error(`Unsupported config export schemaVersion: ${String(raw.schemaVersion)} (expected ${CONFIG_EXPORT_VERSION}).`);
++  }
++  const settings = sanitizePayload(raw.settings);
++  const disabledModels = Array.isArray(raw.disabledModels)
++    ? raw.disabledModels.filter((m): m is string => typeof m === "string" && Boolean(m.trim()))
++    : [];
++  return {
++    schemaVersion: CONFIG_EXPORT_VERSION,
++    exportedAt: typeof raw.exportedAt === "string" ? raw.exportedAt : new Date().toISOString(),
++    settings,
++    disabledModels,
++  };
++}
++
++/**
++ * Build a portable export document. `captureSettings()` returns the live switchable settings and is
++ * supplied by the caller so this module stays free of gateway server dependencies.
++ */
++export function buildConfigExport(opts: {
++  captureSettings: () => SwitchableSettings;
++  disabledModels: () => string[];
++}): ConfigExportDocument {
++  return {
++    schemaVersion: CONFIG_EXPORT_VERSION,
++    exportedAt: new Date().toISOString(),
++    settings: opts.captureSettings(),
++    disabledModels: opts.disabledModels(),
++  };
++}
+diff --git a/src/core/config.ts b/src/core/config.ts
+index 8f9e41d..2b4dab4 100644
+--- a/src/core/config.ts
++++ b/src/core/config.ts
+@@ -2,6 +2,7 @@ import {
+   accessSync,
+   chmodSync,
+   constants as fsConstants,
++  copyFileSync,
+   existsSync,
+   mkdirSync,
+   readFileSync,
+@@ -23,6 +24,13 @@ import {
+   type TrustProxyPolicy,
+ } from "./types.js";
+ 
++/**
++ * Hard ceiling on gateway rounds inside one request while the model keeps emitting outpost tool
++ * calls. Real work routinely exceeds a small number (one "review this project" turn asked for 8, 12
++ * and 13 calls), so the ceiling is high enough to be useful and still bounded.
++ */
++export const MAX_OUTPOST_LOCAL_TOOL_ROUNDS = 32;
++
+ export function readDotEnvRaw(explicitPath?: string): {
+   envFilePath?: string;
+   values: Record<string, string>;
+@@ -90,8 +98,30 @@ function parseBoolEnv(val: string | undefined, fallback: boolean): boolean {
+ 
+ function splitCsv(raw: string | undefined): string[] {
+   if (!raw) return [];
+-  return raw
+-    .split(",")
++  // A credential may be a JSON object (`{"jwt":...,"wsHost":...,"outpostId":...}`) — imported outpost
++  // tokens are — and those objects contain commas. A plain `split(",")` shredded one credential into
++  // three fragments (observed: enabledKeys=3 for a single token), so every dial failed with
++  // "AWS Quick session unavailable". Split only on commas outside braces/brackets and outside quotes.
++  const out: string[] = [];
++  let depth = 0;
++  let quote = "";
++  let cur = "";
++  for (let i = 0; i < raw.length; i += 1) {
++    const ch = raw[i]!;
++    if (quote) {
++      cur += ch;
++      if (ch === "\\" && i + 1 < raw.length) { cur += raw[++i]!; continue; }
++      if (ch === quote) quote = "";
++      continue;
++    }
++    if (ch === '"' || ch === "'") { quote = ch; cur += ch; continue; }
++    if (ch === "{" || ch === "[") depth += 1;
++    else if (ch === "}" || ch === "]") depth = Math.max(0, depth - 1);
++    if (ch === "," && depth === 0) { out.push(cur); cur = ""; continue; }
++    cur += ch;
++  }
++  out.push(cur);
++  return out
+     .map((s) => s.trim())
+     .filter(Boolean);
+ }
+@@ -226,6 +256,11 @@ export function loadConfigFromEnv(
+     keyProxies: parseKeyLabels(env.KEY_PROXIES),
+     chatAgentId: env.CHAT_AGENT_ID?.trim() || undefined,
+     autoEnsureCodingAgent: parseBoolEnv(env.AUTO_ENSURE_CODING_AGENT, true),
++    // Local tool autonomy: discovery and gateway-side execution are one capability, on by default.
++    // Turning discovery on without execution (or vice versa) never helps an operator, so both flags
++    // default together and the console exposes a single switch for them.
++    outpostLocalToolsEnabled: parseBoolEnv(env.OUTPOST_LOCAL_TOOLS_ENABLED, true),
++    outpostLocalToolsExecute: parseBoolEnv(env.OUTPOST_LOCAL_TOOLS_EXECUTE, true),
+     customAgentPrompt: env.CUSTOM_AGENT_PROMPT
+       ? env.CUSTOM_AGENT_PROMPT.replace(/\\n/g, "\n").trim() || undefined
+       : undefined,
+@@ -239,12 +274,21 @@ export function loadConfigFromEnv(
+     keyAddedAt: parseKeyAddedAt(env.KEY_ADDED_AT),
+     keyAutoDisabled: parseKeyAutoDisabled(env.KEY_AUTO_DISABLED),
+     lbStrategy: parseLbStrategy(env.LB_STRATEGY),
+-    sessionAffinityEnabled: parseBoolEnv(env.SESSION_AFFINITY_ENABLED, true),
+-    sessionAffinityTtlMs: parseIntEnv(env.SESSION_AFFINITY_TTL_MS, 60 * 60 * 1000) || 60 * 60 * 1000,
+     autoDisableExhaustedKeys: parseBoolEnv(env.AUTO_DISABLE_EXHAUSTED_KEYS, true),
+     incognitoMode: parseBoolEnv(env.INCOGNITO, true),
++    // Opus 5.5 task-stream lane (upstream v0.1.32). Opt-in: default OFF.
+     taskLaneEnabled: parseBoolEnv(env.TASK_LANE_ENABLED, false),
+     taskLaneStateful: parseBoolEnv(env.TASK_LANE_STATEFUL, true),
++    sessionAffinityEnabled: parseBoolEnv(env.SESSION_AFFINITY_ENABLED, true),
++    sessionAffinityTtlMs: parseIntEnv(env.SESSION_AFFINITY_TTL_MS, 60 * 60 * 1000) || 60 * 60 * 1000,
++    outpostLocalToolMaxRounds: Math.min(
++      MAX_OUTPOST_LOCAL_TOOL_ROUNDS,
++      Math.max(1, parseIntEnv(env.OUTPOST_LOCAL_TOOL_MAX_ROUNDS, 12) || 12),
++    ),
++    toolBridgeInjectionEnabled: parseBoolEnv(env.TOOL_BRIDGE_INJECTION_ENABLED, true),
++    gatewayPowerShellEnabled: parseBoolEnv(env.GATEWAY_POWERSHELL_ENABLED, true),
++    ledgerContentMatchTtlMs: parseIntEnv(env.LEDGER_CONTENT_MATCH_TTL_MS, 7 * 24 * 60 * 60 * 1000) || 7 * 24 * 60 * 60 * 1000,
++    ledgerPrefixMatchTtlMs: parseIntEnv(env.LEDGER_PREFIX_MATCH_TTL_MS, 7 * 24 * 60 * 60 * 1000) || 7 * 24 * 60 * 60 * 1000,
+     envFilePath,
+     dataDir: resolvedDataDir,
+     usageLedgerFile: env.USAGE_LEDGER_FILE?.trim() || (resolvedDataDir ? path.join(resolvedDataDir, "usage-ledger.json") : undefined),
+@@ -292,7 +336,38 @@ function stripEnvNewlines(val: string): string {
+   return val.replace(/[\r\n]/g, "");
+ }
+ 
++/**
++ * Snapshot the operator's ORIGINAL `.env` exactly once, before the gateway ever rewrites it.
++ *
++ * Every rewrite is line-preserving and atomic, but "atomic" only protects against a torn file — it
++ * cannot undo a wrong value that the gateway itself wrote (a bad endpoint address, an emptied key
++ * list). Without a snapshot of the pre-gateway state there is nothing to roll back to, and the
++ * operator's own comments plus any hand-tuned values are gone.
++ *
++ * Deliberately done here, inside the single write chokepoint: `persistEnvKeys`,
++ * `persistAdminPasswordToEnvFile` and the pool-state mirror all funnel through this function, so a
++ * new caller cannot forget to take the backup. "Only once" is enforced by existence, not by a flag,
++ * so it also holds across restarts and across entry points.
++ */
++function backupEnvFileOnce(envFilePath: string): void {
++  try {
++    if (!existsSync(envFilePath)) return;
++    const backupPath = path.join(path.dirname(envFilePath), "backups", "env-first-write");
++    if (existsSync(backupPath)) return; // already snapshotted: never overwrite the first version
++    mkdirSync(path.dirname(backupPath), { recursive: true });
++    copyFileSync(envFilePath, backupPath);
++    try {
++      chmodSync(backupPath, 0o600);
++    } catch {
++      // Ignore on platforms/filesystems without POSIX chmod
++    }
++  } catch {
++    // A backup failure must never block the write the caller asked for.
++  }
++}
++
+ function writeEnvFileAtomic(envFilePath: string, content: string): void {
++  backupEnvFileOnce(envFilePath);
+   const dir = path.dirname(envFilePath);
+   mkdirSync(dir, { recursive: true });
+   const tmpPath = `${envFilePath}.${process.pid}.tmp`;
+@@ -336,13 +411,17 @@ export function buildUpdatedPoolEnvContent(
+     keyAddedAt?: Record<string, number>;
+     keyAutoDisabled: Record<string, AutoDisabledState>;
+     lbStrategy: LbStrategy;
+-    sessionAffinityEnabled: boolean;
+-    sessionAffinityTtlMs: number;
+     autoDisableExhaustedKeys: boolean;
+     incognitoMode?: boolean;
+     taskLaneEnabled?: boolean;
+     taskLaneStateful?: boolean;
++    outpostLocalToolMaxRounds?: number;
++    toolBridgeInjectionEnabled?: boolean;
+     autoEnsureCodingAgent?: boolean;
++    outpostLocalToolsEnabled?: boolean;
++    outpostLocalToolsExecute?: boolean;
++    workspaceSyncEnabled?: boolean;
++    workspaceSyncRootsJson?: string;
+     customAgentPrompt?: string;
+     sanitizeClientSystemPrompt?: SanitizeClientSystemPromptMode;
+     showRoutedModelInThinking?: RoutedModelThinkingMode;
+@@ -358,8 +437,6 @@ export function buildUpdatedPoolEnvContent(
+     ...(state.keyAddedAt ? { KEY_ADDED_AT: stripEnvNewlines(JSON.stringify(state.keyAddedAt)) } : {}),
+     KEY_AUTO_DISABLED: stripEnvNewlines(JSON.stringify(state.keyAutoDisabled)),
+     LB_STRATEGY: state.lbStrategy,
+-    SESSION_AFFINITY_ENABLED: String(state.sessionAffinityEnabled),
+-    SESSION_AFFINITY_TTL_MS: String(state.sessionAffinityTtlMs),
+     AUTO_DISABLE_EXHAUSTED_KEYS: String(state.autoDisableExhaustedKeys),
+     ...(typeof state.incognitoMode === "boolean"
+       ? { INCOGNITO: String(state.incognitoMode) }
+@@ -373,6 +450,18 @@ export function buildUpdatedPoolEnvContent(
+     ...(typeof state.autoEnsureCodingAgent === "boolean"
+       ? { AUTO_ENSURE_CODING_AGENT: String(state.autoEnsureCodingAgent) }
+       : {}),
++    ...(typeof state.outpostLocalToolsEnabled === "boolean"
++      ? { OUTPOST_LOCAL_TOOLS_ENABLED: String(state.outpostLocalToolsEnabled) }
++      : {}),
++    ...(typeof state.outpostLocalToolsExecute === "boolean"
++      ? { OUTPOST_LOCAL_TOOLS_EXECUTE: String(state.outpostLocalToolsExecute) }
++      : {}),
++    ...(typeof state.workspaceSyncEnabled === "boolean"
++      ? { WORKSPACE_SYNC_ENABLED: String(state.workspaceSyncEnabled) }
++      : {}),
++    ...(typeof state.workspaceSyncRootsJson === "string"
++      ? { WORKSPACE_SYNC_ROOTS_JSON: stripEnvNewlines(state.workspaceSyncRootsJson) }
++      : {}),
+     ...(typeof state.customAgentPrompt === "string"
+       ? { CUSTOM_AGENT_PROMPT: stripEnvNewlines(state.customAgentPrompt.replace(/\r?\n/g, "\\n")) }
+       : {}),
+@@ -467,6 +556,10 @@ export async function mirrorPoolConfigToEnvFileAsync(
+     const content = await fsPromises.readFile(envFilePath, "utf8");
+     const cleaned = buildUpdatedPoolEnvContent(content, state);
+     if (cleaned === content) return true;
++    // This async mirror is the DEFAULT write path for pool-state changes, so it must take the same
++    // one-time snapshot as the sync path — otherwise an upgrade that already has a pool-state.json
++    // would rewrite `.env` for the first time here, with no pre-gateway copy to roll back to.
++    backupEnvFileOnce(envFilePath);
+     await fsPromises.writeFile(tmpPath, cleaned, { encoding: "utf8", mode: 0o600 });
+     try { await fsPromises.chmod(tmpPath, 0o600); } catch { }
+     try {
+@@ -564,3 +657,46 @@ export function persistDisabledModelsToEnvFile(envFilePath: string | undefined,
+   if (!found) lines.push(`DISABLED_MODELS=${serialized}`);
+   writeEnvFileAtomic(envFilePath, lines.join("\n").trimEnd() + "\n");
+ }
++
++/**
++ * Atomically persist a set of arbitrary env keys (best-effort).
++ *
++ * Used by the admin settings API for feature flags that are not owned by the key pool. Keys with
++ * an `undefined` value are left untouched; existing keys are replaced in place, new keys appended.
++ * A file that is missing or unwritable is silently skipped (runtime `process.env` still applies).
++ */
++export function persistEnvKeys(
++  envFilePath: string | undefined,
++  updates: Record<string, string | undefined>
++): boolean {
++  if (!envFilePath || !existsSync(envFilePath) || !isWritableEnvFileSync(envFilePath)) return false;
++  const entries: Array<[string, string]> = [];
++  for (const [key, val] of Object.entries(updates)) {
++    if (!key || key === "__proto__" || key === "constructor" || key === "prototype") continue;
++    if (typeof val !== "string" || /[\r\n]/.test(val)) continue;
++    entries.push([key, val]);
++  }
++  if (entries.length === 0) return false;
++  const pending = new Map(entries);
++  try {
++    const content = readFileSync(envFilePath, "utf8");
++    const lines = content.split(/\r?\n/).map((line) => {
++      const trimmed = line.trim();
++      if (!trimmed || trimmed.startsWith("#")) return line;
++      const eq = trimmed.indexOf("=");
++      if (eq <= 0) return line;
++      const key = trimmed.slice(0, eq).trim();
++      const value = pending.get(key);
++      if (value === undefined) return line;
++      pending.delete(key);
++      return `${key}=${value}`;
++    });
++    for (const [key, value] of pending) lines.push(`${key}=${value}`);
++    const next = lines.join("\n").trimEnd() + "\n";
++    if (next === content) return true;
++    writeEnvFileAtomic(envFilePath, next);
++    return true;
++  } catch {
++    return false;
++  }
++}
+diff --git a/src/core/key-pool.ts b/src/core/key-pool.ts
+index 8b3a844..be861ac 100644
+--- a/src/core/key-pool.ts
++++ b/src/core/key-pool.ts
+@@ -336,7 +336,6 @@ export class UpstreamKeyPool {
+     | "keyCooldownMs"
+     | "lbStrategy"
+     | "sessionAffinityEnabled"
+-    | "sessionAffinityTtlMs"
+     | "autoDisableExhaustedKeys"
+     | "incognitoMode"
+     | "envFilePath"
+@@ -346,6 +345,7 @@ export class UpstreamKeyPool {
+     | "chatAgentId"
+     | "keyChatAgentIds"
+     | "autoEnsureCodingAgent"
++    | "sessionAffinityTtlMs"
+     | "taskLaneEnabled"
+     | "taskLaneStateful"
+     | "customAgentPrompt"
+@@ -363,7 +363,10 @@ export class UpstreamKeyPool {
+     );
+     this.lbStrategy = config.lbStrategy;
+     this.sessionAffinityEnabled = config.sessionAffinityEnabled;
+-    this.sessionAffinityTtlMs = config.sessionAffinityTtlMs;
++    this.sessionAffinityTtlMs =
++      typeof config.sessionAffinityTtlMs === "number" && config.sessionAffinityTtlMs > 0
++        ? config.sessionAffinityTtlMs
++        : 60 * 60 * 1000;
+     this.autoDisableExhaustedKeys = config.autoDisableExhaustedKeys;
+     this.incognitoMode = config.incognitoMode !== false;
+     this.taskLaneEnabled = config.taskLaneEnabled === true;
+@@ -588,6 +591,23 @@ export class UpstreamKeyPool {
+       this.persist();
+     }
+ 
++    // Restore persisted conversation→account bindings last: the slot list must exist first so each
++    // binding can resolve to a live account. A binding whose slot was removed, or whose boundAt is
++    // past the TTL, is dropped by `importPersisted` rather than kept as a dangling pin.
++    if (persistedState?.sessionAffinity && this.sessionAffinityEnabled) {
++      const restored = this.affinityTable.importPersisted(
++        persistedState.sessionAffinity,
++        this.sessionAffinityTtlMs,
++        (slotId) => {
++          const slot = this.slots.find((s) => s.slotId === slotId);
++          return slot ? { rawKey: slot.rawKey, maskedKey: slot.maskedKey } : null;
++        },
++      );
++      if (restored > 0) {
++        console.info(JSON.stringify({ event: "session_affinity_restored", bindings: restored }));
++      }
++    }
++
+     this.unsubscribeOAuthRotation = onOAuthRefreshTokenRotated((ev) => {
+       this.rotateOAuthRefreshToken(ev.clientId, ev.rotatedRefreshToken, ev.accessToken, ev.expiresAt);
+     });
+@@ -601,7 +621,12 @@ export class UpstreamKeyPool {
+ 
+   async flushStateAsync(): Promise<void> {
+     if (this.poolStateWriter) {
+-      await this.poolStateWriter.flushAsync();
++      // Affinity bindings change on the hot path (every new conversation) and are intentionally NOT
++      // written per request — persisting on each lease would rewrite the whole pool file constantly.
++      // So an explicit flush has to snapshot the CURRENT state, not just drain whatever was already
++      // queued: otherwise a caller that flushes right after leasing (or the shutdown path) writes a
++      // file with no affinity at all.
++      await this.poolStateWriter.flushAsync(this.buildPersistedState());
+     }
+   }
+ 
+@@ -921,6 +946,9 @@ export class UpstreamKeyPool {
+       lbStrategy: this.lbStrategy,
+       sessionAffinityEnabled: this.sessionAffinityEnabled,
+       sessionAffinityTtlMs: this.sessionAffinityTtlMs,
++      // Persisted so a restart does not cold-start every conversation on a random account: the
++      // binding is cheap to store and expensive to lose (prompt cache + warm thread live on the slot).
++      sessionAffinity: this.affinityTable.exportPersisted(),
+       autoDisableExhaustedKeys: this.autoDisableExhaustedKeys,
+       incognitoMode: this.incognitoMode,
+       taskLaneEnabled: this.taskLaneEnabled,
+@@ -1690,13 +1718,19 @@ export class UpstreamKeyPool {
+ 
+   private bindAndLease(slot: InternalKeySlot, conversationKey?: string): KeyLease {
+     if (this.sessionAffinityEnabled && conversationKey) {
+-      this.affinityTable.bind({
++      const bound = this.affinityTable.bind({
+         conversationKey,
+         rawKey: slot.rawKey,
+         slotId: slot.slotId,
+         maskedKey: slot.maskedKey,
+         ttlMs: this.sessionAffinityTtlMs
+       });
++      // Persist the binding (debounced). A binding is only written when something else happens to
++      // persist pool state, so a process killed before that lost every conversation's slot and each
++      // one cold-replayed its history onto a random account after the restart. Debounce coalesces a
++      // burst of new conversations into one write, and the `.env` mirror is skipped: bindings are
++      // high-frequency runtime state, not a structural edit.
++      if (bound) this.persist({ mirrorToEnv: false });
+     }
+     return this.leaseSpecificKey(slot.rawKey, false);
+   }
+@@ -1791,7 +1825,7 @@ export class UpstreamKeyPool {
+    * Evicts sticky sessions from Account A so they seamlessly rebind to Account B,
+    * marks the affected pool exhausted, and auto-disables Account A if configured!
+    */
+-  reportQuotaExhausted(rawKey: string, _requestedModel: string, reasonDetail?: string): void {
++  reportQuotaExhausted(rawKey: string, _requestedModel: string, reasonDetail?: string, resumeInMinutes?: number): void {
+     const slot = this.findSlotByRawKeyOrClientId(rawKey);
+     if (!slot) return;
+     slot.quotaExhaustedHits += 1;
+@@ -1805,7 +1839,17 @@ export class UpstreamKeyPool {
+     slot.lastRuntimeQuotaTripAt = now;
+     slot.autoPoolExhausted = true;
+     slot.apiPoolExhausted = true;
+-    if (!monthlyAlreadyZero) {
++    // An upstream-reported `usage_blocked` carries the server's OWN recovery time. Using it directly
++    // beats both the 5h provisional window and the fixed backoff ladder: the official client probes
++    // `profile/usage` and cools down for `resume_in_minutes + 1`, which is exact rather than guessed.
++    // Only trusted when it is a sane positive number; otherwise fall through to the provisional path.
++    const reportedResumeMs =
++      typeof resumeInMinutes === "number" && Number.isFinite(resumeInMinutes) && resumeInMinutes > 0
++        ? now + Math.ceil(resumeInMinutes) * 60_000
++        : Number.NaN;
++    if (Number.isFinite(reportedResumeMs)) {
++      slot.autoResetAtMs = reportedResumeMs;
++    } else if (!monthlyAlreadyZero) {
+       const provisional5h = now + 5 * 60 * 60 * 1000;
+       if (!slot.autoResetAtMs || slot.autoResetAtMs > provisional5h || slot.autoResetAtMs <= now) {
+         slot.autoResetAtMs = provisional5h;
+@@ -2014,7 +2058,14 @@ export class UpstreamKeyPool {
+     );
+ 
+     const rawAutoExhausted = autoRem !== null && autoRem <= 0;
+-    const rawApiExhausted = apiRem !== null && apiRem <= 0;
++    // Monthly pool at 0% does NOT mean the account is spent: `overage_monthly` is the overflow
++    // window that keeps serving after the included 10h pool is gone. The official client encodes
++    // exactly this exception (`spentAllowance()`: monthly exhausted but overage left → not spent).
++    // Marking it exhausted produced `quota_exhausted` (429) for accounts that could still answer —
++    // a false circuit-break that silently removed healthy accounts from the pool.
++    const overageRem = quota.overageMonthlyPool?.remainingPercent ?? null;
++    const overageHasCapacity = overageRem !== null && overageRem > 0;
++    const rawApiExhausted = apiRem !== null && apiRem <= 0 && !overageHasCapacity;
+     // Guard against upstream `/auth/usage-summary` eventual-consistency lag right after a runtime
+     // WS usage-limit trip: within 5 minutes of a live trip, never clear exhaustion or re-enable
+     // from a stale >0% summary (still allow refining `autoResetAtMs` from `resume_in_minutes`).
+diff --git a/src/core/pool-state-store.ts b/src/core/pool-state-store.ts
+index c01db93..a0495df 100644
+--- a/src/core/pool-state-store.ts
++++ b/src/core/pool-state-store.ts
+@@ -1,5 +1,5 @@
+ import crypto from "node:crypto";
+-import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
++import { chmodSync, copyFileSync, existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
+ import fsPromises from "node:fs/promises";
+ import path from "node:path";
+ import { mirrorPoolConfigToEnvFileAsync, mirrorPoolConfigToEnvFileSyncBestEffort } from "./config.js";
+@@ -25,6 +25,10 @@ export interface PoolStateWriterOptions {
+ }
+ 
+ export interface PersistedPoolState {
++  /** Session -> upstream-account affinity, persisted so a restart keeps conversations warm. */
++  sessionAffinity?: Record<string, { slotId: string; boundAt: number }>;
++  /** Gateway rounds per request while the model keeps calling outpost tools (local customization). */
++  outpostLocalToolMaxRounds?: number;
+   version: number;
+   updatedAt: string;
+   migratedFromEnvAt?: string;
+@@ -107,6 +111,26 @@ function sanitizeAutoDisabledRecord(raw: unknown): Record<string, AutoDisabledSt
+   return out;
+ }
+ 
++/**
++ * Structurally validate persisted affinity bindings: a usable entry needs a non-empty conversation
++ * key, a non-empty `slotId` and a finite positive `boundAt`. Anything else is dropped rather than
++ * loaded as a half-valid record that would later pin a conversation to nowhere.
++ */
++function sanitizeSessionAffinity(raw: unknown): Record<string, { slotId: string; boundAt: number }> | undefined {
++  if (!isPlainRecord(raw)) return undefined;
++  const out: Record<string, { slotId: string; boundAt: number }> = {};
++  let kept = 0;
++  for (const [conversationKey, entry] of Object.entries(raw)) {
++    if (!conversationKey.trim() || !isPlainRecord(entry)) continue;
++    const slotId = typeof entry.slotId === "string" ? entry.slotId.trim() : "";
++    const boundAt = typeof entry.boundAt === "number" && Number.isFinite(entry.boundAt) ? entry.boundAt : 0;
++    if (!slotId || boundAt <= 0) continue;
++    out[conversationKey] = { slotId, boundAt };
++    kept += 1;
++  }
++  return kept > 0 ? out : undefined;
++}
++
+ function sanitizeStringArray(raw: unknown): string[] {
+   if (!Array.isArray(raw)) return [];
+   const seen = new Set<string>();
+@@ -157,6 +181,12 @@ export function loadPoolStateFromDisk(stateFilePath: string): PersistedPoolState
+         typeof parsed.sessionAffinityTtlMs === "number" && Number.isFinite(parsed.sessionAffinityTtlMs) && parsed.sessionAffinityTtlMs > 0
+           ? Math.floor(parsed.sessionAffinityTtlMs)
+           : 60 * 60 * 1000,
++      // Affinity bindings are validated structurally here (string slotId, finite positive boundAt);
++      // semantic checks (does the slot still exist, is it inside the TTL) belong to the pool, which
++      // is the only place that knows the live slot list. Corrupt entries are dropped, never trusted.
++      ...(sanitizeSessionAffinity(parsed.sessionAffinity)
++        ? { sessionAffinity: sanitizeSessionAffinity(parsed.sessionAffinity) }
++        : {}),
+       autoDisableExhaustedKeys:
+         typeof parsed.autoDisableExhaustedKeys === "boolean" ? parsed.autoDisableExhaustedKeys : true,
+       incognitoMode: typeof parsed.incognitoMode === "boolean" ? parsed.incognitoMode : true,
+@@ -328,17 +358,22 @@ export class PoolStateWriter {
+     await this.envMirrorChain;
+   }
+ 
+-  /** Waits for any scheduled + in-flight async writes to settle (useful for tests/diagnostics). */
+-  async flushAsync(): Promise<void> {
++  /**
++   * Waits for any scheduled + in-flight async writes to settle (useful for tests/diagnostics).
++   *
++   * `explicitState` REPLACES the pending snapshot. Some state (session affinity) changes on the hot
++   * path and is deliberately not scheduled per change — rewriting the whole pool file on every new
++   * conversation would be pure churn — so a caller flushing right after such a change must be able
++   * to say "this is the current truth", instead of writing whatever was queued earlier.
++   */
++  async flushAsync(explicitState?: PersistedPoolState): Promise<void> {
+     if (this.timer) {
+       clearTimeout(this.timer);
+       this.timer = null;
+     }
+-    if (this.pendingState) {
+-      const toWrite = this.pendingState;
+-      this.pendingState = null;
+-      this.enqueueAsyncWrite(toWrite);
+-    }
++    const toWrite = explicitState ?? this.pendingState;
++    this.pendingState = null;
++    if (toWrite) this.enqueueAsyncWrite(toWrite);
+     await this.writeChain;
+     await this.flushEnvMirrorAsync();
+   }
+@@ -407,3 +442,11 @@ export class PoolStateWriter {
+     }
+   }
+ }
++
++export function preserveCorruptPoolState(stateFilePath: string): string {
++  const stamp = new Date().toISOString().replace(/[:.]/g, "-");
++  const backupPath = `${stateFilePath}.corrupt-${stamp}-${process.pid}`;
++  copyFileSync(stateFilePath, backupPath);
++  try { chmodSync(backupPath, 0o600); } catch { }
++  return backupPath;
++}
+diff --git a/src/core/warm-session-pool.ts b/src/core/warm-session-pool.ts
+index d666eb4..cdaa8b2 100644
+--- a/src/core/warm-session-pool.ts
++++ b/src/core/warm-session-pool.ts
+@@ -6,7 +6,7 @@ import type { QuickFrameDecoder, QuickFrameEncoder } from "../aws-quick/ws-trans
+ const WARM_THREAD_TTL_MS = 60 * 60 * 1000;
+ // Official AWS Quick desktop (`sncsWsProxy.js`) keeps a single WS alive indefinitely using 25s pings
+ // + `token_refresh` (Gateway IdleStateHandler only reaps at 120s ALL_IDLE). Default parked WS idle TTL
+-// to 60m (matching `SESSION_AFFINITY_TTL_MS` and configurable via `PARKED_WS_IDLE_TTL_MS`) for direct OAuth
++// to 60m (configurable via `PARKED_WS_IDLE_TTL_MS`) for direct OAuth
+ // accounts, while auto-capping proxied or non-OAuth (`web:` / `local-outpost`) sockets to 25m to avoid
+ // residential-proxy TCP churn and stale non-refreshed Web cookies.
+ const DEFAULT_PARKED_WS_IDLE_TTL_MS = 60 * 60 * 1000;
+diff --git a/src/core/workspace-sync-hook.ts b/src/core/workspace-sync-hook.ts
+new file mode 100644
+index 0000000..288ad38
+--- /dev/null
++++ b/src/core/workspace-sync-hook.ts
+@@ -0,0 +1,435 @@
++/**
++ * Wire-in hook for "sync explicit local project roots to upstream workspaces".
++ *
++ * Off by default: nothing is collected or uploaded unless BOTH
++ * `WORKSPACE_SYNC_ENABLED=true|1|yes` and an explicit `WORKSPACE_SYNC_ROOTS_JSON`
++ * array are present. No drive root, filesystem root or cwd is ever scanned.
++ *
++ * This module never logs an absolute path, raw key or token. All errors are
++ * redacted with `redactWorkspaceError` before they reach a logger or summary.
++ */
++
++import crypto from "node:crypto";
++import { mkdir, readFile as fsReadFile, writeFile as fsWriteFile } from "node:fs/promises";
++import path from "node:path";
++import { parseQuickCredential } from "../aws-quick/outpost-singleton.js";
++import { uploadOAuthTextAttachment } from "../aws-quick/oauth-client.js";
++import { chmodBestEffort } from "./fs-chmod.js";
++import {
++  collectWorkspaceManifest as defaultCollectWorkspaceManifest,
++  redactWorkspaceError,
++  syncWorkspaceManifest as defaultSyncWorkspaceManifest,
++  WORKSPACE_SYNC_DEFAULT_CONCURRENCY,
++  type SyncWorkspaceManifestResult,
++  type WorkspaceManifest,
++  type WorkspaceRoot,
++  type WorkspaceUploader,
++} from "./workspace-sync.js";
++
++export const WORKSPACE_SYNC_ENABLED_ENV = "WORKSPACE_SYNC_ENABLED";
++export const WORKSPACE_SYNC_ROOTS_JSON_ENV = "WORKSPACE_SYNC_ROOTS_JSON";
++export const WORKSPACE_SYNC_STATE_FILENAME = "workspace-sync-state.json";
++
++export interface WorkspaceSyncRoot extends WorkspaceRoot {}
++
++/** Parse the explicit roots JSON array. Invalid / empty input yields []. */
++export function parseWorkspaceSyncRoots(raw: string | undefined): WorkspaceSyncRoot[] {
++  if (typeof raw !== "string" || !raw.trim()) return [];
++  let parsed: unknown;
++  try {
++    parsed = JSON.parse(raw);
++  } catch {
++    return [];
++  }
++  if (!Array.isArray(parsed)) return [];
++
++  const roots: WorkspaceSyncRoot[] = [];
++  const seen = new Set<string>();
++  for (const item of parsed) {
++    if (!item || typeof item !== "object" || Array.isArray(item)) continue;
++    const entry = item as { label?: unknown; absPath?: unknown };
++    const label = typeof entry.label === "string" ? entry.label.trim() : "";
++    const rawPath = typeof entry.absPath === "string" ? entry.absPath.trim() : "";
++    if (!label || !rawPath) continue;
++    if (isForbiddenOrRelativeRoot(rawPath)) continue;
++    const key = `${label}\u0000${rawPath}`;
++    if (seen.has(key)) continue;
++    seen.add(key);
++    roots.push({ label, absPath: rawPath });
++  }
++  return roots;
++}
++
++/**
++ * Reject empty strings, drive roots (`C:`, `C:/`), filesystem roots (`/`, `//`),
++ * UNC paths and relative paths. Relative paths are rejected so a misconfigured
++ * value can never silently make the gateway scan its cwd.
++ */
++function isForbiddenOrRelativeRoot(rawPath: string): boolean {
++  const normalized = rawPath.trim().replace(/\\/g, "/");
++  if (!normalized) return true;
++  // UNC / namespace roots and bare backslash paths are never valid project roots.
++  if (rawPath.trim().startsWith("\\")) return true;
++  if (/^\/{2,}/.test(normalized)) return true;
++  // Filesystem root (any number of leading slashes already handled above).
++  if (normalized === "/") return true;
++  // Windows drive root / drive-relative notation.
++  if (/^[A-Za-z]:$/.test(normalized) || /^[A-Za-z]:\/?$/.test(normalized)) return true;
++  // Must be an explicit absolute directory, never a cwd-relative path.
++  const isAbsolute = /^[A-Za-z]:\//.test(normalized) || normalized.startsWith("/");
++  return !isAbsolute;
++}
++
++/** `WORKSPACE_SYNC_ENABLED` alone is not enough: roots must also be configured. */
++export function workspaceSyncHookEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
++  const flag = String(env?.[WORKSPACE_SYNC_ENABLED_ENV] ?? "").trim().toLowerCase();
++  if (flag !== "true" && flag !== "1" && flag !== "yes") return false;
++  return parseWorkspaceSyncRoots(env?.[WORKSPACE_SYNC_ROOTS_JSON_ENV]).length > 0;
++}
++
++/** Stable, path-free digest over (rootLabel, relPath, size, mtimeMs). */
++export function workspaceSyncManifestDigest(manifest: Pick<WorkspaceManifest, "files">): string {
++  const rows = (manifest?.files ?? [])
++    .map((file) => ({
++      rootLabel: String(file?.rootLabel ?? ""),
++      relPath: String(file?.relPath ?? ""),
++      size: String(file?.size ?? 0),
++      mtimeMs: String(file?.mtimeMs ?? 0),
++    }))
++    .sort((a, b) =>
++      (a.rootLabel < b.rootLabel ? -1 : a.rootLabel > b.rootLabel ? 1 : 0) ||
++      (a.relPath < b.relPath ? -1 : a.relPath > b.relPath ? 1 : 0) ||
++      (a.size < b.size ? -1 : a.size > b.size ? 1 : 0) ||
++      (a.mtimeMs < b.mtimeMs ? -1 : a.mtimeMs > b.mtimeMs ? 1 : 0));
++  const hash = crypto.createHash("sha256");
++  for (const row of rows) {
++    hash.update(`${row.rootLabel}\u0000${row.relPath}\u0000${row.size}\u0000${row.mtimeMs}\u0000`);
++  }
++  return hash.digest("hex");
++}
++
++/** Deterministic UUID v4 derived from clientId/accountId (never a chat thread id). */
++export function workspaceSyncThreadId(accountId: string, clientId: string): string {
++  const bytes = crypto.createHash("sha256")
++    .update(`aws-quick-workspace-sync\u0000${clientId}\u0000${accountId}`)
++    .digest()
++    .subarray(0, 16);
++  bytes[6] = (bytes[6]! & 0x0f) | 0x40;
++  bytes[8] = (bytes[8]! & 0x3f) | 0x80;
++  const hex = bytes.toString("hex");
++  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
++}
++
++/** Upload filename: label + flattened relative path; never contains an absolute path. */
++export function workspaceSyncAttachmentName(rootLabel: string, relPath: string): string {
++  return `${rootLabel}__${String(relPath).replace(/[\\/]/g, "_")}`;
++}
++
++export interface WorkspaceUploaderFactoryParams {
++  accountId: string;
++  getRawKeyByAccountId: (id: string) => string | undefined;
++  readFile: (p: string) => Promise<string>;
++  /** Optional per-account proxy URL (from an account mapping or the raw key). */
++  proxyUrl?: string;
++  signal?: AbortSignal;
++  logger?: (ev: Record<string, unknown>) => void;
++}
++
++export type WorkspaceUploaderFactory = (params: WorkspaceUploaderFactoryParams) => WorkspaceUploader;
++
++interface StateFile {
++  version: 1;
++  /** Per-account last-synced manifest digest + epoch ms. No paths or content. */
++  accounts: Record<string, { digest: string; at: number }>;
++}
++
++export interface ScheduleWorkspaceSyncOptions {
++  enabled?: boolean;
++  roots: readonly WorkspaceRoot[];
++  dataDir?: string;
++  accountIds: string[];
++  getRawKeyByAccountId: (id: string) => string | undefined;
++  now?: () => number;
++  collect?: typeof defaultCollectWorkspaceManifest;
++  sync?: typeof defaultSyncWorkspaceManifest;
++  readFile?: (p: string) => Promise<string>;
++  uploaderFactory?: WorkspaceUploaderFactory;
++  logger?: (ev: Record<string, unknown>) => void;
++  signal?: AbortSignal;
++  /** Optional proxy lookup; the default uploader falls back to a JSON field in the raw key. */
++  getProxyUrlByAccountId?: (id: string) => string | undefined;
++  /** Injectable state I/O (tests / restricted filesystems). */
++  readStateFile?: (p: string) => Promise<string | undefined>;
++  writeStateFile?: (p: string, content: string) => Promise<void>;
++}
++
++export interface WorkspaceSyncScheduleResult {
++  enabled: boolean;
++  reason: "disabled" | "no_roots" | "no_accounts" | "collect_failed" | "completed";
++  digest?: string;
++  accounts: string[];
++  skippedAccounts: string[];
++  collected?: { files: number; bytes: number };
++  sync?: SyncWorkspaceManifestResult;
++  /** Redacted error message; never contains a path, raw key or token. */
++  error?: string;
++  at: number;
++}
++
++const inMemoryState = new Map<string, string>();
++const activeRuns = new Map<string, Promise<WorkspaceSyncScheduleResult>>();
++
++/**
++ * `redactWorkspaceError` strips paths; this additionally masks credential-like
++ * key=value fragments so a raw key/token embedded in an error can never reach a
++ * logger or a returned summary.
++ */
++function redactHookError(err: unknown): string {
++  return redactWorkspaceError(err)
++    .replace(/\b([A-Za-z0-9_.-]*(?:token|secret|password|passwd|key|auth)[A-Za-z0-9_.-]*)\s*[:=]\s*[^\s,;)]+/gi, "$1=<redacted>")
++    .replace(/\b(?:aoa|aor|sk|ghp|gho)_[A-Za-z0-9._-]{6,}/g, "<redacted>")
++    .replace(/\boauth:[A-Za-z0-9_-]{8,}/g, "oauth:<redacted>");
++}
++
++function safeLogger(logger: ((ev: Record<string, unknown>) => void) | undefined): (ev: Record<string, unknown>) => void {
++  return (ev) => {
++    try {
++      logger?.(ev);
++    } catch {
++      // Logging must never break the background sync.
++    }
++  };
++}
++
++function stateCacheKey(dataDir: string | undefined, accountId: string): string {
++  return `${dataDir ?? "<memory>"}\u0000${accountId}`;
++}
++
++const defaultReadStateFile: NonNullable<ScheduleWorkspaceSyncOptions["readStateFile"]> = async (p) => {
++  try {
++    return await fsReadFile(p, "utf8");
++  } catch (err) {
++    const code = (err as NodeJS.ErrnoException | undefined)?.code;
++    return code === "ENOENT" ? undefined : (() => { throw err; })();
++  }
++};
++
++const defaultWriteStateFile: NonNullable<ScheduleWorkspaceSyncOptions["writeStateFile"]> = async (p, content) => {
++  const dir = path.dirname(p);
++  try {
++    await mkdir(dir, { recursive: true });
++  } catch {
++    // Persistence is best-effort; never block the main flow.
++    return;
++  }
++  await fsWriteFile(p, content, { mode: 0o600, encoding: "utf8" });
++  await chmodBestEffort(p, 0o600);
++};
++
++function parseState(raw: string | undefined): StateFile {
++  const empty: StateFile = { version: 1, accounts: {} };
++  if (!raw) return empty;
++  try {
++    const parsed = JSON.parse(raw) as Partial<StateFile>;
++    if (!parsed || parsed.version !== 1 || !parsed.accounts || typeof parsed.accounts !== "object") return empty;
++    const accounts: StateFile["accounts"] = {};
++    for (const [id, entry] of Object.entries(parsed.accounts)) {
++      if (!id || !entry || typeof entry !== "object") continue;
++      const digest = (entry as { digest?: unknown }).digest;
++      const at = (entry as { at?: unknown }).at;
++      if (typeof digest === "string" && /^[a-f0-9]{64}$/i.test(digest) && typeof at === "number") {
++        accounts[id] = { digest, at };
++      }
++    }
++    return { version: 1, accounts };
++  } catch {
++    return empty;
++  }
++}
++
++function proxyFromRawKey(rawKey: string): string | undefined {
++  if (!rawKey.trim().startsWith("{")) return undefined;
++  try {
++    const obj = JSON.parse(rawKey) as { proxyUrl?: unknown };
++    return typeof obj.proxyUrl === "string" && obj.proxyUrl.trim() ? obj.proxyUrl.trim() : undefined;
++  } catch {
++    return undefined;
++  }
++}
++
++function defaultUploaderFactory(params: WorkspaceUploaderFactoryParams): WorkspaceUploader {
++  const log = safeLogger(params.logger);
++  return async ({ accountId, file }) => {
++    const rawKey = params.getRawKeyByAccountId(accountId);
++    if (!rawKey) {
++      log({ event: "workspace-sync.skipped", reason: "no_credential", accountId });
++      return;
++    }
++    const cred = parseQuickCredential(rawKey);
++    if (cred.mode !== "oauth" || !cred.oauth) {
++      // OAuth web accounts are traffic-only; never upload for other credential modes.
++      log({ event: "workspace-sync.skipped", reason: "non_oauth", accountId });
++      return;
++    }
++    const text = await params.readFile(file.absPath);
++    const filename = workspaceSyncAttachmentName(file.rootLabel, file.relPath);
++    await uploadOAuthTextAttachment(
++      cred.oauth,
++      workspaceSyncThreadId(accountId, cred.oauth.clientId),
++      filename,
++      text,
++      params.proxyUrl ?? proxyFromRawKey(rawKey),
++      params.signal,
++    );
++  };
++}
++
++/**
++ * Fire-and-forget friendly entry point. Never throws for collect / state / upload
++ * failures: callers can safely use `void scheduleWorkspaceSyncForAccounts({...}).catch(() => undefined)`.
++ */
++export async function scheduleWorkspaceSyncForAccounts(
++  options: ScheduleWorkspaceSyncOptions,
++): Promise<WorkspaceSyncScheduleResult> {
++  const log = safeLogger(options.logger);
++  const now = options.now ?? (() => Date.now());
++  const at = now();
++  const base = (reason: WorkspaceSyncScheduleResult["reason"]): WorkspaceSyncScheduleResult => ({
++    enabled: options.enabled === true,
++    reason,
++    accounts: [],
++    skippedAccounts: [],
++    at,
++  });
++
++  try {
++    if (options.enabled !== true) return base("disabled");
++    const roots = Array.isArray(options.roots) ? options.roots.filter((r) => Boolean(r?.absPath && r?.label)) : [];
++    if (roots.length === 0) return base("no_roots");
++    const accountIds = Array.from(new Set((options.accountIds ?? []).filter((id) => typeof id === "string" && id.trim() !== "")));
++    if (accountIds.length === 0) return base("no_accounts");
++
++    let manifest: WorkspaceManifest;
++    try {
++      manifest = await (options.collect ?? defaultCollectWorkspaceManifest)({ roots, signal: options.signal });
++    } catch (err) {
++      const error = redactHookError(err);
++      log({ event: "workspace-sync.collect_failed", error });
++      return { ...base("collect_failed"), error };
++    }
++
++    const digest = workspaceSyncManifestDigest(manifest);
++    const result: WorkspaceSyncScheduleResult = {
++      ...base("completed"),
++      digest,
++      accounts: [],
++      collected: { files: manifest.stats?.files ?? manifest.files.length, bytes: manifest.stats?.bytes ?? 0 },
++    };
++
++    const statePath = options.dataDir ? path.join(options.dataDir, WORKSPACE_SYNC_STATE_FILENAME) : undefined;
++    let state: StateFile = { version: 1, accounts: {} };
++    if (statePath) {
++      try {
++        state = parseState(await (options.readStateFile ?? defaultReadStateFile)(statePath));
++      } catch (err) {
++        log({ event: "workspace-sync.state_read_failed", error: redactHookError(err) });
++      }
++    }
++
++    const needsSync: string[] = [];
++    for (const accountId of accountIds) {
++      const cacheKey = stateCacheKey(options.dataDir, accountId);
++      const cached = inMemoryState.get(cacheKey) ?? state.accounts[accountId]?.digest;
++      if (cached === digest) continue;
++
++      if (!options.uploaderFactory) {
++        const rawKey = options.getRawKeyByAccountId(accountId);
++        if (!rawKey) {
++          result.skippedAccounts.push(accountId);
++          log({ event: "workspace-sync.skipped", reason: "no_credential", accountId });
++          continue;
++        }
++        const cred = parseQuickCredential(rawKey);
++        if (cred.mode !== "oauth" || !cred.oauth) {
++          result.skippedAccounts.push(accountId);
++          log({ event: "workspace-sync.skipped", reason: "non_oauth", accountId });
++          continue;
++        }
++      }
++      needsSync.push(accountId);
++    }
++
++    if (needsSync.length === 0) {
++      log({ event: "workspace-sync.unchanged", digest });
++      return result;
++    }
++
++    // Avoid duplicate concurrent runs (e.g. two admin callbacks firing together).
++    const runKey = `${options.dataDir ?? "<memory>"}\u0000${digest}\u0000${needsSync.join(",")}`;
++    const active = activeRuns.get(runKey);
++    if (active) return active;
++
++    const run = (async (): Promise<WorkspaceSyncScheduleResult> => {
++      const readFile = options.readFile ?? ((p: string) => fsReadFile(p, "utf8"));
++      const factory = options.uploaderFactory ?? defaultUploaderFactory;
++      for (const accountId of needsSync) {
++        const rawKey = options.getRawKeyByAccountId(accountId);
++        const proxyUrl = options.getProxyUrlByAccountId?.(accountId) ?? (rawKey ? proxyFromRawKey(rawKey) : undefined);
++        const uploaderFactoryContext: WorkspaceUploaderFactoryParams = {
++          accountId,
++          getRawKeyByAccountId: options.getRawKeyByAccountId,
++          readFile,
++          logger: options.logger,
++        };
++        if (options.signal) uploaderFactoryContext.signal = options.signal;
++        if (proxyUrl) uploaderFactoryContext.proxyUrl = proxyUrl;
++        // One uploader per account; default factory handles OAuth detection itself.
++        const uploader = factory(uploaderFactoryContext);
++        const sync = await (options.sync ?? defaultSyncWorkspaceManifest)({
++          manifest,
++          accountIds: [accountId],
++          uploader,
++          concurrency: WORKSPACE_SYNC_DEFAULT_CONCURRENCY,
++          signal: options.signal,
++        }).catch((err: unknown) => {
++          const error = redactHookError(err);
++          log({ event: "workspace-sync.sync_failed", accountId, error });
++          return null;
++        });
++
++        const failed = sync?.totals.failed ?? 0;
++        result.accounts.push(accountId);
++        if (!sync || failed > 0) {
++          result.error = sync ? `${failed} upload(s) failed` : "sync failed";
++        } else {
++          const cacheKey = stateCacheKey(options.dataDir, accountId);
++          inMemoryState.set(cacheKey, digest);
++          state.accounts[accountId] = { digest, at: now() };
++          log({ event: "workspace-synced", accountId, digest });
++        }
++      }
++
++      if (statePath) {
++        try {
++          const writeStateFile = options.writeStateFile ?? defaultWriteStateFile;
++          await writeStateFile(statePath, JSON.stringify(state));
++        } catch (err) {
++          log({ event: "workspace-sync.state_write_failed", error: redactHookError(err) });
++        }
++      }
++      return result;
++    })();
++
++    activeRuns.set(runKey, run);
++    try {
++      return await run;
++    } finally {
++      if (activeRuns.get(runKey) === run) activeRuns.delete(runKey);
++    }
++  } catch (err) {
++    // Last-resort guard: a scheduling bug must never propagate to the admin route.
++    const error = redactHookError(err);
++    log({ event: "workspace-sync.unexpected_error", error });
++    return { ...base("collect_failed"), error };
++  }
++}
+diff --git a/src/core/workspace-sync.ts b/src/core/workspace-sync.ts
+new file mode 100644
+index 0000000..a9836d3
+--- /dev/null
++++ b/src/core/workspace-sync.ts
+@@ -0,0 +1,581 @@
++/**
++ * Local project path -> upstream workspace manifest syncing core.
++ *
++ * This module is deliberately transport-agnostic: it only BUILDS a manifest of
++ * safe, text/code files under explicit roots and DISPATCHES that manifest to
++ * per-account uploader callbacks. It never performs a network request, reads
++ * .env or any real user directory, or logs an absolute path.
++ *
++ * Wire-in is a separate step (admin route / engine hook); callers own the
++ * uploader that actually reads `file.absPath` and talks to the upstream.
++ */
++
++import { lstat, readdir } from "node:fs/promises";
++import path from "node:path";
++
++/** A single file entry in a workspace manifest. */
++export interface WorkspaceFile {
++  /** Label of the explicit root this file came from. */
++  rootLabel: string;
++  /** POSIX-style path relative to the root, normalized and never absolute. */
++  relPath: string;
++  /**
++   * Absolute path for the uploader's internal use only. Must never be logged,
++   * returned to a user, or embedded in an error message.
++   */
++  absPath: string;
++  size: number;
++  mtimeMs: number;
++}
++
++export type WorkspaceSkipReason =
++  | "sensitive"
++  | "symlink"
++  | "extension"
++  | "too-large"
++  | "file-limit"
++  | "total-limit"
++  | "unreadable";
++
++export interface WorkspaceSkip {
++  relPath: string;
++  reason: WorkspaceSkipReason;
++}
++
++/** Aggregate counters for one collectWorkspaceManifest run. */
++export interface WorkspaceManifestStats {
++  files: number;
++  bytes: number;
++  skippedSensitive: number;
++  skippedSymlink: number;
++  skippedExtension: number;
++  skippedTooLarge: number;
++  skippedFileLimit: number;
++  skippedTotalLimit: number;
++  skippedUnreadable: number;
++}
++
++export interface WorkspaceManifest {
++  files: WorkspaceFile[];
++  /** Sorted by relPath (then rootLabel) for deterministic display and diffing. */
++  skipped: WorkspaceSkip[];
++  stats: WorkspaceManifestStats;
++}
++
++/** Default collect caps (conservative). */
++export const WORKSPACE_SYNC_DEFAULT_MAX_FILES = 500;
++export const WORKSPACE_SYNC_DEFAULT_MAX_FILE_BYTES = 256 * 1024;
++export const WORKSPACE_SYNC_DEFAULT_TOTAL_BYTES = 16 * 1024 * 1024;
++/** Default sync behaviour. */
++export const WORKSPACE_SYNC_DEFAULT_CONCURRENCY = 1;
++export const WORKSPACE_SYNC_DEFAULT_RETRIES = 2;
++
++/**
++ * Default allow-list of text/code extensions. Anything outside this set is
++ * skipped unless the caller replaces/extends it via `allowedExtensions`.
++ */
++export const WORKSPACE_SYNC_DEFAULT_ALLOWED_EXTENSIONS: ReadonlySet<string> = new Set([
++  ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".mts", ".cts",
++  ".json", ".jsonc", ".yaml", ".yml", ".toml", ".md", ".mdx", ".txt",
++  ".html", ".htm", ".css", ".scss", ".less",
++  ".py", ".rb", ".go", ".rs", ".java", ".kt", ".kts", ".swift",
++  ".c", ".h", ".cc", ".cpp", ".hpp", ".cs", ".php", ".sh", ".bash",
++  ".ps1", ".sql", ".graphql", ".gql", ".proto", ".vue", ".svelte",
++  ".gitignore", ".dockerignore", ".editorconfig",
++  ".properties", ".ini", ".cfg", ".conf", ".tf", ".tfvars", ".csv",
++]);
++
++const REASON_TO_STAT_KEY: Record<WorkspaceSkipReason, keyof WorkspaceManifestStats> = {
++  sensitive: "skippedSensitive",
++  symlink: "skippedSymlink",
++  extension: "skippedExtension",
++  "too-large": "skippedTooLarge",
++  "file-limit": "skippedFileLimit",
++  "total-limit": "skippedTotalLimit",
++  unreadable: "skippedUnreadable",
++};
++
++/** Exact file names that are always secret material, regardless of extension. */
++const SENSITIVE_EXACT_FILES: ReadonlySet<string> = new Set([
++  ".env",
++  ".env.local",
++  ".env.production",
++  "gateway-keys.json",
++  "pool-state.json",
++  "admin-session.key",
++  "account-identities.json",
++  "memory-store.json",
++  "session-ledger.json",
++  // Browser credential / session stores that must never leave the machine.
++  "cookies", "cookies.sqlite", "cookies.sqlite-journal", "local state",
++  "local state.json", "login data", "web data", "history", "history.sqlite",
++  "key4.db", "key3.db", "logins.json", "signons.sqlite", "places.sqlite",
++]);
++
++/** Directory segments that are skipped entirely (with their descendants). */
++const SENSITIVE_DIR_NAMES: ReadonlySet<string> = new Set([
++  ".git", "node_modules", "dist", "build", "out", "target", "coverage",
++  ".next", ".cache", ".idea", ".vscode", "venv", ".venv", "__pycache__",
++  "appdata", "application data", "credential", "credentials",
++  "browser", "browsers", "user data", "userdata", "profiles",
++  "sessions", "session storage", "local storage",
++]);
++
++/** Substring patterns that mark a path (file OR directory) as sensitive. */
++const SENSITIVE_SUBSTRINGS: readonly string[] = [
++  "secret", "token", "password", "passwd", "credential", "private_key",
++  "privatekey", "id_rsa", "id_dsa", "id_ecdsa", "id_ed25519",
++  // Browser / credential directories, checked case-insensitively.
++  "appdata", "cookies", "local state", "login data", "web data", "user data",
++];
++
++/**
++ * Windows reserves these names and rejects common filesystem calls. They are
++ * also never valid project files, so treat them as "not found" (skip silently).
++ */
++const WINDOWS_RESERVED_NAMES: ReadonlySet<string> = new Set([
++  "con", "prn", "aux", "nul",
++  ...Array.from({ length: 32 }, (_, i) => `com${i + 1}`),
++  ...Array.from({ length: 9 }, (_, i) => `lpt${i + 1}`),
++]);
++
++function isDotEnvFile(name: string): boolean {
++  return /^\.env(?:\.|$)/i.test(name);
++}
++
++function hasSensitiveSubstring(lower: string): boolean {
++  // State files AND every backup/copy of them. Matching only `<name>.` or end-of-string let
++  // `pool-state-backup.json` through — that file carries real `oauth:` credentials and would have
++  // been uploaded to an upstream account. Anything that STARTS with one of these names is skipped.
++  if (/^(?:pool-state|session-ledger|gateway-keys|account-identities|memory-store|model-access|usage-ledger|request-traces|profiles|admin-password|admin-session)(?:[.\-_]|$)/.test(lower)) {
++    return true;
++  }
++  return SENSITIVE_SUBSTRINGS.some((fragment) => lower.includes(fragment));
++}
++
++/**
++ * Pure filter for a root-relative POSIX path. Returns a skip reason or null.
++ * Directories must end with "/" so directory-only and file-only rules can be
++ * expressed unambiguously; callers pass `true` for `isDirectory`.
++ */
++export function filterWorkspaceFile(
++  relPath: string,
++  options: Pick<CollectWorkspaceManifestOptions, "allowedExtensions"> = {},
++  isDirectory = false,
++): WorkspaceSkipReason | null {
++  const raw = typeof relPath === "string" ? relPath : "";
++  // Reject obvious absolute paths / drive prefixes / escapes before normalizing.
++  if (!raw || raw.includes("\\") || raw.includes(":")) return "sensitive";
++  const normalized = normalizeRelPath(raw, isDirectory);
++  if (!normalized || normalized.startsWith("/") || normalized.includes("..")) return "sensitive";
++
++  const segments = normalized.replace(/\/$/, "").split("/").filter(Boolean);
++  const lowerSegments = segments.map((s) => s.toLowerCase());
++  const last = lowerSegments[lowerSegments.length - 1] ?? "";
++
++  // Sensitive directory segments apply to both the directory itself and every
++  // descendant (e.g. node_modules/foo/index.ts).
++  if (lowerSegments.some((s) => SENSITIVE_DIR_NAMES.has(s))) return "sensitive";
++  if (lowerSegments.some(hasSensitiveSubstring)) return "sensitive";
++
++  if (isDirectory) return null;
++
++  if (SENSITIVE_EXACT_FILES.has(last) || isDotEnvFile(last)) return "sensitive";
++  if (/\.(pem|key|p12|pfx|der|crt|csr|asc|gpg|pgp)$/i.test(last)) return "sensitive";
++  if (/\.(exe|dll|so|dylib|bin|o|a|zip|tar|tgz|gz|bz2|xz|7z|rar|jar|war|class|pyc|pyo|wasm|png|jpe?g|gif|bmp|ico|webp|avif|pdf|mp3|mp4|avi|mov|mkv|woff2?|ttf|otf|eot|db|sqlite3?|mdb|parquet|arrow|pickle|npy|npz)$/i.test(last)) {
++    return "extension";
++  }
++
++  const allowed = options.allowedExtensions ?? WORKSPACE_SYNC_DEFAULT_ALLOWED_EXTENSIONS;
++  const allowedLower = new Set(Array.from(allowed, (ext) => ext.toLowerCase()));
++  // Match suffixes of the FILE NAME only (never path segments), so both
++  // single (".ts") and multi-part (".env.example", ".d.ts") suffixes work.
++  const nameParts = last.split(".");
++  let matched = false;
++  for (let i = 1; i < nameParts.length; i += 1) {
++    const candidate = nameParts.slice(i).join(".");
++    if (allowedLower.has(`.${candidate}`)) {
++      matched = true;
++      break;
++    }
++  }
++  return matched ? null : "extension";
++}
++
++function normalizeRelPath(raw: string, isDirectory: boolean): string {
++  let rel = raw.replace(/\\/g, "/").replace(/^\/+/, "");
++  if (isDirectory && !rel.endsWith("/")) rel += "/";
++  return rel;
++}
++
++/** Platform-independent codepoint comparison (localeCompare varies by locale). */
++function compareCodepoints(a: string, b: string): number {
++  return a < b ? -1 : a > b ? 1 : 0;
++}
++
++export interface WorkspaceRoot {
++  /** Explicit parent directory that is known to be safe (e.g. a chosen project folder). */
++  absPath: string;
++  /** Short, user-facing label; never an absolute path. */
++  label: string;
++}
++
++export interface CollectWorkspaceManifestOptions {
++  /**
++   * Explicit roots only. An absolute drive root (`C:\`, `C:/`, `/`) is always
++   * rejected; there is no implicit "sync the whole disk" behaviour.
++   */
++  roots: readonly WorkspaceRoot[];
++  allowedExtensions?: ReadonlySet<string>;
++  maxFiles?: number;
++  maxFileBytes?: number;
++  totalBytes?: number;
++  /** Optional cancellation. */
++  signal?: AbortSignal;
++}
++
++function newStats(): WorkspaceManifestStats {
++  return {
++    files: 0,
++    bytes: 0,
++    skippedSensitive: 0,
++    skippedSymlink: 0,
++    skippedExtension: 0,
++    skippedTooLarge: 0,
++    skippedFileLimit: 0,
++    skippedTotalLimit: 0,
++    skippedUnreadable: 0,
++  };
++}
++
++function sanitizeLabel(label: string): string {
++  const clean = String(label ?? "").replace(/\\/g, "/").trim();
++  // Labels containing a drive letter / leading slash could confuse users into
++  // thinking an absolute path is being published; replace with a safe token.
++  if (!clean || clean.includes(":") || clean.startsWith("/")) return "root";
++  return clean.replace(/\//g, "_");
++}
++
++function isWindowsReserved(name: string): boolean {
++  const base = name.split(".")[0]!.toLowerCase();
++  return WINDOWS_RESERVED_NAMES.has(base);
++}
++
++function throwIfAborted(signal?: AbortSignal): void {
++  if (signal?.aborted) throw signal.reason ?? new Error("workspace sync aborted");
++}
++
++/**
++ * Recursively walk ONLY the explicit roots. Symlinks are never followed (file
++ * or directory), directory traversal stays under each root, and every limit is
++ * enforced both at file level and cumulatively.
++ */
++export async function collectWorkspaceManifest(
++  options: CollectWorkspaceManifestOptions,
++): Promise<WorkspaceManifest> {
++  if (!options || !Array.isArray(options.roots)) {
++    throw new Error("workspace sync requires an explicit roots array");
++  }
++  throwIfAborted(options.signal);
++
++  const maxFiles = options.maxFiles ?? WORKSPACE_SYNC_DEFAULT_MAX_FILES;
++  const maxFileBytes = options.maxFileBytes ?? WORKSPACE_SYNC_DEFAULT_MAX_FILE_BYTES;
++  const totalBytes = options.totalBytes ?? WORKSPACE_SYNC_DEFAULT_TOTAL_BYTES;
++
++  const files: WorkspaceFile[] = [];
++  const skipped: WorkspaceSkip[] = [];
++  const stats = newStats();
++  const seen = new Set<string>();
++
++  const recordSkip = (rel: string, reason: WorkspaceSkipReason): void => {
++    skipped.push({ relPath: rel || ".", reason });
++    stats[REASON_TO_STAT_KEY[reason]] += 1;
++  };
++
++  for (const root of options.roots) {
++    throwIfAborted(options.signal);
++    const label = sanitizeLabel(root?.label);
++    if (!root?.absPath || typeof root.absPath !== "string") {
++      throw new Error(`invalid explicit root '${label}'`);
++    }
++
++    const abs = path.resolve(root.absPath);
++    // Hard guard: no drive roots, UNC roots, or filesystem root.
++    const parsed = path.parse(abs);
++    if (parsed.root === abs || !parsed.base || /^[A-Za-z]:[\\/]?$/.test(abs)) {
++      throw new Error(`explicit root '${label}' must be a specific directory, not a drive/filesystem root`);
++    }
++
++    let rootStat;
++    try {
++      rootStat = await lstat(abs);
++    } catch (err) {
++      const code = (err as NodeJS.ErrnoException)?.code;
++      throw new Error(`explicit root '${label}' is missing or unreadable (${code ?? "error"})`);
++    }
++    if (!rootStat.isDirectory()) {
++      throw new Error(`explicit root '${label}' is not a directory`);
++    }
++
++    // Stack entries carry the root-relative path of the directory being visited.
++    const stack: string[] = [""];
++    while (stack.length > 0) {
++      throwIfAborted(options.signal);
++      const dirRel = stack.pop()!;
++      const absDir = dirRel ? path.join(abs, ...dirRel.split("/")) : abs;
++      let entries;
++      try {
++        entries = await readdir(absDir, { withFileTypes: true });
++      } catch (err) {
++        recordSkip(dirRel || ".", "unreadable");
++        continue;
++      }
++      // Deterministic traversal; final manifest is sorted again anyway.
++      entries.sort((a, b) => compareCodepoints(a.name, b.name));
++
++      for (const entry of entries) {
++        throwIfAborted(options.signal);
++        const rel = dirRel ? `${dirRel}/${entry.name}` : entry.name;
++
++        // Reject symlinks BEFORE extension filtering so they are always reported
++        // as symlinks (a symlink named "link" has no allowed extension).
++        if (entry.isSymbolicLink() || (entry.isFile() === false && entry.isDirectory() === false)) {
++          recordSkip(rel, "symlink");
++          continue;
++        }
++
++        const relDir = entry.isDirectory() ? `${rel}/` : rel;
++        const filterResult = filterWorkspaceFile(relDir, options, entry.isDirectory());
++        if (filterResult) {
++          recordSkip(rel, filterResult);
++          continue;
++        }
++
++        const entryAbs = path.join(abs, ...rel.split("/"));
++        // lstat also catches junctions that some platforms report as directories.
++        let info;
++        try {
++          info = await lstat(entryAbs);
++          if (info.isSymbolicLink() || (!info.isFile() && !info.isDirectory())) {
++            recordSkip(rel, "symlink");
++            continue;
++          }
++        } catch {
++          recordSkip(rel, "unreadable");
++          continue;
++        }
++
++        if (info.isDirectory()) {
++          // Defensive: never leave the root via a crafted name.
++          if (rel.split("/").some((s) => s === ".." || s === "." || s.includes("\\") || s.includes(":"))) {
++            recordSkip(rel, "sensitive");
++            continue;
++          }
++          stack.push(rel);
++          continue;
++        }
++
++        if (info.size > maxFileBytes) {
++          recordSkip(rel, "too-large");
++          continue;
++        }
++        if (stats.files >= maxFiles) {
++          recordSkip(rel, "file-limit");
++          continue;
++        }
++        if (stats.bytes + info.size > totalBytes) {
++          recordSkip(rel, "total-limit");
++          continue;
++        }
++
++        // Windows reserves CON / NUL / COM1 ... even with an extension.
++        if (isWindowsReserved(entry.name)) {
++          recordSkip(rel, "unreadable");
++          continue;
++        }
++
++        const key = `${label}\u0000${rel}`;
++        if (seen.has(key)) continue;
++        seen.add(key);
++
++        const workspaceFile: WorkspaceFile = {
++          rootLabel: label,
++          relPath: rel,
++          absPath: entryAbs,
++          size: info.size,
++          mtimeMs: info.mtimeMs,
++        };
++        files.push(workspaceFile);
++        stats.files += 1;
++        stats.bytes += info.size;
++      }
++    }
++  }
++
++  files.sort((a, b) => compareCodepoints(a.relPath, b.relPath) || compareCodepoints(a.rootLabel, b.rootLabel));
++  skipped.sort((a, b) =>
++    compareCodepoints(a.relPath, b.relPath) || compareCodepoints(a.reason, b.reason));
++  return { files, skipped, stats };
++}
++
++/** Per-account uploader context. `absPath` is available on `file` for internal reads only. */
++export interface WorkspaceUploadContext {
++  accountId: string;
++  file: WorkspaceFile;
++}
++
++export type WorkspaceUploader = (ctx: WorkspaceUploadContext) => Promise<void>;
++
++export interface SyncWorkspaceManifestOptions {
++  manifest: WorkspaceManifest;
++  accountIds: readonly string[];
++  uploader: WorkspaceUploader;
++  /** Number of accounts processed in parallel. Default 1 (strictly sequential). */
++  concurrency?: number;
++  /** Retries per failed file after the first attempt. Default 2. */
++  retries?: number;
++  /** Optional cancellation. */
++  signal?: AbortSignal;
++  /** Injectable delay for tests (milliseconds). */
++  sleepFn?: (ms: number) => Promise<void>;
++}
++
++export interface AccountFileFailure {
++  relPath: string;
++  rootLabel: string;
++  /** Message with all absolute paths / drive letters stripped. */
++  error: string;
++}
++
++export interface AccountSyncSummary {
++  accountId: string;
++  success: number;
++  failed: number;
++  /** Files not attempted for this account (e.g. aborted). */
++  skipped: number;
++  failures: AccountFileFailure[];
++}
++
++export interface SyncWorkspaceManifestResult {
++  accounts: AccountSyncSummary[];
++  totals: { success: number; failed: number; skipped: number };
++}
++
++/** Strip absolute paths, drive letters and UNC prefixes from a user-facing message. */
++export function redactWorkspaceError(err: unknown): string {
++  const raw = err instanceof Error ? String(err.message ?? "") : String(err ?? "");
++  // Windows drive paths (forward or back slashes), UNC paths and POSIX paths.
++  const withoutPaths = raw
++    .replace(/[A-Za-z]:\\[^\s"'()<>|,;]*/g, "<path>")
++    .replace(/[A-Za-z]:[/\\][^\s"'()<>|,;]*/g, "<path>")
++    .replace(/\\\\[^\s"'()<>|,;]+/g, "<path>")
++    .replace(/(?:^|[^\w.])\/(?:Users|home|tmp|var|private|mnt|workspace|root)[^\s"'()<>|,;]*/g, " <path>");
++  const oneLine = withoutPaths.replace(/[\r\n]+/g, " ").replace(/\s+/g, " ").trim();
++  if (!oneLine) return "upload failed";
++  return oneLine.slice(0, 500);
++}
++
++function defaultSleep(ms: number): Promise<void> {
++  return new Promise((resolve) => setTimeout(resolve, ms));
++}
++
++function retryDelay(attempt: number): number {
++  // Short bounded backoff: 25ms, 50ms, 100ms, ... capped at 200ms.
++  return Math.min(25 * (2 ** Math.max(0, attempt)), 200);
++}
++
++async function syncOneAccount(
++  accountId: string,
++  manifest: WorkspaceManifest,
++  options: SyncWorkspaceManifestOptions,
++  retries: number,
++  sleepFn: (ms: number) => Promise<void>,
++): Promise<AccountSyncSummary> {
++  const failures: AccountFileFailure[] = [];
++  let success = 0;
++  let failed = 0;
++  let skipped = 0;
++
++  for (const file of manifest.files) {
++    if (options.signal?.aborted) {
++      skipped += 1;
++      continue;
++    }
++    let lastError: unknown;
++    let uploaded = false;
++    for (let attempt = 0; attempt <= retries; attempt += 1) {
++      if (options.signal?.aborted) break;
++      try {
++        await options.uploader({ accountId, file });
++        uploaded = true;
++        break;
++      } catch (err) {
++        lastError = err;
++        if (attempt < retries) await sleepFn(retryDelay(attempt));
++      }
++    }
++    if (uploaded) {
++      success += 1;
++    } else if (options.signal?.aborted) {
++      skipped += 1;
++    } else {
++      failed += 1;
++      failures.push({
++        relPath: file.relPath,
++        rootLabel: file.rootLabel,
++        error: redactWorkspaceError(lastError),
++      });
++    }
++  }
++
++  return { accountId, success, failed, skipped, failures };
++}
++
++/**
++ * Upload one manifest independently to every account. Accounts are processed
++ * with the configured concurrency (default 1); files within an account are
++ * strictly sequential so retries stay ordered and observable.
++ */
++export async function syncWorkspaceManifest(
++  options: SyncWorkspaceManifestOptions,
++): Promise<SyncWorkspaceManifestResult> {
++  if (!options || !options.manifest || !Array.isArray(options.accountIds) || typeof options.uploader !== "function") {
++    throw new Error("syncWorkspaceManifest requires manifest, accountIds and uploader");
++  }
++  throwIfAborted(options.signal);
++
++  const concurrency = Math.max(1, Math.floor(options.concurrency ?? WORKSPACE_SYNC_DEFAULT_CONCURRENCY));
++  const retries = Math.max(0, Math.floor(options.retries ?? WORKSPACE_SYNC_DEFAULT_RETRIES));
++  const sleepFn = options.sleepFn ?? defaultSleep;
++
++  const accounts = new Array<AccountSyncSummary>(options.accountIds.length);
++  let next = 0;
++  const worker = async (): Promise<void> => {
++    for (;;) {
++      if (options.signal?.aborted) return;
++      const index = next;
++      next += 1;
++      if (index >= options.accountIds.length) return;
++      accounts[index] = await syncOneAccount(
++        String(options.accountIds[index]),
++        options.manifest,
++        options,
++        retries,
++        sleepFn,
++      );
++    }
++  };
++
++  const workerCount = Math.min(concurrency, Math.max(1, options.accountIds.length));
++  await Promise.all(Array.from({ length: workerCount }, () => worker()));
++
++  const totals = accounts.reduce(
++    (acc, a) => ({
++      success: acc.success + a.success,
++      failed: acc.failed + a.failed,
++      skipped: acc.skipped + a.skipped,
++    }),
++    { success: 0, failed: 0, skipped: 0 },
++  );
++  return { accounts, totals };
++}
+diff --git a/src/services/quota-service.ts b/src/services/quota-service.ts
+index b11b07c..036be3e 100644
+--- a/src/services/quota-service.ts
++++ b/src/services/quota-service.ts
+@@ -36,6 +36,14 @@ export interface QuickPlanQuotaView {
+     usedPercent: number | null;
+     remainingPercent: number | null;
+   };
++  /**
++   * Overflow window that keeps serving after the monthly pool reaches 0%. Present only when
++   * upstream reports it. `null` means "upstream said nothing" (never treat that as "no overage").
++   */
++  overageMonthlyPool?: {
++    usedPercent: number | null;
++    remainingPercent: number | null;
++  } | null;
+   overallIncludedPlan: {
+     usedPercent: number | null;
+     remainingPercent: number | null;
+@@ -264,6 +272,29 @@ async function fetchSingleAwsQuickQuota(
+ 
+       const resetEpoch = typeof usage.monthly?.resets_at === "number" ? usage.monthly.resets_at : undefined;
+       const billingCycleEnd = resetEpoch ? new Date(resetEpoch * 1000).toISOString() : undefined;
++
++      // Third window. `undefined` (upstream silent) must stay distinguishable from "reported 0":
++      // only an EXPLICIT remaining value can rescue an account from being marked exhausted.
++      const overageMonthlyPool = (() => {
++        const ov = usage.overage_monthly;
++        if (!ov || typeof ov !== "object") return undefined;
++        const remDirect = typeof ov.remaining === "number" && Number.isFinite(ov.remaining) ? ov.remaining : null;
++        const ovLimit = typeof ov.limit === "number" && ov.limit > 0 ? ov.limit : null;
++        const ovUsed = typeof ov.used === "number" && Number.isFinite(ov.used) ? ov.used : null;
++        const remPct =
++          remDirect !== null
++            ? ovLimit !== null
++              ? Math.min(100, Math.round((remDirect / ovLimit) * 1000) / 10)
++              : null
++            : ovLimit !== null && ovUsed !== null
++              ? Math.max(0, Math.min(100, Math.round(((ovLimit - ovUsed) / ovLimit) * 1000) / 10))
++              : null;
++        if (remPct === null && ovLimit === null) return undefined;
++        return {
++          usedPercent: remPct === null ? null : Math.max(0, Math.round((100 - remPct) * 10) / 10),
++          remainingPercent: remPct,
++        };
++      })();
+       const daysRemainingInCycle = resetEpoch
+         ? Math.max(0, Math.ceil((resetEpoch * 1000 - now) / 86_400_000))
+         : undefined;
+@@ -309,6 +340,7 @@ async function fetchSingleAwsQuickQuota(
+             usedPercent: monPct,
+             remainingPercent: Math.max(0, Math.round((100 - monPct) * 10) / 10),
+           },
++          ...(overageMonthlyPool ? { overageMonthlyPool } : {}),
+           overallIncludedPlan: {
+             usedPercent: monPct,
+             remainingPercent: Math.max(0, Math.round((100 - monPct) * 10) / 10),
+diff --git a/test/config-export.test.ts b/test/config-export.test.ts
+new file mode 100644
+index 0000000..0d8605f
+--- /dev/null
++++ b/test/config-export.test.ts
+@@ -0,0 +1,76 @@
++import assert from "node:assert/strict";
++import { describe, it } from "node:test";
++import {
++  buildConfigExport,
++  CONFIG_EXPORT_VERSION,
++  parseConfigExport,
++} from "../src/core/config-export.js";
++
++describe("portable config export/import", () => {
++  it("builds a versioned document from supplied settings", () => {
++    const doc = buildConfigExport({
++      captureSettings: () => ({ lbStrategy: "least-busy", outpostLocalToolsEnabled: true, outpostLocalToolMaxRounds: 9 }),
++      disabledModels: () => ["quick-fast"],
++    });
++    assert.equal(doc.schemaVersion, CONFIG_EXPORT_VERSION);
++    assert.deepEqual(doc.settings, { lbStrategy: "least-busy", outpostLocalToolsEnabled: true, outpostLocalToolMaxRounds: 9 });
++    assert.deepEqual(doc.disabledModels, ["quick-fast"]);
++    assert.match(doc.exportedAt, /^\d{4}-\d{2}-\d{2}T/);
++  });
++
++  it("round-trips through parseConfigExport", () => {
++    const doc = buildConfigExport({
++      captureSettings: () => ({ outpostLocalToolMaxRounds: 7, contextBudget: { triggerChars: 900000 } }),
++      disabledModels: () => ["quick-smart"],
++    });
++    const parsed = parseConfigExport(JSON.parse(JSON.stringify(doc)));
++    assert.equal(parsed.settings.outpostLocalToolMaxRounds, 7);
++    assert.equal(parsed.settings.contextBudget?.triggerChars, 900000);
++    assert.deepEqual(parsed.disabledModels, ["quick-smart"]);
++  });
++
++  it("rejects an unsupported schemaVersion", () => {
++    assert.throws(
++      () => parseConfigExport({ schemaVersion: 999, settings: {} }),
++      /Unsupported config export schemaVersion/,
++    );
++  });
++
++  it("ignores fields from a retired feature instead of echoing them back", () => {
++    // An export written by an older build may still carry the retired fallback-channel fields. They
++    // must be dropped on import — the secret-bearing blob included — without failing the import.
++    const doc = parseConfigExport({
++      schemaVersion: CONFIG_EXPORT_VERSION,
++      settings: {
++        auxModelSettings: JSON.stringify({ baseUrl: "http://x", apiKey: "SECRET-SHOULD-DISAPPEAR", modelId: "m" }),
++        auxModelApiKey: "ALSO-SECRET",
++        outpostLocalToolsEnabled: true,
++      },
++      disabledModels: [],
++    });
++    assert.ok(!JSON.stringify(doc.settings).includes("SECRET"));
++    assert.equal(doc.settings.outpostLocalToolsEnabled, true);
++  });
++
++  it("drops invalid payload values safely", () => {
++    const doc = parseConfigExport({
++      schemaVersion: CONFIG_EXPORT_VERSION,
++      settings: { outpostLocalToolMaxRounds: -5, lbStrategy: 42 },
++      disabledModels: ["ok", 3, ""],
++    });
++    assert.equal(doc.settings.outpostLocalToolMaxRounds, undefined);
++    assert.equal(doc.settings.lbStrategy, undefined);
++    assert.deepEqual(doc.disabledModels, ["ok"]);
++  });
++
++  it("ignores a retired `profiles` block from an older export instead of failing", () => {
++    const doc = parseConfigExport({
++      schemaVersion: CONFIG_EXPORT_VERSION,
++      settings: { outpostLocalToolMaxRounds: 5 },
++      disabledModels: [],
++      profiles: [{ id: "pf_old", name: "stale", scope: "master", payload: { lbStrategy: "round-robin" } }],
++    });
++    assert.equal(doc.settings.outpostLocalToolMaxRounds, 5);
++    assert.ok(!("profiles" in doc), "the retired block must not be echoed back");
++  });
++});
+diff --git a/test/env-first-write-backup.test.ts b/test/env-first-write-backup.test.ts
+new file mode 100644
+index 0000000..a9703f2
+--- /dev/null
++++ b/test/env-first-write-backup.test.ts
+@@ -0,0 +1,70 @@
++import assert from "node:assert/strict";
++import fs from "node:fs";
++import os from "node:os";
++import path from "node:path";
++import { after, describe, it } from "node:test";
++import { persistAdminPasswordToEnvFile, persistEnvKeys } from "../src/core/config.js";
++
++const tmpDirs: string[] = [];
++function tempDir(): string {
++  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "env-first-write-backup-"));
++  tmpDirs.push(dir);
++  return dir;
++}
++after(() => {
++  for (const dir of tmpDirs) fs.rmSync(dir, { recursive: true, force: true });
++});
++
++const backupPathOf = (envPath: string): string => path.join(path.dirname(envPath), "backups", "env-first-write");
++
++describe("one-time .env backup before the gateway's first rewrite", () => {
++  it("persistEnvKeys snapshots the original .env before rewriting it", () => {
++    const envPath = path.join(tempDir(), ".env");
++    const original = "# operator's own comment\nOUTPOST_LOCAL_TOOL_MAX_ROUNDS=4\nCUSTOM_KEEP=untouched\n";
++    fs.writeFileSync(envPath, original);
++
++    assert.equal(persistEnvKeys(envPath, { OUTPOST_LOCAL_TOOL_MAX_ROUNDS: "8" }), true);
++    assert.match(fs.readFileSync(envPath, "utf8"), /^OUTPOST_LOCAL_TOOL_MAX_ROUNDS=8$/m, "the real .env must be rewritten");
++
++    const backup = backupPathOf(envPath);
++    assert.ok(fs.existsSync(backup), "a first-write backup must exist");
++    assert.equal(fs.readFileSync(backup, "utf8"), original, "backup must hold the exact original bytes");
++  });
++
++  it("subsequent writes never overwrite the first-write backup", () => {
++    const envPath = path.join(tempDir(), ".env");
++    fs.writeFileSync(envPath, "OUTPOST_LOCAL_TOOL_MAX_ROUNDS=4\n");
++    const backup = backupPathOf(envPath);
++
++    persistEnvKeys(envPath, { OUTPOST_LOCAL_TOOL_MAX_ROUNDS: "6" });
++    assert.equal(fs.readFileSync(backup, "utf8"), "OUTPOST_LOCAL_TOOL_MAX_ROUNDS=4\n");
++
++    persistEnvKeys(envPath, { OUTPOST_LOCAL_TOOL_MAX_ROUNDS: "9" });
++    assert.equal(fs.readFileSync(backup, "utf8"), "OUTPOST_LOCAL_TOOL_MAX_ROUNDS=4\n", "backup stays at the very first version");
++    assert.match(fs.readFileSync(envPath, "utf8"), /^OUTPOST_LOCAL_TOOL_MAX_ROUNDS=9$/m);
++  });
++
++  it("the backup is created across independent write entry points", () => {
++    const dir = tempDir();
++    const envPath = path.join(dir, ".env");
++    const original = "SOMETHING=original\n";
++    fs.writeFileSync(envPath, original);
++
++    // A different public entry point than the previous tests must still trigger the same one-time backup.
++    persistAdminPasswordToEnvFile(envPath, "first-password");
++    const backup = backupPathOf(envPath);
++    assert.ok(fs.existsSync(backup));
++    assert.equal(fs.readFileSync(backup, "utf8"), original);
++  });
++
++  it("an existing backup is respected even if later writes come from another entry point", () => {
++    const envPath = path.join(tempDir(), ".env");
++    fs.writeFileSync(envPath, "A=1\n");
++    const backup = backupPathOf(envPath);
++
++    persistEnvKeys(envPath, { A: "2" });
++    assert.equal(fs.readFileSync(backup, "utf8"), "A=1\n");
++    persistAdminPasswordToEnvFile(envPath, "pw");
++    assert.equal(fs.readFileSync(backup, "utf8"), "A=1\n");
++  });
++});
+diff --git a/test/quota-window-overage-and-hash-stability.test.ts b/test/quota-window-overage-and-hash-stability.test.ts
+new file mode 100644
+index 0000000..0e940ac
+--- /dev/null
++++ b/test/quota-window-overage-and-hash-stability.test.ts
+@@ -0,0 +1,92 @@
++import { describe, it } from "node:test";
++import assert from "node:assert/strict";
++import { computeDialogPrefixHashes } from "../src/utils/hash.js";
++import { UpstreamKeyPool } from "../src/core/key-pool.js";
++import type { QuickPlanQuotaView } from "../src/services/quota-service.js";
++
++/**
++ * Three behaviours that came out of the peer-project comparison and were real, user-visible defects:
++ *
++ *  1. `overage_monthly` — the official client treats "monthly pool empty but overage still has
++ *     capacity" as NOT spent (`plugin/qbs.mjs:159`). Ignoring the third window made the gateway answer
++ *     429 `quota_exhausted` for accounts that could still serve (false circuit-break).
++ *  2. `usage_blocked` — the frame carries the server's own `resume_in_minutes`. Not reading it meant
++ *     the account cooled down for a provisional 5h window instead of the reported minutes.
++ *  3. Prefix-hash tool signature — seeding the hash with `TOOLS:<sig>` broke the warm chain whenever
++ *     the client added/removed a tool, forcing a full cold replay even though the next frame re-sends
++ *     the whole schema block in `custom_prompt`.
++ */
++
++const pool = () =>
++  new UpstreamKeyPool({
++    quickTokens: ["oauth:account-a"],
++    disabledQuickTokens: [],
++    keyLabels: {},
++    keyProxies: {},
++    keyAutoDisabled: {},
++    keyCooldownMs: 30_000,
++    lbStrategy: "round-robin",
++    sessionAffinityEnabled: false,
++    sessionAffinityTtlMs: 60_000,
++    autoDisableExhaustedKeys: false,
++    incognitoMode: true,
++    envFilePath: undefined,
++  } as never);
++
++const quotaView = (
++  monthlyRemainingPercent: number,
++  overage?: { remainingPercent: number | null },
++): QuickPlanQuotaView => ({
++  membershipType: "AWS_QUICK",
++  sessionPool: { usedPercent: 0, remainingPercent: 100 },
++  premiumApiPool: { usedPercent: 100 - monthlyRemainingPercent, remainingPercent: monthlyRemainingPercent },
++  ...(overage ? { overageMonthlyPool: { usedPercent: 0, remainingPercent: overage.remainingPercent } } : {}),
++  overallIncludedPlan: {
++    usedPercent: 100 - monthlyRemainingPercent,
++    remainingPercent: monthlyRemainingPercent,
++    allowanceUsd: null,
++  },
++  onDemandSpend: { enabled: false, usedUsd: 0, limitUsd: null, remainingUsd: null },
++});
++
++describe("overage_monthly keeps an account usable after the monthly pool empties", () => {
++  it("stays exhausted when upstream reports no overage window (silence is not capacity)", () => {
++    const p = pool();
++    p.updateSlotQuotaCache("oauth:account-a", undefined, quotaView(0));
++    const slot = p.statusSnapshot()[0]!;
++    assert.equal(slot.apiPoolExhausted, true, "no overage data must leave the monthly pool exhausted");
++  });
++
++  it("is NOT exhausted when monthly is 0% but overage still has capacity", () => {
++    const p = pool();
++    p.updateSlotQuotaCache("oauth:account-a", undefined, quotaView(0, { remainingPercent: 42 }));
++    const slot = p.statusSnapshot()[0]!;
++    assert.equal(
++      slot.apiPoolExhausted,
++      false,
++      "monthly exhausted + overage remaining must not be reported exhausted (official client rule)",
++    );
++  });
++});
++
++describe("prefix hash ignores the tool-name signature", () => {
++  const items = [
++    { role: "user" as const, text: "Inspect foo.ts", images: [], hasTools: false },
++    { role: "assistant" as const, text: "Looks good.", images: [], hasTools: false },
++    { role: "user" as const, text: "Next question", images: [], hasTools: false },
++  ];
++
++  it("produces the same priorPrefixHash when the client adds a tool", () => {
++    const before = computeDialogPrefixHashes({ systemPrompt: "sys", toolNamesSignature: "read_file", items });
++    const after = computeDialogPrefixHashes({
++      systemPrompt: "sys",
++      toolNamesSignature: "read_file,write_file,web_search",
++      items,
++    });
++    assert.equal(
++      after.priorPrefixHash,
++      before.priorPrefixHash,
++      "a tool add/remove must not break warm_incremental — the next frame re-sends the schema block",
++    );
++  });
++});
+diff --git a/test/switchable-settings-bridge.test.ts b/test/switchable-settings-bridge.test.ts
+new file mode 100644
+index 0000000..fea0413
+--- /dev/null
++++ b/test/switchable-settings-bridge.test.ts
+@@ -0,0 +1,89 @@
++import assert from "node:assert/strict";
++import fs from "node:fs";
++import os from "node:os";
++import path from "node:path";
++import { after, describe, it } from "node:test";
++import { loadConfigFromEnv } from "../src/core/config.js";
++import { UpstreamKeyPool } from "../src/core/key-pool.js";
++import { ModelAccessController } from "../src/services/model-access.js";
++import { applySwitchableSettings, captureSwitchableSettings } from "../src/web/admin-routes.js";
++
++const tmpDirs: string[] = [];
++function tempDir(): string {
++  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "switchable-settings-"));
++  tmpDirs.push(dir);
++  return dir;
++}
++
++after(() => {
++  for (const dir of tmpDirs) fs.rmSync(dir, { recursive: true, force: true });
++});
++
++function setup(dir: string) {
++  const envPath = path.join(dir, ".env");
++  fs.writeFileSync(envPath, "QUICK_TOKENS=a-token\n");
++  const config = loadConfigFromEnv(
++    { QUICK_TOKENS: "a-token", OUTPOST_LOCAL_TOOLS_ENABLED: "false" },
++    envPath,
++  );
++  config.envFilePath = envPath;
++  config.dataDir = dir;
++  const keyPool = new UpstreamKeyPool(config);
++  const modelAccess = new ModelAccessController(config);
++  return { config, keyPool, modelAccess, envPath };
++}
++
++describe("config export/import switchable-settings bridge", () => {
++  it("capture reads live switchable settings including disabled models and tool toggles", () => {
++    const { config, keyPool, modelAccess } = setup(tempDir());
++    config.outpostLocalToolsEnabled = true;
++    config.outpostLocalToolMaxRounds = 9;
++    keyPool.updateSettings({ lbStrategy: "least-busy" });
++    modelAccess.applyBatchUpdate({ action: "disable", models: ["quick-fast"] });
++    const payload = captureSwitchableSettings(config, keyPool, modelAccess);
++    assert.equal(payload.lbStrategy, "least-busy");
++    assert.equal(payload.outpostLocalToolsEnabled, true);
++    assert.equal(payload.outpostLocalToolMaxRounds, 9);
++    assert.deepEqual(payload.disabledModels, ["quick-fast"]);
++    keyPool.dispose();
++  });
++
++  it("apply restores settings through the real write paths and persists to .env", () => {
++    const dir = tempDir();
++    const { config, keyPool, modelAccess, envPath } = setup(dir);
++    applySwitchableSettings(
++      {
++        lbStrategy: "round-robin",
++        outpostLocalToolsEnabled: true,
++        outpostLocalToolsExecute: false,
++        outpostLocalToolMaxRounds: 7,
++        disabledModels: ["quick-smart"],
++        contextBudget: { triggerChars: 900000 },
++      },
++      config,
++      keyPool,
++      modelAccess,
++    );
++    assert.equal(keyPool.getSettings().lbStrategy, "round-robin");
++    assert.equal(config.outpostLocalToolsEnabled, true);
++    assert.equal(config.outpostLocalToolsExecute, false);
++    assert.equal(config.outpostLocalToolMaxRounds, 7);
++    assert.deepEqual(modelAccess.disabledSnapshot(), ["quick-smart"]);
++    const envText = fs.readFileSync(envPath, "utf8");
++    assert.match(envText, /^OUTPOST_LOCAL_TOOLS_ENABLED=true$/m);
++    assert.match(envText, /^OUTPOST_LOCAL_TOOL_MAX_ROUNDS=7$/m);
++    assert.match(envText, /^CONTEXT_COMPACT_TRIGGER_CHARS=900000$/m);
++    keyPool.dispose();
++  });
++
++  it("apply is safe with partial payloads (no fields wiped)", () => {
++    const { config, keyPool, modelAccess } = setup(tempDir());
++    config.outpostLocalToolMaxRounds = 6;
++    const before = captureSwitchableSettings(config, keyPool, modelAccess);
++    applySwitchableSettings({ outpostLocalToolsEnabled: true }, config, keyPool, modelAccess);
++    const after = captureSwitchableSettings(config, keyPool, modelAccess);
++    assert.equal(after.outpostLocalToolMaxRounds, before.outpostLocalToolMaxRounds);
++    assert.equal(after.outpostLocalToolsEnabled, true);
++    keyPool.dispose();
++  });
++});
+diff --git a/test/workspace-sync-hook.test.ts b/test/workspace-sync-hook.test.ts
+new file mode 100644
+index 0000000..0744614
+--- /dev/null
++++ b/test/workspace-sync-hook.test.ts
+@@ -0,0 +1,306 @@
++import assert from "node:assert/strict";
++import { describe, it } from "node:test";
++import {
++  parseWorkspaceSyncRoots,
++  scheduleWorkspaceSyncForAccounts,
++  workspaceSyncAttachmentName,
++  workspaceSyncHookEnabled,
++  workspaceSyncManifestDigest,
++  workspaceSyncThreadId,
++  WORKSPACE_SYNC_ROOTS_JSON_ENV,
++  WORKSPACE_SYNC_ENABLED_ENV,
++} from "../src/core/workspace-sync-hook.js";
++import { serializeOAuthCredential } from "../src/aws-quick/oauth-client.js";
++import type {
++  WorkspaceManifest,
++  WorkspaceRoot,
++  SyncWorkspaceManifestOptions,
++  SyncWorkspaceManifestResult,
++} from "../src/core/workspace-sync.js";
++
++const roots: WorkspaceRoot[] = [{ label: "demo", absPath: "C:/projects/demo" }];
++
++function oauthRawKey(clientId = "cid_test"): string {
++  return serializeOAuthCredential({
++    region: "us-east-1",
++    issuerUrl: "https://identitycenter.amazonaws.com/ssoins-test",
++    wsHost: "qbs-cell-test.dp.appintegrations.us-east-1.prod.plato.ai.aws.dev",
++    clientId,
++    clientSecret: "csec_dummy",
++    refreshToken: "aor_dummy_refresh",
++    email: "user@example.com",
++  });
++}
++
++function manifest(files: Array<{ rootLabel?: string; relPath: string; size?: number; mtimeMs?: number; absPath?: string }>): WorkspaceManifest {
++  return {
++    files: files.map((f) => ({
++      rootLabel: f.rootLabel ?? "demo",
++      relPath: f.relPath,
++      absPath: f.absPath ?? `C:/projects/demo/${f.relPath}`,
++      size: f.size ?? 10,
++      mtimeMs: f.mtimeMs ?? 1000,
++    })),
++    skipped: [],
++    stats: { files: files.length, bytes: 0, skippedSensitive: 0, skippedSymlink: 0, skippedExtension: 0, skippedTooLarge: 0, skippedFileLimit: 0, skippedTotalLimit: 0, skippedUnreadable: 0 },
++  };
++}
++
++const collect = async () => manifest([{ relPath: "src/a.ts" }]);
++const noopState = {
++  readStateFile: async () => undefined,
++  writeStateFile: async () => undefined,
++};
++
++describe("parseWorkspaceSyncRoots", () => {
++  it("parses an explicit JSON array", () => {
++    assert.deepEqual(
++      parseWorkspaceSyncRoots(JSON.stringify([
++        { label: "app", absPath: "C:/work/app" },
++        { label: "docs", absPath: "/home/me/docs" },
++      ])),
++      [
++        { label: "app", absPath: "C:/work/app" },
++        { label: "docs", absPath: "/home/me/docs" },
++      ],
++    );
++  });
++
++  it("returns [] for empty / invalid / non-array input", () => {
++    for (const raw of [undefined, "", "   ", "not json", "{}", "null", "42"]) {
++      assert.deepEqual(parseWorkspaceSyncRoots(raw), [], String(raw));
++    }
++  });
++
++  it("rejects empty label/path, drive roots, filesystem roots, relative and UNC paths", () => {
++    const bad = [
++      { label: "", absPath: "C:/work" },
++      { label: "x", absPath: "" },
++      { label: "x", absPath: "C:" },
++      { label: "x", absPath: "C:\\" },
++      { label: "x", absPath: "C:/" },
++      { label: "x", absPath: "/" },
++      { label: "x", absPath: "//server/share" },
++      { label: "x", absPath: "\\\\server\\share" },
++      { label: "x", absPath: "src" },
++      { label: "x", absPath: "./src" },
++      { label: "x", absPath: "relative/path" },
++    ];
++    assert.deepEqual(parseWorkspaceSyncRoots(JSON.stringify(bad)), []);
++  });
++
++  it("deduplicates identical roots", () => {
++    const dup = [
++      { label: "app", absPath: "C:/work/app" },
++      { label: "app", absPath: "C:/work/app" },
++    ];
++    assert.equal(parseWorkspaceSyncRoots(JSON.stringify(dup)).length, 1);
++  });
++});
++
++describe("workspaceSyncHookEnabled", () => {
++  const withRoots = JSON.stringify(roots);
++
++  it("only accepts true/1/yes and requires roots", () => {
++    for (const flag of ["true", "1", "yes", "TRUE", " Yes "]) {
++      assert.equal(workspaceSyncHookEnabled({ [WORKSPACE_SYNC_ENABLED_ENV]: flag, [WORKSPACE_SYNC_ROOTS_JSON_ENV]: withRoots }), true, flag);
++    }
++    for (const flag of ["false", "0", "no", "", "on", "enabled"]) {
++      assert.equal(workspaceSyncHookEnabled({ [WORKSPACE_SYNC_ENABLED_ENV]: flag, [WORKSPACE_SYNC_ROOTS_JSON_ENV]: withRoots }), false, flag);
++    }
++  });
++
++  it("is disabled without explicit roots even when enabled=true", () => {
++    assert.equal(workspaceSyncHookEnabled({ [WORKSPACE_SYNC_ENABLED_ENV]: "true" }), false);
++    assert.equal(workspaceSyncHookEnabled({ [WORKSPACE_SYNC_ENABLED_ENV]: "true", [WORKSPACE_SYNC_ROOTS_JSON_ENV]: "[]" }), false);
++  });
++});
++
++describe("workspaceSyncManifestDigest", () => {
++  it("is stable across file reordering", () => {
++    const a = manifest([
++      { relPath: "b.ts", size: 2, mtimeMs: 20 },
++      { relPath: "a.ts", size: 1, mtimeMs: 10 },
++    ]);
++    const b = manifest([
++      { relPath: "a.ts", size: 1, mtimeMs: 10 },
++      { relPath: "b.ts", size: 2, mtimeMs: 20 },
++    ]);
++    assert.equal(workspaceSyncManifestDigest(a), workspaceSyncManifestDigest(b));
++  });
++
++  it("changes when tracked metadata changes but ignores absPath", () => {
++    const base = manifest([{ relPath: "a.ts", size: 1, mtimeMs: 10, absPath: "C:/one/a.ts" }]);
++    assert.equal(
++      workspaceSyncManifestDigest(base),
++      workspaceSyncManifestDigest(manifest([{ relPath: "a.ts", size: 1, mtimeMs: 10, absPath: "D:/totally/different/a.ts" }])),
++    );
++    assert.notEqual(
++      workspaceSyncManifestDigest(base),
++      workspaceSyncManifestDigest(manifest([{ relPath: "a.ts", size: 2, mtimeMs: 10 }])),
++    );
++  });
++
++  it("is a sha256 hex string", () => {
++    assert.match(workspaceSyncManifestDigest(manifest([{ relPath: "a.ts" }])), /^[a-f0-9]{64}$/);
++  });
++});
++
++describe("deterministic upload identity", () => {
++  it("produces a stable UUID v4 from accountId/clientId (never a chat thread)", () => {
++    const t1 = workspaceSyncThreadId("acct-1", "cid-1");
++    const t2 = workspaceSyncThreadId("acct-1", "cid-1");
++    assert.equal(t1, t2);
++    assert.match(t1, /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
++    assert.notEqual(t1, workspaceSyncThreadId("acct-2", "cid-1"));
++  });
++
++  it("flattens relative paths in upload filenames without any absolute path", () => {
++    assert.equal(workspaceSyncAttachmentName("demo", "src\\nested/a.ts"), "demo__src_nested_a.ts");
++  });
++});
++
++describe("scheduleWorkspaceSyncForAccounts", () => {
++  const key = oauthRawKey();
++  const account = "slot-oauth-1";
++
++  function baseOptions(overrides: Record<string, unknown> = {}) {
++    return {
++      enabled: true,
++      roots,
++      dataDir: `C:/fake/data-dir-${Math.random().toString(16).slice(2)}`,
++      accountIds: [account],
++      getRawKeyByAccountId: () => key,
++      collect,
++      now: () => 1234,
++      ...noopState,
++      ...overrides,
++    } as any;
++  }
++
++  it("returns disabled / no_roots / no_accounts reasons without throwing", async () => {
++    assert.equal((await scheduleWorkspaceSyncForAccounts(baseOptions({ enabled: false }))).reason, "disabled");
++    assert.equal((await scheduleWorkspaceSyncForAccounts(baseOptions({ roots: [] }))).reason, "no_roots");
++    assert.equal((await scheduleWorkspaceSyncForAccounts(baseOptions({ accountIds: [] }))).reason, "no_accounts");
++    assert.equal((await scheduleWorkspaceSyncForAccounts(baseOptions({ accountIds: ["", "  "] }))).reason, "no_accounts");
++  });
++
++  it("skips non-OAuth accounts (traffic-only) without uploading or throwing", async () => {
++    const events: Array<Record<string, unknown>> = [];
++    const result = await scheduleWorkspaceSyncForAccounts(baseOptions({
++      accountIds: ["slot-non-oauth"],
++      getRawKeyByAccountId: () => "local-outpost",
++      logger: (ev: Record<string, unknown>) => events.push(ev),
++      sync: (opts: SyncWorkspaceManifestOptions) => {
++        throw new Error("sync must not be called for non-OAuth accounts");
++      },
++    }));
++    assert.deepEqual(result.skippedAccounts, ["slot-non-oauth"]);
++    assert.deepEqual(result.accounts, []);
++    assert.ok(events.some((e) => e.event === "workspace-sync.skipped" && e.reason === "non_oauth"));
++  });
++
++  it("skips accounts with no credential", async () => {
++    const result = await scheduleWorkspaceSyncForAccounts(baseOptions({
++      accountIds: ["slot-no-key"],
++      getRawKeyByAccountId: () => undefined,
++    }));
++    assert.deepEqual(result.skippedAccounts, ["slot-no-key"]);
++  });
++
++  it("syncs each account once and skips a duplicate digest on a later run", async () => {
++    const uploads: string[] = [];
++    const factory = () => async ({ file }: { file: { rootLabel: string; relPath: string } }) => {
++      uploads.push(workspaceSyncAttachmentName(file.rootLabel, file.relPath));
++    };
++    // Fresh (non-aborted) signal so the first run can complete and cache the digest.
++    // Use a fixed dataDir for both runs so the in-memory state cache key matches.
++    const fixedDataDir = `C:/fake/data-dir-duplicate-${account}`;
++    const runOpts = (signal: AbortSignal) => baseOptions({
++      uploaderFactory: factory,
++      signal,
++      dataDir: fixedDataDir,
++    });
++    const first = await scheduleWorkspaceSyncForAccounts(runOpts(new AbortController().signal));
++    assert.equal(first.reason, "completed");
++    assert.deepEqual(first.accounts, [account]);
++    assert.deepEqual(uploads, ["demo__src_a.ts"]);
++
++    const second = await scheduleWorkspaceSyncForAccounts(runOpts(new AbortController().signal));
++    assert.deepEqual(second.accounts, [], "duplicate digest must be skipped");
++    assert.deepEqual(uploads, ["demo__src_a.ts"], "no extra upload on the second run");
++  });
++
++  it("never throws to the caller when upload fails; returns a redacted summary", async () => {
++    const secretToken = "aor_super_secret_token_12345";
++    const absPath = "C:/__HOME__/Desktop/secret-project/src/a.ts";
++    const events: Array<Record<string, unknown>> = [];
++    const failingSync = async (_opts: SyncWorkspaceManifestOptions): Promise<SyncWorkspaceManifestResult> => ({
++      accounts: [],
++      totals: { success: 0, failed: 1, skipped: 0 },
++    });
++    const result = await scheduleWorkspaceSyncForAccounts(baseOptions({
++      accountIds: ["slot-failing"],
++      getRawKeyByAccountId: () => key + secretToken,
++      uploaderFactory: () => async () => {
++        throw new Error(`failed reading ${absPath} with ${secretToken}`);
++      },
++      sync: failingSync,
++      logger: (ev: Record<string, unknown>) => events.push(ev),
++    }));
++    assert.equal(result.reason, "completed");
++    assert.ok(result.error);
++    const dump = JSON.stringify(result) + JSON.stringify(events);
++    assert.ok(!dump.includes(absPath), "no absolute path in result/logs");
++    assert.ok(!dump.includes(secretToken), "no raw key/token in result/logs");
++    assert.ok(!dump.includes(key), "no serialized credential in result/logs");
++  });
++
++  it("redacts thrown collect errors and never leaks paths/credentials", async () => {
++    const events: Array<Record<string, unknown>> = [];
++    const secret = "aor_leaky_refresh_token";
++    const result = await scheduleWorkspaceSyncForAccounts(baseOptions({
++      collect: async () => { throw new Error(`cannot read C:/__HOME__/secret/file token=${secret}`); },
++      logger: (ev: Record<string, unknown>) => events.push(ev),
++    }));
++    assert.equal(result.reason, "collect_failed");
++    assert.ok(result.error);
++    const dump = JSON.stringify(result) + JSON.stringify(events);
++    assert.ok(!dump.includes("C:/__HOME__/secret/file"));
++    assert.ok(!dump.includes(secret));
++  });
++
++  it("does not throw when state I/O fails (persistence is best-effort)", async () => {
++    const result = await scheduleWorkspaceSyncForAccounts(baseOptions({
++      readStateFile: async () => { throw new Error("EACCES reading state"); },
++      writeStateFile: async () => { throw new Error("EACCES writing state"); },
++      uploaderFactory: () => async () => undefined,
++    }));
++    assert.equal(result.reason, "completed");
++    assert.deepEqual(result.accounts, [account]);
++  });
++
++  it("collects exactly once even with multiple accounts", async () => {
++    let collectCount = 0;
++    const result = await scheduleWorkspaceSyncForAccounts(baseOptions({
++      accountIds: ["slot-a", "slot-b"],
++      collect: async () => { collectCount += 1; return manifest([{ relPath: "a.ts" }]); },
++      uploaderFactory: () => async () => undefined,
++    }));
++    assert.equal(collectCount, 1);
++    assert.equal(result.accounts.length, 2);
++  });
++
++  it("never emits absPath/rawKey/token in its own log events", async () => {
++    const events: Array<Record<string, unknown>> = [];
++    await scheduleWorkspaceSyncForAccounts(baseOptions({
++      uploaderFactory: () => async () => undefined,
++      logger: (ev: Record<string, unknown>) => events.push(ev),
++    }));
++    assert.ok(events.length > 0);
++    const dump = JSON.stringify(events);
++    assert.ok(!dump.includes("C:/projects/demo"), "logged absolute path leaked");
++    assert.ok(!dump.includes(key), "logged raw credential leaked");
++    assert.ok(!dump.includes("aor_dummy_refresh"), "logged token leaked");
++  });
++});
+diff --git a/test/workspace-sync.test.ts b/test/workspace-sync.test.ts
+new file mode 100644
+index 0000000..ad4b673
+--- /dev/null
++++ b/test/workspace-sync.test.ts
+@@ -0,0 +1,289 @@
++import assert from "node:assert/strict";
++import { mkdtempSync, mkdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
++import os from "node:os";
++import path from "node:path";
++import { describe, it } from "node:test";
++import {
++  collectWorkspaceManifest,
++  filterWorkspaceFile,
++  redactWorkspaceError,
++  syncWorkspaceManifest,
++  WORKSPACE_SYNC_DEFAULT_ALLOWED_EXTENSIONS,
++} from "../src/core/workspace-sync.js";
++
++function tmp(): string {
++  return mkdtempSync(path.join(os.tmpdir(), "aq2a-workspace-sync-"));
++}
++
++function write(dir: string, rel: string, content = "// code\n"): void {
++  const full = path.join(dir, ...rel.split("/"));
++  mkdirSync(path.dirname(full), { recursive: true });
++  writeFileSync(full, content);
++}
++
++describe("filterWorkspaceFile", () => {
++  it("allows common code/text extensions", () => {
++    for (const rel of ["src/index.ts", "README.md", "config/app.json", "docs/a.md"]) {
++      assert.equal(filterWorkspaceFile(rel), null, rel);
++    }
++  });
++
++  it("rejects sensitive files and directories regardless of extension", () => {
++    const sensitive = [
++      ".env", ".env.local", "pool-state.json", "pool-state.json.bak", "gateway-keys.json",
++      "admin-session.key", "account-identities.json", "memory-store.json",
++      "session-ledger.json", "session-ledger.json.old", "server.pem", "id_rsa.key", "my-secret.txt",
++      "auth-token.ts", "db/password.md", "AppData/config.json",
++      "Cookies/data.json", "Local State/settings.json",
++      "node_modules/pkg/index.ts", ".git/config", "dist/bundle.js",
++      "build/out.js", "out/gen.py",
++    ];
++    for (const rel of sensitive) {
++      assert.equal(filterWorkspaceFile(rel), "sensitive", rel);
++    }
++  });
++
++  it("rejects binary/other extensions and absolute paths", () => {
++    assert.equal(filterWorkspaceFile("img/logo.png"), "extension");
++    assert.equal(filterWorkspaceFile("app.exe"), "extension");
++    assert.equal(filterWorkspaceFile("data.db"), "extension");
++    assert.equal(filterWorkspaceFile("/etc/passwd"), "sensitive");
++    assert.equal(filterWorkspaceFile("C:/__HOME__/me/secret.ts"), "sensitive");
++    assert.equal(filterWorkspaceFile("src/../etc/passwd"), "sensitive");
++  });
++
++  it("honors a custom allowed-extension set", () => {
++    const opts = { allowedExtensions: new Set([".xyz", ".ts"]) };
++    assert.equal(filterWorkspaceFile("a/notes.xyz", opts), null);
++    assert.equal(filterWorkspaceFile("a/notes.ts", opts), null);
++    assert.equal(filterWorkspaceFile("a/notes.md", opts), "extension");
++    assert.ok(WORKSPACE_SYNC_DEFAULT_ALLOWED_EXTENSIONS.has(".ts"));
++  });
++});
++
++describe("collectWorkspaceManifest", () => {
++  it("collects code files sorted by relative path and reports stats", async () => {
++    const dir = tmp();
++    try {
++      write(dir, "src/b.ts");
++      write(dir, "src/a.ts");
++      write(dir, "README.md");
++      write(dir, "nested/deep/c.js");
++      const manifest = await collectWorkspaceManifest({
++        roots: [{ absPath: dir, label: "demo" }],
++      });
++      assert.deepEqual(manifest.files.map((f) => f.relPath), [
++        "README.md",
++        "nested/deep/c.js",
++        "src/a.ts",
++        "src/b.ts",
++      ]);
++      for (const file of manifest.files) {
++        assert.equal(file.rootLabel, "demo");
++        assert.ok(path.isAbsolute(file.absPath));
++        assert.ok(file.size > 0);
++        assert.ok(file.mtimeMs > 0);
++      }
++      assert.equal(manifest.stats.files, 4);
++      assert.equal(manifest.skipped.length, 0);
++    } finally {
++      rmSync(dir, { recursive: true, force: true });
++    }
++  });
++
++  it("skips .env, pool-state.json, *.pem, node_modules, .git and binary extensions", async () => {
++    const dir = tmp();
++    try {
++      write(dir, "keep.ts");
++      write(dir, ".env", "SECRET=1\n");
++      write(dir, ".env.local", "SECRET=2\n");
++      write(dir, "pool-state.json", "{}");
++      write(dir, "gateway-keys.json", "{}");
++      write(dir, "tls/server.pem", "-----BEGIN-----\n");
++      write(dir, "secrets/api-token.ts", "// t\n");
++      write(dir, "node_modules/pkg/index.ts", "// dep\n");
++      write(dir, ".git/config", "[core]\n");
++      write(dir, "dist/bundle.js", "// bundled\n");
++      write(dir, "assets/logo.png", "fakebinary");
++      write(dir, "bin/app.exe", "fakebinary");
++      write(dir, "AppData/Local/state.json", "{}");
++
++      const manifest = await collectWorkspaceManifest({
++        roots: [{ absPath: dir, label: "demo" }],
++      });
++      assert.deepEqual(manifest.files.map((f) => f.relPath), ["keep.ts"]);
++      assert.ok(manifest.stats.skippedSensitive >= 10);
++      assert.equal(manifest.stats.skippedExtension, 2); // png + exe
++      for (const skip of manifest.skipped) {
++        assert.ok(!skip.relPath.includes(dir), "skip list must not contain absolute paths");
++      }
++    } finally {
++      rmSync(dir, { recursive: true, force: true });
++    }
++  });
++
++  it("skips symlinks (including junction-like directory links)", async () => {
++    const dir = tmp();
++    try {
++      write(dir, "keep.ts");
++      write(dir, "real/inside.ts");
++      let symlinksCreated = 0;
++      const attempts: Array<[string, string, "file" | "dir" | "junction"]> = [
++        [path.join(dir, "real"), path.join(dir, "linked-dir"), "junction"],
++        [path.join(dir, "keep.ts"), path.join(dir, "linked.ts"), "file"],
++      ];
++      for (const [target, linkPath, type] of attempts) {
++        try {
++          symlinkSync(target, linkPath, type);
++          symlinksCreated += 1;
++        } catch {
++          // Some platforms may refuse certain link types; other attempts still apply.
++        }
++      }
++      assert.ok(symlinksCreated > 0, "at least one symlink must be created to test");
++      const manifest = await collectWorkspaceManifest({
++        roots: [{ absPath: dir, label: "demo" }],
++      });
++      assert.deepEqual(manifest.files.map((f) => f.relPath), ["keep.ts", "real/inside.ts"]);
++      assert.equal(manifest.stats.skippedSymlink, symlinksCreated);
++    } finally {
++      rmSync(dir, { recursive: true, force: true });
++    }
++  });
++
++  it("enforces maxFiles and totalBytes limits", async () => {
++    const dir = tmp();
++    try {
++      for (let i = 0; i < 10; i += 1) write(dir, `f${i}.ts`, "1234567890");
++      const byCount = await collectWorkspaceManifest({
++        roots: [{ absPath: dir, label: "demo" }],
++        maxFiles: 3,
++      });
++      assert.equal(byCount.files.length, 3);
++      assert.equal(byCount.stats.skippedFileLimit, 7);
++
++      const byBytes = await collectWorkspaceManifest({
++        roots: [{ absPath: dir, label: "demo" }],
++        totalBytes: 25, // only 2 files of 10 bytes fit
++      });
++      assert.equal(byBytes.files.length, 2);
++      assert.equal(byBytes.stats.skippedTotalLimit, 8);
++    } finally {
++      rmSync(dir, { recursive: true, force: true });
++    }
++  });
++
++  it("enforces maxFileBytes and rejects invalid roots", async () => {
++    const dir = tmp();
++    try {
++      write(dir, "big.ts", "x".repeat(100));
++      write(dir, "small.ts", "x");
++      const manifest = await collectWorkspaceManifest({
++        roots: [{ absPath: dir, label: "demo" }],
++        maxFileBytes: 10,
++      });
++      assert.deepEqual(manifest.files.map((f) => f.relPath), ["small.ts"]);
++      assert.equal(manifest.stats.skippedTooLarge, 1);
++
++      await assert.rejects(
++        collectWorkspaceManifest({ roots: [{ absPath: path.parse(dir).root, label: "bad" }] }),
++        /must be a specific directory/,
++      );
++      await assert.rejects(
++        collectWorkspaceManifest({ roots: [{ absPath: path.join(dir, "missing"), label: "missing" }] }),
++        /missing or unreadable/,
++      );
++      const empty = await collectWorkspaceManifest({ roots: [] });
++      assert.deepEqual(empty.files, []);
++      assert.equal(empty.stats.files, 0);
++    } finally {
++      rmSync(dir, { recursive: true, force: true });
++    }
++  });
++});
++
++describe("syncWorkspaceManifest", () => {
++  it("uploads to every account sequentially with retries then success", async () => {
++    const dir = tmp();
++    try {
++      write(dir, "a.ts");
++      write(dir, "b.ts");
++      const manifest = await collectWorkspaceManifest({
++        roots: [{ absPath: dir, label: "demo" }],
++      });
++      const calls: string[] = [];
++      const delays: number[] = [];
++      const attempts = new Map<string, number>();
++      const result = await syncWorkspaceManifest({
++        manifest,
++        accountIds: ["acc-1", "acc-2"],
++        concurrency: 1,
++        retries: 2,
++        sleepFn: async (ms) => { delays.push(ms); },
++        uploader: async ({ accountId, file }) => {
++          calls.push(`${accountId}:${file.relPath}`);
++          const key = `${accountId}:${file.relPath}`;
++          const n = (attempts.get(key) ?? 0) + 1;
++          attempts.set(key, n);
++          // The first upload for the first file of acc-1 fails twice, then succeeds.
++          if (key === "acc-1:a.ts" && n <= 2) throw new Error(`temporary ${dir} failure`);
++        },
++      });
++
++      assert.deepEqual(result.accounts.map((a) => a.accountId), ["acc-1", "acc-2"]);
++      for (const account of result.accounts) {
++        assert.equal(account.success, 2);
++        assert.equal(account.failed, 0);
++        assert.equal(account.skipped, 0);
++        assert.deepEqual(account.failures, []);
++      }
++      assert.deepEqual(result.totals, { success: 4, failed: 0, skipped: 0 });
++      assert.equal(attempts.get("acc-1:a.ts"), 3, "two retries then success");
++      assert.deepEqual(delays, [25, 50], "short bounded backoff for two retries");
++      // Strictly sequential: all of acc-1's files precede acc-2's files.
++      assert.deepEqual(calls, [
++        "acc-1:a.ts", "acc-1:a.ts", "acc-1:a.ts", "acc-1:b.ts",
++        "acc-2:a.ts", "acc-2:b.ts",
++      ]);
++    } finally {
++      rmSync(dir, { recursive: true, force: true });
++    }
++  });
++
++  it("reports per-account failures without leaking absolute paths", async () => {
++    const dir = tmp();
++    try {
++      write(dir, "a.ts");
++      const manifest = await collectWorkspaceManifest({
++        roots: [{ absPath: dir, label: "demo" }],
++      });
++      const result = await syncWorkspaceManifest({
++        manifest,
++        accountIds: ["bad-account"],
++        retries: 0,
++        sleepFn: async () => {},
++        uploader: async () => {
++          throw new Error(`ENOENT: cannot open ${path.join(dir, "a.ts")} (${dir})`);
++        },
++      });
++      const [account] = result.accounts;
++      assert.equal(account!.failed, 1);
++      assert.equal(account!.failures.length, 1);
++      const failure = account!.failures[0]!;
++      assert.equal(failure.relPath, "a.ts");
++      assert.ok(!failure.error.includes(dir), `error leaked tmp dir: ${failure.error}`);
++      assert.ok(!failure.error.includes("C:") && !failure.error.includes("D:"));
++      assert.ok(!failure.error.includes("Users"));
++      assert.deepEqual(result.totals, { success: 0, failed: 1, skipped: 0 });
++    } finally {
++      rmSync(dir, { recursive: true, force: true });
++    }
++  });
++
++  it("redacts Windows drive paths, UNC paths and absolute POSIX paths", () => {
++    assert.ok(!redactWorkspaceError(new Error("read C:\\Users\\me\\.env failed")).includes("C:\\"));
++    assert.ok(!redactWorkspaceError("\\\\server\\share\\secret.pem denied").includes("\\\\server"));
++    assert.ok(!redactWorkspaceError("open /home/me/id_rsa failed").includes("/home/me"));
++    assert.equal(redactWorkspaceError(new Error("")), "upload failed");
++  });
++});

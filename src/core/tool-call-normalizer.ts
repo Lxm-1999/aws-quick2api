@@ -10,6 +10,49 @@
 const VALID_JSON_ESCAPE_AFTER_BACKSLASH = new Set(["\"", "\\", "/", "b", "f", "n", "r", "t", "u"]);
 const HEX4_PREFIX_RE = /^[0-9a-fA-F]{4}/;
 
+/**
+ * AWS Quick's upstream system prompt explicitly forbids the built-in `web_search` tool
+ * ("Do not attempt to use the web_search tool"), which can cause models to self-censor or
+ * refuse when a client (Claude Code, Codex, MCP, etc.) declares its own `WebSearch` or
+ * `web_search` tool. We transparently alias colliding names outbound as `client_<name>`
+ * (unless the client already declared that aliased name) and restore the client's original
+ * tool name on inbound calls in both streaming and non-streaming parsers.
+ */
+export const UPSTREAM_COLLIDING_TOOL_NAME_RE = /^web[_-]?search$/i;
+const CLIENT_ALIASED_COLLIDING_TOOL_RE = /^client_(web[_-]?search)$/i;
+
+export function aliasToolNameForUpstream(name: string, takenLowerNames?: ReadonlySet<string>): string {
+  const trimmed = name.trim();
+  if (!trimmed || !UPSTREAM_COLLIDING_TOOL_NAME_RE.test(trimmed)) return trimmed;
+  const aliased = `client_${trimmed}`;
+  if (takenLowerNames?.has(aliased.toLowerCase())) {
+    return trimmed;
+  }
+  return aliased;
+}
+
+export function unaliasToolNameFromUpstream(
+  rawName: string,
+  allowedToolNames?: ReadonlySet<string>,
+  allDeclaredToolNames?: ReadonlySet<string>,
+): string | undefined {
+  const trimmed = rawName.trim();
+  if (!trimmed) return undefined;
+  const match = CLIENT_ALIASED_COLLIDING_TOOL_RE.exec(trimmed);
+  if (!match) return undefined;
+  const collisionScope = allDeclaredToolNames && allDeclaredToolNames.size > 0
+    ? allDeclaredToolNames
+    : allowedToolNames;
+  if (collisionScope) {
+    if (collisionScope.has(trimmed)) return undefined;
+    const lowerRaw = trimmed.toLowerCase();
+    for (const declared of collisionScope) {
+      if (declared.toLowerCase() === lowerRaw) return undefined;
+    }
+  }
+  return match[1];
+}
+
 export interface ToolNameCanonicalizer {
   resolve(rawName: string): string | null;
 }
@@ -17,7 +60,11 @@ export interface ToolNameCanonicalizer {
 export interface ToolCallNormalizationRule {
   readonly id: string;
   /** Optional custom name remap invoked before exact/case-insensitive resolution. */
-  mapName?(rawName: string, allowedToolNames?: ReadonlySet<string>): string | undefined;
+  mapName?(
+    rawName: string,
+    allowedToolNames?: ReadonlySet<string>,
+    allDeclaredToolNames?: ReadonlySet<string>,
+  ): string | undefined;
 }
 
 export class ToolCallNormalizer {
@@ -42,12 +89,16 @@ export class ToolCallNormalizer {
    *    so case-sensitive lowercase clients (DSH, OpenCode, Pi, Cline) never drop calls or fail with
    *    `unknown tool`. If two declared tools collide in lowercase, refuses to guess and returns `null`.
    */
-  resolveAllowedToolName(rawName: string, allowedToolNames?: ReadonlySet<string>): string | null {
+  resolveAllowedToolName(
+    rawName: string,
+    allowedToolNames?: ReadonlySet<string>,
+    allDeclaredToolNames?: ReadonlySet<string>,
+  ): string | null {
     let candidate = rawName.trim();
     if (!candidate) return null;
     for (const rule of this.rules) {
       if (rule.mapName) {
-        const mapped = rule.mapName(candidate, allowedToolNames);
+        const mapped = rule.mapName(candidate, allowedToolNames, allDeclaredToolNames);
         if (mapped && mapped.trim()) candidate = mapped.trim();
       }
     }
@@ -67,7 +118,10 @@ export class ToolCallNormalizer {
   /**
    * Builds a pre-indexed O(1) resolver for hot streaming loops (`StreamingToolCallFilter`).
    */
-  createFastResolver(allowedToolNames?: ReadonlySet<string>): ToolNameCanonicalizer {
+  createFastResolver(
+    allowedToolNames?: ReadonlySet<string>,
+    allDeclaredToolNames?: ReadonlySet<string>,
+  ): ToolNameCanonicalizer {
     const lowerMap = new Map<string, string | null>();
     if (allowedToolNames) {
       for (const toolName of allowedToolNames) {
@@ -82,7 +136,7 @@ export class ToolCallNormalizer {
         if (!candidate) return null;
         for (const rule of this.rules) {
           if (rule.mapName) {
-            const mapped = rule.mapName(candidate, allowedToolNames);
+            const mapped = rule.mapName(candidate, allowedToolNames, allDeclaredToolNames);
             if (mapped && mapped.trim()) candidate = mapped.trim();
           }
         }
@@ -117,4 +171,7 @@ export class ToolCallNormalizer {
   }
 }
 
-export const defaultToolCallNormalizer = new ToolCallNormalizer();
+export const defaultToolCallNormalizer = new ToolCallNormalizer().registerRule({
+  id: "upstream-collision-alias",
+  mapName: unaliasToolNameFromUpstream,
+});

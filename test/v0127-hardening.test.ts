@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import type net from "node:net";
 import os from "node:os";
 import path from "node:path";
@@ -1694,8 +1694,9 @@ describe("v0.1.27 hardening, Issue #19 compaction, and PR #20 fast-mode hijack r
     const { clientIpOf } = await import("../src/web/admin-auth.js");
     const { UpstreamKeyPool } = await import("../src/core/key-pool.js");
 
-    // 1. P0-01: package.json & update-checker report 0.1.30
-    assert.equal(readPackageVersion(), "0.1.30");
+    // 1. P0-01: update-checker reports the exact semver version from package.json
+    const pkgJson = JSON.parse(readFileSync(path.resolve("package.json"), "utf8")) as { version: string };
+    assert.equal(readPackageVersion(), pkgJson.version);
 
     // 2. P1-11: redactSecrets covers semicolon Web cookies, single-token proxies, OIDC refresh tokens & email masking
     const redactedWeb = redactSecrets(
@@ -2072,7 +2073,7 @@ describe("v0.1.27 hardening, Issue #19 compaction, and PR #20 fast-mode hijack r
   it("Issue #19 follow-up: compacts 115-220+ MCP tools without slicing Schemas JSON into user_message and scrubs CLI directives inside <system-reminder>", async () => {
     const { buildToolBridgePrompt, normalizeSystemReminderTagsForUpstream } = await import("../src/core/tool-bridge.js");
     const { defaultPromptPipeline } = await import("../src/core/prompt-pipeline.js");
-    const { jsonStringUtf8Bytes, MAX_INLINE_CUSTOM_PROMPT_BYTES, MAX_INLINE_CUSTOM_PROMPT_BYTES_RELAXED, splitPromptIntoSafeChunks } = await import("../src/core/media-utils.js");
+    const { jsonStringUtf8Bytes, MAX_INLINE_CUSTOM_PROMPT_BYTES, splitPromptIntoSafeChunks } = await import("../src/core/media-utils.js");
 
     // 1. 115 tools (28 Claude Code + 87 `mcp__ccd_*` / `mcp__Claude_Browser__*` tools) stay well below 44KB custom_prompt ceiling
     const base28 = [
@@ -2117,11 +2118,7 @@ describe("v0.1.27 hardening, Issue #19 compaction, and PR #20 fast-mode hijack r
       sanitizeMode: "false",
       hasActiveClientTools: true,
     });
-    // NOTE: the ceiling is dynamic since the relaxed-cap change. A 15KB system prompt + 32KB tool
-    // bridge is ALREADY over the 44KB default, so resolveInlineCustomPromptCap legitimately raises
-    // it to the relaxed value (57KB, which still leaves ~2.6KB inside the 59,600B single-frame text
-    // budget). Asserting the old constant here would forbid the exact case the relaxation exists for.
-    assert.ok(pipe115.customPrompt && jsonStringUtf8Bytes(pipe115.customPrompt) <= MAX_INLINE_CUSTOM_PROMPT_BYTES_RELAXED);
+    assert.ok(pipe115.customPrompt && jsonStringUtf8Bytes(pipe115.customPrompt) <= MAX_INLINE_CUSTOM_PROMPT_BYTES);
     const split115 = splitPromptIntoSafeChunks("梳理项目代码和文件", pipe115.customPrompt);
     assert.equal(split115.chunks.length, 1, "115-tool Turn 1 must fit cleanly in 1 single frame");
     assert.ok(!split115.chunks[0]!.includes("Output format preference:"), "tool-bridge header must NEVER spill into user_message");
@@ -2564,7 +2561,7 @@ describe("v0.1.27 hardening, Issue #19 compaction, and PR #20 fast-mode hijack r
     const html = renderDashboardHtml("/dashboard", "test-nonce");
     assert.ok(html.includes('value="whitelist"'));
     assert.ok(html.includes("白名单瘦身（重型 IDE / smart 推荐）"));
-    assert.ok(html.includes("Whitelist Diet (Heavy IDE / smart Recommended)"));
+    assert.ok(html.includes("Whitelist Diet (IDE / smart)"));
   });
 
   it("never leaks raw cloud_tool_hijack mid-stream on smart/balanced after client text was already streamed", async () => {

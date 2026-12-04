@@ -437,6 +437,7 @@ export async function finalizePromptChunksAndOutOfBandText(params: {
   reqAttCache?: RequestAttachmentCache;
   agentMode?: string;
   forceOobArchive?: boolean;
+  inlineCustomPromptMode?: "caller_context" | "raw";
 }): Promise<{
   chunks: string[];
   effectiveCustomPrompt: string | null;
@@ -457,7 +458,10 @@ export async function finalizePromptChunksAndOutOfBandText(params: {
     reqAttCache,
     agentMode,
     forceOobArchive,
+    inlineCustomPromptMode,
   } = params;
+  const inlineWrapOverheadBytes =
+    inlineCustomPromptMode === "caller_context" ? 48 : inlineCustomPromptMode === "raw" ? 8 : 0;
   let prompt = params.prompt;
   let customPrompt = params.customPrompt;
   let attachments = params.attachments;
@@ -524,7 +528,7 @@ export async function finalizePromptChunksAndOutOfBandText(params: {
         // `splitPromptIntoSafeChunks()`.
         const postOobAttBytes = Buffer.byteLength(JSON.stringify(attachments), "utf8");
         const customPromptBytes = jsonStringUtf8Bytes(customPrompt || "");
-        const postOobFrameBudget = Math.max(4_000, MAX_WS_PAYLOAD_UTF8_BYTES - postOobAttBytes);
+        const postOobFrameBudget = Math.max(4_000, MAX_WS_PAYLOAD_UTF8_BYTES - postOobAttBytes - inlineWrapOverheadBytes);
         const postOobSafeFinalTotal = Math.max(4_096, postOobFrameBudget - WS_FRAME_ENVELOPE_MARGIN_BYTES);
         const customSpillThreshold = Math.min(
           MAX_INLINE_CUSTOM_PROMPT_BYTES,
@@ -595,8 +599,21 @@ export async function finalizePromptChunksAndOutOfBandText(params: {
 
   const attachmentsBytes = attachments.length > 0 ? Buffer.byteLength(JSON.stringify(attachments), "utf8") : 0;
   const frameBudgetBytes =
-    attachmentsBytes > 0 ? Math.max(4_000, MAX_WS_PAYLOAD_UTF8_BYTES - attachmentsBytes) : MAX_WS_PAYLOAD_UTF8_BYTES;
-  const { chunks, effectiveCustomPrompt } = splitPromptIntoSafeChunks(prompt, customPrompt, frameBudgetBytes);
+    attachmentsBytes > 0
+      ? Math.max(4_000, MAX_WS_PAYLOAD_UTF8_BYTES - attachmentsBytes - inlineWrapOverheadBytes)
+      : Math.max(4_000, MAX_WS_PAYLOAD_UTF8_BYTES - inlineWrapOverheadBytes);
+  const splitRes = splitPromptIntoSafeChunks(prompt, customPrompt, frameBudgetBytes);
+  const chunks = splitRes.chunks;
+  let effectiveCustomPrompt = splitRes.effectiveCustomPrompt;
+  if (inlineCustomPromptMode && effectiveCustomPrompt && chunks.length > 0) {
+    const lastIdx = chunks.length - 1;
+    const prefix =
+      inlineCustomPromptMode === "caller_context"
+        ? `<caller_context>\n${effectiveCustomPrompt}\n</caller_context>`
+        : effectiveCustomPrompt;
+    chunks[lastIdx] = chunks[lastIdx] ? `${prefix}\n\n${chunks[lastIdx]}` : prefix;
+    effectiveCustomPrompt = null;
+  }
   if (chunks.length > MAX_INLINE_CHUNKS) {
     throw new GatewayError(
       `Prompt requires ${chunks.length} inline chunks (max ${MAX_INLINE_CHUNKS} / ~550KB). Use an OAuth credential for native out-of-band attachment upload or shorten the context.`,

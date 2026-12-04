@@ -129,14 +129,9 @@ function runDeterministicPreflight(repoRoot) {
   console.log(`[preflight] Secret & boundary scan passed (${files.length} files checked).`);
 
   console.log("[preflight] Running typecheck and unit tests...");
-  // On Windows npm ships as npm.cmd, which Node cannot spawn directly without shell; use cmd.exe
-  // so the deterministic gate actually runs instead of exiting with ENOENT/EINVAL.
-  const npmCommand = process.platform === "win32"
-    ? { cmd: "cmd.exe", prefix: ["/c", "npm"] }
-    : { cmd: "npm", prefix: [] };
-  const tc = spawnSync(npmCommand.cmd, [...npmCommand.prefix, "run", "typecheck"], { cwd: repoRoot, stdio: "inherit" });
+  const tc = spawnSync("npm", ["run", "typecheck"], { cwd: repoRoot, stdio: "inherit" });
   if (tc.status !== 0) process.exit(tc.status ?? 1);
-  const tst = spawnSync(npmCommand.cmd, [...npmCommand.prefix, "test"], { cwd: repoRoot, stdio: "inherit" });
+  const tst = spawnSync("npm", ["test"], { cwd: repoRoot, stdio: "inherit" });
   if (tst.status !== 0) process.exit(tst.status ?? 1);
   console.log("[preflight] Deterministic checks PASSED.");
 }

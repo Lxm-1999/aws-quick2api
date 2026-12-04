@@ -1,6 +1,5 @@
 import crypto from "node:crypto";
-import { chmodSync, existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
-import { renameSyncWithRetry, renameWithRetry } from "./fs-rename.js";
+import { chmodSync, copyFileSync, existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import fsPromises from "node:fs/promises";
 import path from "node:path";
 import { mirrorPoolConfigToEnvFileAsync, mirrorPoolConfigToEnvFileSyncBestEffort } from "./config.js";
@@ -26,6 +25,10 @@ export interface PoolStateWriterOptions {
 }
 
 export interface PersistedPoolState {
+  /** Session -> upstream-account affinity, persisted so a restart keeps conversations warm. */
+  sessionAffinity?: Record<string, { slotId: string; boundAt: number }>;
+  /** Gateway rounds per request while the model keeps calling outpost tools (local customization). */
+  outpostLocalToolMaxRounds?: number;
   version: number;
   updatedAt: string;
   migratedFromEnvAt?: string;
@@ -42,8 +45,12 @@ export interface PersistedPoolState {
   keyAddedAt: Record<string, number>;
   keyAutoDisabled: Record<string, AutoDisabledState>;
   lbStrategy: LbStrategy;
+  sessionAffinityEnabled: boolean;
+  sessionAffinityTtlMs: number;
   autoDisableExhaustedKeys: boolean;
   incognitoMode: boolean;
+  taskLaneEnabled?: boolean;
+  taskLaneStateful?: boolean;
   autoEnsureCodingAgent: boolean;
   customAgentPrompt: string;
   sanitizeClientSystemPrompt?: SanitizeClientSystemPromptMode;
@@ -104,6 +111,26 @@ function sanitizeAutoDisabledRecord(raw: unknown): Record<string, AutoDisabledSt
   return out;
 }
 
+/**
+ * Structurally validate persisted affinity bindings: a usable entry needs a non-empty conversation
+ * key, a non-empty `slotId` and a finite positive `boundAt`. Anything else is dropped rather than
+ * loaded as a half-valid record that would later pin a conversation to nowhere.
+ */
+function sanitizeSessionAffinity(raw: unknown): Record<string, { slotId: string; boundAt: number }> | undefined {
+  if (!isPlainRecord(raw)) return undefined;
+  const out: Record<string, { slotId: string; boundAt: number }> = {};
+  let kept = 0;
+  for (const [conversationKey, entry] of Object.entries(raw)) {
+    if (!conversationKey.trim() || !isPlainRecord(entry)) continue;
+    const slotId = typeof entry.slotId === "string" ? entry.slotId.trim() : "";
+    const boundAt = typeof entry.boundAt === "number" && Number.isFinite(entry.boundAt) ? entry.boundAt : 0;
+    if (!slotId || boundAt <= 0) continue;
+    out[conversationKey] = { slotId, boundAt };
+    kept += 1;
+  }
+  return kept > 0 ? out : undefined;
+}
+
 function sanitizeStringArray(raw: unknown): string[] {
   if (!Array.isArray(raw)) return [];
   const seen = new Set<string>();
@@ -149,9 +176,22 @@ export function loadPoolStateFromDisk(stateFilePath: string): PersistedPoolState
       keyAddedAt: sanitizeNumberRecord(parsed.keyAddedAt),
       keyAutoDisabled: sanitizeAutoDisabledRecord(parsed.keyAutoDisabled),
       lbStrategy,
+      sessionAffinityEnabled: typeof parsed.sessionAffinityEnabled === "boolean" ? parsed.sessionAffinityEnabled : true,
+      sessionAffinityTtlMs:
+        typeof parsed.sessionAffinityTtlMs === "number" && Number.isFinite(parsed.sessionAffinityTtlMs) && parsed.sessionAffinityTtlMs > 0
+          ? Math.floor(parsed.sessionAffinityTtlMs)
+          : 60 * 60 * 1000,
+      // Affinity bindings are validated structurally here (string slotId, finite positive boundAt);
+      // semantic checks (does the slot still exist, is it inside the TTL) belong to the pool, which
+      // is the only place that knows the live slot list. Corrupt entries are dropped, never trusted.
+      ...(sanitizeSessionAffinity(parsed.sessionAffinity)
+        ? { sessionAffinity: sanitizeSessionAffinity(parsed.sessionAffinity) }
+        : {}),
       autoDisableExhaustedKeys:
         typeof parsed.autoDisableExhaustedKeys === "boolean" ? parsed.autoDisableExhaustedKeys : true,
       incognitoMode: typeof parsed.incognitoMode === "boolean" ? parsed.incognitoMode : true,
+      ...(typeof parsed.taskLaneEnabled === "boolean" ? { taskLaneEnabled: parsed.taskLaneEnabled } : {}),
+      ...(typeof parsed.taskLaneStateful === "boolean" ? { taskLaneStateful: parsed.taskLaneStateful } : {}),
       autoEnsureCodingAgent: typeof parsed.autoEnsureCodingAgent === "boolean" ? parsed.autoEnsureCodingAgent : true,
       customAgentPrompt: typeof parsed.customAgentPrompt === "string" ? parsed.customAgentPrompt : "",
       sanitizeClientSystemPrompt: parseSanitizeClientSystemPromptMode(parsed.sanitizeClientSystemPrompt),
@@ -267,7 +307,7 @@ export class PoolStateWriter {
           }
           return;
         }
-        await renameWithRetry(tmpPath, this.filePath);
+        await fsPromises.rename(tmpPath, this.filePath);
         this.writeCount += 1;
         this.lastError = null;
       })
@@ -318,17 +358,22 @@ export class PoolStateWriter {
     await this.envMirrorChain;
   }
 
-  /** Waits for any scheduled + in-flight async writes to settle (useful for tests/diagnostics). */
-  async flushAsync(): Promise<void> {
+  /**
+   * Waits for any scheduled + in-flight async writes to settle (useful for tests/diagnostics).
+   *
+   * `explicitState` REPLACES the pending snapshot. Some state (session affinity) changes on the hot
+   * path and is deliberately not scheduled per change — rewriting the whole pool file on every new
+   * conversation would be pure churn — so a caller flushing right after such a change must be able
+   * to say "this is the current truth", instead of writing whatever was queued earlier.
+   */
+  async flushAsync(explicitState?: PersistedPoolState): Promise<void> {
     if (this.timer) {
       clearTimeout(this.timer);
       this.timer = null;
     }
-    if (this.pendingState) {
-      const toWrite = this.pendingState;
-      this.pendingState = null;
-      this.enqueueAsyncWrite(toWrite);
-    }
+    const toWrite = explicitState ?? this.pendingState;
+    this.pendingState = null;
+    if (toWrite) this.enqueueAsyncWrite(toWrite);
     await this.writeChain;
     await this.flushEnvMirrorAsync();
   }
@@ -365,7 +410,7 @@ export class PoolStateWriter {
         } catch {
           // Non-POSIX
         }
-        renameSyncWithRetry(tmpPath, this.filePath);
+        renameSync(tmpPath, this.filePath);
         this.writeCount += 1;
         this.lastError = null;
       } catch (err) {
@@ -396,4 +441,12 @@ export class PoolStateWriter {
       }
     }
   }
+}
+
+export function preserveCorruptPoolState(stateFilePath: string): string {
+  const stamp = new Date().toISOString().replace(/[:.]/g, "-");
+  const backupPath = `${stateFilePath}.corrupt-${stamp}-${process.pid}`;
+  copyFileSync(stateFilePath, backupPath);
+  try { chmodSync(backupPath, 0o600); } catch { }
+  return backupPath;
 }

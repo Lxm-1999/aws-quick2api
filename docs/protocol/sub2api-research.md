@@ -21,14 +21,14 @@
 - PostgreSQL + Redis 多实例架构：本网关是单进程 Node + 本地 JSON 落盘（`pool-state.json` / `session-ledger.json` / `memory-store.json`）。
 - 账号级强串行：会显著降低吞吐；本网关用并发上限、配额池、熔断和热会话复用实现流量调度。
 - OAuth 一次性 session marker：与 AWS Quick 热续传/无痕会话模型不一致。
-- “无共享记忆”本身：本项目的网关本地记忆库按 `scope`（网关子 key）隔离，账号只是流量通道，已经更贴合目标。
+- “无共享记忆”本身：本项目的网关本地记忆库按项目路径哈希 `proj_xxx` 隔离、跨 Key/账号共享，账号只是流量通道，已经更贴合目标。
 
 ## 与本项目当前架构的对应
 
 | sub2api 思路 | 本项目实现 |
 |---|---|
 | 会话身份与账号分层 | `conversationKey` + `session-ledger.json` + `memory-store.json`，账号只按负载/配额/熔断调度 |
-| 用户隔离 | `turn.scope = clientKeyId ?? "master"`，记忆按网关子 key 隔离 |
+| 用户隔离 | `turn.scope = clientKeyId ?? "master"`，记忆按项目路径哈希 `proj_xxx` 隔离、跨 Key/账号共享 |
 | 重启保留 | 账本与记忆原子写 JSON，启动时载入 |
 | 换账号不丢上下文 | 冷启动从本地账本合并重放，记忆按 scope 注入；`rekeySlot` 只维护诊断/热会话别名 |
 | 长会话压缩 | `context-compactor.ts` + 账本增量 |

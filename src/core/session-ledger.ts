@@ -59,8 +59,19 @@ export interface LedgerConversation {
   updatedAt: number;
   /** Current `thread_id` holding this conversation's history upstream. */
   threadId?: string;
+  /**
+   * Root session id reported by `tree_sync` (`root_session_id`). Persisted so a restart / account
+   * swap can rebuild the branch→root mapping without guessing from content hashes.
+   */
+  rootThreadId?: string;
   /** Account currently holding `threadId`. Changing this REQUIRES a replay. */
   slotId?: string;
+  /**
+   * `message_id` of the last USER message sent upstream on this thread. Persisting it is the
+   * prerequisite for the official `send_lost_reissued` repair: after a reconnect the client can
+   * tell the server which message to confirm/reissue instead of guessing from content hashes.
+   */
+  lastSentMessageId?: string;
   /** Total characters across all turns (cheap size check without summing every time). */
   chars: number;
   turns: LedgerTurn[];
@@ -93,6 +104,24 @@ const DEFAULT_FLUSH_DELAY_MS = 750;
 const DEFAULT_MAX_TOTAL_CHARS = 24_000_000;
 const DEFAULT_MIN_CONVERSATIONS = 8;
 
+/** Locate a short stored turn only at its own role boundary, never inside unrelated text. */
+function findTurnAnchor(transcript: string, needle: string, role: "user" | "assistant"): number {
+  const marker = role === "user" ? "USER" : "ASSISTANT";
+  const escaped = needle.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const re = new RegExp(escaped, "g");
+  let match: RegExpExecArray | null;
+  while ((match = re.exec(transcript))) {
+    const before = transcript.slice(0, match.index);
+    // `[TOOL_RESULT]` blocks carry attributes (`id=… name=… [error=true]`), so the marker must not
+    // require the closing bracket right after the word. The old `\[TOOL_RESULT\]:` form never matched
+    // a real block, which is why a tool result at the head of an increment kept its marker in storage
+    // and then got a second marker when `transcript()` re-rendered it.
+    const block = /\[(USER|ASSISTANT|SYSTEM)\]:\s*$|\[TOOL_RESULT\b[^\]]*\]:\s*$/.exec(before);
+    if ((block?.[1] ?? (block ? "TOOL_RESULT" : undefined)) === marker) return match.index;
+  }
+  return -1;
+}
+
 /**
  * Drop a single leading `[USER]:`-style marker from a payload about to be stored.
  *
@@ -102,7 +131,8 @@ const DEFAULT_MIN_CONVERSATIONS = 8;
  * the user legitimately pasted.
  */
 function stripLeadingBlockMarker(text: string): string {
-  return text.replace(/^\s*\[(?:ASSISTANT|USER|TOOL_RESULT|SYSTEM)\]:\s*/, "").trim();
+  // Tolerates `[TOOL_RESULT id=… name=…]:` — the attribute-bearing form is the only one that occurs.
+  return text.replace(/^\s*\[(?:ASSISTANT|USER|SYSTEM)\]:\s*|^\s*\[TOOL_RESULT\b[^\]]*\]:\s*/, "").trim();
 }
 
 /**
@@ -119,7 +149,7 @@ function stripLeadingBlockMarker(text: string): string {
  * the duplication is reported instead; the forward fix prevents any new ones.
  */
 function repairStoredTurnText(text: string): string {
-  const leadingRe = /^\s*\[(?:ASSISTANT|USER|TOOL_RESULT|SYSTEM)\]:\s*/;
+  const leadingRe = /^\s*\[(?:ASSISTANT|USER|SYSTEM)\]:\s*|^\s*\[TOOL_RESULT\b[^\]]*\]:\s*/;
   if (!leadingRe.test(text)) return text;
   const stripped = text.replace(leadingRe, "").trim();
   // Refuse a strip that would empty the turn or that still begins with another marker chain of the
@@ -144,6 +174,22 @@ export class SessionLedger {
   private flushTimer: NodeJS.Timeout | null = null;
   private dirty = false;
   private flushInFlight = false;
+  private activeFlush: Promise<void> | null = null;
+  private flushFailureCount = 0;
+  private closed = false;
+
+  /**
+   * How far back a stored conversation may be matched.
+   *
+   * Both windows used to be hardcoded (6h content / 12h prefix). Measured on the live gateway: 116 of
+   * 153 stored conversations were already past the 12h cutoff, and such a conversation stayed reachable
+   * ONLY while the client still carried its full history — the moment it trimmed, the turn produced a
+   * different key and the ledger was never consulted. A chat window here routinely runs for a day or
+   * more, so the default is a week and both windows are configurable
+   * (`LEDGER_CONTENT_MATCH_TTL_MS` / `LEDGER_PREFIX_MATCH_TTL_MS`).
+   */
+  private contentMatchTtlMs = 7 * 24 * 60 * 60 * 1000;
+  private prefixMatchTtlMs = 7 * 24 * 60 * 60 * 1000;
 
   constructor(opts: SessionLedgerOptions = {}) {
     const dir = opts.dataDir || process.env.DATA_DIR?.trim() || process.cwd();
@@ -236,6 +282,7 @@ export class SessionLedger {
 
   private scheduleFlush(): void {
     this.dirty = true;
+    if (this.closed) return;
     if (this.flushTimer || this.flushInFlight) return;
     this.flushTimer = setTimeout(() => {
       this.flushTimer = null;
@@ -256,40 +303,51 @@ export class SessionLedger {
     if (!this.dirty || this.flushInFlight) return;
     this.dirty = false;
     this.flushInFlight = true;
-    try {
-      this.enforceLimits();
-      const payload = {
-        version: 1,
-        updatedAt: new Date().toISOString(),
-        conversations: [...this.conversations.values()],
-        slotAliases: [...this.slotAliases.entries()],
-      };
-      const body = JSON.stringify(payload);
-      const dir = path.dirname(this.filePath);
-      await fsPromises.mkdir(dir, { recursive: true });
-      const tmp = `${this.filePath}.${crypto.randomBytes(4).toString("hex")}.tmp`;
-      await fsPromises.writeFile(tmp, body, { encoding: "utf8", mode: 0o600 });
-      await chmodBestEffort(tmp, 0o600);
-      await renameWithRetry(tmp, this.filePath);
-    } catch (err) {
-      console.warn(
-        JSON.stringify({
-          event: "session_ledger_flush_failed",
-          file: this.filePath,
-          message: err instanceof Error ? err.message : String(err),
-        }),
-      );
-    } finally {
-      this.flushInFlight = false;
-      // A turn may have been appended while the write was in flight.
-      if (this.dirty) this.scheduleFlush();
-    }
+    this.activeFlush = (async () => {
+      let tmp = "";
+      try {
+        this.enforceLimits();
+        const payload = {
+          version: 1,
+          updatedAt: new Date().toISOString(),
+          conversations: [...this.conversations.values()],
+          slotAliases: [...this.slotAliases.entries()],
+        };
+        const body = JSON.stringify(payload);
+        const dir = path.dirname(this.filePath);
+        await fsPromises.mkdir(dir, { recursive: true });
+        tmp = `${this.filePath}.${crypto.randomBytes(4).toString("hex")}.tmp`;
+        await fsPromises.writeFile(tmp, body, { encoding: "utf8", mode: 0o600 });
+        await chmodBestEffort(tmp, 0o600);
+        await renameWithRetry(tmp, this.filePath);
+      } catch (err) {
+        this.flushFailureCount += 1;
+        // Keep the latest state eligible for another write instead of pretending the failed flush
+        // succeeded. Cleanup prevents a full ledger copy leaking on every failed rename.
+        this.dirty = true;
+        await fsPromises.unlink(tmp).catch(() => { });
+        console.warn(
+          JSON.stringify({
+            event: "session_ledger_flush_failed",
+            file: this.filePath,
+            message: err instanceof Error ? err.message : String(err),
+          }),
+        );
+      } finally {
+        this.flushInFlight = false;
+        this.activeFlush = null;
+        // A turn may have been appended while the write was in flight.
+        if (this.dirty) this.scheduleFlush();
+      }
+    })();
   }
 
   /** Atomic synchronous write (temp + rename); used by `close()` for shutdown and by tests. */
   flush(): void {
+    if (this.flushInFlight) throw new Error("Cannot synchronously flush the session ledger while an async flush is in flight; await closeAsync().");
     if (!this.dirty) return;
     this.dirty = false;
+    let tmp = "";
     try {
       const dir = path.dirname(this.filePath);
       fs.mkdirSync(dir, { recursive: true });
@@ -300,11 +358,17 @@ export class SessionLedger {
         conversations: [...this.conversations.values()],
         slotAliases: [...this.slotAliases.entries()],
       };
-      const tmp = `${this.filePath}.${crypto.randomBytes(4).toString("hex")}.tmp`;
+      // NOTE: must NOT redeclare `tmp` with `const`. The outer `let tmp` exists precisely so the catch
+      // handler can unlink the partial file; shadowing it made `unlinkSync("")` run instead, so the
+      // temporary copy survived every failed write.
+      tmp = `${this.filePath}.${crypto.randomBytes(4).toString("hex")}.tmp`;
       fs.writeFileSync(tmp, JSON.stringify(payload), { encoding: "utf8", mode: 0o600 });
       chmodBestEffortSync(tmp, 0o600);
       renameSyncWithRetry(tmp, this.filePath);
     } catch (err) {
+      this.flushFailureCount += 1;
+      this.dirty = true;
+      try { fs.unlinkSync(tmp); } catch { }
       console.warn(
         JSON.stringify({
           event: "session_ledger_flush_failed",
@@ -363,6 +427,36 @@ export class SessionLedger {
     return this.conversations.get(key);
   }
 
+  /**
+   * Move every conversation under `oldScope` to `newScope`.
+   *
+   * Conversation keys are `<scope>:<anchor>` (see `server.ts`), and the scope is the client gateway
+   * key id. Rotating a leaked key therefore used to orphan all of that client's history: the new key
+   * produced `<newScope>:<same anchor>`, which the ledger had never seen. Rotation is a credential
+   * change, not a change of user, so the history has to move with it.
+   *
+   * An entry already present under `newScope` wins: a collision means that exact conversation somehow
+   * already exists there, and overwriting it would discard newer turns.
+   */
+  rekeyScope(oldScope: string, newScope: string): number {
+    const from = oldScope.trim();
+    const to = newScope.trim();
+    if (!from || !to || from === to) return 0;
+    const prefix = `${from}:`;
+    let moved = 0;
+    for (const conv of [...this.conversations.values()]) {
+      if (!conv.key.startsWith(prefix)) continue;
+      const nextKey = `${to}:${conv.key.slice(prefix.length)}`;
+      if (this.conversations.has(nextKey)) continue;
+      this.conversations.delete(conv.key);
+      conv.key = nextKey;
+      this.conversations.set(nextKey, conv);
+      moved += 1;
+    }
+    if (moved > 0) this.scheduleFlush();
+    return moved;
+  }
+
   /** Turns for `key`, or an empty array. */
   turns(key: string): readonly LedgerTurn[] {
     return this.conversations.get(key)?.turns ?? [];
@@ -398,6 +492,50 @@ export class SessionLedger {
    * most recent turns appear verbatim in the incoming transcript, and accept the best match only if
    * it is unambiguous. Returns the matched key, or undefined when nothing overlaps.
    */
+  /**
+   * Overrides the match windows. The defaults in the field declarations already survive a multi-day
+   * session; this exists so `SESSION_AFFINITY_TTL_MS`-style env config can tighten or widen them.
+   */
+  configureMatchWindows(opts: { contentTtlMs?: number; prefixTtlMs?: number }): void {
+    if (typeof opts.contentTtlMs === "number" && Number.isFinite(opts.contentTtlMs) && opts.contentTtlMs > 0) {
+      this.contentMatchTtlMs = opts.contentTtlMs;
+    }
+    if (typeof opts.prefixTtlMs === "number" && Number.isFinite(opts.prefixTtlMs) && opts.prefixTtlMs > 0) {
+      this.prefixMatchTtlMs = opts.prefixTtlMs;
+    }
+  }
+
+  /**
+   * Most recently updated conversation inside one project scope — the LAST fallback, used when text
+   * overlap finds nothing (a reopened window whose first message changed, a trimmed transcript).
+   *
+   * `scope` already carries a `proj_xxx` suffix (a hash of the workspace root path) whenever the request
+   * mentions a configured project, which makes this anchor stable across a client-key rotation, a new
+   * window and a >24h gap — none of which preserve the `anc_`/`hdr_` session hash.
+   *
+   * Returns undefined when two conversations were touched within a minute of each other: the client is
+   * then probably running both at once, and merging them would cross their wires.
+   */
+  findKeyByProjectScope(scope: string, opts?: { excludeKey?: string; maxAgeMs?: number }): string | undefined {
+    const trimmedScope = scope.trim();
+    if (!trimmedScope) return undefined;
+    const maxAgeMs = opts?.maxAgeMs ?? this.prefixMatchTtlMs;
+    const now = Date.now();
+    const candidates = [...this.conversations.values()]
+      .filter((conv) => {
+        if (conv.key === opts?.excludeKey) return false;
+        if (conv.turns.length === 0) return false;
+        if (!conv.key.startsWith(`${trimmedScope}:`)) return false;
+        return now - conv.updatedAt <= maxAgeMs;
+      })
+      .sort((a, b) => b.updatedAt - a.updatedAt);
+    if (candidates.length === 0) return undefined;
+    if (candidates.length > 1 && candidates[0]!.updatedAt - candidates[1]!.updatedAt < 60_000) {
+      return undefined;
+    }
+    return candidates[0]!.key;
+  }
+
   findKeyByContent(
     clientTranscript: string,
     opts?: { excludeKey?: string; maxAgeMs?: number },
@@ -412,7 +550,7 @@ export class SessionLedger {
     // codeword from a completely different session. Prefer recently-updated conversations and skip
     // stale ones entirely — a restart/account move continues a conversation that was active minutes
     // ago, not one from hours earlier.
-    const maxAgeMs = opts?.maxAgeMs ?? 6 * 60 * 60 * 1000;
+    const maxAgeMs = opts?.maxAgeMs ?? this.contentMatchTtlMs;
     const now = Date.now();
     for (const conv of this.conversations.values()) {
       if (conv.key === opts?.excludeKey) continue;
@@ -473,7 +611,7 @@ export class SessionLedger {
   findKeyByClientPrefix(conversationKey: string, opts?: { excludeKey?: string; maxAgeMs?: number }): string | undefined {
     const clientKey = conversationKey.split(":")[0];
     if (!clientKey) return undefined;
-    const maxAgeMs = opts?.maxAgeMs ?? 12 * 60 * 60 * 1000; // 12h: same working session, not last week
+    const maxAgeMs = opts?.maxAgeMs ?? this.prefixMatchTtlMs;
     const now = Date.now();
     const candidates = [...this.conversations.values()]
       .filter((conv) => {
@@ -514,8 +652,12 @@ export class SessionLedger {
 
     for (let i = conv.turns.length - 1; i >= 0; i -= 1) {
       const needle = conv.turns[i]!.text.trim();
-      if (!needle) continue;
-      const at = clientTranscript.lastIndexOf(needle);
+      // ALWAYS use the role-boundary anchor, including for long needles. The old fast path
+      // (`lastIndexOf` for >=8 chars) ignored boundaries: when a user QUOTED an earlier answer inside a
+      // new question, the quote matched and the ledger prefix was spliced in at the quote position —
+      // measured: "请解释上面这句话：<旧回答>" got the whole earlier conversation inserted before it.
+      // `findTurnAnchor` costs one bounded regex per occurrence and is still single-pass.
+      const at = findTurnAnchor(clientTranscript, needle, conv.turns[i]!.role);
       if (at < 0) continue;
 
       // Snap back to the start of the client's block so the merged text keeps a real `[USER]:`
@@ -526,7 +668,7 @@ export class SessionLedger {
       const markerAt = before.lastIndexOf("[");
       if (markerAt >= 0) {
         const candidate = windowStart + markerAt;
-        if (/^\[(?:USER|ASSISTANT|TOOL_RESULT|SYSTEM)\b/.test(clientTranscript.slice(candidate))) {
+        if (/^\[(?:USER|ASSISTANT|SYSTEM)\b|^\[TOOL_RESULT\b/.test(clientTranscript.slice(candidate))) {
           blockStart = candidate;
         }
       }
@@ -550,6 +692,17 @@ export class SessionLedger {
     // Prepending the whole stored transcript is safe: the client's view contributes nothing older
     // (that is what "no anchor" means), so there is no duplication. The newest client turn stays last,
     // which is all the model needs to answer.
+    // Prepending the whole stored transcript is only safe when the client's view contributes nothing
+    // older. Guard against the case where the client DID keep history but quoted it: a long stored turn
+    // can be quoted inside a new question, which `findTurnAnchor` correctly refuses as an anchor — but
+    // that must NOT then be read as "no anchor at all" and have the entire ledger prepended a second
+    // time. Measured: asking "请解释上面这句话：<quoted older answer>" grew 52 chars to 109 and put the
+    // whole earlier conversation before the quote.
+    const quotesStoredContent = conv.turns.some((t) => {
+      const needle = t.text.trim();
+      return needle.length >= 8 && clientTranscript.includes(needle);
+    });
+    if (quotesStoredContent) return clientTranscript;
     const fullPrefix = conv.turns
       .map((t) => `[${t.role === "user" ? "USER" : "ASSISTANT"}]:\n${t.text}`)
       .join("\n\n");
@@ -594,14 +747,16 @@ export class SessionLedger {
     for (let i = conv.turns.length - 1; i >= 0; i -= 1) {
       const stored = conv.turns[i]!;
       const needle = stored.text.trim();
-      if (!needle) continue;
-      const at = fullTranscript.lastIndexOf(needle);
+      // Same boundary rule as `mergeForReplay`: even a long stored turn can be quoted verbatim inside
+      // a new question. A bare `lastIndexOf` would cut the delta at the quote and silently drop the
+      // real new message that follows it.
+      const at = findTurnAnchor(fullTranscript, needle, stored.role);
       if (at < 0) continue;
       const tail = fullTranscript.slice(at + needle.length);
       // Strip the separator and at most ONE block marker. The client renders history as
       // `...answer\n\n[USER]:\nnext question`, so what remains after the stored turn is the marker
       // of the block we are about to store. Leaving it in is what corrupted the ledger.
-      const cleaned = tail.replace(/^\s*\[(?:ASSISTANT|USER|TOOL_RESULT|SYSTEM)\]:\s*/, "").trim();
+      const cleaned = tail.replace(/^\s*\[(?:ASSISTANT|USER|SYSTEM)\]:\s*|^\s*\[TOOL_RESULT\b[^\]]*\]:\s*/, "").trim();
       // A bare marker with no payload means the client sent nothing new; report no delta so the
       // caller does not append an empty or marker-only turn.
       return cleaned;
@@ -614,6 +769,26 @@ export class SessionLedger {
   isBoundTo(key: string, slotId: string): boolean {
     const conv = this.conversations.get(key);
     return Boolean(conv?.slotId && conv.threadId && this.resolveAlias(conv.slotId) === this.resolveAlias(slotId));
+  }
+
+  /**
+   * The thread this conversation's history lives on, but ONLY when the SAME account still holds it.
+   *
+   * Why this matters: a gateway restart or a dropped WS empties the in-memory warm pool, so the next
+   * turn finds no warm hit and used to mint a brand-new `thread_id`. For an incognito thread that is
+   * a *different upstream thread*: the model re-reads the whole replayed transcript and re-writes the
+   * prompt cache instead of reading it — measured live 2026-12-04, one such turn took 76s of TTFT with
+   * `cacheWriteTokens=135294` while the same conversation's warm follow-up took 3.4s. Reusing the
+   * stored thread keeps the upstream cache warm across a restart.
+   *
+   * Returns `undefined` when the conversation moved to another account (the server will not serve a
+   * thread belonging to a different login identity) or when nothing was ever recorded.
+   */
+  resumableThreadId(key: string, slotId: string): string | undefined {
+    const conv = this.conversations.get(key);
+    if (!conv?.threadId || !conv.slotId) return undefined;
+    if (this.resolveAlias(conv.slotId) !== this.resolveAlias(slotId)) return undefined;
+    return conv.threadId;
   }
 
   /**
@@ -662,10 +837,17 @@ export class SessionLedger {
    * the same thread; otherwise the caller is signalling "this history moved", so `threadId` must be
    * replaced together with `slotId` (server history does not follow an account change).
    */
-  bindThread(key: string, params: { threadId: string; slotId: string }): void {
+  bindThread(
+    key: string,
+    params: { threadId: string; slotId: string; rootThreadId?: string; lastSentMessageId?: string },
+  ): void {
     const conv = this.ensure(key);
     conv.threadId = params.threadId;
     conv.slotId = params.slotId;
+    // Keep the last known root even when a turn reports only the active branch, so a restart can
+    // still map branch→root. An explicit new root always wins.
+    if (params.rootThreadId) conv.rootThreadId = params.rootThreadId;
+    if (params.lastSentMessageId) conv.lastSentMessageId = params.lastSentMessageId;
     conv.updatedAt = Date.now();
     this.scheduleFlush();
   }
@@ -731,18 +913,30 @@ export class SessionLedger {
     return removed.length;
   }
 
-  stats(): { conversations: number; turns: number; chars: number; file: string } {
+  stats(): { conversations: number; turns: number; chars: number; file: string; flushFailures: number } {
     let turns = 0;
     let chars = 0;
     for (const c of this.conversations.values()) {
       turns += c.turns.length;
       chars += c.chars;
     }
-    return { conversations: this.conversations.size, turns, chars, file: this.filePath };
+    return { conversations: this.conversations.size, turns, chars, file: this.filePath, flushFailures: this.flushFailureCount };
   }
 
-  /** Flush pending writes and stop the timer (tests / graceful shutdown). */
+  /** Await the in-flight write before the final synchronous snapshot; never let an old write win. */
+  async closeAsync(): Promise<void> {
+    this.closed = true;
+    if (this.flushTimer) {
+      clearTimeout(this.flushTimer);
+      this.flushTimer = null;
+    }
+    if (this.activeFlush) await this.activeFlush;
+    this.flush();
+  }
+
+  /** Synchronous close for tests and callers with no async write in flight. */
   close(): void {
+    this.closed = true;
     if (this.flushTimer) {
       clearTimeout(this.flushTimer);
       this.flushTimer = null;

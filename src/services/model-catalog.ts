@@ -3,6 +3,25 @@ import { GatewayError } from "../core/types.js";
 
 export const DEFAULT_MODEL = "quick-balanced";
 
+/** Opt-in switch for the experimental task lane (see docs/task-lane-opus55.md). Default: disabled. */
+export function isTaskLaneEnabled(runtimeOverride?: boolean): boolean {
+  if (typeof runtimeOverride === "boolean") return runtimeOverride;
+  return (process.env.TASK_LANE_ENABLED ?? "false").trim().toLowerCase() === "true";
+}
+
+/** Model ids that only work through the task lane (`scheduled-*` thread routing). */
+export const TASK_LANE_MODEL_IDS = ["quick-opus55"] as const;
+
+/**
+ * Hide task-lane model ids from catalog output when the lane is disabled, so clients never
+ * discover an opt-in task-stream model while the experimental lane is turned off.
+ */
+export function filterTaskLaneModels<T extends { id: string }>(models: T[], runtimeOverride?: boolean): T[] {
+  if (isTaskLaneEnabled(runtimeOverride)) return models;
+  const hidden = new Set<string>(TASK_LANE_MODEL_IDS);
+  return models.filter((m) => !hidden.has(m.id));
+}
+
 export const AWS_QUICK_MODELS: SDKModel[] = [
   {
     id: "quick-fast",
@@ -58,6 +77,25 @@ export const AWS_QUICK_MODELS: SDKModel[] = [
     thinkingEffort: "high",
     parameters: [{ id: "effort", values: ["low", "medium", "high", "max"] }],
   },
+  // ---- Experimental Task Lane (`task_stream` scope via `scheduled-*` threads) --------
+  // Opt-in (disabled by default via `TASK_LANE_ENABLED=false`). Uses `agent_mode: "smart"`
+  // over AWS Quick's `task_stream` scope (`scheduled-<anchor-agent-id>--<suffix>`), where
+  // upstream currently tends to route to `us.anthropic.claude-opus-5-5` (actual served model
+  // is determined by AWS Quick server-side routing policy). Requires one visible scheduled
+  // anchor agent per OAuth account (auto-created on demand).
+  // Expose only `quick-opus55` in `/v1/models` (supports effort=low/medium/high/max server-side
+  // reasoning); legacy `quick-opus55-think` is silently aliased to `quick-opus55` with `effort=high`.
+  {
+    id: "quick-opus55",
+    name: "AWS Quick Opus 5.5 (Experimental Task Lane)",
+    displayName: "Quick Opus 5.5",
+    description:
+      "Experimental task-stream lane (disabled by default; currently observed to route to us.anthropic.claude-opus-5-5 via AWS Quick task_stream scope; actual served model is determined by upstream policy; supports effort=low/medium/high/max server-side reasoning).",
+    agentMode: "smart",
+    thinkingEffort: "off",
+    lane: "task",
+    parameters: [{ id: "effort", values: ["off", "low", "medium", "high", "max"] }],
+  },
 ];
 
 export async function listLiveModels(
@@ -93,7 +131,13 @@ function stripModelPrefixes(input: string): { stripped: string; hadPrefix: boole
   return { stripped: s, hadPrefix: s !== before };
 }
 
-function matchKnownModel(requestedModel: string | undefined): {
+const OPUS_55_CONDITIONAL_ALIAS_RE =
+  /^(?:(?:us|eu|ap|global)\.)?(?:anthropic\.)?claude[-_. ]?opus[-_. ]?5[-_. ]?5(?:-\d{8})?$/i;
+
+function matchKnownModel(
+  requestedModel: string | undefined,
+  opts?: { taskLaneEnabled?: boolean },
+): {
   found: SDKModel | undefined;
   bracketParams?: string;
   suffixEffort?: QuickThinkingEffort;
@@ -133,6 +177,12 @@ function matchKnownModel(requestedModel: string | undefined): {
     }
   }
 
+  // Backward-compatible silent alias: `quick-opus55-think` -> `quick-opus55` with `high` effort.
+  if (baseId === "quick-opus55-think") {
+    baseId = "quick-opus55";
+    suffixEffort = suffixEffort ?? "high";
+  }
+
   // Map `auto` / `default` (including prefixed/effort variants like `quick/auto[effort=high]`)
   // to the actual default model (`quick-balanced`) so DISABLED_MODELS and sub-key allowlists cannot be bypassed.
   if (baseId === "auto" || baseId === "default") {
@@ -140,7 +190,11 @@ function matchKnownModel(requestedModel: string | undefined): {
   }
 
   const directMatch = AWS_QUICK_MODELS.find((m) => m.id === baseId);
-  const codexAliasMatch = !directMatch
+  const conditionalOpus55Match =
+    !directMatch && isTaskLaneEnabled(opts?.taskLaneEnabled) && OPUS_55_CONDITIONAL_ALIAS_RE.test(baseId)
+      ? AWS_QUICK_MODELS.find((m) => m.id === "quick-opus55")
+      : undefined;
+  const codexAliasMatch = !directMatch && !conditionalOpus55Match
     ? /^codex-mini(?:-[a-z0-9._-]+)?$/i.test(baseId)
       ? AWS_QUICK_MODELS.find((m) => m.id === "quick-fast")
       : /^(?:gpt-5(?:\.\d+)?-codex(?:-[a-z0-9._-]+)?|codex-latest)$/i.test(baseId)
@@ -149,6 +203,7 @@ function matchKnownModel(requestedModel: string | undefined): {
     : undefined;
   const aliasMatch =
     directMatch ??
+    conditionalOpus55Match ??
     codexAliasMatch ??
     (/advanced|\bgpt[-_ ]?max\b/i.test(baseId)
       ? AWS_QUICK_MODELS.find((m) => m.id === "quick-advanced")
@@ -169,9 +224,12 @@ function matchKnownModel(requestedModel: string | undefined): {
  * Used by route-level `DISABLED_MODELS`, Sub-Key allowlist, and `assertModelExists` checks so
  * aliases work on public routes and prefixes can never bypass model restrictions.
  */
-export function resolveKnownModelId(requestedModel: string | undefined): string | null {
+export function resolveKnownModelId(
+  requestedModel: string | undefined,
+  opts?: { taskLaneEnabled?: boolean },
+): string | null {
   if (!requestedModel || !requestedModel.trim()) return null;
-  return matchKnownModel(requestedModel).found?.id ?? null;
+  return matchKnownModel(requestedModel, opts).found?.id ?? null;
 }
 
 export interface ResolvedModelSelection extends ModelSelection {
@@ -187,8 +245,9 @@ export function resolveModelSelection(
   requestedModel: string | undefined,
   body: Record<string, unknown> = {},
   _modelSchema?: SDKModel,
+  opts?: { taskLaneEnabled?: boolean },
 ): { selection: ResolvedModelSelection; canonicalId: string } {
-  const { found: matched, bracketParams, suffixEffort } = matchKnownModel(requestedModel);
+  const { found: matched, bracketParams, suffixEffort } = matchKnownModel(requestedModel, opts);
   if (!matched) {
     throw new GatewayError(`Model '${requestedModel}' not found.`, 404, "model_not_found", "model");
   }
@@ -288,22 +347,32 @@ export function resolveModelSelection(
     effectiveThinkingEffort !== "off",
   );
 
+  const taskLaneDisabled = !isTaskLaneEnabled(opts?.taskLaneEnabled);
+
   return {
     selection: {
       model: found.id,
       agentMode: found.agentMode,
       thinkingEffort: effectiveThinkingEffort,
       explicitThinkingEffort,
+      ...(found.lane && !(found.lane === "task" && taskLaneDisabled) ? { lane: found.lane } : {}),
       ...(implicitAdaptiveOmitted ? { implicitAdaptiveOmitted: true } : {}),
     },
     canonicalId: found.id,
   };
 }
 
+const TASK_LANE_MODEL_SET: ReadonlySet<string> = new Set(TASK_LANE_MODEL_IDS);
+
 export function resolveEffectiveCapabilityModelId(selection: {
+  model?: string;
+  lane?: string;
   agentMode: string;
   thinkingEffort?: string;
 }): string {
+  if (selection.lane === "task" || (selection.model && TASK_LANE_MODEL_SET.has(selection.model))) {
+    return selection.model && TASK_LANE_MODEL_SET.has(selection.model) ? selection.model : "quick-opus55";
+  }
   const thinkEnabled = Boolean(selection.thinkingEffort && selection.thinkingEffort !== "off");
   if (selection.agentMode === "fast") return "quick-fast";
   if (selection.agentMode === "balanced") return thinkEnabled ? "quick-balanced-think" : "quick-balanced";
@@ -344,4 +413,33 @@ export function formatOpenAiModelList(models: SDKModel[]): Array<{
       max_input_tokens: ctx,
     };
   });
+}
+
+/**
+ * Model ids that must be checked against the disabled list for this selection.
+ *
+ * Gating checks BOTH the specific entry the caller named (so one real model can be blocked on its
+ * own) and the legacy bucket it belongs to (so disabling a bucket still covers everything routed to
+ * it). A real model name that matched nothing on the disabled list used to slip through with a 200.
+ */
+export function resolveGateModelIds(selection: {
+  agentMode: string;
+  thinkingEffort?: string;
+  model?: string;
+  resolvedModelId?: string;
+}): string[] {
+  const ids = new Set<string>();
+  // The NAMED id is gated verbatim (not re-resolved): `resolveModelSelection` already produced it,
+  // and re-resolving through `resolveKnownModelId` drops task-lane ids like `quick-opus55` that are
+  // legitimately absent from the legacy catalog — that made every opus55 request a hard 403.
+  const named = (selection.resolvedModelId ?? selection.model ?? '').trim();
+  if (named) ids.add(named);
+  ids.add(
+    resolveEffectiveCapabilityModelId({
+      model: selection.model ?? selection.resolvedModelId,
+      agentMode: selection.agentMode,
+      thinkingEffort: selection.thinkingEffort,
+    }),
+  );
+  return [...ids];
 }

@@ -34,6 +34,18 @@ export interface OutboundTurnFrameParams {
   editBranch?: OutboundEditBranch;
 }
 
+/**
+ * Final `thinking_effort` for one outbound frame.
+ *
+ * STRICT PASS-THROUGH on purpose: the caller's resolved effort is sent verbatim, with no silent
+ * `off -> low` or `adaptive high -> low` promotion. An earlier revision of this function declared
+ * `hasClientTools` / `explicitThinkingEffort` / `rawBody` / `requestedModel` / `canonicalModel` and
+ * read none of them, while its doc comment promised a `smart + tools` promotion. That promotion is
+ * NOT wanted: it made the gateway override an explicit client choice. The unused parameters are kept
+ * only because callers still pass them; behavior is intentionally the plain pass-through asserted by
+ * `test/aws-quick.test.ts` ("must transparently preserve thinking_effort=off without silent floor
+ * overrides") and `test/v0127-hardening.test.ts` (transparency contract).
+ */
 export function resolveEffectiveThinkingEffort(params: {
   agentMode: string;
   thinkingEffort?: string;

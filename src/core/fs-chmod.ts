@@ -50,3 +50,39 @@ export async function chmodBestEffort(
     throw err;
   }
 }
+
+export function isSecretStatePath(filePath: string): boolean {
+  const base = (filePath.split(/[\\/]/).pop() || "").toLowerCase();
+  // `.env.example` / `.env.sample` are documentation, never secrets.
+  if (/^\.env\.(?:example|sample|template|dist)$/.test(base)) return false;
+  const NAMES = [
+    ".env", "pool-state.json", "session-ledger.json", "gateway-keys.json",
+    "client-keys.json", "account-identities.json", "admin-password.json",
+    "admin-session.key", "model-access.json", "usage-ledger.json",
+    "request-traces.json", "memory-store.json", "profiles.json",
+  ];
+  // Exact name, or the same name with a tmp/backup suffix (`.env.1234.ab.tmp`, `.env.bak-2026`).
+  return NAMES.some((n) => base === n || base.startsWith(n + "."));
+}
+
+/**
+ * Deny the sandbox group read access to a secret state file (Windows only; no-op elsewhere).
+ *
+ * Returns true when a deny rule was actually applied. Best-effort: a failure is swallowed, never
+ * thrown, because a missing ACL must not block a configuration write.
+ */
+export function denyStateFileAclSync(filePath: string): boolean {
+  if (process.platform !== "win32") return false;
+  const group = (process.env.GATEWAY_SECRET_ACL_DENY_GROUP || "").trim();
+  if (!group) return false;
+  if (!isSecretStatePath(filePath)) return false;
+  try {
+    // eslint-disable-next-line @typescript-eslint/no-var-requires
+    const { execFileSync } = require("node:child_process") as typeof import("node:child_process");
+    execFileSync("icacls", [filePath, "/deny", `${group}:(R)`], { stdio: "ignore" });
+    return true;
+  } catch {
+    // Best-effort only.
+    return false;
+  }
+}

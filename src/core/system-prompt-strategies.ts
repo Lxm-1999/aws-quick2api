@@ -7,7 +7,7 @@ import {
   normalizeSystemReminderTagsForUpstream,
   sanitizeClientSystemPromptForQuick,
   trimRedundantIdeBoilerplateWhenToolsActive,
-} from "./tool-bridge.js";
+} from "./tool-bridge/prompt-sanitize.js";
 import type { SanitizeClientSystemPromptMode } from "./types.js";
 
 export interface SystemPromptStrategyContext {
@@ -83,7 +83,7 @@ export function extractDeferredToolSearchBlock(rawSystemPrompt: string): string 
 }
 
 const SIBLING_IDE_BOUNDARY_INNER =
-  "(?:Contents of |Instructions from:|The following (?:deferred tools|skills)\\b|={4,}|<(?:environment_context|user_info|user_information|system-reminder|skills|skills_instructions|mcp_servers|workspace_context|mode_instructions|memories|user_rules|project_rules|workspace_rules|cursor_rules_context|custom_instructions)\\b|<\\/(?:system-reminder|instructions|user_instructions|project_instructions|workspace_instructions|context|claude_md)>|#[ \\t]+(?:Environment|Doing tasks|Executing actions|Using your tools|Tone and style|Tool usage|Tool Guidelines|Tool definitions|Available Tools|Output efficiency|How you work|AGENTS\\.md spec|Task Management|System|Harness|Session-specific guidance|Context management|Finishing work|Memory, notes and feedback)[ \\t]*(?=\\r?\\n|$))";
+  "(?:Contents of |Instructions from:|The following (?:deferred tools|skills)\\b|={4,}|<(?:environment_context|user_info|user_information|system-reminder|skills|skills_instructions|mcp_servers|workspace_context|mode_instructions|memories|user_rules|project_rules|workspace_rules|cursor_rules_context|custom_instructions)\\b|<\\/(?:system-reminder|instructions|user_instructions|project_instructions|workspace_instructions|context|claude_md)>|#[ \\t]+(?:Environment|Doing tasks|Executing actions|Using your tools|Tone and style|Tool usage|Tool Guidelines|Tool definitions|Available Tools|Output efficiency|How you work|AGENTS\\.md spec|Task Management|System)[ \\t]*(?=\\r?\\n|$))";
 
 const SIBLING_IDE_BOUNDARY = `(?=\\n${SIBLING_IDE_BOUNDARY_INNER}|$)`;
 
@@ -368,7 +368,7 @@ export function extractWhitelistClientSystemPrompt(systemPrompt: string): {
   // Generic `# Project Rules` / `# Workspace Conventions` / `# Memory` / `# Rules` fallback:
   // Apply IDE boilerplate rejection ONLY here, NEVER to explicit rule files above.
   const genericRuleFallbackRe = new RegExp(
-    `(?:^|\\n)(#{1,3}\\s*(?:Project Rules|Workspace Conventions|Memory(?!, notes and feedback)|Rules)\\b[^\\n]*\\n[\\s\\S]+?)${SIBLING_IDE_BOUNDARY}`,
+    `(?:^|\\n)(#{1,3}\\s*(?:Project Rules|Workspace Conventions|Memory|Rules)\\b[^\\n]*\\n[\\s\\S]+?)${SIBLING_IDE_BOUNDARY}`,
     "gi",
   );
   let fm: RegExpExecArray | null;

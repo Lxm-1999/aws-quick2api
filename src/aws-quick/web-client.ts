@@ -188,6 +188,7 @@ async function callWebQbsProxy(
         ...(signal ? { signal } : {}),
       },
       proxyUrl,
+      { maxRetries: attempt === 0 ? 1 : 0 },
     );
     if (
       attempt === 0 &&
@@ -197,7 +198,15 @@ async function callWebQbsProxy(
       await resp.text().catch(() => "");
       const backoffMs = 350 + Math.floor(Math.random() * 200);
       await new Promise<void>((resolve) => {
-        setTimeout(resolve, backoffMs);
+        const onAbort = () => {
+          clearTimeout(t);
+          resolve();
+        };
+        const t = setTimeout(() => {
+          signal?.removeEventListener("abort", onAbort);
+          resolve();
+        }, backoffMs);
+        signal?.addEventListener("abort", onAbort, { once: true });
       });
       continue;
     }
@@ -356,6 +365,7 @@ export async function uploadWebBinaryAttachment(
         ...(signal ? { signal } : {}),
       },
       proxyUrl,
+      { maxRetries: attempt === 0 ? 1 : 0 },
     );
     if (
       attempt === 0 &&
@@ -365,7 +375,15 @@ export async function uploadWebBinaryAttachment(
       await upResp.text().catch(() => "");
       const backoffMs = 350 + Math.floor(Math.random() * 200);
       await new Promise<void>((resolve) => {
-        setTimeout(resolve, backoffMs);
+        const onAbort = () => {
+          clearTimeout(t);
+          resolve();
+        };
+        const t = setTimeout(() => {
+          signal?.removeEventListener("abort", onAbort);
+          resolve();
+        }, backoffMs);
+        signal?.addEventListener("abort", onAbort, { once: true });
       });
       continue;
     }

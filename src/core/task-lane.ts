@@ -1,0 +1,863 @@
+import crypto from "node:crypto";
+import type { OAuthCredential } from "../aws-quick/oauth-client.js";
+import { parseQuickCredential } from "../aws-quick/outpost-singleton.js";
+import {
+  ensureScheduledAnchor,
+  flushScheduledPurges,
+  forgetScheduledAnchor,
+  retireOAuthTaskSessionAsync,
+  softDeleteOAuthSession,
+  sweepOrphanAnchorRunsAsync,
+} from "../aws-quick/scheduled-anchor.js";
+import type {
+  ExecutionLanePrepareInput,
+  ExecutionLaneRuntimeConfig,
+  ExecutionLaneStrategy,
+  ExecutionLaneTurnHandle,
+} from "./execution-lanes.js";
+import type { NormalizedTool } from "./types.js";
+import { buildFastClientToolPromptReminder } from "./tool-bridge.js";
+
+/**
+ * Task-lane thread derivation (`quick-opus55` over the existing WebSocket transport).
+ *
+ * Overview
+ * --------
+ * Routes opt-in task-lane requests (`TASK_LANE_ENABLED=true`) through AWS Quick's `task_stream`
+ * conversation scope (`thread_id = "scheduled-<agent-id>--<suffix>"`), which upstream currently
+ * tends to route to `us.anthropic.claude-opus-5-5` under `agent_mode: "smart"` (actual served
+ * model is determined by AWS Quick server-side routing policy).
+ *
+ * Security & Concurrency Invariants
+ * ---------------------------------
+ * 1. Incremental reuse requires BOTH exact `priorAssistantTurns` AND cryptographic `priorPrefixHash`
+ *    match (computed from full prior history + previous assistant turn via `extendHashWithAssistantTurn`),
+ *    preventing cross-session or cross-user memory leakage when two conversations share a first message.
+ * 2. In-flight protection: if a key already has an active request, concurrent callers receive a
+ *    one-shot ephemeral thread that never mutates state and retires in `onTurnFinally`.
+ * 3. Deferred retirement: retiring a thread that is still streaming is deferred until its in-flight
+ *    refcount drops to zero, preventing mid-stream soft-delete errors or orphan threads.
+ * 4. Generation fencing: global `retireAll()`/`reset()` bumps `generation`, while single-account
+ *    `invalidateByAccountKey()` bumps only that account's generation so healthy accounts keep warm reuse.
+ */
+
+export const TASK_LANE_ANCHOR_PREFIX = "scheduled-";
+
+/** Rotate a conversation onto a fresh upstream thread after this many completed assistant turns. */
+const MAX_TURNS_PER_THREAD = 200;
+const DEFAULT_MAX_ENTRIES = 4096;
+const DEFAULT_IDLE_TTL_MS = 30 * 60_000;
+
+export interface RetiredTaskThread {
+  key: string;
+  threadId: string;
+  accountKey?: string;
+  retireMeta?: unknown;
+  reason: "rotated" | "expired" | "evicted" | "invalidated" | "shutdown";
+}
+
+export interface TaskLanePlan {
+  /** Registry key (per account + client scope + conversation). */
+  key: string;
+  /** Full upstream `thread_id`, e.g. `scheduled-task-abc123--9f8e7d6c5b4a3210`. */
+  threadId: string;
+  /** True => send only the newest user turn (history already upstream and prefix-hash verified). */
+  incremental: boolean;
+  /** True => one-shot thread (incognito or concurrent collision); never stored in registry, retire on finish. */
+  ephemeral: boolean;
+  /** True => active tool list matches the previous turn on this thread (skip resending full customPrompt). */
+  toolSignatureUnchanged: boolean;
+  /** How many assistant turns the upstream thread is expected to hold after this turn. */
+  expectedNextPriorTurns: number;
+  /** Registry global generation captured at plan time (fences late `markCompleted` after global reset/retireAll). */
+  generation: number;
+  /** Per-account generation captured at plan time (fences late `markCompleted` after single-account clear-cloud-sessions without penalizing other accounts). */
+  accountGeneration: number;
+  /** Previous thread id replaced by this cold replay (if any). */
+  retiredThreadId?: string;
+}
+
+interface ThreadState {
+  threadId: string;
+  expectedNextPriorTurns: number;
+  expectedPrefixHashes?: ReadonlySet<string>;
+  toolSignature?: string;
+  updatedAt: number;
+  accountKey?: string;
+  retireMeta?: unknown;
+}
+
+export interface TaskLanePlanParams {
+  anchorAgentId: string;
+  /** Deterministic conversation key from session affinity (header / first-turn anchor hash). */
+  conversationKey?: string;
+  /** Client identity (sub-key id or master) so two clients never share upstream history. */
+  scope?: string;
+  /** `ParsedProtocolTurn.priorAssistantTurns` — completed assistant turns the client already has. */
+  priorAssistantTurns: number;
+  /** Cryptographic hash of prior conversation history (must match `expectedPrefixHashes` for incremental). */
+  priorPrefixHash?: string;
+  /** Hash of the effective `customPrompt` (since task_stream inlines system prompts into Turn 1). */
+  systemPromptHash?: string;
+  /** Sorted active client tool-name signature (detects mid-conversation tool list changes). */
+  toolSignature?: string;
+  /** Incognito/stateless mode: never reuse a thread, never send incremental. */
+  incognito: boolean;
+  /** Force a fresh thread & cold replay (e.g. hijack/refusal retry). */
+  forceColdReplay?: boolean;
+  /** Account identifier (e.g. `wsHost::clientId`) for bulk invalidation on clear-cloud-sessions. */
+  accountKey?: string;
+  /** Opaque context passed back to `onRetire` when this thread is retired/evicted/expired. */
+  retireMeta?: unknown;
+  /** Optional clock override for deterministic unit tests. */
+  now?: number;
+  /** Optional idle TTL override (ms). Defaults to `getTaskLaneIdleTtlMs()`. */
+  idleTtlMs?: number;
+}
+
+/** Whether the task lane reuses `scheduled-*` threads independently of global `INCOGNITO`. Default: true. */
+export function isTaskLaneStateful(): boolean {
+  return (process.env.TASK_LANE_STATEFUL ?? "true").trim().toLowerCase() !== "false";
+}
+
+/** Whether retired/incognito `scheduled-*` threads are soft-deleted and hard-purged automatically. Default: true. */
+export function isTaskLaneAutoCleanupEnabled(): boolean {
+  return (process.env.TASK_LANE_AUTO_CLEANUP ?? "true").trim().toLowerCase() !== "false";
+}
+
+/** Idle TTL (ms) after which an inactive stateful task-lane thread is retired and cleaned up. Default: 30m. */
+export function getTaskLaneIdleTtlMs(): number {
+  const raw = process.env.TASK_LANE_IDLE_TTL_MS;
+  if (!raw || !raw.trim()) return DEFAULT_IDLE_TTL_MS;
+  const parsed = Number(raw.trim());
+  if (!Number.isFinite(parsed)) return DEFAULT_IDLE_TTL_MS;
+  if (parsed <= 0) return 0;
+  return Math.max(60_000, Math.trunc(parsed));
+}
+
+function randomSuffix(): string {
+  return crypto.randomBytes(8).toString("hex");
+}
+
+function buildThreadId(anchorAgentId: string, suffix: string): string {
+  return `${TASK_LANE_ANCHOR_PREFIX}${anchorAgentId}--${suffix}`;
+}
+
+export class TaskLaneRegistry {
+  private readonly states = new Map<string, ThreadState>();
+  private readonly threadIdCounts = new Map<string, number>();
+  private readonly accountGenerations = new Map<string, number>();
+  private readonly inflightKeys = new Map<string, string>();
+  private readonly inflightThreads = new Map<string, number>();
+  private readonly deferredRetires = new Map<string, RetiredTaskThread>();
+  private readonly maxEntries: number;
+  private readonly onRetire?: (retired: RetiredTaskThread) => void;
+  private generation = 0;
+
+  constructor(maxEntries: number = DEFAULT_MAX_ENTRIES, onRetire?: (retired: RetiredTaskThread) => void) {
+    this.maxEntries = maxEntries;
+    this.onRetire = onRetire;
+  }
+
+  get size(): number {
+    return this.states.size;
+  }
+
+  get currentGeneration(): number {
+    return this.generation;
+  }
+
+  private getAccountGeneration(accountKey?: string): number {
+    return accountKey ? (this.accountGenerations.get(accountKey) ?? 0) : 0;
+  }
+
+  private setState(key: string, state: ThreadState): void {
+    const prev = this.states.get(key);
+    if (prev) {
+      this.decrementThreadIdCount(prev.threadId);
+      this.states.delete(key);
+    }
+    this.states.set(key, state);
+    this.threadIdCounts.set(state.threadId, (this.threadIdCounts.get(state.threadId) ?? 0) + 1);
+  }
+
+  private deleteState(key: string): ThreadState | undefined {
+    const prev = this.states.get(key);
+    if (!prev) return undefined;
+    this.states.delete(key);
+    this.decrementThreadIdCount(prev.threadId);
+    return prev;
+  }
+
+  private clearStates(): void {
+    this.states.clear();
+    this.threadIdCounts.clear();
+  }
+
+  private decrementThreadIdCount(threadId: string): void {
+    const prev = this.threadIdCounts.get(threadId) ?? 0;
+    if (prev <= 1) {
+      this.threadIdCounts.delete(threadId);
+    } else {
+      this.threadIdCounts.set(threadId, prev - 1);
+    }
+  }
+
+  private keyOf(
+    anchorAgentId: string,
+    scope: string | undefined,
+    conversationKey: string | undefined,
+    systemPromptHash?: string,
+  ): string {
+    return `${anchorAgentId}|${scope || "-"}|${conversationKey || "anon"}|${systemPromptHash || "-"}`;
+  }
+
+  private acquireInflight(key: string, threadId: string, trackKey: boolean): void {
+    if (trackKey) {
+      this.inflightKeys.set(key, threadId);
+    }
+    this.inflightThreads.set(threadId, (this.inflightThreads.get(threadId) ?? 0) + 1);
+  }
+
+  /** Releases in-flight lease on a thread; triggers any deferred retirement once refcount hits 0. */
+  releaseInflight(key: string, threadId: string): void {
+    if (this.inflightKeys.get(key) === threadId) {
+      this.inflightKeys.delete(key);
+    }
+    const prev = this.inflightThreads.get(threadId) ?? 0;
+    if (prev <= 1) {
+      this.inflightThreads.delete(threadId);
+      const deferred = this.deferredRetires.get(threadId);
+      if (deferred) {
+        this.deferredRetires.delete(threadId);
+        this.onRetire?.(deferred);
+      }
+    } else {
+      this.inflightThreads.set(threadId, prev - 1);
+    }
+  }
+
+  private emitRetire(key: string, state: ThreadState, reason: RetiredTaskThread["reason"]): void {
+    const retired: RetiredTaskThread = {
+      key,
+      threadId: state.threadId,
+      accountKey: state.accountKey,
+      retireMeta: state.retireMeta,
+      reason,
+    };
+    if ((this.inflightThreads.get(state.threadId) ?? 0) > 0) {
+      // Never soft-delete a thread while another request is still streaming on it.
+      this.deferredRetires.set(state.threadId, retired);
+      return;
+    }
+    this.onRetire?.(retired);
+  }
+
+  /**
+   * Decides the thread for this request. Never throws; always returns a usable plan.
+   *
+   * Incremental is ONLY allowed when:
+   * - not incognito / not `forceColdReplay`
+   * - no concurrent request is currently in-flight for this key
+   * - `priorAssistantTurns` matches `expectedNextPriorTurns` and is under `MAX_TURNS_PER_THREAD`
+   * - `priorPrefixHash` is present and matches `expectedPrefixHashes` (cryptographic history check)
+   * - entry has not exceeded `idleTtlMs`
+   */
+  plan(params: TaskLanePlanParams): TaskLanePlan {
+    const key = this.keyOf(params.anchorAgentId, params.scope, params.conversationKey, params.systemPromptHash);
+    const priorTurns = Number.isFinite(params.priorAssistantTurns) ? Math.max(0, Math.trunc(params.priorAssistantTurns)) : 0;
+    const now = params.now ?? Date.now();
+    const idleTtlMs = params.idleTtlMs !== undefined ? params.idleTtlMs : getTaskLaneIdleTtlMs();
+    const gen = this.generation;
+    const acctGen = this.getAccountGeneration(params.accountKey);
+
+    // Incognito OR concurrent collision on the same key: allocate a one-shot ephemeral thread
+    // so two in-flight requests can never interleave or clobber each other's thread state.
+    if (params.incognito || this.inflightKeys.has(key)) {
+      const threadId = buildThreadId(params.anchorAgentId, randomSuffix());
+      return {
+        key,
+        threadId,
+        incremental: false,
+        ephemeral: true,
+        toolSignatureUnchanged: false,
+        expectedNextPriorTurns: priorTurns + 1,
+        generation: gen,
+        accountGeneration: acctGen,
+      };
+    }
+
+    const state = this.states.get(key);
+    const expired = Boolean(state && idleTtlMs > 0 && now - state.updatedAt >= idleTtlMs);
+    const prefixHashMatched = Boolean(
+      state &&
+      params.priorPrefixHash &&
+      state.expectedPrefixHashes?.has(params.priorPrefixHash),
+    );
+    if (
+      state &&
+      !expired &&
+      !params.forceColdReplay &&
+      priorTurns > 0 &&
+      state.expectedNextPriorTurns === priorTurns &&
+      priorTurns < MAX_TURNS_PER_THREAD &&
+      prefixHashMatched
+    ) {
+      // Refresh LRU position via Map delete + set (O(1)).
+      state.updatedAt = now;
+      if (params.accountKey !== undefined) state.accountKey = params.accountKey;
+      if (params.retireMeta !== undefined) state.retireMeta = params.retireMeta;
+      this.setState(key, state);
+      this.acquireInflight(key, state.threadId, true);
+      const toolSignatureUnchanged =
+        params.toolSignature !== undefined &&
+        state.toolSignature !== undefined &&
+        params.toolSignature === state.toolSignature;
+      return {
+        key,
+        threadId: state.threadId,
+        incremental: true,
+        ephemeral: false,
+        toolSignatureUnchanged,
+        expectedNextPriorTurns: priorTurns + 1,
+        generation: gen,
+        accountGeneration: this.getAccountGeneration(state.accountKey),
+      };
+    }
+
+    let retiredThreadId: string | undefined;
+    if (state) {
+      retiredThreadId = state.threadId;
+      this.deleteState(key);
+      this.emitRetire(key, state, expired ? "expired" : "rotated");
+    }
+
+    // Cold replay: always rotate onto a fresh suffix. Leave `expectedPrefixHashes` undefined
+    // until `markCompleted()` records the verified assistant reply hash.
+    const threadId = buildThreadId(params.anchorAgentId, randomSuffix());
+    this.setState(key, {
+      threadId,
+      expectedNextPriorTurns: priorTurns + 1,
+      toolSignature: params.toolSignature,
+      updatedAt: now,
+      accountKey: params.accountKey,
+      retireMeta: params.retireMeta,
+    });
+    this.acquireInflight(key, threadId, true);
+    this.prune();
+    return {
+      key,
+      threadId,
+      incremental: false,
+      ephemeral: false,
+      toolSignatureUnchanged: false,
+      expectedNextPriorTurns: priorTurns + 1,
+      generation: gen,
+      accountGeneration: acctGen,
+      ...(retiredThreadId ? { retiredThreadId } : {}),
+    };
+  }
+
+  /**
+   * Records that the upstream thread completed cleanly with verified `nextPrefixHashes`.
+   * Fenced by global `generation`, per-account `accountGeneration`, and `state.threadId === threadId`
+   * so stale/ephemeral turns never overwrite newer mappings or resurrect purged threads.
+   */
+  markCompleted(
+    key: string,
+    threadId: string,
+    priorAssistantTurns: number,
+    nextPrefixHashes: readonly string[],
+    expectedGeneration: number,
+    toolSignature?: string,
+    now = Date.now(),
+    expectedAccountGeneration?: number,
+  ): boolean {
+    if (expectedGeneration !== this.generation) return false;
+    if (!nextPrefixHashes.length) return false;
+    const prev = this.states.get(key);
+    if (!prev || prev.threadId !== threadId) return false;
+    if (
+      expectedAccountGeneration !== undefined &&
+      expectedAccountGeneration !== this.getAccountGeneration(prev.accountKey)
+    ) {
+      return false;
+    }
+    const priorTurns = Number.isFinite(priorAssistantTurns) ? Math.max(0, Math.trunc(priorAssistantTurns)) : 0;
+    const updated: ThreadState = {
+      threadId,
+      expectedNextPriorTurns: priorTurns + 1,
+      expectedPrefixHashes: new Set(nextPrefixHashes),
+      toolSignature: toolSignature ?? prev.toolSignature,
+      updatedAt: now,
+      accountKey: prev.accountKey,
+      retireMeta: prev.retireMeta,
+    };
+    this.setState(key, updated);
+    this.prune();
+    return true;
+  }
+
+  /** Drops the conversation so the next request cold-replays onto a fresh thread. */
+  invalidate(key: string, opts?: { emitRetire?: boolean; expectedThreadId?: string }): string | undefined {
+    const state = this.states.get(key);
+    if (!state) return undefined;
+    if (opts?.expectedThreadId && state.threadId !== opts.expectedThreadId) return undefined;
+    this.deleteState(key);
+    if (opts?.emitRetire) {
+      this.emitRetire(key, state, "invalidated");
+    }
+    return state.threadId;
+  }
+
+  /** Drops all cached threads for a single account (e.g. after `clear-cloud-sessions`) without invalidating other accounts. */
+  invalidateByAccountKey(accountKey: string): number {
+    this.accountGenerations.set(accountKey, (this.accountGenerations.get(accountKey) ?? 0) + 1);
+    let removed = 0;
+    for (const [key, state] of [...this.states.entries()]) {
+      if (state.accountKey === accountKey) {
+        this.deleteState(key);
+        removed += 1;
+      }
+    }
+    return removed;
+  }
+
+  /** Retires all entries idle for at least `idleTtlMs` (skipping actively streaming threads). */
+  sweepExpired(now = Date.now(), idleTtlMs = getTaskLaneIdleTtlMs()): RetiredTaskThread[] {
+    if (idleTtlMs <= 0) return [];
+    const retired: RetiredTaskThread[] = [];
+    for (const [key, state] of [...this.states.entries()]) {
+      if ((this.inflightThreads.get(state.threadId) ?? 0) > 0) continue;
+      if (now - state.updatedAt >= idleTtlMs) {
+        this.deleteState(key);
+        const item: RetiredTaskThread = {
+          key,
+          threadId: state.threadId,
+          accountKey: state.accountKey,
+          retireMeta: state.retireMeta,
+          reason: "expired",
+        };
+        retired.push(item);
+        this.onRetire?.(item);
+      }
+    }
+    return retired;
+  }
+
+  /** Retires and removes all cached threads (e.g. on runtime hot-disable), respecting in-flight deferral. */
+  retireAll(reason: RetiredTaskThread["reason"] = "invalidated"): number {
+    this.generation += 1;
+    const entries = [...this.states.entries()];
+    this.clearStates();
+    for (const [key, state] of entries) {
+      this.emitRetire(key, state, reason);
+    }
+    return entries.length;
+  }
+
+  /** Drains all remaining cached and deferred-retire threads for shutdown without firing async background retires. */
+  drainAllForShutdown(): RetiredTaskThread[] {
+    this.generation += 1;
+    const retired: RetiredTaskThread[] = [];
+    const seen = new Set<string>();
+    const entries = [...this.states.entries()];
+    this.clearStates();
+    for (const [key, state] of entries) {
+      seen.add(state.threadId);
+      retired.push({
+        key,
+        threadId: state.threadId,
+        accountKey: state.accountKey,
+        retireMeta: state.retireMeta,
+        reason: "shutdown",
+      });
+    }
+    for (const [tid, item] of this.deferredRetires.entries()) {
+      if (!seen.has(tid)) {
+        seen.add(tid);
+        retired.push({ ...item, reason: "shutdown" });
+      }
+    }
+    this.deferredRetires.clear();
+    return retired;
+  }
+
+  reset(): void {
+    this.generation += 1;
+    this.clearStates();
+  }
+
+  /** O(1) check whether `threadId` is currently tracked as an active stateful, in-flight, or pending-retire thread. */
+  hasThreadId(threadId: string): boolean {
+    return (
+      (this.threadIdCounts.get(threadId) ?? 0) > 0 ||
+      (this.inflightThreads.get(threadId) ?? 0) > 0 ||
+      this.deferredRetires.has(threadId)
+    );
+  }
+
+  private prune(): void {
+    if (this.states.size <= this.maxEntries) return;
+    let overflow = this.states.size - this.maxEntries;
+    // Map preserves insertion/refresh order: oldest entries are at the head (O(overflow)).
+    for (const [key, state] of [...this.states.entries()]) {
+      if (overflow <= 0) break;
+      if ((this.inflightThreads.get(state.threadId) ?? 0) > 0) continue;
+      this.deleteState(key);
+      this.emitRetire(key, state, "evicted");
+      overflow -= 1;
+    }
+  }
+}
+
+/**
+ * Strips volatile wall-clock dates/times/timestamps before hashing `systemPrompt` so clients
+ * (Witan, Cline, Roo, Cherry Studio, Claude Code) that inject current time into their system
+ * prompt still keep a stable `systemPromptHash` for warm incremental reuse across minutes,
+ * while semantically distinct system prompts remain strictly isolated.
+ */
+export function normalizeSystemPromptForHash(raw: string): string {
+  return raw
+    .replace(/\b20\d{2}[-/.]\d{1,2}[-/.]\d{1,2}\b/g, "<DATE>")
+    .replace(/\b\d{1,2}:\d{2}(?::\d{2}(?:\.\d+)?)?\b/g, "<TIME>")
+    .replace(/\b(?:UTC|GMT)[+-]\d{1,2}(?::?\d{2})?\b/gi, "<TZ>")
+    .replace(/\b1[6-9]\d{8,11}\b/g, "<TS>");
+}
+
+function buildToolSignature(tools: readonly { name: string }[]): string {
+  if (!tools.length) return "";
+  return tools.map((t) => t.name.trim()).sort().join(",");
+}
+
+export interface TaskLaneInlinePromptInput {
+  customPrompt: string | null;
+  incremental: boolean;
+  toolSignatureUnchanged: boolean;
+  hasActiveClientTools: boolean;
+  tools: readonly NormalizedTool[];
+  gatewayRunTools?: readonly string[];
+}
+
+/**
+ * Pure decision: which inline prompt the lane sends on this turn.
+ *
+ *  - cold turn, or a warm turn whose client tool list changed  => the full bridge prompt
+ *  - warm turn with an unchanged tool list                     => a compact reminder only
+ *  - no bridge prompt at all (injection switch off)            => nothing
+ *
+ * Exported so the warm-turn downgrade is unit-tested without a live upstream.
+ */
+export function resolveTaskLaneInlinePrompt(
+  input: TaskLaneInlinePromptInput,
+): { customPrompt: string | null; inlineCustomPromptMode?: "caller_context" | "raw" } {
+  const { customPrompt } = input;
+  if (!customPrompt) return { customPrompt: null };
+  if (!input.incremental || (input.hasActiveClientTools && !input.toolSignatureUnchanged)) {
+    return { customPrompt, inlineCustomPromptMode: "caller_context" };
+  }
+  if (!input.hasActiveClientTools) return { customPrompt: null };
+  // The thread already holds the full schema block, so only a recency-anchored reminder rides
+  // along. It still has to name the gateway-run tools: otherwise the model is told once (first
+  // turn) which tools return results and never again for the rest of the conversation.
+  const compactReminder = buildFastClientToolPromptReminder(input.tools, false, input.gatewayRunTools);
+  return compactReminder
+    ? { customPrompt: compactReminder, inlineCustomPromptMode: "raw" }
+    : { customPrompt: null };
+}
+
+/**
+ * Self-contained pluggable strategy for the Opus 5.5 `task_stream` lane.
+ * Unregistering this strategy (or setting `taskLaneEnabled=false` at runtime) cleanly
+ * reverts the gateway to the standard `cloud` lane with zero side effects.
+ */
+export class TaskLaneStrategy implements ExecutionLaneStrategy {
+  readonly id = "task" as const;
+  private readonly registry: TaskLaneRegistry;
+  private readonly activeEphemerals = new Map<string, { cred: OAuthCredential; proxyUrl?: string }>();
+  private readonly orphanSweepAt = new Map<string, number>();
+  private readonly orphanTimers = new Set<NodeJS.Timeout>();
+  private activeOrphanSweeps = 0;
+  private readonly maxConcurrentOrphanSweeps = 5;
+  private sweepTimer?: NodeJS.Timeout;
+  private disposed = false;
+
+  constructor(maxEntries: number = DEFAULT_MAX_ENTRIES) {
+    this.registry = new TaskLaneRegistry(maxEntries, (retired) => this.handleRetired(retired));
+  }
+
+  isEnabled(runtimeConfig?: ExecutionLaneRuntimeConfig): boolean {
+    if (typeof runtimeConfig?.taskLaneEnabled === "boolean") {
+      return runtimeConfig.taskLaneEnabled;
+    }
+    return (process.env.TASK_LANE_ENABLED ?? "false").trim().toLowerCase() === "true";
+  }
+
+  private resolveStateful(runtimeConfig?: ExecutionLaneRuntimeConfig): boolean {
+    if (typeof runtimeConfig?.taskLaneStateful === "boolean") {
+      return runtimeConfig.taskLaneStateful;
+    }
+    return isTaskLaneStateful();
+  }
+
+  private handleRetired(retired: RetiredTaskThread): void {
+    if (!isTaskLaneAutoCleanupEnabled()) return;
+    const meta = retired.retireMeta as { cred?: OAuthCredential; proxyUrl?: string } | undefined;
+    if (!meta?.cred) return;
+    retireOAuthTaskSessionAsync(meta.cred, retired.threadId, meta.proxyUrl);
+  }
+
+  private ensureSweepTimer(): void {
+    if (this.sweepTimer || this.disposed) return;
+    const timer = setInterval(() => {
+      if (this.disposed) return;
+      this.registry.sweepExpired();
+    }, 5 * 60_000);
+    timer.unref?.();
+    this.sweepTimer = timer;
+  }
+
+  /**
+   * Schedules a lazy, off-hot-path orphan sweep at most once per hour per account.
+   * Zero latency impact on requests; jittered + concurrency-capped so large pools never stampede upstream;
+   * never touches live stateful/ephemeral threads or runs < 30m old.
+   */
+  private scheduleOrphanSweep(
+    accountKey: string,
+    cred: OAuthCredential,
+    anchorAgentId: string,
+    proxyUrl?: string,
+  ): void {
+    if (this.disposed || !isTaskLaneAutoCleanupEnabled()) return;
+    const now = Date.now();
+    const lastSweep = this.orphanSweepAt.get(accountKey) ?? 0;
+    if (now - lastSweep < 60 * 60_000) return;
+    this.orphanSweepAt.set(accountKey, now);
+    const delayMs = 5_000 + Math.floor(Math.random() * 25_000);
+    const timer = setTimeout(() => {
+      this.orphanTimers.delete(timer);
+      if (this.disposed || !isTaskLaneAutoCleanupEnabled()) return;
+      if (this.activeOrphanSweeps >= this.maxConcurrentOrphanSweeps) {
+        // Defer cleanly so the next request on this account retries without spawning unbounded timers.
+        this.orphanSweepAt.delete(accountKey);
+        return;
+      }
+      this.activeOrphanSweeps += 1;
+      const minAgeMs = Math.max(getTaskLaneIdleTtlMs(), 30 * 60_000);
+      void sweepOrphanAnchorRunsAsync(cred, anchorAgentId, {
+        proxyUrl,
+        minAgeMs,
+        maxDelete: 20,
+        isTracked: (tid) => this.registry.hasThreadId(tid) || this.activeEphemerals.has(tid),
+      }).finally(() => {
+        this.activeOrphanSweeps = Math.max(0, this.activeOrphanSweeps - 1);
+      });
+    }, delayMs);
+    timer.unref?.();
+    this.orphanTimers.add(timer);
+  }
+
+  async prepareTurn(input: ExecutionLanePrepareInput): Promise<ExecutionLaneTurnHandle | null> {
+    if (!input.isOAuthAccount || !input.oauthCred) return null;
+    const oauthCred = input.oauthCred;
+    let plannedStateful: { key: string; threadId: string } | null = null;
+    try {
+      this.ensureSweepTimer();
+      const anchor = await ensureScheduledAnchor(oauthCred, input.effectiveProxy);
+      const accountKey = `${oauthCred.wsHost}::${oauthCred.clientId}`;
+      this.scheduleOrphanSweep(accountKey, oauthCred, anchor.agentId, input.effectiveProxy);
+      const stateless = !this.resolveStateful(input.runtimeConfig);
+      const toolSignature = input.hasActiveClientTools ? buildToolSignature(input.turn.tools) : "";
+      const systemPromptHash = input.customPrompt
+        ? crypto
+            .createHash("sha256")
+            .update(normalizeSystemPromptForHash(input.customPrompt))
+            .digest("hex")
+            .slice(0, 16)
+        : "";
+      const plan = this.registry.plan({
+        anchorAgentId: anchor.agentId,
+        conversationKey: input.turn.conversationKey,
+        scope: input.turn.scope,
+        priorAssistantTurns: input.turn.priorAssistantTurns ?? 0,
+        priorPrefixHash: input.turn.priorPrefixHash,
+        systemPromptHash,
+        toolSignature,
+        incognito: stateless,
+        forceColdReplay: Boolean(input.forceColdReplay),
+        accountKey: `${oauthCred.wsHost}::${oauthCred.clientId}`,
+        retireMeta: { cred: oauthCred, proxyUrl: input.effectiveProxy },
+      });
+      if (!plan.ephemeral) {
+        plannedStateful = { key: plan.key, threadId: plan.threadId };
+      } else {
+        this.activeEphemerals.set(plan.threadId, { cred: oauthCred, proxyUrl: input.effectiveProxy });
+      }
+
+      // Upstream ignores `custom_prompt` in task_stream scope. Instead of prepending it onto
+      // `overridePromptText` (which would cause >140KB OOB `.txt` offloading or multi-chunk
+      // splitting to bury `<caller_context>` + `Schemas:` inside chunk 0 or an archive file!),
+      // pass it as `customPrompt` with `inlineCustomPromptMode` so `finalizePromptChunksAndOutOfBandText`
+      // reserves exact byte headroom and folds it directly into the FINAL WS message frame right
+      // beside the user's latest turn.
+      const laneInline = resolveTaskLaneInlinePrompt({
+        customPrompt: input.customPrompt,
+        incremental: plan.incremental,
+        toolSignatureUnchanged: plan.toolSignatureUnchanged,
+        hasActiveClientTools: input.hasActiveClientTools,
+        tools: input.turn.tools,
+        gatewayRunTools: input.gatewayRunTools,
+      });
+
+      let released = false;
+      let completed = false;
+      return {
+        laneId: this.id,
+        threadId: plan.threadId,
+        incremental: plan.incremental,
+        allowTaskStreamScope: true,
+        customPrompt: laneInline.customPrompt,
+        ...(laneInline.inlineCustomPromptMode ? { inlineCustomPromptMode: laneInline.inlineCustomPromptMode } : {}),
+        overridePromptText: input.overridePromptText,
+        onTurnCompleted: (nextPrefixHashes) => {
+          completed = true;
+          if (!plan.ephemeral) {
+            this.registry.markCompleted(
+              plan.key,
+              plan.threadId,
+              input.turn.priorAssistantTurns ?? 0,
+              nextPrefixHashes,
+              plan.generation,
+              toolSignature,
+              undefined,
+              plan.accountGeneration,
+            );
+          }
+        },
+        onTurnError: (err) => {
+          if (!plan.ephemeral) {
+            this.registry.invalidate(plan.key, { emitRetire: true, expectedThreadId: plan.threadId });
+          }
+          const msg = err instanceof Error ? err.message : String(err);
+          if (/no longer exists/i.test(msg)) {
+            forgetScheduledAnchor(oauthCred);
+          }
+        },
+        onTurnFinally: () => {
+          if (released) return;
+          released = true;
+          if (!plan.ephemeral) {
+            // N2: If an incremental continuation aborted/ended without completing, invalidate and
+            // retire the thread so a client retry doesn't append duplicate user messages into it.
+            if (plan.incremental && !completed) {
+              this.registry.invalidate(plan.key, { emitRetire: true, expectedThreadId: plan.threadId });
+            }
+            this.registry.releaseInflight(plan.key, plan.threadId);
+          } else {
+            this.activeEphemerals.delete(plan.threadId);
+            if (isTaskLaneAutoCleanupEnabled()) {
+              retireOAuthTaskSessionAsync(oauthCred, plan.threadId, input.effectiveProxy);
+            }
+          }
+        },
+      };
+    } catch (err) {
+      // N3: Release inflight reservation if anything threw after `plan()` succeeded.
+      if (plannedStateful) {
+        this.registry.releaseInflight(plannedStateful.key, plannedStateful.threadId);
+      }
+      // Never fail the request because of the lane: degrade to the normal cloud lane.
+      console.warn(
+        JSON.stringify({
+          event: "task_lane_anchor_unavailable",
+          message: err instanceof Error ? err.message.slice(0, 200) : String(err).slice(0, 200),
+        }),
+      );
+      return null;
+    }
+  }
+
+  invalidateAccount(rawKey: string): number {
+    const cred = parseQuickCredential(rawKey);
+    if (cred.mode === "oauth" && cred.oauth) {
+      return this.registry.invalidateByAccountKey(`${cred.oauth.wsHost}::${cred.oauth.clientId}`);
+    }
+    return 0;
+  }
+
+  /** Retires all cached task-lane mappings (e.g. when runtime lane settings are toggled). */
+  invalidateAll(): void {
+    this.registry.retireAll("invalidated");
+  }
+
+  sweepExpired(): void {
+    this.registry.sweepExpired();
+  }
+
+  async dispose(): Promise<void> {
+    this.disposed = true;
+    if (this.sweepTimer) {
+      clearInterval(this.sweepTimer);
+      this.sweepTimer = undefined;
+    }
+    for (const t of this.orphanTimers) {
+      clearTimeout(t);
+    }
+    this.orphanTimers.clear();
+    const drained = this.registry.drainAllForShutdown();
+    const ephemerals = [...this.activeEphemerals.entries()];
+    this.activeEphemerals.clear();
+    if (!isTaskLaneAutoCleanupEnabled()) {
+      await flushScheduledPurges(undefined, 2_000);
+      return;
+    }
+    const toDelete: Array<{ threadId: string; cred: OAuthCredential; proxyUrl?: string }> = [];
+    const seenIds = new Set<string>();
+    for (const item of drained) {
+      const meta = item.retireMeta as { cred?: OAuthCredential; proxyUrl?: string } | undefined;
+      if (meta?.cred && !seenIds.has(item.threadId)) {
+        seenIds.add(item.threadId);
+        toDelete.push({ threadId: item.threadId, cred: meta.cred, proxyUrl: meta.proxyUrl });
+      }
+    }
+    for (const [threadId, meta] of ephemerals) {
+      if (!seenIds.has(threadId)) {
+        seenIds.add(threadId);
+        toDelete.push({ threadId, cred: meta.cred, proxyUrl: meta.proxyUrl });
+      }
+    }
+    if (toDelete.length > 0) {
+      let delTimer: NodeJS.Timeout | undefined;
+      let cursor = 0;
+      const workerCount = Math.min(6, toDelete.length);
+      const boundedDelete = Promise.all(
+        Array.from({ length: workerCount }, async () => {
+          while (cursor < toDelete.length) {
+            const d = toDelete[cursor++]!;
+            await softDeleteOAuthSession(d.cred, d.threadId, d.proxyUrl).catch(() => undefined);
+          }
+        }),
+      );
+      try {
+        await Promise.race([
+          boundedDelete,
+          new Promise<void>((resolve) => {
+            delTimer = setTimeout(resolve, 3_000);
+            delTimer.unref?.();
+          }),
+        ]);
+      } finally {
+        if (delTimer) clearTimeout(delTimer);
+      }
+    }
+    await flushScheduledPurges(
+      toDelete.map((d) => ({ cred: d.cred, proxyUrl: d.proxyUrl })),
+      2_500,
+    );
+  }
+}
+
+/** Exposed for unit tests / diagnostics. */
+export function _taskLaneThreadIdForTest(anchorAgentId: string, suffix: string): string {
+  return buildThreadId(anchorAgentId, suffix);
+}

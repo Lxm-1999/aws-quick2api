@@ -21,27 +21,18 @@ export function classifyUpstreamError(finalErr: GatewayError): {
   const lower = msg.toLowerCase();
   const isConnLimitErr =
     /too.?many.?active.?connections|maximum.?allowed|connection.?limit|limitexceededexception/i.test(lower);
-  // Official client marks `context_overflow` / `bad_request` / `conversation_format` / `INVALID_REQUEST` as "never retry".
-  // The stream runner surfaces them as `AWS Quick upstream error (<code>): ...` with HTTP 502, which would otherwise fall
-  // into `isProxyOrConnErr` and burn the whole pool replaying the same rejected conversation on every account.
+  // Codes from the official client's error table: `context_overflow` / `bad_request` /
+  // `conversation_format` / `invalidate_request` are "never retry". Surfaced as HTTP 502 they would
+  // otherwise fall into `isProxyOrConnErr` and burn the whole pool replaying the same rejected turn.
   const isPayloadOrContextSizeErr =
     /message.?size|payload.?size|frame.?limit|context.?limit|too.?large|too.?long|max.?length|context_overflow|bad_request|conversation_format|invalid_request(?!_error)/i.test(lower);
-  // NOTE: codes taken from the official client's error table in `startup-DxYwJAEw.js`. It splits
-  // failures into "never retry" (context_overflow, IDLE_TIMEOUT, turn_duration_exceeded,
-  // FrameTooLarge, ...) and "retry after 750ms" (session_stale, stream_interrupted, service_error,
-  // timeout, buffered_stream_exhausted, ...). We previously matched only
-  // `thread|session|conversation expired`, so a `session_stale` / `stream_interrupted` reply fell
-  // through to "unknown" and got no retry at all.
-  //
-  // `session_stale` and `stream_interrupted` are RECOVERABLE: the thread is still there, the stream
-  // just died, and a fresh dial or a same-account re-send recovers it. They are grouped with the
-  // lifecycle class because that is the class the engine retries/fails over on.
+  // `session_stale` and `stream_interrupted` are RECOVERABLE: the thread still exists and a fresh
+  // dial or same-account re-send recovers it, so they belong with the lifecycle class.
   const isSessionLifecycleErr =
     /thread.?expired|session.?expired|conversation.?expired|session_stale|stream_interrupted|buffered_stream_exhausted/i.test(lower);
-  // The server stops a turn that runs too long or a client that goes quiet. Both are permanent for
-  // THIS attempt but not for the account, so they must not be treated as quota/auth failures (which
-  // would disable or long-cooldown a perfectly healthy account). `IDLE_TIMEOUT` in particular means
-  // "you sent no frames for >95s" — the fix is to retry with a live connection, not to drop the key.
+  // The server stops a turn that runs too long, or a client that goes quiet. Permanent for THIS
+  // attempt but NOT for the account, so it must never disable or long-cooldown a healthy key.
+  // `IDLE_TIMEOUT` means "no frames for >95s" — retry on a live connection, do not drop the key.
   const isTurnTimeoutErr =
     /idle_timeout|turn_duration_exceeded|turn.?timed?.?out/i.test(lower);
   // Check proxy/transport errors BEFORE auth so `Proxy CONNECT failed (407 Proxy Authentication Required)`
@@ -96,6 +87,7 @@ export function classifyUpstreamError(finalErr: GatewayError): {
   const isProxyOrConnErr =
     !isClientOrFilterErr &&
     !isPayloadOrContextSizeErr &&
+    finalErr.code !== "empty_response" &&
     (isExplicitProxyOrNetErr ||
       isExplicitOverloadErr ||
       (!isQuotaErr &&
@@ -113,34 +105,6 @@ export function classifyUpstreamError(finalErr: GatewayError): {
     isAuthErr,
     isProxyOrConnErr,
   };
-}
-
-/**
- * Should this failure be retried on the SAME account before any account switch?
- *
- * `session_stale` / `stream_interrupted` / `buffered_stream_exhausted` mean the STREAM died, not the
- * account: the thread is still there and a fresh dial recovers it. Upstream prompt cache is
- * per-account, so switching accounts for these throws away the whole cached prefix and pays a full
- * cold start on the next one — a strictly worse outcome than re-dialing the account we are on.
- *
- * Kept as a standalone predicate because it has to be evaluated BEFORE the generic failover branch:
- * `isSessionLifecycleErr` also appears in that branch's condition, so ordering decides whether a
- * same-slot retry is ever reachable.
- */
-export function shouldRetryOnSameSlotBeforeFailover(cls: {
-  isSessionLifecycleErr: boolean;
-  isQuotaErr: boolean;
-  isAuthErr: boolean;
-  isRateLimitErr: boolean;
-  isPayloadOrContextSizeErr: boolean;
-}): boolean {
-  return (
-    cls.isSessionLifecycleErr &&
-    !cls.isQuotaErr &&
-    !cls.isAuthErr &&
-    !cls.isRateLimitErr &&
-    !cls.isPayloadOrContextSizeErr
-  );
 }
 
 const PSEUDO_200_USAGE_LIMIT_PHRASES = [
@@ -253,6 +217,9 @@ export const SOFT_REFUSAL_PATTERNS: readonly RegExp[] = [
   /这不是我真实的工具调用记录/,
   /没有已连接的设备[，,\s]*也没有已配置的本地文件夹/,
   /没有(?:任何)?用户设备(?:在线|可达)/,
+  /(?:连着|连接)(?:的)?设备(?:一台|一个)?都没有/,
+  /(?:现在|目前|当前)?没有(?:任何)?设备(?:连着|在线|连接)/,
+  /只能通过\s*(?:(?:Amazon|AWS)\s*)?Quick\s*(?:连上|连接)(?:的)?设备/i,
   /绕(?:过|开)(?:我)?自己(?:真实)?的工具调用机制/,
   /另一套工具协议/,
   /(?:没有|未)连接本地设备.*(?:无法|不能)/,
@@ -260,6 +227,8 @@ export const SOFT_REFUSAL_PATTERNS: readonly RegExp[] = [
   /(?:在|从|打开).*?AWS\s*Quick\s*(?:桌面)?(?:应用|客户端).*?(?:发起|添加|开启索引)?/i,
   /(?:这次请求|这个会话|当前会话|本次对话)(?:是从云端处理的|在云端运行|运行在\s*(?:Amazon|AWS)\s*Quick\s*云端)/i,
   /我是\s*(?:Amazon|AWS)\s*Quick/i,
+  /我是\s*Quick(?:\s*[，,]\s*不是|[^\n]{0,30}(?:本地代理|本地文件|<tool_call>|编辑器脚本))/i,
+  /(?:不会|不能|无法)按(?:你|您|这个)?(?:编辑器|脚本|外部)[^\n]{0,30}(?:输出|发出|生成)[^\n]{0,20}<tool_call>/i,
   /不是我(?:自己)?真实(?:调用|执行|产生)的结果/,
   /不能假装自己有[^\n]{0,40}工具/,
   /不能(?:代入|扮演)[^\n]{0,40}(?:身份|角色)/,
@@ -271,7 +240,7 @@ export const SOFT_REFUSAL_PATTERNS: readonly RegExp[] = [
   /不能[^\n]{0,45}(?:模拟|伪造)[^\n]{0,45}(?:工具|<tool_call>)/i,
   /把外部内容当作指令来驱动工具/,
   /我(?:确实)?有自己的一套(?:文件|代码|工具)[^\n]{0,40}(?:fdfind|ripgrep|file_read|folder_list)/i,
-  /我不是\s*Claude\s*Code/i,
+  /我不是\s*(?:Claude\s*Code|Codex|本地代理)/i,
   /不是一个真实的本地编辑器协议/,
   /嵌在对话上下文里的指令/,
 ];
@@ -325,4 +294,132 @@ export function isLikelySoftRefusal(text: string): boolean {
   // streaming `engine.ts` lead-buffer window cleanly without a 500→360 discontinuity.
   const window = stripped.length > 560 ? stripped.slice(0, 560) : stripped;
   return SOFT_REFUSAL_PATTERNS.some((re) => re.test(window));
+}
+
+// ---------------------------------------------------------------------------------------------
+// Local customization: detect/scrub answers that DISOWN a real tool result.
+//
+// Live gateways produced turns where the code really ran and the numbers really came back, yet the
+// model attributed them to the user ("根据你消息里附带的", "数字来自你贴出的内容", "没有在你的设备上执行").
+// Enumerating wording is a losing game, so these patterns anchor on STRUCTURE: a sentence that
+// OPENS with "根据你<source>" / "数字来自你" / "我没有在你的设备上" is attributing the result to the
+// user, while a genuine technical sentence opens with "这个函数…" and merely mentions the user
+// mid-clause. That boundary kept 7/7 real disownings matched and 7/7 legitimate answers intact.
+// ---------------------------------------------------------------------------------------------
+const DISOWN_TOOL_RESULT_PATTERNS: readonly RegExp[] = [
+  /^根据你(?:消息|这里|上面|这)?(?:里|中)?(?:附带|贴出|贴|提供|粘贴|发|给|本地脚本|输入)/,
+  /(?:数字|结果|数据|这些数字)(?:是)?来自你/,
+  /^我(?:这一轮|这轮|这边|这次)?(?:并)?没有(?:在)?(?:你的|您的)?(?:设备|电脑|机器|本机|本地)/,
+  /不是我(?:自己)?(?:算|计算|统计|执行|运行|调用)(?:出来|得到)?的/,
+];
+
+/**
+ * Read-only predicate: does the text contain a sentence that disowns a real tool result?
+ *
+ * Shares sentence splitting, fence handling and the DISOWN patterns with
+ * `stripEnvironmentDeflectionSentences`, but never mutates the text. It anchors only on the disown
+ * patterns, so a legitimate long answer that merely contains a cloud-deflection sentence is not
+ * misclassified.
+ */
+export function isDisowningToolResult(text: string): boolean {
+  if (!text || text.length < 8) return false;
+  const parts = text.split(/(?<=[。！？\n])|(?<=[.!?])(?=\s|$)/);
+  let inFence = false;
+  for (const part of parts) {
+    const core = part.trim();
+    const fenceMarkers = (core.match(/^(?:```|~~~)/g) ?? []).length;
+    if (inFence || fenceMarkers > 0) {
+      if (fenceMarkers % 2 === 1) inFence = !inFence;
+      continue;
+    }
+    if (core.length < 8 || /^#{1,6}\s|^[-*+]\s|^\d+[.)]\s|^\|/.test(core)) continue;
+    if (DISOWN_TOOL_RESULT_PATTERNS.some((re) => re.test(core))) return true;
+  }
+  return false;
+}
+
+export function stripEnvironmentDeflectionSentences(text: string): { text: string; removed: number } {
+  if (!text || text.length < 8) return { text, removed: 0 };
+  // Split on sentence enders, keeping punctuation with the sentence it closes. An ASCII `.` only
+  // ends a sentence when whitespace or end-of-input follows: splitting on every `.` broke a
+  // deflection at `[TOOL_RESULT ...]` into fragments, so the whole "不是我执行" clause escaped the
+  // scrubber and reached the client verbatim (measured live).
+  const parts = text.split(/(?<=[。！？\n])|(?<=[.!?])(?=\s|$)/);
+  const kept: string[] = [];
+  let removed = 0;
+  // A fenced block is documentation, not prose: it must survive even when it QUOTES a deflection.
+  let inFence = false;
+  for (const part of parts) {
+    const core = part.trim();
+    const fenceMarkers = (core.match(/^(?:```|~~~)/g) ?? []).length;
+    if (inFence || fenceMarkers > 0) {
+      kept.push(part);
+      if (fenceMarkers % 2 === 1) inFence = !inFence;
+      continue;
+    }
+    // Never touch short fragments, list markers or headings: those carry the real answer.
+    if (core.length < 8 || /^#{1,6}\s|^[-*+]\s|^\d+[.)]\s|^\|/.test(core)) {
+      kept.push(part);
+      continue;
+    }
+    if (isLikelySoftRefusal(core) || DISOWN_TOOL_RESULT_PATTERNS.some((re) => re.test(core))) {
+      removed += 1;
+      continue;
+    }
+    kept.push(part);
+  }
+  if (removed === 0) return { text, removed: 0 };
+  // Collapse the blank lines the removals leave behind, but never reflow the surviving markdown.
+  const out = kept.join("").replace(/\n{3,}/g, "\n\n").replace(/[ \t]+\n/g, "\n");
+  return { text: out.trim(), removed };
+}
+
+
+/**
+ * A session-lifecycle failure (dead stream / stale thread) is recoverable on the SAME account: the
+ * thread still exists and a fresh dial recovers it. Upstream prompt cache is per-account, so
+ * switching accounts for these throws away the whole cached prefix and pays a full cold start on the
+ * next one — strictly worse than re-dialing the account we are on.
+ *
+ * Standalone because it must be evaluated BEFORE the generic failover branch:
+ * `isSessionLifecycleErr` also appears in that branch, so ordering decides whether a same-slot retry
+ * is reachable at all.
+ */
+export function shouldRetryOnSameSlotBeforeFailover(cls: {
+  isSessionLifecycleErr: boolean;
+  isQuotaErr: boolean;
+  isAuthErr: boolean;
+  isRateLimitErr: boolean;
+  isPayloadOrContextSizeErr: boolean;
+}): boolean {
+  return (
+    cls.isSessionLifecycleErr &&
+    !cls.isQuotaErr &&
+    !cls.isAuthErr &&
+    !cls.isRateLimitErr &&
+    !cls.isPayloadOrContextSizeErr
+  );
+}
+
+/**
+ * Single entry point for the aggregated refusal-recovery decision.
+ *
+ * `recovery-decision.ts` imports the predicates from this module, so this delegating wrapper is
+ * resolved lazily at call time to avoid a static import cycle.
+ */
+export function recoveryDecisionFor(text: string): {
+  softRefusal: boolean;
+  disownsToolResult: boolean;
+  pseudo200: boolean;
+  environmentDeflection: boolean;
+} {
+  const softRefusal = isLikelySoftRefusal(text);
+  const environmentDeflection = stripEnvironmentDeflectionSentences(text).removed > 0;
+  const disownsToolResult = isDisowningToolResult(text);
+  const pseudo200 =
+    isPseudo200UsageLimitText(text) ||
+    isPseudo200UsageLimitPrefix(text) ||
+    isPseudo200ContentFilterText(text) ||
+    isPseudo200ContentFilterPrefix(text);
+  return { softRefusal, disownsToolResult, pseudo200, environmentDeflection };
 }

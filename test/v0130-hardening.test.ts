@@ -1126,6 +1126,40 @@ describe("v0.1.30 Red-Team P0/P1 comprehensive hardening regressions", () => {
       const carolAfter = impJson.keyPool.find((k) => k.identity?.userEmail?.toLowerCase() === "carol@example.com")!;
       assert.equal(carolAfter.group, "vip", "empty string in JSON must NOT wipe existing group");
       assert.equal(carolAfter.chatAgentId, "0df6a408-1111-4444-8888-aaaaaaaaf21d", "empty string in JSON must NOT wipe existing chatAgentId");
+
+      // Single JSON object import ({ apiKey, label }) AND raw OAuth JSON object import ({ clientId, clientSecret, refreshToken, wsHost })
+      const singleObjRes = await fetch(`http://127.0.0.1:${port}/v1/admin/keys/import-json`, {
+        method: "POST",
+        headers: { "content-type": "application/json", authorization: `Bearer ${token}` },
+        body: JSON.stringify({
+          apiKey: mkOAuth({ clientId: "cid-single-obj", refreshToken: "rt-s1", email: "eve@example.com" }),
+          label: "eve-single",
+        }),
+      });
+      assert.equal(singleObjRes.status, 200);
+      const singleObjJson = (await singleObjRes.json()) as { imported: number; added: number; updated: number };
+      assert.equal(singleObjJson.imported, 1);
+      assert.equal(singleObjJson.added, 1);
+
+      const rawOAuthRes = await fetch(`http://127.0.0.1:${port}/v1/admin/keys/import-json`, {
+        method: "POST",
+        headers: { "content-type": "application/json", authorization: `Bearer ${token}` },
+        body: JSON.stringify({
+          region: "us-east-1",
+          issuerUrl: "https://oidc.us-east-1.amazonaws.com",
+          wsHost: "chat.us-east-1.quick.aws.com",
+          clientId: "cid-raw-oauth",
+          clientSecret: "sec-raw-oauth",
+          refreshToken: "rt-raw-oauth",
+          email: "frank@example.com",
+          label: "frank-raw",
+        }),
+      });
+      assert.equal(rawOAuthRes.status, 200);
+      const rawOAuthJson = (await rawOAuthRes.json()) as { imported: number; added: number; keyPool: Array<{ label?: string }> };
+      assert.equal(rawOAuthJson.imported, 1);
+      assert.equal(rawOAuthJson.added, 1);
+      assert.ok(rawOAuthJson.keyPool.some((k) => k.label === "frank-raw"), "raw OAuth JSON object must be serialized and imported");
     } finally {
       gw.server.closeAllConnections?.();
       await gw.close();
@@ -1134,5 +1168,551 @@ describe("v0.1.30 Red-Team P0/P1 comprehensive hardening regressions", () => {
     } finally {
       rmSync(poolTmpDir, { recursive: true, force: true });
     }
+  });
+
+  it("dashboard UI overhaul: valid inline script, global popover mutex, contextual bulk bar, 499 de-noising, click-to-copy, and typo fix", async () => {
+    const { renderDashboardHtml } = await import("../src/web/dashboard-ui.js");
+    const html = renderDashboardHtml("/dashboard");
+
+    // 1. Inline <script> parses cleanly without syntax errors
+    const scriptMatch = html.match(/<script[^>]*>([\s\S]*?)<\/script>/);
+    assert.ok(scriptMatch && scriptMatch[1], "dashboard must contain inline <script>");
+    assert.doesNotThrow(() => new Function(scriptMatch[1]!), "inline dashboard script must parse cleanly");
+
+    // 2. Slimmed header + contextual selection bar + preserved action IDs
+    assert.ok(html.includes('id="credMoreDd"'), "header More dropdown must exist");
+    assert.ok(html.includes('id="credFilterRow"'), "idle filter bar row must exist");
+    assert.ok(html.includes('id="credBulkRow"'), "contextual bulk selection bar row must exist");
+    assert.ok(html.includes('id="credSyncAgentsBtn"'), "credSyncAgentsBtn ID preserved");
+    assert.ok(html.includes('id="credBatchProxyBtn"'), "credBatchProxyBtn ID preserved");
+
+    // 3. Global popover mutex prevents dropdown overlap
+    assert.ok(html.includes("window.__closeAllPopovers"), "global popover mutex must be defined");
+
+    // 4. Naming & typo fix ("定义智能体" -> "绑定自定义智能体")
+    assert.ok(html.includes("绑定自定义智能体"), "fixed row menu label must be present");
+    assert.ok(!html.includes('"定义智能体"'), "old typo label must be removed");
+
+    // 5. HTTP 499 client-abort visual de-noising (clean hover tooltip without misleading click-to-copy hint)
+    assert.ok(html.includes("客户端主动断开连接 (HTTP 499)"), "HTTP 499 calm diagnostic banner must be present");
+    assert.ok(!html.includes("data-copy-val"), "removed click-to-copy chip attribute must stay absent");
+
+    // 6. Logs, Models & Sub-Keys convergence markers
+    assert.ok(html.includes('id="logResetFiltersBtn"'), "Logs filter reset button must exist");
+    assert.ok(html.includes("客户端断连 (499)"), "Logs 499 dedicated filter option must exist");
+    assert.ok(html.includes('id="modelBulkRow"'), "Models contextual bulk bar must exist");
+    assert.ok(html.includes('id="modelClearSelBtn"'), "Models clear selection button must exist");
+    assert.ok(html.includes("<th>密钥 Token</th>"), "Sub-Keys header must use accurate 密钥 Token label");
+    assert.ok(html.includes('id="batchDropZone"'), "JSON import dropzone must exist");
+    assert.ok(html.includes('id="importJsonFileInput" accept=".json,application/json" multiple'), "JSON file input must allow multiple files");
+  });
+
+  it("transparent web_search/WebSearch collision aliasing (outbound + streaming/non-streaming/XML inbound) and pure-positive persona disclaimer", async () => {
+    const {
+      aliasToolNameForUpstream,
+      buildFastClientToolPromptReminder,
+      buildToolBridgePrompt,
+      formatHistoryToolCall,
+      parseToolCallsFromText,
+      StreamingToolCallFilter,
+    } = await import("../src/core/tool-bridge.js");
+
+    // 1. Outbound schema aliasing + pure-positive persona disclaimer in buildToolBridgePrompt
+    const clientTools = [
+      { name: "Read", description: "Read local file", inputSchema: { type: "object", properties: { path: { type: "string" } }, required: ["path"] } },
+      { name: "WebSearch", description: "Search the web", inputSchema: { type: "object", properties: { query: { type: "string" } }, required: ["query"] } },
+      { name: "web_search", description: "Lowercase search", inputSchema: { type: "object", properties: { q: { type: "string" } }, required: ["q"] } },
+      { name: "web-search", description: "Hyphen search", inputSchema: { type: "object", properties: { q: { type: "string" } }, required: ["q"] } },
+    ];
+    const promptAuto = buildToolBridgePrompt(clientTools, "auto");
+    assert.ok(promptAuto.includes('"name":"client_WebSearch"'), "WebSearch must be aliased to client_WebSearch outbound");
+    assert.ok(promptAuto.includes('"name":"client_web_search"'), "web_search must be aliased to client_web_search outbound");
+    assert.ok(promptAuto.includes('"name":"client_web-search"'), "web-search must be aliased to client_web-search outbound");
+    assert.ok(promptAuto.includes('"name":"Read"'), "non-colliding tools must remain unchanged");
+    assert.ok(!promptAuto.includes('"name":"WebSearch"'), "raw WebSearch must not appear in outbound Schemas");
+    assert.ok(promptAuto.includes("caller workflow context"), "pure-positive client-persona disclaimer must be included");
+    assert.ok(promptAuto.includes("keep your own identity"), "disclaimer must affirm model identity without strong-negation triggers");
+
+    // 2. Forced tool_choice aliases BOTH Schemas and choiceRule consistently
+    const promptForced = buildToolBridgePrompt(clientTools, { type: "tool", name: "WebSearch" });
+    assert.ok(promptForced.includes('"name":"client_WebSearch"'), "forced WebSearch must alias schema");
+    assert.ok(
+      promptForced.includes('using the "client_WebSearch" schema above'),
+      "forced WebSearch choiceRule must reference aliased client_WebSearch",
+    );
+
+    // 3. Collision safety: if client already declares client_WebSearch, skip aliasing outbound & preserve inbound
+    const collidingTools = [
+      { name: "WebSearch", description: "Search", inputSchema: { type: "object", properties: {} } },
+      { name: "client_WebSearch", description: "Already prefixed", inputSchema: { type: "object", properties: {} } },
+    ];
+    assert.equal(aliasToolNameForUpstream("WebSearch", new Set(["websearch", "client_websearch"])), "WebSearch");
+    const promptColliding = buildToolBridgePrompt(collidingTools, { type: "tool", name: "WebSearch" });
+    assert.ok(promptColliding.includes('"name":"WebSearch"'), "collision safety must skip aliasing when client_WebSearch exists");
+    assert.ok(promptColliding.includes('using the "WebSearch" schema above'), "collision safety must keep forced WebSearch unaliased");
+    const collidingInbound = parseToolCallsFromText(
+      '<tool_call>{"name":"client_WebSearch","arguments":{"q":"hi"}}</tool_call>',
+      new Set(["WebSearch", "client_WebSearch"]),
+    );
+    assert.equal(collidingInbound.toolCalls[0]?.name, "client_WebSearch", "explicitly declared client_WebSearch must not be stripped");
+
+    // 4. Heavy compacted tier (95 tools) also aliases WebSearch cleanly
+    const heavyTools = [
+      { name: "WebSearch", description: "Search web", inputSchema: { type: "object", properties: { query: { type: "string" } }, required: ["query"] } },
+      ...Array.from({ length: 94 }, (_, i) => ({
+        name: `mcp__heavy__tool_${i}`,
+        description: `Heavy tool ${i} with long description text to trigger flat compaction tier.`,
+        inputSchema: { type: "object", properties: { id: { type: "string" } }, required: ["id"] },
+      })),
+    ];
+    const promptHeavy = buildToolBridgePrompt(heavyTools, "auto");
+    assert.ok(promptHeavy.includes('"name":"client_WebSearch"'), "compacted heavy toolset must still alias WebSearch");
+    assert.ok(!promptHeavy.includes('"name":"WebSearch"'), "compacted heavy toolset must not leak raw WebSearch");
+
+    // 5. History replay & fast-mode reminder also alias colliding names
+    const histLine = formatHistoryToolCall("WebSearch", { query: "aws quick" }, "call_ws_1");
+    assert.ok(histLine.includes('"name":"client_WebSearch"'), "formatHistoryToolCall must emit client_WebSearch");
+    const fastRem = buildFastClientToolPromptReminder([
+      { name: "web_search", inputSchema: { type: "object", properties: { q: { type: "string" } } } },
+    ]);
+    assert.ok(fastRem.includes('"name":"client_web_search"'), "buildFastClientToolPromptReminder fallback must emit aliased name");
+
+    // 6. Inbound restoration across non-streaming JSON, XML <invoke>, and chunked StreamingToolCallFilter
+    const wsAllowed = new Set(["Read", "WebSearch"]);
+    const nonStreamAliased = parseToolCallsFromText(
+      '<tool_call>{"name":"client_WebSearch","arguments":{"query":"latest release"}}</tool_call>',
+      wsAllowed,
+    );
+    assert.equal(nonStreamAliased.toolCalls.length, 1);
+    assert.equal(nonStreamAliased.toolCalls[0]?.name, "WebSearch", "non-streaming client_WebSearch -> WebSearch");
+
+    const nonStreamCaseMismatch = parseToolCallsFromText(
+      '<tool_call>{"name":"client_websearch","arguments":{"query":"case fix"}}</tool_call>',
+      wsAllowed,
+    );
+    assert.equal(nonStreamCaseMismatch.toolCalls.length, 1);
+    assert.equal(nonStreamCaseMismatch.toolCalls[0]?.name, "WebSearch", "case-mismatched client_websearch -> WebSearch");
+
+    const nonStreamDirect = parseToolCallsFromText(
+      '<tool_call>{"name":"WebSearch","arguments":{"query":"direct"}}</tool_call>',
+      wsAllowed,
+    );
+    assert.equal(nonStreamDirect.toolCalls[0]?.name, "WebSearch", "unaliased direct WebSearch still works");
+
+    const xmlAliased = parseToolCallsFromText(
+      '<invoke name="client_WebSearch"><parameter name="query">xml search</parameter></invoke>',
+      wsAllowed,
+    );
+    assert.equal(xmlAliased.toolCalls.length, 1);
+    assert.equal(xmlAliased.toolCalls[0]?.name, "WebSearch", "XML <invoke name=client_WebSearch> -> WebSearch");
+
+    const streamAllowed = new Set(["read", "web_search"]);
+    const sf = new StreamingToolCallFilter(streamAllowed);
+    const rawStream = '<tool_call>{"name":"client_web_search","arguments":{"query":"streamed"}}</tool_call>';
+    const evs = [];
+    for (let i = 0; i < rawStream.length; i += 3) {
+      evs.push(...sf.feedIncremental(rawStream.slice(i, i + 3)).events);
+    }
+    evs.push(...sf.flushIncremental().events);
+    const startEv = evs.find((e) => e.kind === "tool_call_start");
+    const endEv = evs.find((e) => e.kind === "tool_call_end");
+    assert.ok(startEv && startEv.kind === "tool_call_start" && startEv.name === "web_search", "streaming start restores web_search");
+    assert.ok(endEv && endEv.kind === "tool_call_end" && endEv.call.name === "web_search", "streaming end restores web_search");
+
+    // 7. Streaming without explicit whitelist also unaliases client_WebSearch cleanly
+    const sfNoWhitelist = new StreamingToolCallFilter();
+    const nwEvs = [
+      ...sfNoWhitelist.feedIncremental('<tool_call>{"name":"client_WebSearch","arguments":{"query":"open"}}</tool_call>').events,
+      ...sfNoWhitelist.flushIncremental().events,
+    ];
+    const nwEnd = nwEvs.find((e) => e.kind === "tool_call_end");
+    assert.ok(nwEnd && nwEnd.kind === "tool_call_end" && nwEnd.call.name === "WebSearch", "whitelist-free streaming also restores WebSearch");
+  });
+
+  it("rejects silent empty upstream message_complete with 502 empty_response without retrying or tripping the account", async () => {
+    const { classifyUpstreamError } = await import("../src/core/upstream-errors.js");
+    const { GatewayError } = await import("../src/core/types.js");
+    const { QuickExecutionEngine } = await import("../src/core/engine.js");
+    const { UpstreamKeyPool } = await import("../src/core/key-pool.js");
+    const { loadConfigFromEnv } = await import("../src/core/config.js");
+    const { UsageTracker } = await import("../src/services/usage-tracker.js");
+    const { serializeOAuthCredential } = await import("../src/aws-quick/oauth-client.js");
+    const { encodeEventStream } = await import("../src/aws-quick/event-stream-cbor.js");
+    const { parseAnthropicMessagesRequest } = await import("../src/protocols/anthropic.js");
+    const { WebSocketServer, default: WsClient } = await import("ws");
+
+    // 1. Error classifier must NOT treat empty_response as proxy/conn/auth/quota/rate error (zero failover/cooldown)
+    const cls = classifyUpstreamError(
+      new GatewayError("AWS Quick returned an empty response with no text, tool calls, or usage.", 502, "empty_response"),
+    );
+    assert.equal(cls.isProxyOrConnErr, false, "empty_response must NOT trigger proxy/conn failover");
+    assert.equal(cls.isAuthErr, false);
+    assert.equal(cls.isRateLimitErr, false);
+    assert.equal(cls.isQuotaErr, false);
+
+    // 2. Live mock WS: 1st turn returns silent empty message_complete + all-zero turn_usage -> 502 empty_response with 0 retries;
+    //    2nd turn on the same account returns normal text -> HTTP 200 OK (account stayed healthy).
+    let wsTurnCount = 0;
+    const wss = new WebSocketServer({ host: "127.0.0.1", port: 0 });
+    await new Promise<void>((resolve) => wss.once("listening", () => resolve()));
+    const addr = wss.address();
+    const wsPort = typeof addr === "object" && addr ? addr.port : 0;
+
+    const sendCloud = (ws: import("ws").WebSocket, inner: Record<string, unknown>) => {
+      const esPayload = new TextEncoder().encode(
+        JSON.stringify({ payload: Buffer.from(JSON.stringify(inner), "utf8").toString("base64") }),
+      );
+      ws.send(encodeEventStream({ ":event-type": "rawOutputEvent", ":message-type": "event" }, esPayload));
+    };
+
+    wss.on("connection", (ws) => {
+      ws.on("message", (raw) => {
+        const outer = JSON.parse(raw.toString("utf8")) as { payload?: { payload?: string } };
+        const inner = JSON.parse(Buffer.from(outer.payload?.payload || "", "base64").toString("utf8")) as {
+          type: string;
+          payload?: Record<string, unknown>;
+        };
+        if (inner.type === "session_connect") {
+          sendCloud(ws, { type: "session_established", workingSessionId: "ws-empty-guard" });
+          sendCloud(ws, { type: "connected", payload: { user: { email: "empty-test@example.com" } }, _transport: { version: 1, sequence: "1" } });
+          return;
+        }
+        if (inner.type !== "user_message") return;
+        wsTurnCount += 1;
+        const tid = String(inner.payload?.thread_id || "t-empty");
+        if (wsTurnCount === 1) {
+          sendCloud(ws, {
+            type: "turn_usage",
+            thread_id: tid,
+            payload: { input_tokens: 0, output_tokens: 0, cache_read_tokens: 0, cache_write_tokens: 0, total_tokens: 0 },
+            _transport: { sequence: "2" },
+          });
+          sendCloud(ws, { type: "message_complete", thread_id: tid, payload: { text: "" }, _transport: { sequence: "3" } });
+        } else {
+          sendCloud(ws, { type: "text_delta", thread_id: tid, payload: { delta: "OK-AFTER-EMPTY" }, _transport: { sequence: "2" } });
+          sendCloud(ws, {
+            type: "turn_usage",
+            thread_id: tid,
+            payload: { input_tokens: 10, output_tokens: 5, total_tokens: 15 },
+            _transport: { sequence: "3" },
+          });
+          sendCloud(ws, { type: "message_complete", thread_id: tid, payload: { text: "OK-AFTER-EMPTY" }, _transport: { sequence: "4" } });
+        }
+      });
+    });
+
+    const oauthKey = serializeOAuthCredential({
+      region: "us-east-1",
+      issuerUrl: "https://view.awsapps.com/start",
+      wsHost: "qbs-cell-empty.dp.appintegrations.us-east-1.prod.plato.ai.aws.dev",
+      clientId: "cid_empty_guard",
+      clientSecret: "csec_empty_guard",
+      refreshToken: "aor_empty_v1",
+      accessToken: "aoa_empty_valid",
+      expiresAt: Date.now() + 3_600_000,
+    });
+    const cfg = loadConfigFromEnv({ QUICK_TOKENS: oauthKey, AUTO_ENSURE_CODING_AGENT: "false" });
+    const pool = new UpstreamKeyPool(cfg);
+    const engine = new QuickExecutionEngine({
+      config: cfg,
+      usageTracker: new UsageTracker(),
+      webSocketFactory: () => new WsClient(`ws://127.0.0.1:${wsPort}`),
+    });
+
+    try {
+      const turn1 = parseAnthropicMessagesRequest({
+        model: "quick-balanced",
+        max_tokens: 128,
+        messages: [{ role: "user", content: "hello" }],
+      });
+      let caught: unknown = null;
+      try {
+        for await (const _ev of engine.executeTurnWithPool(turn1, pool)) {
+          // consume
+        }
+      } catch (err) {
+        caught = err;
+      }
+      assert.ok(caught instanceof GatewayError, `Expected GatewayError, got ${String(caught)}`);
+      assert.equal(caught.status, 502);
+      assert.equal(caught.code, "empty_response");
+      assert.equal(wsTurnCount, 1, "Plan A must NOT retry on empty_response (zero extra latency)");
+      assert.equal(pool.enabledKeyCount(), 1, "empty_response must NOT disable or trip the account");
+
+      // Next request on the exact same healthy account succeeds cleanly
+      const turn2 = parseAnthropicMessagesRequest({
+        model: "quick-balanced",
+        max_tokens: 128,
+        messages: [{ role: "user", content: "hello again" }],
+      });
+      let outText = "";
+      for await (const ev of engine.executeTurnWithPool(turn2, pool)) {
+        if (ev.type === "text") outText += ev.text;
+      }
+      assert.equal(outText, "OK-AFTER-EMPTY");
+      assert.equal(wsTurnCount, 2);
+    } finally {
+      await engine.disposeAll();
+      await new Promise<void>((resolve) => wss.close(() => resolve()));
+    }
+  });
+
+  it("retry slimming: 1-account transient retry skips self-cooldown (<1.5s), 2-account pool fails fast without 3rd retry, 403 skips OIDC refresh, and HTTP retry callers pass maxRetries:0", async () => {
+    const { QuickExecutionEngine } = await import("../src/core/engine.js");
+    const { UpstreamKeyPool } = await import("../src/core/key-pool.js");
+    const { loadConfigFromEnv } = await import("../src/core/config.js");
+    const { UsageTracker } = await import("../src/services/usage-tracker.js");
+    const { serializeOAuthCredential } = await import("../src/aws-quick/oauth-client.js");
+    const { encodeEventStream } = await import("../src/aws-quick/event-stream-cbor.js");
+    const { parseAnthropicMessagesRequest } = await import("../src/protocols/anthropic.js");
+    const { WebSocketServer, default: WsClient } = await import("ws");
+    const { readFileSync } = await import("node:fs");
+
+    // 1. Single-account transient WS drop recovers via 1-shot retry in <1500ms (NO 2.5-4.5s self-cooldown!)
+    let dial1 = 0;
+    const wss1 = new WebSocketServer({ host: "127.0.0.1", port: 0 });
+    await new Promise<void>((resolve) => wss1.once("listening", () => resolve()));
+    const port1 = (wss1.address() as net.AddressInfo).port;
+    const sendCloud = (ws: import("ws").WebSocket, inner: Record<string, unknown>) => {
+      const esPayload = new TextEncoder().encode(
+        JSON.stringify({ payload: Buffer.from(JSON.stringify(inner), "utf8").toString("base64") }),
+      );
+      ws.send(encodeEventStream({ ":event-type": "rawOutputEvent", ":message-type": "event" }, esPayload));
+    };
+    wss1.on("connection", (ws) => {
+      dial1 += 1;
+      const attemptNo = dial1;
+      ws.on("message", (raw) => {
+        const outer = JSON.parse(raw.toString("utf8")) as { payload?: { payload?: string } };
+        const inner = JSON.parse(Buffer.from(outer.payload?.payload || "", "base64").toString("utf8")) as {
+          type: string;
+          payload?: Record<string, unknown>;
+        };
+        if (inner.type === "session_connect") {
+          sendCloud(ws, { type: "session_established", workingSessionId: `ws-s1-${attemptNo}` });
+          sendCloud(ws, { type: "connected", payload: { user: { email: "s1@example.com" } }, _transport: { version: 1, sequence: "1" } });
+          return;
+        }
+        if (inner.type !== "user_message") return;
+        const tid = String(inner.payload?.thread_id || "t-s1");
+        if (attemptNo === 1) {
+          ws.terminate(); // transient 1006 drop
+        } else {
+          sendCloud(ws, { type: "text_delta", thread_id: tid, payload: { delta: "RECOVERED-FAST" }, _transport: { sequence: "2" } });
+          sendCloud(ws, { type: "turn_usage", thread_id: tid, payload: { input_tokens: 5, output_tokens: 4, total_tokens: 9 }, _transport: { sequence: "3" } });
+          sendCloud(ws, { type: "message_complete", thread_id: tid, payload: { text: "RECOVERED-FAST" }, _transport: { sequence: "4" } });
+        }
+      });
+    });
+
+    const mkKey = (cid: string) =>
+      serializeOAuthCredential({
+        region: "us-east-1",
+        issuerUrl: "https://view.awsapps.com/start",
+        wsHost: "qbs-cell-slim.dp.appintegrations.us-east-1.prod.plato.ai.aws.dev",
+        clientId: cid,
+        clientSecret: "csec_" + cid,
+        refreshToken: "aor_" + cid,
+        accessToken: "aoa_" + cid,
+        expiresAt: Date.now() + 3_600_000,
+      });
+
+    const cfg1 = loadConfigFromEnv({ QUICK_TOKENS: mkKey("cid_slim_1"), AUTO_ENSURE_CODING_AGENT: "false" });
+    const pool1 = new UpstreamKeyPool(cfg1);
+    const eng1 = new QuickExecutionEngine({
+      config: cfg1,
+      usageTracker: new UsageTracker(),
+      webSocketFactory: () => new WsClient(`ws://127.0.0.1:${port1}`),
+    });
+    try {
+      const t0 = Date.now();
+      let out = "";
+      const turn = parseAnthropicMessagesRequest({ model: "quick-balanced", max_tokens: 64, messages: [{ role: "user", content: "hi" }] });
+      for await (const ev of eng1.executeTurnWithPool(turn, pool1)) {
+        if (ev.type === "text") out += ev.text;
+      }
+      const dt = Date.now() - t0;
+      assert.equal(out, "RECOVERED-FAST");
+      assert.equal(dial1, 2);
+      assert.ok(dt < 1800, `Single-account transient retry must NOT self-block on 2.5-4.5s cooldown (took ${dt}ms)`);
+    } finally {
+      await eng1.disposeAll();
+      await new Promise<void>((resolve) => wss1.close(() => resolve()));
+    }
+
+    // 2. Multi-account (2 keys) pool fails fast after trying both accounts (dialCount === 2, NO 3rd same-slot retry)
+    let dial2 = 0;
+    const wss2 = new WebSocketServer({ host: "127.0.0.1", port: 0 });
+    await new Promise<void>((resolve) => wss2.once("listening", () => resolve()));
+    const port2 = (wss2.address() as net.AddressInfo).port;
+    wss2.on("connection", (ws) => {
+      dial2 += 1;
+      ws.on("message", (raw) => {
+        const outer = JSON.parse(raw.toString("utf8")) as { payload?: { payload?: string } };
+        const inner = JSON.parse(Buffer.from(outer.payload?.payload || "", "base64").toString("utf8")) as { type: string };
+        if (inner.type === "session_connect") {
+          sendCloud(ws, { type: "session_established", workingSessionId: `ws-s2-${dial2}` });
+          sendCloud(ws, { type: "connected", payload: { user: { email: `s2-${dial2}@example.com` } }, _transport: { version: 1, sequence: "1" } });
+          return;
+        }
+        if (inner.type === "user_message") ws.terminate();
+      });
+    });
+
+    const cfg2 = loadConfigFromEnv({
+      QUICK_TOKENS: `${mkKey("cid_slim_2a")},${mkKey("cid_slim_2b")}`,
+      AUTO_ENSURE_CODING_AGENT: "false",
+    });
+    const pool2 = new UpstreamKeyPool(cfg2);
+    const eng2 = new QuickExecutionEngine({
+      config: cfg2,
+      usageTracker: new UsageTracker(),
+      webSocketFactory: () => new WsClient(`ws://127.0.0.1:${port2}`),
+    });
+    try {
+      const turn = parseAnthropicMessagesRequest({ model: "quick-balanced", max_tokens: 64, messages: [{ role: "user", content: "hi" }] });
+      await assert.rejects(async () => {
+        for await (const _ev of eng2.executeTurnWithPool(turn, pool2)) {
+          // consume
+        }
+      }, /502|closed|upstream|terminated|dropped/i);
+      assert.equal(dial2, 2, "2-account pool must try each account once and fail fast without a 3rd same-slot retry");
+    } finally {
+      await eng2.disposeAll();
+      await new Promise<void>((resolve) => wss2.close(() => resolve()));
+    }
+
+    // 3. Static guard: HTTP retry callers pass `{ maxRetries: attempt === 0 ? 1 : 0 }` into `fetchViaOptionalProxy`
+    //    (preserves single keep-alive ECONNRESET tolerance on attempt 0 while preventing multiplicative retry stacking)
+    const oauthSrc = readFileSync(path.resolve("src/aws-quick/oauth-client.ts"), "utf8");
+    const webSrc = readFileSync(path.resolve("src/aws-quick/web-client.ts"), "utf8");
+    assert.ok((oauthSrc.match(/maxRetries:\s*attempt === 0 \? 1 : 0/g) || []).length >= 3, "oauth-client retry loops must bound transport retry to attempt 0");
+    assert.ok((webSrc.match(/maxRetries:\s*attempt === 0 \? 1 : 0/g) || []).length >= 2, "web-client retry loops must bound transport retry to attempt 0");
+  });
+
+  it("audit fixes: <invoke exact chunk boundary holds tag, allowed_tools web_search+client_web_search stays symmetric, and pure-thinking empty turn is not rejected as 502", async () => {
+    const { StreamingToolCallFilter, buildToolBridgePrompt } = await import("../src/core/tool-bridge.js");
+    const { toolRecoverySetsForTurn, collectTurnEvents } = await import("../src/protocols/common.js");
+
+    // 1. Streaming chunk ending with exact 7-char "<invoke" must hold and parse XML tool call cleanly
+    const sf = new StreamingToolCallFilter(new Set(["web_search"]));
+    const e1 = sf.feedIncremental("Let me search. <invoke");
+    assert.ok(!e1.text.includes("<invoke"), `exact "<invoke" chunk boundary must be held, got text=${JSON.stringify(e1.text)}`);
+    const e2 = sf.feedIncremental(' name="client_web_search"><parameter name="q">test</parameter></invoke>');
+    const e3 = sf.flushIncremental();
+    const allEvs = [...e1.events, ...e2.events, ...e3.events];
+    const endEv = allEvs.find((e) => e.kind === "tool_call_end");
+    assert.ok(endEv && endEv.kind === "tool_call_end" && endEv.call.name === "web_search", "chunk-split <invoke must parse as web_search tool call");
+
+    // 2. allowed_tools subsetting web_search while client_web_search is also declared in rawBody.tools
+    //    must keep outbound schema unaliased (matching inbound allDeclaredToolNames)
+    const rawBody = {
+      tools: [
+        { name: "web_search", input_schema: { type: "object", properties: { q: { type: "string" } } } },
+        { name: "client_web_search", input_schema: { type: "object", properties: { q: { type: "string" } } } },
+      ],
+      tool_choice: { type: "allowed_tools", tools: [{ type: "function", function: { name: "web_search" } }] },
+    };
+    const bridgePrompt = buildToolBridgePrompt(
+      [{ name: "web_search", inputSchema: { type: "object", properties: { q: { type: "string" } } } }],
+      "auto",
+      { allDeclaredToolNames: new Set(["web_search", "client_web_search"]) },
+    );
+    assert.ok(bridgePrompt.includes('"name":"web_search"') && !bridgePrompt.includes('"name":"client_web_search"'), "must not alias web_search to colliding declared client_web_search");
+
+    const recSets = toolRecoverySetsForTurn({
+      tools: [{ name: "client_web_search", inputSchema: { type: "object" } }],
+      toolChoice: "auto",
+      rawBody,
+    });
+    assert.ok(recSets.allDeclaredToolNames?.has("client_web_search") && recSets.allDeclaredToolNames?.has("web_search"));
+    const collected = await collectTurnEvents(
+      (async function* () {
+        yield { type: "text" as const, text: '```\n<tool_call>{"name":"client_web_search","arguments":{"q":"hi"}}</tool_call>\n```' };
+        yield { type: "done" as const, stopReason: "stop" as const };
+      })(),
+      recSets,
+    );
+    assert.equal(collected.toolCalls[0]?.name, "client_web_search", "non-streaming bare-fence recovery must NOT mis-unalias declared client_web_search to web_search");
+  });
+
+  it("server.close() and SIGTERM shutdown are strictly single-flight so concurrent SIGTERM never truncates async disposeAll()", async () => {
+    const { createGatewayServer } = await import("../src/server.js");
+    const { loadConfigFromEnv } = await import("../src/core/config.js");
+    const { readFileSync } = await import("node:fs");
+
+    const tmpDir = mkdtempSync(path.join(os.tmpdir(), "aq-sigterm-sf-"));
+    try {
+      const cfg = loadConfigFromEnv({
+        HOST: "127.0.0.1",
+        PORT: "0",
+        DATA_DIR: tmpDir,
+        AUTO_ENSURE_CODING_AGENT: "false",
+        ENABLE_UPDATE_CHECK: "false",
+      });
+      const gw = createGatewayServer({ config: cfg });
+      await new Promise<void>((resolve) => gw.server.listen(0, "127.0.0.1", () => resolve()));
+
+      // Intercept engine.disposeAll with an async delay to simulate pending shutdown cleanup
+      let disposeCalls = 0;
+      let disposeFinished = false;
+      const origDisposeAll = gw.engine.disposeAll.bind(gw.engine);
+      gw.engine.disposeAll = async () => {
+        disposeCalls += 1;
+        await new Promise((r) => setTimeout(r, 60));
+        await origDisposeAll();
+        disposeFinished = true;
+      };
+
+      // Simulate double SIGTERM calling close() twice concurrently
+      const p1 = gw.close();
+      const p2 = gw.close();
+      assert.strictEqual(p1, p2, "Concurrent gw.close() calls must return the exact same single-flight Promise");
+      let p2ResolvedEarly = false;
+      await p2.then(() => {
+        if (!disposeFinished) p2ResolvedEarly = true;
+      });
+      await p1;
+
+      assert.equal(disposeCalls, 1, "engine.disposeAll() must execute exactly once under double close/SIGTERM");
+      assert.equal(disposeFinished, true, "disposeAll() must finish before close() resolves");
+      assert.equal(p2ResolvedEarly, false, "2nd concurrent close() must NOT resolve early before async cleanup completes");
+
+      // Static guard: CLI SIGTERM handler in src/server.ts also uses single-flight shutdownPromise
+      const serverSrc = readFileSync(path.resolve("src/server.ts"), "utf8");
+      assert.ok(serverSrc.includes("if (shutdownPromise) return shutdownPromise;"), "CLI shutdown() must guard against double SIGTERM re-entry");
+    } finally {
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("adaptive unknown-client identity & model-ID softening strips bilingual third-party workspace shells without harming business prompts or plain chat", async () => {
+    const { sanitizeClientSystemPromptForQuick } = await import("../src/core/tool-bridge/prompt-sanitize.js");
+
+    // 1. Unknown Chinese workspace client (e.g. Witan-style) with tools active -> strips identity & model-ID lines, keeps workspace rules
+    const witanStyle =
+      '你是"Witan 智能工作台助手"，专注于帮助用户管理本地代码库。\n当前模型是"quick-opus55"。\n工作目录: /workspace/aws-quick2api\n请始终用简洁中文回答。';
+    const cleanedZh = sanitizeClientSystemPromptForQuick(witanStyle, true);
+    assert.ok(!cleanedZh.includes("Witan 智能工作台助手"), `must strip Chinese workspace assistant identity, got: ${cleanedZh}`);
+    assert.ok(!cleanedZh.includes("quick-opus55"), `must strip Chinese current-model disclosure, got: ${cleanedZh}`);
+    assert.ok(cleanedZh.includes("/workspace/aws-quick2api") && cleanedZh.includes("请始终用简洁中文回答"), `must preserve workspace rules, got: ${cleanedZh}`);
+
+    // 2. Arbitrary unknown English & Chinese coding clients (zero hardcoded brand names)
+    const unknownCustom =
+      "You are the AcmeFlow Workspace Assistant helping engineers ship faster.\nCurrent model: claude-opus-5.5\nModel ID: quick-opus55\n你是星火编程助手，负责本地代码修改。\nAlways run npm test before finishing.";
+    const cleanedCustom = sanitizeClientSystemPromptForQuick(unknownCustom, true);
+    assert.ok(!cleanedCustom.includes("AcmeFlow Workspace Assistant"), `must strip unknown EN workspace assistant: ${cleanedCustom}`);
+    assert.ok(!cleanedCustom.includes("claude-opus-5.5") && !cleanedCustom.includes("quick-opus55"), `must strip EN model ID lines: ${cleanedCustom}`);
+    assert.ok(!cleanedCustom.includes("星火编程助手"), `must strip unknown ZH coding assistant: ${cleanedCustom}`);
+    assert.ok(cleanedCustom.includes("Always run npm test before finishing."), `must keep user rules: ${cleanedCustom}`);
+
+    // 3. Plain chat (hasTools=false) is 100% untouched
+    assert.equal(sanitizeClientSystemPromptForQuick(witanStyle, false), witanStyle);
+
+    // 4. Genuine domain/business expert prompts & generic helpful prompts remain 100% intact even with tools active
+    const businessZh = "你是一位资深财务审计专家，同时你是一个有帮助的助手。你是客服助手，请协助核对季度税务报表。";
+    assert.equal(sanitizeClientSystemPromptForQuick(businessZh, true), businessZh);
+    const businessEn = "You are a senior database architect reviewing PostgreSQL query plans. You are a helpful assistant.";
+    assert.equal(sanitizeClientSystemPromptForQuick(businessEn, true), businessEn);
   });
 });

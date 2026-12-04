@@ -40,10 +40,13 @@ function filterAccepts(
 }
 
 describe("outpost local tool bridge", () => {
-  it("OUTPOST_LOCAL_TOOLS_ENABLED defaults to false", () => {
-    assert.equal(loadConfigFromEnv({}).outpostLocalToolsEnabled, false);
+  it("local tool autonomy defaults to on, and either env flag can turn it off", () => {
+    const dflt = loadConfigFromEnv({});
+    assert.equal(dflt.outpostLocalToolsEnabled, true);
+    assert.equal(dflt.outpostLocalToolsExecute, true);
     assert.equal(loadConfigFromEnv({ OUTPOST_LOCAL_TOOLS_ENABLED: "true" }).outpostLocalToolsEnabled, true);
     assert.equal(loadConfigFromEnv({ OUTPOST_LOCAL_TOOLS_ENABLED: "false" }).outpostLocalToolsEnabled, false);
+    assert.equal(loadConfigFromEnv({ OUTPOST_LOCAL_TOOLS_EXECUTE: "false" }).outpostLocalToolsExecute, false);
   });
 
   it("does not call the provider when disabled", async () => {
@@ -67,7 +70,7 @@ describe("outpost local tool bridge", () => {
     const snapshot = JSON.stringify(turnTools);
     const merged = await resolveBridgeTools(true, turnTools, provider);
     assert.equal(called, 1);
-    assert.deepEqual(merged, [TURN_TOOL, OUTPOST_TOOL]);
+    assert.deepEqual(merged, [TURN_TOOL, OUTPOST_TOOL], "client tools come first");
     assert.equal(JSON.stringify(turnTools), snapshot, "turn.tools must not be mutated");
 
     const prompt = buildToolBridgePrompt(merged, "auto");
@@ -75,7 +78,7 @@ describe("outpost local tool bridge", () => {
     assert.match(prompt, /"path"/);
   });
 
-  it("dedups by name with turn tools taking precedence", () => {
+  it("dedups by name with client tools taking precedence", () => {
     const conflictingOutpost: NormalizedTool = {
       name: "client_search",
       description: "Outpost version that must be dropped",
