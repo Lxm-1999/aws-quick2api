@@ -19,6 +19,7 @@ const DEFAULT_MODEL = "";
 const MAX_DIFF_CHARS = 180_000;
 
 const WANT_AI = process.argv.includes("--ai");
+const SCAN_ONLY = process.argv.includes("--scan-only");
 
 function execGit(args, cwd) {
   return execFileSync("git", args, { cwd, encoding: "utf8", maxBuffer: 20 * 1024 * 1024 });
@@ -59,12 +60,76 @@ const SECRET_RULES = [
   { name: "Private Key Block", re: /-----BEGIN (?:RSA |EC |OPENSSH |DSA )?PRIVATE KEY-----/ },
   { name: "Real AWS Quick Access Cookie", re: /aws-ds-access-token=(?!dummy_tok\b)[A-Za-z0-9._~%+-]{28,}/ },
   { name: "Real JSESSIONID Cookie", re: /JSESSIONID=(?!DUMMY_JSESS\b)[A-Za-z0-9._~%+-]{20,}/ },
-  { name: "Real OAuth Refresh/Access Token", re: /\b(?:aor|aoa)_[A-Za-z0-9._~%+-]{30,}\b/ },
+  { name: "Real OAuth Refresh/Access Token", re: /\b(?:aor|aoa)(?:_|AAAAA)[A-Za-z0-9._~%+-]{30,}\b/ },
+  { name: "Real Serialized OAuth Bundle", re: /\boauth:eyJ[A-Za-z0-9+/=_-]{120,}\b/ },
   { name: "Local macOS User Path", re: /\/Users\/[A-Za-z0-9._-]+\// },
+  { name: "Local Linux User Path", re: /\/home\/(?!runner\b|node\b|ubuntu\b|user\b)[A-Za-z0-9._-]+\// },
   { name: "Real Proxy Credentials", re: /https?:\/\/(?!(?:user:pass|alice:secret|\*\*\*))[^/\s:@]+:[^/\s@]+@[A-Za-z0-9.-]+:\d+/ },
 ];
 
 const SKIP_SCAN_EXTS = new Set([".png", ".jpg", ".jpeg", ".gif", ".webp", ".ico", ".woff", ".woff2", ".lock"]);
+
+function checkGitIdentity(repoRoot) {
+  let localEmail = "";
+  try {
+    localEmail = execGit(["config", "--local", "--get", "user.email"], repoRoot).trim().toLowerCase();
+  } catch {
+    localEmail = "";
+  }
+  const extraAllowed = (process.env.PREFLIGHT_ALLOWED_EMAILS || "")
+    .split(",")
+    .map((s) => s.trim().toLowerCase())
+    .filter(Boolean);
+  if (!localEmail && extraAllowed.length === 0) return [];
+
+  const allowed = new Set([localEmail, ...extraAllowed, "noreply@github.com"].filter(Boolean));
+  const violations = [];
+
+  // 1. Check active effective author/committer email before creating a commit
+  const effectiveEmails = [
+    ["GIT_AUTHOR_EMAIL", (process.env.GIT_AUTHOR_EMAIL || "").trim().toLowerCase()],
+    ["GIT_COMMITTER_EMAIL", (process.env.GIT_COMMITTER_EMAIL || "").trim().toLowerCase()],
+  ];
+  try {
+    const activeCfg = execGit(["config", "--get", "user.email"], repoRoot).trim().toLowerCase();
+    if (activeCfg) effectiveEmails.push(["git config user.email", activeCfg]);
+  } catch {
+    // ignore
+  }
+  for (const [src, email] of effectiveEmails) {
+    if (email && !allowed.has(email)) {
+      violations.push(
+        `Unexpected commit identity (${src}=${email}); expected repo-local '${localEmail || [...allowed][0]}'`,
+      );
+    }
+  }
+
+  // 2. Check all unpushed commits so personal emails can never slip into a push
+  let range = "";
+  try {
+    execGit(["rev-parse", "--verify", "@{u}"], repoRoot);
+    range = "@{u}..HEAD";
+  } catch {
+    range = "";
+  }
+  if (range) {
+    const raw = execGit(["log", "--format=%h|%ae|%ce", range], repoRoot).trim();
+    if (raw) {
+      for (const line of raw.split(/\r?\n/)) {
+        const [hash, aeRaw, ceRaw] = line.split("|");
+        const ae = (aeRaw || "").trim().toLowerCase();
+        const ce = (ceRaw || "").trim().toLowerCase();
+        if (ae && !allowed.has(ae)) {
+          violations.push(`Unpushed commit ${hash} has unexpected author email '${ae}'`);
+        }
+        if (ce && !allowed.has(ce)) {
+          violations.push(`Unpushed commit ${hash} has unexpected committer email '${ce}'`);
+        }
+      }
+    }
+  }
+  return violations;
+}
 
 function runDeterministicPreflight(repoRoot) {
   console.log("[preflight] Scanning tracked & staged files inside aws-quick2api...");
@@ -80,7 +145,7 @@ function runDeterministicPreflight(repoRoot) {
     .filter(Boolean);
 
   const files = Array.from(new Set([...tracked, ...untracked]));
-  const violations = [];
+  const violations = [...checkGitIdentity(repoRoot)];
 
   for (const rel of files) {
     if (rel === ".env.example") continue;
@@ -126,7 +191,10 @@ function runDeterministicPreflight(repoRoot) {
     for (const v of violations) console.error(`  - ${v}`);
     process.exit(1);
   }
-  console.log(`[preflight] Secret & boundary scan passed (${files.length} files checked).`);
+  console.log(`[preflight] Secret, identity & boundary scan passed (${files.length} files checked).`);
+  if (SCAN_ONLY) {
+    return;
+  }
 
   console.log("[preflight] Running typecheck and unit tests...");
   const tc = spawnSync("npm", ["run", "typecheck"], { cwd: repoRoot, stdio: "inherit" });
