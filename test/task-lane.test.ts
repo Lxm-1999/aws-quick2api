@@ -1127,6 +1127,16 @@ describe("task lane thread derivation", () => {
       { text: "notice B", index: 2, isPerTurn: false },
     ]);
     assert.equal(allDistinct.superseded.length, 0);
+
+    // Background-event notices from earlier turns are history: the model already reacted to them, so a
+    // cold replay drops them, while the one arriving on the current turn is kept.
+    const events = splitSupersededSystemNotices([
+      { text: "[SYSTEM NOTIFICATION - NOT USER INPUT]\nagent A finished", index: 1, isPerTurn: false },
+      { text: "<task-notification>\n<task-id>b</task-id>\n</task-notification>", index: 2, isPerTurn: false },
+      { text: "[SYSTEM NOTIFICATION - NOT USER INPUT]\nagent C finished", index: 7, isPerTurn: true },
+    ]);
+    assert.deepEqual(events.superseded.map((n) => n.index), [1, 2]);
+    assert.deepEqual(events.kept.map((n) => n.index), [7]);
   });
 
   it("keeps TASK_LANE_ANCHOR_PROMPT high-trust tool-bridge friendly and pins <caller_context> schemas in the final chunk across multi-chunk cold replays", async () => {

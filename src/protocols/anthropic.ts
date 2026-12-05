@@ -370,6 +370,13 @@ const VOLATILE_SYSTEM_NOTICE_FAMILIES: ReadonlyArray<readonly [string, RegExp]> 
 ];
 
 /**
+ * Background-event notices (a sub-agent finished, a task completed). Each one reports an event the
+ * model already reacted to on the turn it arrived, so once a later turn exists it is history, not
+ * instruction, and a cold replay must not restate it in the system prompt.
+ */
+const BACKGROUND_EVENT_NOTICE = /^\s*(?:\[SYSTEM NOTIFICATION\b|<task-notification>)/;
+
+/**
  * Splits the `role: "system"` notices a client sent in the middle of a conversation into the ones a
  * cold replay should keep and the ones an earlier-turn notice has superseded.
  *
@@ -400,7 +407,9 @@ export function splitSupersededSystemNotices<T extends { text: string; index: nu
   for (const n of notices) {
     const family = VOLATILE_SYSTEM_NOTICE_FAMILIES.find(([, re]) => re.test(n.text));
     const replacedBy =
-      family && (lastOfFamily.get(family[0]) ?? n.index) > n.index
+      BACKGROUND_EVENT_NOTICE.test(n.text)
+        ? "a later turn that already handled the event"
+        : family && (lastOfFamily.get(family[0]) ?? n.index) > n.index
         ? "a newer notice of the same kind"
         : (lastOfText.get(n.text.trim()) ?? n.index) > n.index
           ? "a later identical copy"
