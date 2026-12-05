@@ -96,7 +96,7 @@ export function buildFastClientToolPromptReminder(
 }
 
 const LOCAL_WORKSPACE_TOOL_NAME_RE =
-  /^(?:bash|shell|shell_command|local_shell|exec_command|run_command|execute_command|run_bash|run_shell|terminal|read|read_file|write|write_file|create_file|edit|edit_file|multiedit|multi_edit|str_replace|apply_patch|patch|grep|ripgrep|glob|ls|list_dir|list_directory|find_files|file_search|search_files|notebookedit|notebook_edit)$/i;
+  /^(?:bash|shell|shell_command|local_shell|exec_command|run_command|execute_command|run_terminal_cmd|run_bash|run_shell|terminal|read|read_file|view_file|view_file_outline|write|write_file|write_to_file|create_file|edit|edit_file|multiedit|multi_edit|str_replace|replace_in_file|replace_file_content|multi_replace_file_content|search_and_replace|insert_content|apply_patch|apply_diff|patch|grep|grep_search|ripgrep|glob|codebase_search|ls|list_dir|list_directory|list_files|find_files|find_by_name|file_search|search_files|notebookedit|notebook_edit)$/i;
 
 /**
  * Returns `true` when the caller's toolset includes local workspace/code/shell tools
@@ -258,7 +258,7 @@ function formatCompactMcpToolSig(name: string, schema: unknown): string {
     ? (schema as Record<string, unknown>)
     : undefined;
   const req = Array.isArray(obj?.required)
-    ? (obj.required as unknown[]).filter((r): r is string => typeof r === "string").slice(0, 5)
+    ? (obj.required as unknown[]).filter((r): r is string => typeof r === "string").slice(0, 12)
     : [];
   if (req.length > 0) return `${name}(${req.join(",")})`;
   const props = obj?.properties && typeof obj.properties === "object" && !Array.isArray(obj.properties)
@@ -292,37 +292,78 @@ function serializeMassiveMcpHybrid(
     if (coreTools.length < 32) coreTools.push(t);
     else mcpTools.push(t);
   }
+  // Keep active/already-loaded MCP tools (`deferLoading !== true`) ahead of deferred tools so
+  // budget truncation never drops active tools before deferred ones.
+  mcpTools.sort((a, b) => Number(a.deferLoading === true) - Number(b.deferLoading === true));
+
   const coreSpecs = coreTools.map((t) => ({
     name: wireNameOf(t),
     parameters: compactJsonSchemaFlatTypes(t.inputSchema),
   }));
-  const buildHybrid = (mcpSlice: readonly NormalizedTool[], slimCore: boolean): string => {
-    const corePayload = slimCore
-      ? coreTools.map((t) => ({
-          name: wireNameOf(t),
-          parameters: compactJsonSchemaSkeleton(t.inputSchema),
-        }))
-      : coreSpecs;
-    const mcpPayload = mcpSlice.map((t) => formatCompactMcpToolSig(wireNameOf(t), t.inputSchema));
+  const buildHybrid = (
+    mcpSlice: readonly NormalizedTool[],
+    coreMode: "flat" | "skeleton" | "ultra",
+    bareDeferredMcp = false,
+  ): string => {
+    const corePayload =
+      coreMode === "flat"
+        ? coreSpecs
+        : coreMode === "skeleton"
+          ? coreTools.map((t) => ({
+              name: wireNameOf(t),
+              parameters: compactJsonSchemaSkeleton(t.inputSchema),
+            }))
+          : coreTools.map((t) => {
+              const name = wireNameOf(t);
+              if (!LOCAL_WORKSPACE_TOOL_NAME_RE.test(t.name.trim())) {
+                return formatCompactMcpToolSig(name, t.inputSchema);
+              }
+              const obj = t.inputSchema && typeof t.inputSchema === "object" && !Array.isArray(t.inputSchema)
+                ? (t.inputSchema as Record<string, unknown>)
+                : undefined;
+              const req = Array.isArray(obj?.required)
+                ? (obj.required as unknown[]).filter((r): r is string => typeof r === "string").slice(0, 12)
+                : [];
+              return req.length > 0 ? { name, required: req } : formatCompactMcpToolSig(name, t.inputSchema);
+            });
+    const mcpPayload = mcpSlice.map((t) =>
+      bareDeferredMcp && t.deferLoading === true
+        ? wireNameOf(t)
+        : formatCompactMcpToolSig(wireNameOf(t), t.inputSchema),
+    );
     return JSON.stringify([...corePayload, ...mcpPayload]);
   };
 
-  let candidate = buildHybrid(mcpTools, false);
+  let candidate = buildHybrid(mcpTools, "flat");
   if (jsonStringUtf8Bytes(candidate) <= maxWireBytes) {
     return { serialized: candidate, keptTools: tools.length, truncated: false };
   }
-  candidate = buildHybrid(mcpTools, true);
+  candidate = buildHybrid(mcpTools, "skeleton");
+  if (jsonStringUtf8Bytes(candidate) <= maxWireBytes) {
+    return { serialized: candidate, keptTools: tools.length, truncated: false };
+  }
+  // If skeleton core tools alone squeeze out MCP headroom (e.g. 32 heavy non-MCP tools),
+  // compact core tools further and render deferred MCP entries as bare names before truncating.
+  const useUltraCore = jsonStringUtf8Bytes(buildHybrid([], "skeleton")) > Math.floor(maxWireBytes * 0.65);
+  const chosenCoreMode: "skeleton" | "ultra" = useUltraCore ? "ultra" : "skeleton";
+  if (useUltraCore) {
+    candidate = buildHybrid(mcpTools, "ultra", false);
+    if (jsonStringUtf8Bytes(candidate) <= maxWireBytes) {
+      return { serialized: candidate, keptTools: tools.length, truncated: false };
+    }
+  }
+  candidate = buildHybrid(mcpTools, chosenCoreMode, true);
   if (jsonStringUtf8Bytes(candidate) <= maxWireBytes) {
     return { serialized: candidate, keptTools: tools.length, truncated: false };
   }
 
-  // Binary-search only the trailing `mcpTools` so ALL core local workspace tools stay 100% intact.
+  // Binary-search only the trailing `mcpTools` (active tools first) so ALL core local workspace tools stay 100% intact.
   let lo = 0;
   let hi = mcpTools.length;
-  let best = buildHybrid([], true);
+  let best = buildHybrid([], chosenCoreMode, true);
   while (lo < hi) {
     const mid = Math.ceil((lo + hi) / 2);
-    const probe = buildHybrid(mcpTools.slice(0, mid), true);
+    const probe = buildHybrid(mcpTools.slice(0, mid), chosenCoreMode, true);
     if (jsonStringUtf8Bytes(probe) > maxWireBytes) {
       hi = mid - 1;
     } else {

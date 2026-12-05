@@ -36,8 +36,8 @@ import {
 import type { StreamingUiTagSanitizer } from "./ui-tag-sanitizer.js";
 import {
   isLikelySoftRefusal,
-  isToolBridgeMetaPreamble,
   isPseudo200ContentFilterPrefix,
+  stripToolBridgeMetaPreambleParagraphs,
   isPseudo200ContentFilterText,
   isPseudo200UsageLimitPrefix,
   isPseudo200UsageLimitText,
@@ -514,7 +514,7 @@ export async function* runTurnStream(
   const HIJACK_GUARD_MAX_BUFFER_CHARS = 600;
   let softRefusalGuardActive = Boolean(guardSoftRefusal && !guardFastCloudToolHijack);
   let softRefusalGuardBuf = "";
-  const SOFT_REFUSAL_GUARD_MAX_BUFFER_CHARS = 360;
+  const SOFT_REFUSAL_GUARD_MAX_BUFFER_CHARS = 560;
   const stopMatcher =
     turn.stopSequences && turn.stopSequences.length > 0 ? new StopSequenceMatcher(turn.stopSequences) : null;
 
@@ -736,21 +736,39 @@ export async function* runTurnStream(
   const flushBufferedTextBeforeToolCall = (): boolean => {
     let droppedMetaPreamble = false;
     if (hijackGuardActive || hijackGuardBuf) {
-      if (hijackGuardBuf && isToolBridgeMetaPreamble(hijackGuardBuf)) {
+      if (hijackGuardBuf) {
+        const filtered = stripToolBridgeMetaPreambleParagraphs(hijackGuardBuf);
+        if (filtered.droppedAny) {
+          hijackGuardActive = false;
+          hijackGuardBuf = "";
+          droppedMetaPreamble = true;
+          if (filtered.text) {
+            flushPendingRoutedThinking();
+            if (emitAssistantTextChunk(filtered.text)) return true;
+          }
+        } else if (flushHijackGuardBuffer()) {
+          return true;
+        }
+      } else {
         hijackGuardActive = false;
-        hijackGuardBuf = "";
-        droppedMetaPreamble = true;
-      } else if (flushHijackGuardBuffer()) {
-        return true;
       }
     }
     if (softRefusalGuardActive || softRefusalGuardBuf) {
-      if (softRefusalGuardBuf && isToolBridgeMetaPreamble(softRefusalGuardBuf)) {
+      if (softRefusalGuardBuf) {
+        const filtered = stripToolBridgeMetaPreambleParagraphs(softRefusalGuardBuf);
+        if (filtered.droppedAny) {
+          softRefusalGuardActive = false;
+          softRefusalGuardBuf = "";
+          droppedMetaPreamble = true;
+          if (filtered.text) {
+            flushPendingRoutedThinking();
+            if (emitAssistantTextChunk(filtered.text)) return true;
+          }
+        } else if (flushSoftRefusalGuardBuffer()) {
+          return true;
+        }
+      } else {
         softRefusalGuardActive = false;
-        softRefusalGuardBuf = "";
-        droppedMetaPreamble = true;
-      } else if (flushSoftRefusalGuardBuffer()) {
-        return true;
       }
     }
     if (usageLimitPrefixBuf || contentFilterPrefixBuf) {
@@ -760,8 +778,8 @@ export async function* runTurnStream(
       const rawFlushed = usageLimitPrefixBuf + contentFilterPrefixBuf;
       usageLimitPrefixBuf = "";
       contentFilterPrefixBuf = "";
-      const flushed = droppedMetaPreamble ? rawFlushed.trimStart() : rawFlushed;
-      if (flushed && !isToolBridgeMetaPreamble(flushed) && emitAssistantTextChunk(flushed)) return true;
+      const filtered = stripToolBridgeMetaPreambleParagraphs(droppedMetaPreamble ? rawFlushed.trimStart() : rawFlushed);
+      if (filtered.text && emitAssistantTextChunk(filtered.text)) return true;
     } else {
       usageLimitChecked = true;
       contentFilterPrefixChecked = true;
@@ -1264,7 +1282,7 @@ export async function* runTurnStream(
     emittedRoutedModelName = modelName || undefined;
     emittedRoutedExact = Boolean(modelName && isExact);
     const line = formatRoutedHeaderLine(modelName, isExact);
-    if (!usageLimitChecked) pendingRoutedThinking = line;
+    if (!usageLimitChecked || hijackGuardActive || softRefusalGuardActive) pendingRoutedThinking = line;
     else {
       emittedRoutedThinkingToClient = true;
       push({ type: "thinking", text: line });

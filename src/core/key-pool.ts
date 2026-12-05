@@ -448,25 +448,26 @@ export class UpstreamKeyPool {
       }
       if (typeof persistedState.customAgentPromptBaseHash === "string") {
         this.customAgentPromptBaseHash = persistedState.customAgentPromptBaseHash.trim().slice(0, 16) || undefined;
-      } else if (
-        typeof persistedState.customAgentPrompt === "string" &&
-        this.customAgentPrompt &&
-        this.customAgentPrompt !== DEFAULT_CODING_AGENT_INSTRUCTIONS.trim()
-      ) {
-        // Legacy pre-v0.1.33 pool-state.json had custom prompt without BaseHash: mark "legacy" so user sees default diff notice once.
-        this.customAgentPromptBaseHash = "legacy";
+      } else if (typeof persistedState.customAgentPrompt === "string") {
+        if (this.customAgentPrompt && this.customAgentPrompt !== DEFAULT_CODING_AGENT_INSTRUCTIONS.trim()) {
+          // Legacy pre-v0.1.33 pool-state.json had custom prompt without BaseHash: mark "legacy" so user sees default diff notice once.
+          this.customAgentPromptBaseHash = "legacy";
+        } else {
+          // Explicitly cleared in pool-state.json: drop any constructor-seeded `.env` BaseHash.
+          this.customAgentPromptBaseHash = undefined;
+        }
       }
       if (typeof persistedState.taskLaneAnchorPrompt === "string") {
         this.taskLaneAnchorPrompt = persistedState.taskLaneAnchorPrompt.trim() || undefined;
       }
       if (typeof persistedState.taskLaneAnchorPromptBaseHash === "string") {
         this.taskLaneAnchorPromptBaseHash = persistedState.taskLaneAnchorPromptBaseHash.trim().slice(0, 16) || undefined;
-      } else if (
-        typeof persistedState.taskLaneAnchorPrompt === "string" &&
-        this.taskLaneAnchorPrompt &&
-        this.taskLaneAnchorPrompt !== TASK_LANE_ANCHOR_PROMPT.trim()
-      ) {
-        this.taskLaneAnchorPromptBaseHash = "legacy";
+      } else if (typeof persistedState.taskLaneAnchorPrompt === "string") {
+        if (this.taskLaneAnchorPrompt && this.taskLaneAnchorPrompt !== TASK_LANE_ANCHOR_PROMPT.trim()) {
+          this.taskLaneAnchorPromptBaseHash = "legacy";
+        } else {
+          this.taskLaneAnchorPromptBaseHash = undefined;
+        }
       }
       if (typeof persistedState.taskLaneToolSpecEvery === "number") {
         this.taskLaneToolSpecEvery = Math.max(0, Math.min(50, Math.trunc(persistedState.taskLaneToolSpecEvery)));
@@ -477,7 +478,15 @@ export class UpstreamKeyPool {
       if (typeof persistedState.toolBridgeExtraNote === "string") {
         this.toolBridgeExtraNote = persistedState.toolBridgeExtraNote.trim().slice(0, 600) || undefined;
       }
-      this.sanitizeClientSystemPrompt = parseSanitizeClientSystemPromptMode(persistedState.sanitizeClientSystemPrompt);
+      if (persistedState.sanitizeClientSystemPrompt !== undefined) {
+        const persistedSanitize = parseSanitizeClientSystemPromptMode(persistedState.sanitizeClientSystemPrompt);
+        // One-time v1 -> v2 upgrade: pre-v0.1.33 pool-state.json serialized the old default `"false"`
+        // on every save. Let upgraded instances inherit `.env` (if explicitly set) or the new `"whitelist"`
+        // default; once persisted at version >= 2, explicit `"false"` is always honored.
+        if (!(persistedState.version < 2 && persistedSanitize === "false")) {
+          this.sanitizeClientSystemPrompt = persistedSanitize;
+        }
+      }
       if (persistedState.showRoutedModelInThinking !== undefined) {
         this.showRoutedModelInThinking = parseRoutedModelThinkingMode(persistedState.showRoutedModelInThinking);
       }

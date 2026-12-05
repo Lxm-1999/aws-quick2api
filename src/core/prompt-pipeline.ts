@@ -174,6 +174,8 @@ export interface PromptPipelineStage {
 
 export interface PromptPipelineResult {
   customPrompt: string | null;
+  /** Client system prompt + structured-output rule ONLY (excludes `toolBridgePrompt`) for stable Task Lane hashing. */
+  systemPromptText: string;
   effectiveSystemPromptChars: number;
   appliedStages: string[];
   compactionEvent?: PromptPipelineContext["compactionEvent"];
@@ -252,19 +254,23 @@ export class PromptPipeline {
           stripCtx.appliedStages.push("single_frame_budget_compact");
         }
       }
+      const sysOnlyParts: string[] = [];
       const parts: string[] = [];
       let effectiveSystemPromptChars = 0;
       if (stripCtx.sysText) {
         effectiveSystemPromptChars += stripCtx.sysText.length;
+        sysOnlyParts.push(stripCtx.sysText);
         parts.push(stripCtx.sysText);
       }
       if (stripCtx.structuredOutputPrompt) {
         effectiveSystemPromptChars += stripCtx.structuredOutputPrompt.length;
+        sysOnlyParts.push(stripCtx.structuredOutputPrompt);
         parts.push(stripCtx.structuredOutputPrompt);
       }
       if (toolBridgePrompt) parts.push(toolBridgePrompt);
       return {
         customPrompt: parts.length > 0 ? parts.join("\n\n") : null,
+        systemPromptText: sysOnlyParts.join("\n\n"),
         effectiveSystemPromptChars,
         appliedStages: stripCtx.appliedStages,
         ...(stripCtx.compactionEvent ? { compactionEvent: stripCtx.compactionEvent } : {}),
@@ -297,20 +303,24 @@ export class PromptPipeline {
       }
     }
 
+    const sysOnlyParts: string[] = [];
     const parts: string[] = [];
     let effectiveSystemPromptChars = 0;
     if (ctx.sysText) {
       effectiveSystemPromptChars += ctx.sysText.length;
+      sysOnlyParts.push(ctx.sysText);
       parts.push(ctx.sysText);
     }
     if (ctx.structuredOutputPrompt) {
       effectiveSystemPromptChars += ctx.structuredOutputPrompt.length;
+      sysOnlyParts.push(ctx.structuredOutputPrompt);
       parts.push(ctx.structuredOutputPrompt);
     }
     if (toolBridgePrompt) parts.push(toolBridgePrompt);
 
     return {
       customPrompt: parts.length > 0 ? parts.join("\n\n") : null,
+      systemPromptText: sysOnlyParts.join("\n\n"),
       effectiveSystemPromptChars,
       appliedStages: ctx.appliedStages,
       ...(ctx.compactionEvent ? { compactionEvent: ctx.compactionEvent } : {}),

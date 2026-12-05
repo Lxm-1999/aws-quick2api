@@ -980,9 +980,10 @@ export const DASHBOARD_CLIENT_VIEWS_SCRIPT = `    // ==================== REQUES
         renderCkGroupWarn();
       }
       ckPickedModels.clear();
-      const visibleCatalogIds = new Set((modelsCatalogCache || []).map((m) => m.id));
+      // Preserve every existing allowedModel (including temporarily hidden conditional lanes like 'quick-opus55'
+      // when TASK_LANE_ENABLED=false) so editing unrelated sub-key fields never silently strips allowlist entries.
       (found.allowedModels || []).forEach((m) => {
-        if (!visibleCatalogIds.size || visibleCatalogIds.has(m)) ckPickedModels.add(m);
+        if (m) ckPickedModels.add(m);
       });
       $("ckModelsPickerWrap").style.display = found.allowAllModels ? "none" : "block";
       renderCkChecklist();

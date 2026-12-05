@@ -1148,6 +1148,7 @@ export class QuickExecutionEngine {
           const initialLeaseOpts = {
             attachmentCache,
             expectedWarmGeneration,
+            ...(retriedSoftRefusal ? { isSoftRefusalRetry: true, forceStripSystemPrompt: true } : {}),
             suppressRoutedHeader: routedHeaderState.emitted,
             prependThinkingRetrySeparator: Boolean(turn.stream && hasEmittedThinking),
             onOobArchiveUsed: () => {
@@ -1408,8 +1409,7 @@ export class QuickExecutionEngine {
                   expectedWarmGeneration,
                   warmFallbackToCold: true,
                   forceColdReplay: true,
-                  isSoftRefusalRetry: true,
-                  isHijackRetry: true,
+                  disableStreamRetryGuards: true,
                   suppressRoutedHeader: routedHeaderState.emitted,
                   prependThinkingRetrySeparator: Boolean(turn.stream && hasEmittedThinking),
                   onOobArchiveUsed: () => {
@@ -1686,6 +1686,7 @@ export class QuickExecutionEngine {
       forceStripSystemPrompt?: boolean;
       isHijackRetry?: boolean;
       isSoftRefusalRetry?: boolean;
+      disableStreamRetryGuards?: boolean;
       suppressRoutedHeader?: boolean;
       prependThinkingRetrySeparator?: boolean;
       onOobArchiveUsed?: () => void;
@@ -1935,6 +1936,7 @@ export class QuickExecutionEngine {
       effectiveProxy,
       turn,
       customPrompt,
+      systemPromptForHash: pipelineOut.systemPromptText,
       hasActiveClientTools,
       overridePromptText: effectiveOverridePromptText,
       forceColdReplay: Boolean(turnOpts?.forceColdReplay),
@@ -2720,20 +2722,23 @@ export class QuickExecutionEngine {
         attachments.length === 0 &&
         !hasThreadAttachments &&
         !turnOpts?.isHijackRetry &&
-        !turnOpts?.isSoftRefusalRetry,
+        !turnOpts?.isSoftRefusalRetry &&
+        !turnOpts?.disableStreamRetryGuards,
       guardCloudToolStartEarlyStop:
         (selection.agentMode === "smart" || selection.agentMode === "balanced") &&
         hasActiveClientTools &&
         attachments.length === 0 &&
         !hasThreadAttachments &&
         !turnOpts?.isHijackRetry &&
-        !turnOpts?.isSoftRefusalRetry,
+        !turnOpts?.isSoftRefusalRetry &&
+        !turnOpts?.disableStreamRetryGuards,
       guardSoftRefusal:
         hasActiveClientTools &&
         attachments.length === 0 &&
         !hasThreadAttachments &&
         !turnOpts?.isHijackRetry &&
-        !turnOpts?.isSoftRefusalRetry,
+        !turnOpts?.isSoftRefusalRetry &&
+        !turnOpts?.disableStreamRetryGuards,
       threadId,
       effectiveRootThreadId,
       allowTaskStreamScope: Boolean(laneHandle?.allowTaskStreamScope),

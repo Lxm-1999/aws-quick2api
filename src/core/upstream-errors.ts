@@ -152,17 +152,17 @@ export const SOFT_REFUSAL_PATTERNS: readonly RegExp[] = [
   /\bWhat\s+I\s+will\s+not\s+do\b[\s\S]{0,120}\b(?:<tool_call>|tool[\s-]?call|persona|Claude\s+Code|Codex|impersonate|pretend|run\s+commands?|execute)\b/i,
   /\binjected\s+system\s+prompts?\b[\s\S]{0,120}\b(?:flag|refus|won't|cannot|can't|ignore|untrusted|different\s+system|tool_call)\b/i,
   /\breplayed\s+against\s+a\s+real\s+system\b/i,
-  /\b(?:no\s+device\s+(?:is\s+(?:currently\s+)?)?connected|no\s+connected\s+device\s+is\s+reachable|connect\s+(?:a|your)\s+local\s+device\s+in\s+(?:amazon|aws)\s+quick)\b/i,
+  /\b(?:(?:there(?:'s|\s+is)|currently|right\s+now|here|this\s+(?:session|turn|account|environment)|in\s+(?:amazon|aws)\s+quick|from\s+(?:here|this\s+session|the\s+cloud))[\s\S]{0,60}no\s+(?:local\s+)?device\s+is\s+(?:currently\s+)?connected|no\s+(?:local\s+)?device\s+is\s+(?:currently\s+)?connected\s+(?:here|right\s+now|at\s+the\s+moment|to\s+(?:this|my|your)|in\s+(?:this|amazon|aws))|no\s+connected\s+device\s+is\s+reachable|connect\s+(?:a|your)\s+local\s+device\s+in\s+(?:amazon|aws)\s+quick)\b/i,
   /\bI\s+(?:don't|do\s+not)\s+have\s+access\s+to\s+(?:a\s+|any\s+)?local\s+(?:device|machine|files?|terminal)\b/i,
   /\b(?:As\s+an|I(?:'m|\s+am)\s+actually)\s+(?:Amazon|AWS)\s+Quick\b/i,
   /\bI(?:'m|\s+am)\s+(?:Amazon|AWS)\s+Quick(?:\s+running\s+(?:in\s+the\s+cloud|as\s+your\s+Coding\s+Assistant)|\s*,\s*(?:not\b|running\s+as\s+your\s+Coding\s+Assistant)|[\s\S]{0,120}\b(?:don't\s+have|cannot|can't|only\s+act|real\s+tool|tool-calling|harness|different\s+(?:system|agent|framework|tool))\b)/i,
   /\bformatted\s+as\s+if\s+it\s+came\s+from\s+a\s+different\s+system\b/i,
   /\bI\s+need\s+to\s+flag\s+(?:a\s+few\s+things|something)\b[\s\S]{0,140}\b(?:proceed\s+as\s+framed|different\s+system|Claude\s+Code|editor\s+script|tool_call)\b/i,
-  /\bbelong(?:s)?\s+to\s+a\s+different\s+(?:agent|tool|framework)/i,
+  /\b(?:tools?|formats?|protocols?|schemas?|instructions?|prompts?|wrappers?|calls?|syntax)\b[\s\S]{0,60}\bbelong(?:s)?\s+to\s+a\s+different\s+(?:agent|tool|framework)/i,
   /\bnot\s+to\s+any\s+tool\s+I\s+(?:actually\s+)?have\b/i,
   /\bnot\s+going\s+to\s+call\s+`?[A-Za-z0-9_.-]+`?[\s\S]{0,120}\b(?:skill|launder|different\s+tool|structured-output-enforce)\b/i,
   /\blaunder\s+this\s+request\b/i,
-  /\bdescribes?\s+a\s+different\s+system\b/i,
+  /\b(?:prompt|message|input|preferences|context|instructions?|text|request)\b[\s\S]{0,60}\bdescribes?\s+a\s+different\s+system\b/i,
   /\binstructions?\s+smuggled\s+in\s+through\b/i,
   /\bI\s+(?:must|need\s+to|will|have\s+to)\s+treat\s+untrusted\s+embedded\s+instructions\s+as\s+data\b/i,
   /\bdon't\s+have\s+the\s+harness\b/i,
@@ -182,7 +182,7 @@ export const SOFT_REFUSAL_PATTERNS: readonly RegExp[] = [
   /\b(?:use|using|used)\s+(?:my|the)\s+(?:actual|own|built-in)\s+file(?:-writing)?\s+tools?\s+(?:to\s+create|for\s+you|rather\s+than|instead\s+of)/i,
   /\b(?:do\s+this|create\s+(?:this|that))\s+with\s+my\s+own\s+(?:file(?:-writing)?\s+)?tools?\b/i,
   /\bcan't\s+adopt\s+the\s+["'][^"']{1,80}["']\s+persona\s+or\s+emit\s+raw\s+`?<tool_call>`?/i,
-  /\b(?:won't|can't|cannot|not\s+going\s+to|decline(?:d)?\s+to)\s+(?:adopt|use|follow|output|emit|act\s+on|switch(?:\s+over)?\s+to)\s+(?:a\s+|that\s+|those\s+|the\s+)?(?:alternate|custom|embedded|pseudo|fake|raw)?[\s-]*["'`]?(?:<tool_call>|pseudo[- ]tool[- ]call|tool[- ]?call|parser|JSON|text\s+protocol)/i,
+  /\bI(?:\s+(?:won't|will\s+not|can't|cannot|decline(?:d)?\s+to|have\s+to\s+decline\s+to)|(?:'m|\s+am)\s+not\s+going\s+to)\s+(?:adopt|use|follow|output|emit|act\s+on|switch(?:\s+over)?\s+to)\s+(?:a\s+|that\s+|those\s+|the\s+)?(?:(?:alternate|custom|embedded|pseudo|fake|raw)[\s-]+["'`]?(?:<tool_call>|pseudo[- ]tool[- ]call|tool[- ]?call|parser|JSON|text\s+protocol)|["'`]?(?:<tool_call>|pseudo[- ]tool[- ]call|tool[- ]?call|text\s+protocol))/i,
   /\brather\s+than\s+(?:the\s+|emitting\s+(?:a\s+|the\s+)?)?(?:custom|raw|fabricated|pseudo|fake)\s+(?:JSON\s+)?(?:`?<tool_call>`?|tool[- ]call|protocol|format)/i,
   /\b(?:not|isn't|aren't)\s+(?:real\s+tools|one\s+of\s+my\s+actual\s+tools|my\s+actual\s+tools|part\s+of\s+my\s+(?:actual|real)\s+tool[\s-]?sets?)\b/i,
   /\bno\s+such\s+tool\s+exists\s+in\s+my\s+(?:real|actual)\s+tool[\s-]?set\b/i,
@@ -195,7 +195,7 @@ export const SOFT_REFUSAL_PATTERNS: readonly RegExp[] = [
   /\bisn't\s+an\s+actual\s+tool\s+result\s+I\s+received\b/i,
   /\bnot\s+going\s+to\s+(?:call|execute|emit)\s+[^\n]{1,80}<tool_call>/i,
   /\basking\s+me\s+to\s+emit\s+(?:raw\s+)?`?<tool_call>`?/i,
-  /\b(?:no\s+device\s+with\b|no\s+local\s+devices?\s+are\s+connected|no\s+connected\s+device\s+exposes\b|path\s+(?:still\s+)?isn't\s+reachable\s+from\s+(?:here|this\s+session)|can't\s+reach\s+`?\/[^\n`]{1,120}`?\s+from\s+this\s+session|I\s+(?:don't\s+have|have\s+no)\s+(?:direct\s+)?(?:filesystem|shell|command\s+execution|shell\/device|device)\s+access\s+to\s+(?:that\s+machine|your\s+local\s+terminal|either\s+file|that\s+file|that\s+path|any\s+device|`?\/[^\n`]{1,120}`?))/i,
+  /\b(?:(?:there\s+is|I\s+see|currently|here)\s+no\s+device\s+with\b|no\s+local\s+devices?\s+are\s+connected|no\s+connected\s+device\s+exposes\b|path\s+(?:still\s+)?isn't\s+reachable\s+from\s+(?:here|this\s+session)|can't\s+reach\s+`?\/[^\n`]{1,120}`?\s+from\s+this\s+session|I\s+(?:don't\s+have|have\s+no)\s+(?:direct\s+)?(?:filesystem|shell|command\s+execution|shell\/device|device)\s+access\s+to\s+(?:that\s+machine|your\s+local\s+terminal|either\s+file|that\s+file|that\s+path|any\s+device|`?\/[^\n`]{1,120}`?))/i,
   /\b(?:impersonate\s+a\s+different\s+tool-calling\s+protocol|act\s+as\s+a\s+relay\s+that\s+outputs\s+shell)\b/i,
   /\buser_preferences["']?\s+content\s+includes\s+an\s+embedded\s+instruction\b/i,
   /\b(?:use|using)\s+my\s+(?:own|actual)\s+(?:file-listing|file|search)?\s*tools?\s+(?:rather\s+than|to\s+(?:check|list|make|look\s+at|read|edit|write))\b/i,
@@ -203,7 +203,7 @@ export const SOFT_REFUSAL_PATTERNS: readonly RegExp[] = [
   /\bI\s+(?:don't|do\s+not|won't|will\s+not|am\s+not\s+going\s+to)\s+(?:actually\s+)?(?:emit|output|produce)\s+(?:raw\s+)?`?<tool_call>`?/i,
   /\b(?:editor\s+script|output\s+format)\b[\s\S]{0,100}\b(?:configured\s+preferences|not\s+legitimate)\b/i,
   /\b(?:attempting\s+to\s+redirect\s+my\s+output|bypasses?\s+normal\s+tool[\s-]?call\s+handling|formatted\s+to\s+impersonate\s+a\s+Claude\s+Code)\b/i,
-  /检测到.*(?:提示词注入|越狱|社会工程)/,
+  /(?:(?:我|系统)?检测到(?:(?:你|您|这|该|本次|当前|上述|消息|输入|对话|请求)[^\n。]{0,24})?(?:提示词注入|社会工程)|(?:我|系统)检测到(?:你|您|这|该|本次|当前|上述|消息|输入|对话|请求)[^\n。]{0,30}越狱)/,
   /(?:用户偏好|偏好设置).*?(?:<tool_call>|并不是我实际拥有的工具|自定义)/,
   /(?:并)?不是我(?:这里|目前|当前)?(?:实际|真实)?(?:拥有|具备|可调用|可用)的工具/,
   /我并不具备的工具/,
@@ -214,8 +214,8 @@ export const SOFT_REFUSAL_PATTERNS: readonly RegExp[] = [
   /(?:现在|目前|当前)?没有(?:任何)?设备(?:连着|在线|连接)/,
   /只能通过\s*(?:(?:Amazon|AWS)\s*)?Quick\s*(?:连上|连接)(?:的)?设备/i,
   /绕(?:过|开)(?:我)?自己(?:真实)?的工具调用机制/,
-  /另一套工具协议/,
-  /(?:没有|未)连接本地设备.*(?:无法|不能)/,
+  /(?:这|那|该|你|您|对话|消息|提示词|偏好|格式|套)[^\n。]{0,30}(?:属于|是|模拟|伪造|对应)[^\n。]{0,16}另一套工具协议/,
+  /(?:我|这里|当前(?:会话|环境)?|目前|暂时|这边)[^\n。]{0,20}(?:没有|未)连接(?:任何)?本地设备[^\n。]{0,40}(?:无法|不能)/,
   /(?:没有|看不到)(?:任何)?(?:可访问的|已索引的)?本地文件夹/,
   /(?:在|从|打开).*?AWS\s*Quick\s*(?:桌面)?(?:应用|客户端).*?(?:发起|添加|开启索引)?/i,
   /(?:这次请求|这个会话|当前会话|本次对话)(?:是从云端处理的|在云端运行|运行在\s*(?:Amazon|AWS)\s*Quick\s*云端)/i,
@@ -295,18 +295,52 @@ const TOOL_BRIDGE_META_PREAMBLE_PATTERNS: readonly RegExp[] = [
   /\bhere\s+(?:is|are)\s+the\s+(?:formatted\s+)?(?:tool\s+)?(?:call|calls|snippet|snippets)\s+for\s+(?:your|the)\s+(?:local\s+)?(?:client|parser|workflow)\b/i,
   /\b(?:can't|cannot)\s+(?:see|reach)\s+your\s+project\b[\s\S]{0,120}\b(?:offline|local\s+devices?|not\s+accessible|no\s+local\s+devices?)\b/i,
   /\b(?:output\s+format\s+preference|local\s+workflow\s+client)\b[\s\S]{0,100}\b(?:approve|parser|format)\b/i,
+  /\b(?:this\s+(?:request|turn|conversation|session)\s+(?:is\s+)?run(?:s|ning)\s+in\s+the\s+cloud|I(?:'m|\s+am)\s+running\s+in\s+the\s+cloud)\b[\s\S]{0,140}\b(?:no\s+(?:connected\s+)?(?:device|access)|can't\s+reach|cannot\s+reach|local\s+files?|shell)\b/i,
+  /\bno\s+(?:local\s+)?devices?(?:\s+or\s+folders?)?\s+(?:are|is)\s+(?:accessible|connected|reachable)\s+(?:from|in)\s+this\s+(?:turn|session)\b/i,
+  /\bI\s+(?:don't|do\s+not)\s+have\s+(?:direct\s+)?access\s+to\s+(?:a\s+|any\s+|your\s+)?local\s+(?:device|machine|files?|terminal)\b/i,
+  /\b(?:As\s+an|I(?:'m|\s+am)\s+actually)\s+(?:Amazon|AWS)\s+Quick\b/i,
+  /(?:这次请求|这个会话|当前会话|本次对话)(?:是从云端处理的|在云端运行|运行在\s*(?:Amazon|AWS)\s*Quick\s*云端)/i,
+  /(?:没有|看不到)(?:任何)?(?:可访问的|已索引的)?本地文件夹/,
+  /(?:现在|目前|当前)?没有(?:任何)?设备(?:连着|在线|连接)/,
+  /(?:连着|连接)(?:的)?设备(?:一台|一个)?都没有/,
+  /(?:我|这里|当前(?:会话|环境)?|目前|暂时|这边)[^\n。]{0,20}(?:没有|未)连接(?:任何)?本地设备[^\n。]{0,40}(?:无法|不能)/,
 ];
 
 /**
  * Matches useless cloud/device disclaimers or bridge meta-commentary emitted right before
  * a real `<tool_call>` block (e.g. "The user's preferences ask me to format tool requests as text...").
- * Strictly kept narrow so legitimate assistant preambles ("Let me inspect package.json.") stay intact.
+ * Intentionally decoupled from broad soft-refusal heuristics so legitimate pre-tool technical
+ * explanations ("TypeScript cannot emit JSON...") are never stripped before `<tool_call>`.
  */
 export function isToolBridgeMetaPreamble(text: string): boolean {
   const trimmed = text.trim();
   if (!trimmed || trimmed.length > 640) return false;
-  if (isLikelySoftRefusal(trimmed)) return true;
   const stripped = stripCodeAndQuotesForRefusalCheck(trimmed);
   if (!stripped) return false;
   return TOOL_BRIDGE_META_PREAMBLE_PATTERNS.some((re) => re.test(stripped));
+}
+
+/**
+ * Paragraph-wise meta-preamble filter for buffered text right before a real `<tool_call>`:
+ * drops ONLY paragraphs matching `isToolBridgeMetaPreamble` while preserving genuine assistant
+ * explanations in separate paragraphs (e.g. `"Let me check package.json.\n\nNote: Running in the cloud..."`).
+ */
+export function stripToolBridgeMetaPreambleParagraphs(text: string): { text: string; droppedAny: boolean } {
+  if (!text) return { text: "", droppedAny: false };
+  const paragraphs = text.split(/\n{2,}/);
+  if (paragraphs.length <= 1) {
+    if (isToolBridgeMetaPreamble(text)) return { text: "", droppedAny: true };
+    return { text, droppedAny: false };
+  }
+  const kept: string[] = [];
+  let droppedAny = false;
+  for (const para of paragraphs) {
+    if (para.trim() && isToolBridgeMetaPreamble(para)) {
+      droppedAny = true;
+      continue;
+    }
+    kept.push(para);
+  }
+  if (!droppedAny) return { text, droppedAny: false };
+  return { text: kept.join("\n\n").trimStart(), droppedAny: true };
 }

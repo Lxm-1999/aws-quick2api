@@ -818,8 +818,10 @@ export const DASHBOARD_CLIENT_CORE_SCRIPT = `    function applyTheme(t) {
     function ovRecent(rows, hasAny) {
       if (!rows.length) return '<tr><td colspan="7" style="text-align:center;color:var(--fg-muted);padding:24px;">' + (hasAny ? tr("当前筛选条件下无请求", "No matching requests") : tr("暂无请求记录", "No request records yet")) + '</td></tr>';
       return rows.map((r) => {
-        const cw = Number(r.cacheWriteTokens || 0);
-        const dispInp = Math.max(0, Number(r.inputTokens || 0) - cw);
+        const safeTok = (v) => { const n = Number(v || 0); return Number.isFinite(n) && n > 0 ? n : 0; };
+        const rawInp = safeTok(r.inputTokens);
+        const cw = Math.min(rawInp, safeTok(r.cacheWriteTokens));
+        const dispInp = Math.max(0, rawInp - cw);
         const hasTraceMeta = Boolean(
           r.traceId ||
           r.conversationHash ||
@@ -1258,23 +1260,7 @@ export const DASHBOARD_CLIENT_CORE_SCRIPT = `    function applyTheme(t) {
           : '0');
       if (data.runtime) renderWarmPoolCard(data.runtime, pool);
 
-      const onlinePool = pool.filter((s) => s.enabled).sort((a, b) => (b.addedAt || 0) - (a.addedAt || 0));
-      const ovLimit = 3;
-      const sortedOvPool = onlinePool.slice(0, ovLimit);
-      $("overviewAccountsBody").innerHTML = sortedOvPool.length ? (sortedOvPool.map((s) => {
-        const isSyncing = busySyncIds.has(s.slotId);
-        const isClearing = busyClearIds.has(s.slotId);
-        const rowCls = ['clickable-row', (isSyncing || isClearing) ? 'row-busy' : ''].filter(Boolean).join(' ');
-        return '<tr class="' + rowCls + '" data-click="jumpToAccountLogs" data-arg="' + esc(s.slotId) + '" title="' + esc(tr("点击筛选查看该账号的请求日志", "Click to filter request logs for this account")) + '">' +
-          '<td title="' + esc(tr("凭证指纹: ", "Key: ") + s.maskedKey) + '">' + buildAccountInfoHtml(s, true) + '</td>' +
-          '<td>' + buildPlanAndAgentHtml(s) + '</td>' +
-          '<td>' + buildQuotaCellWithRefreshHtml(s, isSyncing) + '</td>' +
-          buildCredRunCellHtml(s, isClearing) +
-        '</tr>';
-      }).join("") + (onlinePool.length > ovLimit
-        ? '<tr><td colspan="4" style="text-align:center;color:var(--fg-muted);font-size:11.5px;padding:10px;">' + esc(tr("仅展示前 " + ovLimit + " 个在线账号（共 " + onlinePool.length + " 个在线），点击右上角「管理凭证 →」查看全部", "Showing top " + ovLimit + " of " + onlinePool.length + " online accounts · click Manage Credentials for all")) + '</td></tr>'
-        : '')) : '<tr><td colspan="4" style="text-align:center;color:var(--fg-muted);padding:24px;">' + esc(pool.length ? tr("当前无在线凭证（可在「凭证与额度池」中查看或恢复）", "No online credentials (check Credentials)") : tr("暂无凭证", "No credentials")) + '</td></tr>';
-
+      renderOverviewAccounts(pool);
       renderCredTable();
 
       if (settings.lbStrategy) { $("cfgLbStrategy").value = settings.lbStrategy; syncSelectUi($("cfgLbStrategy")); }
@@ -1371,5 +1357,26 @@ export const DASHBOARD_CLIENT_CORE_SCRIPT = `    function applyTheme(t) {
       ).join("") : '<tr><td colspan="5" style="text-align:center;color:var(--fg-muted);padding:20px;">' + esc(tr("当前无活跃粘性绑定会话", "No active sticky bindings")) + '</td></tr>';
 
       $("syncTimeLabel").textContent = tr("更新于 ", "Updated ") + new Date().toLocaleTimeString();
+    }
+
+    function renderOverviewAccounts(pool = poolSlotsCache) {
+      if (!$("overviewAccountsBody")) return;
+      const list = Array.isArray(pool) ? pool : [];
+      const onlinePool = list.filter((s) => s.enabled).sort((a, b) => (b.addedAt || 0) - (a.addedAt || 0));
+      const ovLimit = 3;
+      const sortedOvPool = onlinePool.slice(0, ovLimit);
+      $("overviewAccountsBody").innerHTML = sortedOvPool.length ? (sortedOvPool.map((s) => {
+        const isSyncing = busySyncIds.has(s.slotId);
+        const isClearing = busyClearIds.has(s.slotId);
+        const rowCls = ['clickable-row', (isSyncing || isClearing) ? 'row-busy' : ''].filter(Boolean).join(' ');
+        return '<tr class="' + rowCls + '" data-click="jumpToAccountLogs" data-arg="' + esc(s.slotId) + '" title="' + esc(tr("点击筛选查看该账号的请求日志", "Click to filter request logs for this account")) + '">' +
+          '<td title="' + esc(tr("凭证指纹: ", "Key: ") + s.maskedKey) + '">' + buildAccountInfoHtml(s, true) + '</td>' +
+          '<td>' + buildPlanAndAgentHtml(s) + '</td>' +
+          '<td>' + buildQuotaCellWithRefreshHtml(s, isSyncing) + '</td>' +
+          buildCredRunCellHtml(s, isClearing) +
+        '</tr>';
+      }).join("") + (onlinePool.length > ovLimit
+        ? '<tr><td colspan="4" style="text-align:center;color:var(--fg-muted);font-size:11.5px;padding:10px;">' + esc(tr("仅展示前 " + ovLimit + " 个在线账号（共 " + onlinePool.length + " 个在线），点击右上角「管理凭证 →」查看全部", "Showing top " + ovLimit + " of " + onlinePool.length + " online accounts · click Manage Credentials for all")) + '</td></tr>'
+        : '')) : '<tr><td colspan="4" style="text-align:center;color:var(--fg-muted);padding:24px;">' + esc(list.length ? tr("当前无在线凭证（可在「凭证与额度池」中查看或恢复）", "No online credentials (check Credentials)") : tr("暂无凭证", "No credentials")) + '</td></tr>';
     }
 `;

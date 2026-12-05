@@ -18,7 +18,7 @@ import type {
   ExecutionLaneTurnHandle,
 } from "./execution-lanes.js";
 import { buildWarmTaskToolIndexReminder } from "./tool-bridge.js";
-import { isLikelySoftRefusal } from "./upstream-errors.js";
+import { isLikelySoftRefusal, stripCodeAndQuotesForRefusalCheck } from "./upstream-errors.js";
 
 /**
  * Task-lane thread derivation (`quick-opus55` over the existing WebSocket transport).
@@ -452,6 +452,10 @@ export class TaskLaneRegistry {
     for (const [key, state] of [...this.states.entries()]) {
       if (state.accountKey === accountKey) {
         this.deleteState(key);
+        if ((this.inflightThreads.get(state.threadId) ?? 0) > 0) {
+          // Thread was skipped by manual clear while streaming; schedule deferred cloud retirement on completion.
+          this.emitRetire(key, state, "invalidated");
+        }
         removed += 1;
       }
     }
@@ -676,10 +680,12 @@ export class TaskLaneStrategy implements ExecutionLaneStrategy {
       this.scheduleOrphanSweep(accountKey, oauthCred, anchor.agentId, input.effectiveProxy);
       const stateless = !this.resolveStateful(input.runtimeConfig);
       const toolSignature = input.hasActiveClientTools ? buildToolSignature(input.turn.tools) : "";
-      const systemPromptHash = input.customPrompt
+      const hashSource =
+        input.systemPromptForHash !== undefined ? input.systemPromptForHash : (input.customPrompt || "");
+      const systemPromptHash = hashSource
         ? crypto
             .createHash("sha256")
-            .update(normalizeSystemPromptForHash(input.customPrompt))
+            .update(normalizeSystemPromptForHash(hashSource))
             .digest("hex")
             .slice(0, 16)
         : "";
@@ -743,9 +749,9 @@ export class TaskLaneStrategy implements ExecutionLaneStrategy {
           if (!plan.ephemeral) {
             const emittedCount = meta?.emittedToolCallsCount ?? 0;
             const respText = meta?.responseText || "";
-            // Strip fenced code blocks before checking raw `<tool_call>` mentions so legitimate
-            // explanations showing protocol examples never falsely mark a turn as drifted.
-            const proseRespText = respText.replace(/```[\s\S]*?(?:```|$)/g, "");
+            // Strip fenced code blocks (` ``` ` / `~~~`), blockquotes, AND inline backticks (`<tool_call>`)
+            // before checking raw `<tool_call>` mentions so technical explanations never falsely mark a turn as drifted.
+            const proseRespText = stripCodeAndQuotesForRefusalCheck(respText).replace(/`[^`\n]*`/g, " ");
             // Only mark drifted on genuine tool-protocol breakdown (talking about `<tool_call>`
             // without emitting one, or emitting a soft refusal). A normal final text answer after
             // `[TOOL_RESULT]` is expected task completion, NOT drift.

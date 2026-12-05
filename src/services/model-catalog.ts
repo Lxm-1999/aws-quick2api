@@ -132,7 +132,7 @@ function stripModelPrefixes(input: string): { stripped: string; hadPrefix: boole
 }
 
 const OPUS_55_CONDITIONAL_ALIAS_RE =
-  /^(?:(?:us|eu|ap|global)\.)?(?:anthropic\.)?claude[-_. ]?opus[-_. ]?5[-_. ]?5(?:-\d{8})?$/i;
+  /^(?:(?:us|eu|ap|global)\.)?(?:anthropic\.)?(?:claude[-_. ]?)?opus[-_. ]?5[-_. ]?5(?:-\d{8})?$/i;
 
 function matchKnownModel(
   requestedModel: string | undefined,
@@ -167,9 +167,10 @@ function matchKnownModel(
 
   // Extract optional hyphenated effort suffix e.g. `claude-opus-5-5-high`, `quick-smart-low`, `quick-balanced-thinking`
   if (!AWS_QUICK_MODELS.some((m) => m.id === baseId)) {
-    const hypMatch = /^(.+?)-(off|none|disabled|low|medium|mid|high|xhigh|max|thinking)$/i.exec(baseId);
+    const hypMatch = /^(.+?)-(off|none|disabled|low|medium|mid|high|xhigh|max|thinking|think)$/i.exec(baseId);
     if (hypMatch) {
-      const parsed = hypMatch[2]!.toLowerCase() === "thinking" ? "high" : parseEffort(hypMatch[2]);
+      const suf = hypMatch[2]!.toLowerCase();
+      const parsed = suf === "thinking" || suf === "think" ? "high" : parseEffort(suf);
       if (parsed) {
         suffixEffort = suffixEffort ?? parsed;
         baseId = hypMatch[1]!.trim();

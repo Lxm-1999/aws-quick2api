@@ -362,6 +362,7 @@ export const DASHBOARD_CLIENT_CREDS_SCRIPT = `    const selectedCredIds = new Se
           '</div></td>' +
         '</tr>';
       }).join("") : '<tr><td colspan="7" style="text-align:center;color:var(--fg-muted);padding:28px;">' + esc(poolSlotsCache.length ? tr("当前筛选条件下无匹配凭证", "No matching credentials") : tr("暂无凭证，点击右上角「+ 添加凭证」导入第一个账号", "No credentials yet — click + Add Key to import your first account")) + '</td></tr>';
+      if (typeof renderOverviewAccounts === "function") renderOverviewAccounts(poolSlotsCache);
     }
 
     window.toggleCredSelect = (slotId, checked) => {

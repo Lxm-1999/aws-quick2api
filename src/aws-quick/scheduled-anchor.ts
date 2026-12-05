@@ -133,13 +133,16 @@ export async function listScheduledAgentsDetailed(
     const agents = payload.agents;
     if (!Array.isArray(agents)) continue;
     sawAgentConfigs = true;
+    const totalCount = Number(payload.total ?? payload.total_count);
+    const explicitHasMore = readBool(payload.has_more) ?? readBool(payload.hasMore);
     if (
-      payload.has_more === true ||
-      payload.hasMore === true ||
+      explicitHasMore === true ||
       (typeof payload.next_token === "string" && payload.next_token.trim().length > 0) ||
       (typeof payload.nextToken === "string" && payload.nextToken.trim().length > 0) ||
       (typeof payload.cursor === "string" && payload.cursor.trim().length > 0) ||
-      (typeof payload.next_cursor === "string" && payload.next_cursor.trim().length > 0)
+      (typeof payload.next_cursor === "string" && payload.next_cursor.trim().length > 0) ||
+      (Number.isFinite(totalCount) && totalCount > agents.length) ||
+      (agents.length >= 50 && explicitHasMore !== false)
     ) {
       truncated = true;
     }
@@ -252,11 +255,14 @@ export async function deleteScheduledAgent(
 
 const anchorCache = new Map<string, Promise<EnsuredScheduledAnchor>>();
 
+let anchorCacheEpoch = 0;
+
 function anchorCacheKey(cred: OAuthCredential): string {
   return `${cred.wsHost}::${cred.clientId}`;
 }
 
 export function clearAllScheduledAnchorCaches(): void {
+  anchorCacheEpoch += 1;
   anchorCache.clear();
 }
 
@@ -270,16 +276,21 @@ export async function ensureScheduledAnchor(
   opts?: { name?: string; refresh?: boolean; promptOverride?: string },
 ): Promise<EnsuredScheduledAnchor> {
   const key = anchorCacheKey(cred);
-  if (opts?.refresh) anchorCache.delete(key);
+  if (opts?.refresh) {
+    anchorCacheEpoch += 1;
+    anchorCache.delete(key);
+  }
   const cached = anchorCache.get(key);
   if (cached) return cached;
 
+  const startEpoch = anchorCacheEpoch;
   const targetPrompt =
     opts?.promptOverride?.trim() ||
     process.env.TASK_LANE_ANCHOR_PROMPT?.trim() ||
     TASK_LANE_ANCHOR_PROMPT;
 
-  const pending = (async (): Promise<EnsuredScheduledAnchor> => {
+  let pending!: Promise<EnsuredScheduledAnchor>;
+  pending = (async (): Promise<EnsuredScheduledAnchor> => {
     const wanted = opts?.name?.trim() || process.env.TASK_LANE_ANCHOR_NAME?.trim() || TASK_LANE_ANCHOR_DEFAULT_NAME;
     const agents = await listScheduledAgents(cred, proxyUrl);
     const scheduled = agents.filter((a) => a.type === "scheduled");
@@ -292,6 +303,13 @@ export async function ensureScheduledAnchor(
       const promptMatches = (chosen.promptOverride || "").trim() === targetPrompt;
       const ok = chosen.visible === true && chosen.enabled === true && promptMatches;
       if (ok) return { agentId: chosen.id, name: chosen.name || wanted, created: false, repaired: false };
+      // If an admin hot-updated `TASK_LANE_ANCHOR_PROMPT` while `listScheduledAgents` was in flight,
+      // abort updating the cloud anchor with our stale `targetPrompt` so we never clobber the newer prompt.
+      if (anchorCacheEpoch !== startEpoch) {
+        if (chosen.visible === true && chosen.enabled === true) {
+          return { agentId: chosen.id, name: chosen.name || wanted, created: false, repaired: false };
+        }
+      }
       const repaired = await updateAnchorAgent(cred, proxyUrl, chosen.id, {
         visible: true,
         enabled: true,
@@ -303,7 +321,7 @@ export async function ensureScheduledAnchor(
       if (chosen.visible === true && chosen.enabled === true) {
         // Prompt upgrade best-effort failed, but the anchor is still usable for this turn.
         // Evict cache so the next request retries the `prompt_override` upgrade cleanly.
-        anchorCache.delete(key);
+        if (anchorCache.get(key) === pending) anchorCache.delete(key);
         return { agentId: chosen.id, name: chosen.name || wanted, created: false, repaired: false };
       }
       throw new Error(`scheduled anchor ${chosen.id} exists but could not be made visible/enabled`);
@@ -316,14 +334,19 @@ export async function ensureScheduledAnchor(
 
   anchorCache.set(key, pending);
   try {
-    return await pending;
+    const res = await pending;
+    if (anchorCacheEpoch !== startEpoch && anchorCache.get(key) === pending) {
+      anchorCache.delete(key);
+    }
+    return res;
   } catch (err) {
-    anchorCache.delete(key);
+    if (anchorCache.get(key) === pending) anchorCache.delete(key);
     throw err;
   }
 }
 
 export function forgetScheduledAnchor(cred: OAuthCredential): void {
+  anchorCacheEpoch += 1;
   anchorCache.delete(anchorCacheKey(cred));
 }
 
@@ -555,6 +578,8 @@ export function selectStoreSessionTaskIdsForManualClear(
     const match = SCHEDULED_TASK_THREAD_RE.exec(id);
     if (!match) continue;
     const ownerTaskIdLower = match[1]!.toLowerCase();
+    // Never delete AWS built-in system scheduled agents (`scheduled-task-*-agent`).
+    if (ownerTaskIdLower.endsWith("-agent")) continue;
     if (aliveIdsLower.has(ownerTaskIdLower)) continue;
     seen.add(id);
     out.push(id);

@@ -130,7 +130,7 @@ export const BUILTIN_CLIENT_PROFILES: readonly ClientProfile[] = [
       "\\.github\\/copilot-instructions\\.md",
       "\\.github\\/instructions",
     ],
-    structuralMarkers: [/<workspace_context>/i, /<user_information>/i, /<mcp_servers>/i, /<custom_instructions>/i],
+    structuralMarkers: [/<mcp_servers>/i],
   },
 ];
 
@@ -139,6 +139,9 @@ const COMMON_IDE_CORROBORATORS: readonly RegExp[] = [
   /^Instructions from:[ \t]*\S+/im,
   /^Contents of [^\n]{1,300}\b(?:CLAUDE|AGENTS|GEMINI|MEMORY|rules|copilot-instructions)/im,
   /^#{1,2}[ \t]+(?:Doing tasks|Using your tools|Output efficiency|Tone and style|Executing actions)[ \t]*$/im,
+  /<workspace_context>/i,
+  /<user_information>/i,
+  /<custom_instructions>/i,
 ];
 
 export class ClientProfileRegistry {

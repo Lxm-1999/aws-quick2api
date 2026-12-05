@@ -629,7 +629,12 @@ describe("task lane thread derivation", () => {
       true,
       "clearing acct-A must NOT break warm completion on healthy acct-B",
     );
+    // In-flight thread `a` was deferred-retired during invalidateByAccountKey; releasing it fires its retire callback.
+    assert.equal(retired.length, 0);
     reg.releaseInflight(a.key, a.threadId);
+    assert.equal(retired.length, 1);
+    assert.equal(retired[0]!.threadId, a.threadId);
+    assert.equal(retired[0]!.reason, "invalidated");
     reg.releaseInflight(b.key, b.threadId);
     assert.equal(reg.hasThreadId(b.threadId), true);
     assert.equal(reg.hasThreadId(a.threadId), false);
@@ -645,8 +650,8 @@ describe("task lane thread derivation", () => {
     });
     assert.equal(reg.retireAll("invalidated"), 2);
     // Idle thread b retired immediately; in-flight thread c is deferred (not yet emitted, still tracked)
-    assert.equal(retired.length, 1);
-    assert.equal(retired[0]!.threadId, b.threadId);
+    assert.equal(retired.length, 2);
+    assert.equal(retired[1]!.threadId, b.threadId);
     assert.equal(reg.hasThreadId(c.threadId), true);
 
     // Shutdown before c finishes: drainAllForShutdown() must include deferred thread c

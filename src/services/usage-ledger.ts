@@ -282,7 +282,10 @@ export class UsageLedger {
         const ip = this.recordIp ? b.ip || UNKNOWN : UNKNOWN;
         this.buckets.set(`${b.hour}|${b.model}|${b.routedModel || ""}|${b.key}|${ip}|${b.account}`, { ...zero(), ...b, ip });
       }
-      this.recent = (data.recent ?? []).slice(0, RECENT_LIMIT);
+      this.recent = (data.recent ?? []).slice(0, RECENT_LIMIT).map((r) => ({
+        ...r,
+        ip: this.recordIp ? r.ip || UNKNOWN : UNKNOWN,
+      }));
     } catch {
       // A corrupt ledger must never block startup; start empty.
     }

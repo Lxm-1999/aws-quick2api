@@ -49,6 +49,7 @@ const FORBIDDEN_TRACKED_FILES = [
   /(?:^|\/)model-access\.json$/i,
   /(?:^|\/)admin-password\.json$/i,
   /(?:^|\/)account-identities\.json$/i,
+  /(?:^|\/)env-key-tombstones\.json$/i,
   /(?:^|\/)admin-session\.key$/i,
   /\.(key|pem|p12|pfx)$/i,
   /-star$/i,
@@ -60,9 +61,9 @@ const SECRET_RULES = [
   { name: "Private Key Block", re: /-----BEGIN (?:RSA |EC |OPENSSH |DSA |ENCRYPTED )?PRIVATE KEY-----/ },
   { name: "Real AWS Quick Access Cookie", re: /aws-ds-access-token=(?!dummy_tok\b)[A-Za-z0-9._~%+-]{28,}/ },
   { name: "Real JSESSIONID Cookie", re: /JSESSIONID=(?!DUMMY_JSESS\b)[A-Za-z0-9._~%+-]{20,}/ },
-  { name: "Real OAuth Refresh/Access Token", re: /\b(?:aor|aoa)(?:_|AAAAA)[A-Za-z0-9._~%+/=-]{30,}/ },
+  { name: "Real OAuth Refresh/Access Token", re: /\b(?:aor|aoa)(?!AAAAAGl8SuperSecretRefreshToken999\b)[A-Za-z0-9._~%+/=-]{32,}/ },
   { name: "Real Serialized OAuth Bundle", re: /\boauth:eyJ[A-Za-z0-9+/=_-]{120,}/ },
-  { name: "Real Gateway Sub-Key", re: /\bsk-aq-[0-9a-f]{36}\b/ },
+  { name: "Real Gateway Sub-Key", re: /\bsk-aq-(?!(?:0123456789abcdef|fedcba9876543210){2}\b)[0-9a-f]{32,}\b/i },
   { name: "Local macOS User Path", re: /\/Users\/[A-Za-z0-9._-]+\// },
   { name: "Local Linux User Path", re: /\/home\/(?!runner\b|node\b|ubuntu\b|user\b)[A-Za-z0-9._-]+\// },
   { name: "Real Proxy Credentials", re: /(?:https?|socks5h?):\/\/(?!(?:user:pass|alice:secret|\*\*\*))[^/\s:@]+:[^/\s@]+@[A-Za-z0-9.-]+:\d+/i },
@@ -81,9 +82,10 @@ function checkGitIdentity(repoRoot) {
     .split(",")
     .map((s) => s.trim().toLowerCase())
     .filter(Boolean);
-  if (!localEmail && extraAllowed.length === 0) return [];
 
   const allowed = new Set([localEmail, ...extraAllowed, "noreply@github.com"].filter(Boolean));
+  const isAllowedEmail = (email) =>
+    allowed.has(email) || (!localEmail && email.endsWith("@users.noreply.github.com"));
   const violations = [];
 
   // 1. Check active effective author/committer email before creating a commit
@@ -98,9 +100,9 @@ function checkGitIdentity(repoRoot) {
     // ignore
   }
   for (const [src, email] of effectiveEmails) {
-    if (email && !allowed.has(email)) {
+    if (email && !isAllowedEmail(email)) {
       violations.push(
-        `Unexpected commit identity (${src}=${email}); expected repo-local '${localEmail || [...allowed][0]}'`,
+        `Unexpected commit identity (${src}=${email}); set repo-local 'git config --local user.email <noreply-email>' or PREFLIGHT_ALLOWED_EMAILS`,
       );
     }
   }
@@ -125,16 +127,44 @@ function checkGitIdentity(repoRoot) {
         const [hash, aeRaw, ceRaw] = line.split("|");
         const ae = (aeRaw || "").trim().toLowerCase();
         const ce = (ceRaw || "").trim().toLowerCase();
-        if (ae && !allowed.has(ae)) {
+        if (ae && !isAllowedEmail(ae)) {
           violations.push(`Unpushed commit ${hash} has unexpected author email '${ae}'`);
         }
-        if (ce && !allowed.has(ce)) {
+        if (ce && !isAllowedEmail(ce)) {
           violations.push(`Unpushed commit ${hash} has unexpected committer email '${ce}'`);
         }
       }
     }
   }
   return violations;
+}
+
+function scanAddedDiffLines(repoRoot, gitArgs, sourceLabel) {
+  let diff = "";
+  try {
+    diff = execGit(gitArgs, repoRoot);
+  } catch {
+    return [];
+  }
+  const found = [];
+  let currentFile = "";
+  for (const line of diff.split(/\r?\n/)) {
+    if (line.startsWith("+++ b/")) {
+      currentFile = line.slice(6).trim();
+      continue;
+    }
+    if (!line.startsWith("+") || line.startsWith("+++")) continue;
+    if (currentFile === "scripts/preflight-review.mjs" || currentFile === "package-lock.json") continue;
+    const ext = path.extname(currentFile).toLowerCase();
+    if (SKIP_SCAN_EXTS.has(ext)) continue;
+    const added = line.slice(1);
+    for (const rule of SECRET_RULES) {
+      if (rule.re.test(added)) {
+        found.push(`${rule.name} detected in ${sourceLabel} (${currentFile || "diff"})`);
+      }
+    }
+  }
+  return found;
 }
 
 function runDeterministicPreflight(repoRoot) {
@@ -151,6 +181,7 @@ function runDeterministicPreflight(repoRoot) {
     .filter(Boolean);
 
   const files = Array.from(new Set([...tracked, ...untracked]));
+  const repoRootReal = fs.realpathSync(repoRoot);
   const violations = [...checkGitIdentity(repoRoot)];
 
   for (const rel of files) {
@@ -172,9 +203,17 @@ function runDeterministicPreflight(repoRoot) {
     } catch {
       continue;
     }
-    if (!real.startsWith(fs.realpathSync(repoRoot) + path.sep)) {
+    if (!real.startsWith(repoRootReal + path.sep)) {
       violations.push(`Symlink escapes repository boundary: ${rel}`);
       continue;
+    }
+    const realRel = path.relative(repoRootReal, real).replace(/\\/g, "/");
+    if (realRel !== rel && realRel !== ".env.example") {
+      for (const bad of FORBIDDEN_TRACKED_FILES) {
+        if (bad.test(realRel)) {
+          violations.push(`Symlink targets forbidden file: ${rel} -> ${realRel}`);
+        }
+      }
     }
     const stat = fs.statSync(real);
     if (!stat.isFile() || stat.size > 2 * 1024 * 1024) continue;
@@ -192,6 +231,17 @@ function runDeterministicPreflight(repoRoot) {
       }
     }
   }
+
+  // Also scan staged index (`--cached`) and unpushed commit diffs so deleted-in-worktree or intermediate-commit secrets cannot slip through.
+  violations.push(...scanAddedDiffLines(repoRoot, ["diff", "--cached", "-U0", "--no-color"], "staged diff"));
+  let unpushedRangeArgs = ["log", "-p", "-U0", "--no-color", "HEAD", "--not", "--remotes"];
+  try {
+    execGit(["rev-parse", "--verify", "@{u}"], repoRoot);
+    unpushedRangeArgs = ["log", "-p", "-U0", "--no-color", "@{u}..HEAD"];
+  } catch {
+    // keep fallback
+  }
+  violations.push(...scanAddedDiffLines(repoRoot, unpushedRangeArgs, "unpushed commit diff"));
 
   if (violations.length > 0) {
     console.error("\n[preflight] BLOCKED — sensitive/forbidden items found:");

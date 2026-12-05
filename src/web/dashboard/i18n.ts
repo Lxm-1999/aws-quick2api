@@ -210,6 +210,9 @@ export function renderDashboardI18nScript(serializedDashPath: string): string {
       "设为白名单": "Set Whitelist",
       "全部启用": "Enable All",
       "刷新目录": "Refresh Catalog",
+      "直接复制以下配置发给同事或填入任意 AI 客户端（Claude Code / Cherry Studio / Cline / NextChat）": "Copy and share this snippet or paste directly into any AI client (Claude Code / Cherry Studio / Cline / NextChat)",
+      "OpenAI 兼容协议接入示例（含真实地址与当前选中子密钥）": "OpenAI-compatible integration snippet (with live Base URL and selected sub-key)",
+      "Anthropic Claude 原生协议接入示例（Claude Code CLI / @ai-sdk/anthropic）": "Anthropic Messages native integration snippet (Claude Code CLI / @ai-sdk/anthropic)",
       "对外开放模型管理": "Model Access Control",
       "模型 ID": "Model ID",
       "密钥 Token": "API Token",
@@ -699,6 +702,10 @@ export function renderDashboardI18nScript(serializedDashPath: string): string {
       if (openTraceDetail) renderDrawerContent();
       if (modelsCatalogCache.length) renderModelsTable();
       if (clientKeysCache.length) renderClientKeysTable();
+      if (typeof renderCkConnectSnippets === "function") {
+        const activeCk = clientKeysCache.find((k) => k.id === selectedCkConnectId) || null;
+        renderCkConnectSnippets(activeCk, activeCk ? (ckRevealedCache[selectedCkConnectId] || "") : "");
+      }
       if ($("groupsModal") && $("groupsModal").classList.contains("open")) renderGroupsModalList();
       if (cachedVersionInfo) {
         updateVersionPill(cachedVersionInfo);

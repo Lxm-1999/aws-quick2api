@@ -357,6 +357,7 @@ export const DASHBOARD_CLIENT_SETTINGS_SCRIPT = `    function setRoutingAutoSave
           "High-trust prompt_override for the Opus 5.5 scheduled anchor; keep <tool_call> authorization and schedule OK reply (blank or reset uses built-in)."
         );
         $("promptEditorTextarea").placeholder = "";
+        $("promptEditorTextarea").maxLength = 2000;
         $("promptEditorTextarea").value = curVal.trim() || defVal;
       } else if (activePromptEditorMode === "extra") {
         const curVal = window.__activeToolBridgeExtraNote || "";
@@ -376,8 +377,10 @@ export const DASHBOARD_CLIENT_SETTINGS_SCRIPT = `    function setRoutingAutoSave
           "Default instruction written when creating or syncing Cloud default agents (blank or reset uses built-in)."
         );
         $("promptEditorTextarea").placeholder = "";
+        $("promptEditorTextarea").maxLength = 4000;
         $("promptEditorTextarea").value = curVal.trim() || defVal;
       }
+      if (activePromptEditorMode === "extra") $("promptEditorTextarea").maxLength = 600;
       if ($("promptEditorSaveAndSyncBtn")) {
         $("promptEditorSaveAndSyncBtn").style.display = activePromptEditorMode === "agent" ? "inline-flex" : "none";
       }
@@ -504,13 +507,19 @@ export const DASHBOARD_CLIENT_SETTINGS_SCRIPT = `    function setRoutingAutoSave
       if (activePromptEditorMode === "anchor") {
         const defVal = (window.__defaultTaskLaneAnchorPrompt || "").trim();
         const normalized = val === defVal ? "" : val.slice(0, 2000);
-        bodyPatch = { taskLaneAnchorPrompt: normalized };
+        bodyPatch = {
+          taskLaneAnchorPrompt: normalized,
+          ...(normalized ? { acknowledgePromptUpdate: "anchor" } : {}),
+        };
       } else if (activePromptEditorMode === "extra") {
         bodyPatch = { toolBridgeExtraNote: val.slice(0, 600) };
       } else {
         const defVal = (window.__defaultCustomAgentPrompt || "").trim();
         const normalized = val === defVal ? "" : val.slice(0, 4000);
-        bodyPatch = { customAgentPrompt: normalized };
+        bodyPatch = {
+          customAgentPrompt: normalized,
+          ...(normalized ? { acknowledgePromptUpdate: "agent" } : {}),
+        };
       }
       if (saveBtn) saveBtn.disabled = true;
       if (saveSyncBtn) saveSyncBtn.disabled = true;
@@ -588,10 +597,12 @@ export const DASHBOARD_CLIENT_SETTINGS_SCRIPT = `    function setRoutingAutoSave
         '</div>';
       }).join("");
       listEl.querySelectorAll("[data-pinsp-copy]").forEach((btn) => {
-        btn.onclick = () => {
+        btn.onclick = async () => {
           const i = Number(btn.getAttribute("data-pinsp-copy"));
           const item = filtered[i];
-          if (item && item.text) copyText(item.text, tr("已复制提示词全文。", "Prompt text copied."));
+          if (!item || !item.text) return;
+          const ok = await copyPlainText(item.text);
+          notify(ok ? tr("已复制提示词全文。", "Prompt text copied.") : tr("复制失败，请手动复制。", "Copy failed."), !ok);
         };
       });
     }

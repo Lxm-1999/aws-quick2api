@@ -1619,6 +1619,7 @@ export async function tryHandleWebAdminRoute(
     const idSet = new Set(list.map((s) => s.id));
     let runsOk = true;
     let runsError: string | undefined;
+    let storeMayHaveMore = false;
     if (cred.mode === "oauth" && cred.oauth) {
       try {
         const wantedAnchor =
@@ -1628,11 +1629,17 @@ export async function tryHandleWebAdminRoute(
           cred.oauth,
           target.proxyUrl,
         );
-        const aliveScheduledAgentIds = agentsTruncated
-          ? undefined
-          : new Set(scheduledAgents.map((a) => a.id.trim()).filter(Boolean));
+        // Fail-closed: if `get_agent_configs` returned truncated OR an unexpectedly empty list `[]`,
+        // disable Class B dead-anchor sweeping so user-created Routines can never be misclassified.
+        const aliveScheduledAgentIds =
+          agentsTruncated || scheduledAgents.length === 0
+            ? undefined
+            : new Set(scheduledAgents.map((a) => a.id.trim()).filter(Boolean));
         const gatewayAnchorIds = scheduledAgents
-          .filter((a) => a.id && (a.name === wantedAnchor || a.name === "opus-proxy-slot0"))
+          .filter((a) => {
+            const aName = (a.name || "").trim();
+            return a.id && (aName === wantedAnchor || aName === "opus-proxy-slot0");
+          })
           .map((a) => a.id);
         const gatewayAnchorPrefixes = gatewayAnchorIds.map((id) => `scheduled-${id}--`);
 
@@ -1655,6 +1662,7 @@ export async function tryHandleWebAdminRoute(
         }
 
         if (storeRes.status === "fulfilled") {
+          if (storeRes.value.length >= 200) storeMayHaveMore = true;
           const storeTaskIds = selectStoreSessionTaskIdsForManualClear(storeRes.value, {
             gatewayAnchorIds,
             ...(aliveScheduledAgentIds ? { aliveScheduledAgentIds } : {}),
@@ -1708,10 +1716,11 @@ export async function tryHandleWebAdminRoute(
     }
     const softRemaining = Math.max(0, allIds.length - deletedSet.size);
     const remaining = purgeOk ? softRemaining : allIds.length;
-    const partial = !runsOk || !purgeOk || softRemaining > 0;
+    const partial = !runsOk || !purgeOk || softRemaining > 0 || storeMayHaveMore;
     const warning = [
       !runsOk ? `cloud scan failed: ${runsError}` : "",
       !purgeOk ? `hard-purge failed: ${purgeError}` : "",
+      storeMayHaveMore ? "store/sessions reached 200-item page cap; run clear again if older sessions remain" : "",
     ]
       .filter(Boolean)
       .join("; ");
@@ -1925,10 +1934,19 @@ export async function tryHandleWebAdminRoute(
     }
 
     const allKeys = keyPool.allManagedKeys();
+    const quotaPausedIds = new Set(
+      keyPool
+        .statusSnapshot()
+        .filter((s) => s.autoDisabledKind === "quota")
+        .map((s) => s.slotId),
+    );
     const targets =
       requestedSet.size > 0
         ? allKeys.filter((k) => requestedSet.has(k.slotId))
-        : allKeys.filter((k) => k.enabled);
+        : allKeys.filter((k) => {
+            if (parseQuickCredential(k.rawKey).mode !== "oauth") return false;
+            return k.enabled || quotaPausedIds.has(k.slotId);
+          });
 
     const settled: Array<
       PromiseSettledResult<{

@@ -19,6 +19,8 @@ export interface ExecutionLanePrepareInput {
   effectiveProxy?: string;
   turn: ParsedProtocolTurn;
   customPrompt: string | null;
+  /** Client system prompt + structured-output rule WITHOUT `toolBridgePrompt` so dynamic tool changes reuse the warm thread via `needsToolSpecRefresh`. */
+  systemPromptForHash?: string;
   hasActiveClientTools: boolean;
   overridePromptText?: string;
   forceColdReplay?: boolean;

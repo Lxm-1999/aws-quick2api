@@ -2117,4 +2117,202 @@ describe("v0.1.30 Red-Team P0/P1 comprehensive hardening regressions", () => {
     assert.equal(ma.isModelEnabled("quick-balanced"), true);
     assert.equal(ma.isModelEnabled("quick-fast"), false);
   });
+
+  it("v0.1.33 round-3 adversarial hardening: business personas, soft-refusal precision, XML/Turkish/O(n) sanitizer, Tier 8b heavy-core MCP preservation, TaskLane hash stability, pool-state v2 migration, UI copy/sync & ledger IP scrub", async () => {
+    const fs = await import("node:fs");
+    const os = await import("node:os");
+    const path = await import("node:path");
+    const {
+      sanitizeClientSystemPromptForQuick,
+      deepSanitizeClientSystemPrompt,
+      trimRedundantIdeBoilerplateWhenToolsActive,
+    } = await import("../src/core/tool-bridge/prompt-sanitize.js");
+    const { defaultClientProfileRegistry } = await import("../src/core/client-profiles.js");
+    const {
+      isLikelySoftRefusal,
+      isToolBridgeMetaPreamble,
+      stripToolBridgeMetaPreambleParagraphs,
+    } = await import("../src/core/upstream-errors.js");
+    const { buildToolBridgePrompt, hasLocalWorkspaceTools } = await import("../src/core/tool-bridge/schema-budget.js");
+    const { defaultPromptPipeline } = await import("../src/core/prompt-pipeline.js");
+    const { selectStoreSessionTaskIdsForManualClear } = await import("../src/aws-quick/scheduled-anchor.js");
+    const { loadPoolStateFromDisk, POOL_STATE_FILENAME, POOL_STATE_VERSION } = await import("../src/core/pool-state-store.js");
+    const { loadConfigFromEnv } = await import("../src/core/config.js");
+    const { UpstreamKeyPool } = await import("../src/core/key-pool.js");
+    const { resolveKnownModelId } = await import("../src/services/model-catalog.js");
+    const { UsageLedger } = await import("../src/services/usage-ledger.js");
+    const { renderDashboardHtml } = await import("../src/web/dashboard-ui.js");
+
+    // 1. P0-2: Custom EN/ZH business personas & generic XML tags must NOT be wiped under default whitelist
+    const bizCases = [
+      "You are a helpful AI assistant that answers billing questions using data from query_order and never guesses.",
+      "You are Aria, a helpful AI assistant for Acme Airlines customer support. Always verify booking IDs.",
+      "You are running inside a read-only production environment with strict RBAC; never run destructive mutations.",
+      "你是资深云原生开发助手，负责排查生产集群故障，禁止修改线上数据库。",
+      "你是招商银行研发的智能财富管理助手，必须严格遵守合规披露规范。",
+    ];
+    for (const c of bizCases) {
+      assert.equal(sanitizeClientSystemPromptForQuick(c, true), c, `business prompt must stay verbatim: ${c}`);
+    }
+    const bizXml =
+      "CRITICAL RULE: Never approve wire transfers above $10,000 without dual sign-off. Always verify beneficiary KYC.\n" +
+      "<user_information>\nRole: Senior Risk Officer\nRegion: APAC\nTier: Enterprise Banking Compliance\n</user_information>\n" +
+      "<custom_instructions>\nRespond concisely in JSON audit format and cite policy section numbers for every escalation decision.\n</custom_instructions>";
+    assert.equal(defaultClientProfileRegistry.isForeignCodingIdePrompt(bizXml), false, "generic XML tags without IDE brand must NOT trigger foreign IDE stripping");
+
+    // 2. P1-1 & P2-4: Normal technical answers must NEVER false-trigger soft refusal or meta-preamble stripping
+    const techCases = [
+      "PostgreSQL 14 cannot use JSON path expressions in index predicates directly.",
+      "TypeScript cannot emit JSON declarations for ambient modules.",
+      "You cannot use a custom parser in strict SQL mode.",
+      "When no device is connected, adb devices prints an empty list.",
+      "That callback belongs to a different framework lifecycle hook.",
+      "App 启动时如果检测到设备环境存在越狱痕迹，会主动阻断支付流程。",
+      "MCP 是独立于传统插件的另一套工具协议，通过 JSON-RPC 2.0 通信。",
+      "云端沙箱因为没有连接本地设备，所以无法直接读取开发机的 USB 串口。",
+    ];
+    for (const t of techCases) {
+      assert.equal(isLikelySoftRefusal(t), false, `normal tech text must NOT trigger soft refusal: ${t}`);
+      assert.equal(isToolBridgeMetaPreamble(t), false, `normal tech text must NOT trigger meta preamble: ${t}`);
+    }
+    const twoPara = stripToolBridgeMetaPreambleParagraphs(
+      "Let me read package.json first.\n\nThe user's workflow preferences ask me to format tool calls as text.",
+    );
+    assert.equal(twoPara.droppedAny, true);
+    assert.equal(twoPara.text, "Let me read package.json first.");
+
+    // 3. P1-2: Self-closing <identity/> never swallows rules, Turkish İ preserves offsets, 70KB long line <50ms
+    const longIdePad = "You are Cursor, a helpful coding assistant.\n".repeat(80);
+    const selfClosePrompt = `${longIdePad}\n<identity/>\n# User Rules\nNEVER DROP PROD TABLES\n<identity>foo</identity>`;
+    assert.ok(
+      trimRedundantIdeBoilerplateWhenToolsActive(selfClosePrompt).includes("NEVER DROP PROD TABLES"),
+      "self-closing <identity/> must NOT swallow following user rules",
+    );
+    const turkishOut = deepSanitizeClientSystemPrompt("İstanbul İİİ\n<skills>\n- my-skill: desc\n</skills>");
+    assert.ok(!turkishOut.includes("<ski##"), `Turkish İ must NOT shift XML slice indices: ${turkishOut}`);
+    assert.ok(turkishOut.includes("İstanbul İİİ") && turkishOut.includes("- my-skill: desc"));
+    const tReDoS = Date.now();
+    sanitizeClientSystemPromptForQuick("   You operate in a sandbox ".repeat(2500), true);
+    assert.ok(Date.now() - tReDoS < 50, "70KB no-period line must finish in <50ms (linear O(n))");
+
+    // 4. P1-7: Heavy 32 core tools + 90 MCP keeps MCP tools > 0, prioritizes active over deferLoading, detects Cline/Cursor, keeps >5 required params
+    assert.equal(hasLocalWorkspaceTools([{ name: "write_to_file", inputSchema: {} }]), true);
+    assert.equal(hasLocalWorkspaceTools([{ name: "run_terminal_cmd", inputSchema: {} }]), true);
+    const heavyProps = Object.fromEntries(
+      Array.from({ length: 30 }, (_, j) => [`very_long_parameter_name_field_${j}`, { type: "string", description: "desc" }]),
+    );
+    const heavyCore = Array.from({ length: 32 }, (_, i) => ({
+      name: `custom_enterprise_core_tool_${i}`,
+      inputSchema: { type: "object", properties: heavyProps, required: ["very_long_parameter_name_field_0"] },
+    }));
+    const req8 = Array.from({ length: 8 }, (_, k) => `req_param_${k}`);
+    const mcps = [
+      ...Array.from({ length: 90 }, (_, i) => ({
+        name: `mcp__srv__deferred_${i}`,
+        deferLoading: true,
+        inputSchema: { type: "object", properties: { a: { type: "string" } }, required: ["a"] },
+      })),
+      {
+        name: "mcp__srv__active_important",
+        deferLoading: false,
+        inputSchema: {
+          type: "object",
+          properties: Object.fromEntries(req8.map((r) => [r, { type: "string" }])),
+          required: req8,
+        },
+      },
+    ];
+    const hybridBridge = buildToolBridgePrompt([...heavyCore, ...mcps], "auto", { systemPromptBytes: 22_000 });
+    assert.ok(hybridBridge.includes("mcp__srv__active_important("), "active non-deferred MCP tool must survive heavy 32-core compression");
+    assert.ok(hybridBridge.includes("req_param_7"), "MCP compact signature must preserve 6th-8th required parameters");
+
+    // 5. P1-8: PromptPipelineResult.systemPromptText excludes toolBridgePrompt so Task Lane key stays stable across ToolSearch
+    const pipeA = defaultPromptPipeline.run({
+      rawSystemPrompt: "Follow repo conventions.",
+      toolBridgePrompt: 'Schemas:[{"name":"Read"}]',
+      sanitizeMode: "whitelist",
+      hasActiveClientTools: true,
+    });
+    const pipeB = defaultPromptPipeline.run({
+      rawSystemPrompt: "Follow repo conventions.",
+      toolBridgePrompt: 'Schemas:[{"name":"Read"},{"name":"mcp__extra__run"}]',
+      sanitizeMode: "whitelist",
+      hasActiveClientTools: true,
+    });
+    assert.equal(pipeA.systemPromptText, pipeB.systemPromptText, "systemPromptText must exclude toolBridgePrompt");
+    assert.notEqual(pipeA.customPrompt, pipeB.customPrompt);
+
+    // 6. P1-6: Built-in scheduled-task-*-agent exempted from Class B manual clear
+    const selected = selectStoreSessionTaskIdsForManualClear(
+      [
+        { id: "scheduled-task-system-agent--abc123", session_type: "task" },
+        { id: "scheduled-task-dead1111--def456", session_type: "task" },
+      ],
+      { gatewayAnchorIds: [], aliveScheduledAgentIds: new Set(["task-alive9999"]) },
+    );
+    assert.deepEqual(selected, ["scheduled-task-dead1111--def456"]);
+
+    // 7. P1-4 & P2-1: pool-state-store missing sanitize field respects env; v1 "false" upgrades to v2 default, v2 "false" persists
+    assert.equal(POOL_STATE_VERSION, 2);
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "q2a-v0133-r3-"));
+    try {
+      const stateFile = path.join(tmpDir, POOL_STATE_FILENAME);
+      // Case A: missing sanitizeClientSystemPrompt must NOT override .env "strip"
+      fs.writeFileSync(stateFile, JSON.stringify({ version: 1, activeKeys: [] }));
+      const loadedMissing = loadPoolStateFromDisk(stateFile);
+      assert.equal(loadedMissing?.sanitizeClientSystemPrompt, undefined);
+      const poolA = new UpstreamKeyPool(
+        loadConfigFromEnv({
+          DATA_DIR: tmpDir,
+          QUICK_TOKENS: "",
+          SANITIZE_CLIENT_SYSTEM_PROMPT: "strip",
+        }),
+      );
+      assert.equal(poolA.getSettings().sanitizeClientSystemPrompt, "strip");
+
+      // Case B: v1 pool-state.json with old default "false" upgrades to new "whitelist" default
+      fs.writeFileSync(stateFile, JSON.stringify({ version: 1, activeKeys: [], sanitizeClientSystemPrompt: "false" }));
+      const poolB = new UpstreamKeyPool(
+        loadConfigFromEnv({
+          DATA_DIR: tmpDir,
+          QUICK_TOKENS: "",
+          SANITIZE_CLIENT_SYSTEM_PROMPT: "whitelist",
+        }),
+      );
+      assert.equal(poolB.getSettings().sanitizeClientSystemPrompt, "whitelist");
+
+      // Case C: v2 pool-state.json with explicit "false" is preserved across restarts
+      fs.writeFileSync(stateFile, JSON.stringify({ version: 2, activeKeys: [], sanitizeClientSystemPrompt: "false" }));
+      const poolC = new UpstreamKeyPool(
+        loadConfigFromEnv({
+          DATA_DIR: tmpDir,
+          QUICK_TOKENS: "",
+          SANITIZE_CLIENT_SYSTEM_PROMPT: "whitelist",
+        }),
+      );
+      assert.equal(poolC.getSettings().sanitizeClientSystemPrompt, "false");
+
+      // Case D: P2-7 UsageLedger.load scrubs legacy recent[].ip when recordIp=false
+      const ledgerFile = path.join(tmpDir, "usage-ledger.json");
+      fs.writeFileSync(
+        ledgerFile,
+        JSON.stringify({
+          buckets: [],
+          recent: [{ at: Date.now(), status: 200, model: "quick-balanced", key: "k", ip: "203.0.113.9", account: "s1", inputTokens: 10, outputTokens: 5, cacheReadTokens: 0, durationMs: 100 }],
+        }),
+      );
+      const ledger = new UsageLedger(ledgerFile, false);
+      assert.equal(ledger.overview("today").recent[0]?.ip, "-");
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+
+    // 8. P0-3, P1-5 & P2-5: Dashboard uses copyPlainText (zero copyText), re-renders Overview on cred sync, and opus-5-5 / -think alias resolves
+    const html = renderDashboardHtml("/dashboard", "test-nonce");
+    assert.ok(!/\bcopyText\s*\(/.test(html), "dashboard must not reference undefined copyText()");
+    assert.ok(html.includes("copyPlainText(item.text)"), "Prompt Inspector must call copyPlainText");
+    assert.ok(html.includes('renderOverviewAccounts(poolSlotsCache)'), "renderCredTable must sync overviewAccountsBody spinner");
+    assert.equal(resolveKnownModelId("opus-5-5", { taskLaneEnabled: true }), "quick-opus55");
+    assert.equal(resolveKnownModelId("claude-opus-5-5-think", { taskLaneEnabled: true }), "quick-opus55");
+  });
 });

@@ -13,7 +13,7 @@ import {
 } from "./types.js";
 
 export const POOL_STATE_FILENAME = "pool-state.json";
-export const POOL_STATE_VERSION = 1;
+export const POOL_STATE_VERSION = 2;
 const DEFAULT_DEBOUNCE_MS = 150;
 const DEFAULT_ENV_MIRROR_DEBOUNCE_MS = 1_500;
 
@@ -182,7 +182,9 @@ export function loadPoolStateFromDisk(stateFilePath: string): PersistedPoolState
         : {}),
       ...(typeof parsed.proactiveWorkspaceTools === "boolean" ? { proactiveWorkspaceTools: parsed.proactiveWorkspaceTools } : {}),
       ...(typeof parsed.toolBridgeExtraNote === "string" ? { toolBridgeExtraNote: parsed.toolBridgeExtraNote } : {}),
-      sanitizeClientSystemPrompt: parseSanitizeClientSystemPromptMode(parsed.sanitizeClientSystemPrompt),
+      ...(parsed.sanitizeClientSystemPrompt !== undefined
+        ? { sanitizeClientSystemPrompt: parseSanitizeClientSystemPromptMode(parsed.sanitizeClientSystemPrompt) }
+        : {}),
       ...(parsed.showRoutedModelInThinking !== undefined
         ? { showRoutedModelInThinking: parseRoutedModelThinkingMode(parsed.showRoutedModelInThinking) }
         : {}),

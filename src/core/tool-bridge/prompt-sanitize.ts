@@ -88,9 +88,14 @@ function sanitizeSystemReminderInnerForUpstream(inner: string): string {
   return outLines.join("\n").trim();
 }
 
+/** Length-preserving ASCII lowercasing so non-ASCII chars like Turkish `İ` (`U+0130`) never shift UTF-16 slice offsets. */
+function asciiLower(input: string): string {
+  return input.replace(/[A-Z]/g, (c) => String.fromCharCode(c.charCodeAt(0) | 32));
+}
+
 export function normalizeSystemReminderTagsForUpstream(input: string): string {
   if (!input || !SYSTEM_REMINDER_OPEN_RE.test(input)) return input;
-  const lower = input.toLowerCase();
+  const lower = asciiLower(input);
   const openTag = "<system-reminder>";
   const closeTag = "</system-reminder>";
   const fence: FenceState = { char: null, len: 0, linePrefix: "" };
@@ -159,7 +164,7 @@ function replacePairedXmlBlockLinear(
 ): string {
   const quickRe = PAIRED_XML_TAG_RES[tagNameLower];
   if (quickRe && !quickRe.test(input)) return input;
-  const lower = input.toLowerCase();
+  const lower = asciiLower(input);
   const openTag = `<${tagNameLower}>`;
   const closeTag = `</${tagNameLower}>`;
   if (!lower.includes(openTag)) return input;
@@ -298,37 +303,7 @@ export function sanitizeClientSystemPromptForQuick(systemPrompt: string, hasTool
   }
   let working = normalizeSystemReminderTagsForUpstream(stripHighRiskClientHeaders(systemPrompt));
 
-  if (PAIRED_XML_TAG_RES.mcp_servers!.test(working)) {
-    working = replacePairedXmlBlockLinear(working, "mcp_servers", (inner) => {
-      if (!inner) return "";
-      if (!HIGH_RISK_SKILL_ENTRY_RE.test(inner) && !HIGH_RISK_MCP_TOOL_LINE_RE.test(inner)) {
-        return `<mcp_servers>\n${inner}\n</mcp_servers>`;
-      }
-      const cleaned = cleanHighRiskMcpServersContent(inner);
-      return cleaned ? `<mcp_servers>\n${cleaned}\n</mcp_servers>` : "";
-    });
-  }
-
-  if (PAIRED_XML_TAG_RES.skills!.test(working)) {
-    working = replacePairedXmlBlockLinear(working, "skills", (inner) => {
-      if (!inner) return "";
-      if (!HIGH_RISK_SKILL_ENTRY_RE.test(inner)) return `<skills>\n${inner}\n</skills>`;
-      return `<skills>\n${foldHighRiskSkillDescriptions(inner)}\n</skills>`;
-    });
-  }
-
-  if (PAIRED_XML_TAG_RES.environment_details!.test(working)) {
-    working = replacePairedXmlBlockLinear(working, "environment_details", (inner) => {
-      if (!inner) return "";
-      const softened = softenOverrideImperatives(inner);
-      return `[Context note]\n${softened}\n[/Context note]`;
-    });
-  }
-
-  working = softenOverrideImperatives(working);
-  working = compactNoisyClaudeCodeBuiltinSkills(working);
-
-  // Protect fenced code blocks from persona/model-ID stripping so example prompts or code snippets stay verbatim.
+  // Protect fenced code blocks BEFORE XML and persona/model-ID stripping so code examples stay verbatim.
   const fencedBlocks: string[] = [];
   const maskFences = (src: string): string => {
     if (!src.includes("```") && !src.includes("~~~")) return src;
@@ -364,14 +339,46 @@ export function sanitizeClientSystemPromptForQuick(systemPrompt: string, hasTool
   const unmaskFences = (src: string): string =>
     fencedBlocks.length === 0 ? src : src.replace(/\0AQFENCE_(\d+)\0/g, (_m, i) => fencedBlocks[Number(i)] ?? "");
 
-  const maskedWorking = maskFences(working);
+  working = maskFences(working);
+
+  if (PAIRED_XML_TAG_RES.mcp_servers!.test(working)) {
+    working = replacePairedXmlBlockLinear(working, "mcp_servers", (inner) => {
+      if (!inner) return "";
+      if (!HIGH_RISK_SKILL_ENTRY_RE.test(inner) && !HIGH_RISK_MCP_TOOL_LINE_RE.test(inner)) {
+        return `<mcp_servers>\n${inner}\n</mcp_servers>`;
+      }
+      const cleaned = cleanHighRiskMcpServersContent(inner);
+      return cleaned ? `<mcp_servers>\n${cleaned}\n</mcp_servers>` : "";
+    });
+  }
+
+  if (PAIRED_XML_TAG_RES.skills!.test(working)) {
+    working = replacePairedXmlBlockLinear(working, "skills", (inner) => {
+      if (!inner) return "";
+      if (!HIGH_RISK_SKILL_ENTRY_RE.test(inner)) return `<skills>\n${inner}\n</skills>`;
+      return `<skills>\n${foldHighRiskSkillDescriptions(inner)}\n</skills>`;
+    });
+  }
+
+  if (PAIRED_XML_TAG_RES.environment_details!.test(working)) {
+    working = replacePairedXmlBlockLinear(working, "environment_details", (inner) => {
+      if (!inner) return "";
+      const softened = softenOverrideImperatives(inner);
+      return `[Context note]\n${softened}\n[/Context note]`;
+    });
+  }
+
+  working = softenOverrideImperatives(working);
+  working = compactNoisyClaudeCodeBuiltinSkills(working);
+
+  const maskedWorking = working;
   const replacedMasked = maskedWorking
     .replace(
       /\bYou are (?:Claude Code|Codex|Cline|Roo Code|Roo|Kilo Code|Kilo|Cursor|OpenCode|OpenChamber|Hermes|Antigravity|ZCode|Windsurf|Cascade|Codeium|Aider|Augment|Trae|DeepSeek Harness|Witan|Devin|Goose|Continue|GitHub Copilot|Copilot|Supermaven|Tabnine|Bolt|Lovable)\b(?:[^\n.]|\.(?=\d|[a-z0-9-]+\.[a-z]{2,}))*\.?[ \t]*/gi,
       "",
     )
     .replace(
-      /\bYou are [A-Z][\w.-]{1,32},\s+(?:an?\s+)?(?:(?:powerful|helpful|expert|highly\s+skilled|skilled|capable|versatile|intelligent|advanced)\s+)*(?:AI|autonomous|agentic)(?:\s+(?:AI|coding|software|developer|interactive|pair[\s-]programming))*\s+(?:agent|assistant|CLI|IDE|tool|copilot|harness|engineer|programmer)\b(?:[^\n.]|\.(?=\d|[a-z0-9-]+\.[a-z]{2,}))*\.?[ \t]*/g,
+      /\bYou are [A-Z][\w.-]{1,32},\s+(?:an?\s+)?(?:(?:powerful|helpful|expert|highly\s+skilled|skilled|capable|versatile|intelligent|advanced)\s+)*(?:(?:autonomous|agentic)(?:\s+(?:AI|coding|software|developer|interactive|pair[\s-]programming))*\s+(?:agent|assistant|CLI|IDE|tool|copilot|harness|engineer|programmer)|AI\s+(?:(?:coding|software|developer|interactive|pair[\s-]programming)\s+)+(?:agent|assistant|CLI|IDE|tool|copilot|harness|engineer|programmer)|AI\s+(?:agent|CLI|IDE|copilot|harness|engineer|programmer))\b(?:[^\n.]|\.(?=\d|[a-z0-9-]+\.[a-z]{2,}))*\.?[ \t]*/g,
       "",
     )
     .replace(
@@ -379,11 +386,11 @@ export function sanitizeClientSystemPromptForQuick(systemPrompt: string, hasTool
       "",
     )
     .replace(
-      /\bYou are (?:an?\s+)?(?:(?:powerful|helpful|expert|highly\s+skilled|skilled|capable|versatile|intelligent|advanced)\s+)*(?:AI|autonomous|agentic|coding|software|developer|interactive)(?:\s+(?:AI|autonomous|agentic|coding|software|developer|interactive|pair[\s-]programming))*\s+(?:agent|assistant|CLI|IDE|tool|copilot|harness|engineer|programmer)\b(?:[^\n.]|\.(?=\d|[a-z0-9-]+\.[a-z]{2,}))*?\b(?:powered by|built by|created by|made by|developed by|designed by|running in(?:side)?|operating in(?:side)?|from)\b(?:[^\n.]|\.(?=\d|[a-z0-9-]+\.[a-z]{2,}))*\.?[ \t]*/gi,
-      "",
+      /(^|\n|[.!?][ \t]+)You are (?:an?\s+)?(?:(?:powerful|helpful|expert|highly\s+skilled|skilled|capable|versatile|intelligent|advanced)\s+)*(?:AI|autonomous|agentic|coding|software|developer|interactive)(?:\s+(?:AI|autonomous|agentic|coding|software|developer|interactive|pair[\s-]programming))*\s+(?:agent|assistant|CLI|IDE|tool|copilot|harness|engineer|programmer)\b(?:[^\n.]{0,160}?)\b(?:powered by|built by|created by|made by|developed by|designed by|running in(?:side)?|operating in(?:side)?)\b(?:[^\n.]|\.(?=\d|[a-z0-9-]+\.[a-z]{2,}))*\.?[ \t]*/gi,
+      "$1",
     )
     .replace(
-      /(^|\n|[ \t]+)You (?:are (?:running|operating) inside|operate (?:exclusively\s+|directly\s+)?in(?:side)?)\s+[^\n.]*?\b(?:Cursor|Windsurf|Cascade|VS\s*Code|environment|harness|orchestration|agent|CLI|IDE|editor)\b(?:[^\n.]|\.(?=\d|[a-z0-9-]+\.[a-z]{2,}))*\.?[ \t]*/gi,
+      /(^|\n|[.!?][ \t]+)You (?:are (?:running|operating) inside|operate (?:exclusively\s+|directly\s+)?in(?:side)?)\s+[^\n.]{0,160}?\b(?:Cursor|Windsurf|Cascade|VS\s*Code|harness|orchestration|CLI|IDE|editor)\b(?:[^\n.]|\.(?=\d|[a-z0-9-]+\.[a-z]{2,}))*\.?[ \t]*/gi,
       "$1",
     )
     .replace(
@@ -447,11 +454,11 @@ export function sanitizeClientSystemPromptForQuick(systemPrompt: string, hasTool
       "$1",
     )
     .replace(
-      /(^|\n)你是[^\n。]{1,28}(?:研发|开发|打造|推出)的[^\n。]{0,28}(?:代理|助手|智能体|工具)[^\n。]*。?[ \t]*/g,
+      /(^|\n)你是[^\n。，,；;]{1,28}(?:研发|开发|打造|推出)的[^\n。，,；;]{0,20}(?:编程|代码|编码|终端|桌面|工作台|IDE|CLI|Agent|Copilot)[^\n。，,；;]{0,16}(?:代理|助手|智能体|工具)?[，,；;。！？!?]?[ \t]*/gi,
       "$1",
     )
     .replace(
-      /(^|\n|[ \t]*)(?:你是|你作为|你的身份是)\s*[“"'「『]?(?:(?:[A-Za-z0-9_.\-]{2,24}\s*(?:智能工作台|AI\s*工作台|编程|代码|编码|开发|桌面|终端|IDE|CLI)|(?:[^\n。，,；;！？!?\s]{1,12}\s*)?(?:智能工作台|AI\s*工作台|编程|代码|编码|开发|桌面|终端|IDE|CLI))\s*(?:工作台|编程|代码|编码|开发|桌面|终端|IDE|CLI|智能|AI)?\s*(?:助手|智能体|代理|Agent|Copilot))[”"'」』]?(?:[^\n。！？!?]{0,120})?[。！？!?]?[ \t]*/gi,
+      /(^|\n|[ \t]*)(?:你是|你作为|你的身份是)\s*[“"'「『]?(?:(?:[A-Za-z0-9_.\-]{2,24}\s*(?:智能工作台|AI\s*工作台|编程|代码|编码|桌面|终端|IDE|CLI)|(?:[^\n。，,；;！？!?\s]{1,12}\s*)?(?:智能工作台|AI\s*工作台|编程|代码|编码|桌面|终端|IDE|CLI))\s*(?:工作台|编程|代码|编码|桌面|终端|IDE|CLI|智能|AI)?\s*(?:助手|智能体|代理|Agent|Copilot))[”"'」』]?[，,；;。！？!?]?[ \t]*/gi,
       "$1",
     )
     .replace(
@@ -587,7 +594,7 @@ function scanPairedXmlBlocksLinear(
   tagNameLower: string,
   onBlock?: (inner: string) => void,
 ): string {
-  const lower = input.toLowerCase();
+  const lower = asciiLower(input);
   const openPrefix = `<${tagNameLower}`;
   const closeTag = `</${tagNameLower}>`;
   if (!lower.includes(openPrefix) || !lower.includes(closeTag)) return input;
@@ -610,6 +617,12 @@ function scanPairedXmlBlocksLinear(
     if (openEnd < 0) {
       out += input.slice(pos);
       break;
+    }
+    // Self-closing tag (`<skills/>` or `<identity />`): emit untouched and NEVER pair with a later closing tag.
+    if (input[openEnd - 1] === "/") {
+      out += input.slice(pos, openEnd + 1);
+      pos = openEnd + 1;
+      continue;
     }
     const closeIdx = lower.indexOf(closeTag, openEnd + 1);
     if (closeIdx < 0) {
