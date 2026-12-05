@@ -220,8 +220,13 @@ export class TaskLaneRegistry {
     scope: string | undefined,
     conversationKey: string | undefined,
     systemPromptHash?: string,
+    hasClientTools = false,
   ): string {
-    return `${anchorAgentId}|${scope || "-"}|${conversationKey || "anon"}|${systemPromptHash || "-"}`;
+    // Tool-less side requests (completion checks, titles, summaries) arrive at the same conversation
+    // position as the main turn and share its prefix hash. Without this component they would append
+    // their question to the main thread and overwrite its expected state, forcing the real turn onto
+    // a cold replay. Which tools are declared still only gates the full prompt re-send.
+    return `${anchorAgentId}|${scope || "-"}|${conversationKey || "anon"}|${systemPromptHash || "-"}|${hasClientTools ? "t" : "p"}`;
   }
 
   private acquireInflight(key: string, threadId: string, trackKey: boolean): void {
@@ -276,7 +281,13 @@ export class TaskLaneRegistry {
    * - entry has not exceeded `idleTtlMs`
    */
   plan(params: TaskLanePlanParams): TaskLanePlan {
-    const key = this.keyOf(params.anchorAgentId, params.scope, params.conversationKey, params.systemPromptHash);
+    const key = this.keyOf(
+      params.anchorAgentId,
+      params.scope,
+      params.conversationKey,
+      params.systemPromptHash,
+      Boolean(params.toolSignature),
+    );
     const priorTurns = Number.isFinite(params.priorAssistantTurns) ? Math.max(0, Math.trunc(params.priorAssistantTurns)) : 0;
     const now = params.now ?? Date.now();
     const idleTtlMs = params.idleTtlMs !== undefined ? params.idleTtlMs : getTaskLaneIdleTtlMs();

@@ -859,6 +859,64 @@ describe("task lane thread derivation", () => {
     reg.releaseInflight(a1.key, a1.threadId);
   });
 
+  it("keeps a tool-less side request at the same conversation position off the main thread", () => {
+    // After the main turn N answers, clients such as ZCode send a tool-less "is this complete?"
+    // check with exactly the same history as main turn N+1: same conversation key, same prior turn
+    // count, same priorPrefixHash. If it reused the main thread it would append its own question
+    // there and advance the expected turn count, so the real turn N+1 would miss and cold replay.
+    const reg = new TaskLaneRegistry();
+    const stable = hashSystemPromptForTaskLane("You are a coding agent.");
+    const toolSig = "Bash,Read";
+
+    const main0 = reg.plan({
+      anchorAgentId: ANCHOR,
+      conversationKey: "hdr_zcode",
+      scope: "master",
+      priorAssistantTurns: 0,
+      systemPromptHash: stable,
+      fullSystemPromptHash: stable,
+      toolSignature: toolSig,
+      incognito: false,
+    });
+    reg.markCompleted(main0.key, main0.threadId, 0, ["after_main_0"], main0.generation, toolSig, undefined, undefined, stable);
+    reg.releaseInflight(main0.key, main0.threadId);
+
+    // The side check: same position as main turn 1, but no tools.
+    const side = reg.plan({
+      anchorAgentId: ANCHOR,
+      conversationKey: "hdr_zcode",
+      scope: "master",
+      priorAssistantTurns: 1,
+      priorPrefixHash: "after_main_0",
+      systemPromptHash: stable,
+      fullSystemPromptHash: stable,
+      toolSignature: "",
+      incognito: false,
+    });
+    assert.notEqual(side.key, main0.key, "a tool-less side request must not map onto the main thread's key");
+    assert.equal(side.incremental, false);
+    assert.notEqual(side.threadId, main0.threadId);
+    reg.markCompleted(side.key, side.threadId, 1, ["after_side"], side.generation, "", undefined, undefined, stable);
+    reg.releaseInflight(side.key, side.threadId);
+
+    // Main turn 1 then reuses its own thread untouched.
+    const main1 = reg.plan({
+      anchorAgentId: ANCHOR,
+      conversationKey: "hdr_zcode",
+      scope: "master",
+      priorAssistantTurns: 1,
+      priorPrefixHash: "after_main_0",
+      systemPromptHash: stable,
+      fullSystemPromptHash: stable,
+      toolSignature: toolSig,
+      incognito: false,
+    });
+    assert.equal(main1.incremental, true, "the main turn must still hit its thread after the side check");
+    assert.equal(main1.threadId, main0.threadId);
+    assert.equal(main1.toolSignatureUnchanged, true);
+    reg.releaseInflight(main1.key, main1.threadId);
+  });
+
   it("keeps TASK_LANE_ANCHOR_PROMPT high-trust tool-bridge friendly and pins <caller_context> schemas in the final chunk across multi-chunk cold replays", async () => {
     assert.ok(!/do not call any tools/i.test(TASK_LANE_ANCHOR_PROMPT), "anchor prompt_override must never prohibit tools");
     assert.ok(TASK_LANE_ANCHOR_PROMPT.includes("<tool_call>"), "anchor prompt_override must authorize <tool_call> output");
