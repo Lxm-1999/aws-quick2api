@@ -2135,7 +2135,10 @@ describe("v0.1.30 Red-Team P0/P1 comprehensive hardening regressions", () => {
     } = await import("../src/core/upstream-errors.js");
     const { buildToolBridgePrompt, hasLocalWorkspaceTools } = await import("../src/core/tool-bridge/schema-budget.js");
     const { defaultPromptPipeline } = await import("../src/core/prompt-pipeline.js");
-    const { selectStoreSessionTaskIdsForManualClear } = await import("../src/aws-quick/scheduled-anchor.js");
+    const {
+      selectStoreSessionTaskIdsForManualClear,
+      listScheduledAgentsDetailed,
+    } = await import("../src/aws-quick/scheduled-anchor.js");
     const { loadPoolStateFromDisk, POOL_STATE_FILENAME, POOL_STATE_VERSION } = await import("../src/core/pool-state-store.js");
     const { loadConfigFromEnv } = await import("../src/core/config.js");
     const { UpstreamKeyPool } = await import("../src/core/key-pool.js");
@@ -2242,7 +2245,7 @@ describe("v0.1.30 Red-Team P0/P1 comprehensive hardening regressions", () => {
     assert.equal(pipeA.systemPromptText, pipeB.systemPromptText, "systemPromptText must exclude toolBridgePrompt");
     assert.notEqual(pipeA.customPrompt, pipeB.customPrompt);
 
-    // 6. P1-6: Built-in scheduled-task-*-agent exempted from Class B manual clear
+    // 6. P1-6: Built-in scheduled-task-*-agent exempted from Class B manual clear + readOptionalBool pagination detection
     const selected = selectStoreSessionTaskIdsForManualClear(
       [
         { id: "scheduled-task-system-agent--abc123", session_type: "task" },
@@ -2252,11 +2255,77 @@ describe("v0.1.30 Red-Team P0/P1 comprehensive hardening regressions", () => {
     );
     assert.deepEqual(selected, ["scheduled-task-dead1111--def456"]);
 
-    // 7. P1-4 & P2-1: pool-state-store missing sanitize field respects env; v1 "false" upgrades to v2 default, v2 "false" persists
+    const fakeScheduleCred = {
+      issuerUrl: "https://oidc.us-east-1.amazonaws.com",
+      clientId: "cid-r4",
+      clientSecret: "sec-r4",
+      refreshToken: "rt-r4",
+      accessToken: "at-r4",
+      expiresAt: Date.now() + 3_600_000,
+      region: "us-east-1",
+      wsHost: "chat.us-east-1.quick.aws.com",
+    };
+    const prevGlobalFetch = globalThis.fetch;
+    try {
+      const makeAgentFrameResp = (payload: Record<string, unknown>) =>
+        new Response(
+          JSON.stringify({
+            eventResponse: {
+              invokeAgentResponse: {
+                statusCode: 200,
+                body: { frames: [{ type: "agent_configs", payload }] },
+              },
+            },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+
+      globalThis.fetch = (async () =>
+        makeAgentFrameResp({ agents: [{ id: "sa-1", name: "Cron 1" }], hasMore: true })) as typeof fetch;
+      assert.equal(
+        (await listScheduledAgentsDetailed(fakeScheduleCred)).truncated,
+        true,
+        "camelCase hasMore: true with missing has_more must mark list truncated",
+      );
+
+      globalThis.fetch = (async () =>
+        makeAgentFrameResp({ agents: [{ id: "sa-1", name: "Cron 1" }], hasMore: "true" })) as typeof fetch;
+      assert.equal(
+        (await listScheduledAgentsDetailed(fakeScheduleCred)).truncated,
+        true,
+        'camelCase hasMore: "true" string must mark list truncated',
+      );
+
+      globalThis.fetch = (async () =>
+        makeAgentFrameResp({
+          agents: Array.from({ length: 50 }, (_, idx) => ({ id: `sa-${idx}`, name: `Cron ${idx}` })),
+        })) as typeof fetch;
+      assert.equal(
+        (await listScheduledAgentsDetailed(fakeScheduleCred)).truncated,
+        true,
+        "implicit >=50 page without explicit has_more=false must mark list truncated",
+      );
+
+      globalThis.fetch = (async () =>
+        makeAgentFrameResp({
+          agents: Array.from({ length: 50 }, (_, idx) => ({ id: `sa-${idx}`, name: `Cron ${idx}` })),
+          hasMore: "false",
+        })) as typeof fetch;
+      assert.equal(
+        (await listScheduledAgentsDetailed(fakeScheduleCred)).truncated,
+        false,
+        'explicit hasMore: "false" on 50 items confirms final page',
+      );
+    } finally {
+      globalThis.fetch = prevGlobalFetch;
+    }
+
+    // 7. P1-4 & P2-1: pool-state-store missing sanitize field respects env; v1 "false" (including mirrored .env "false") upgrades to v2 "whitelist", v2 "false" persists
     assert.equal(POOL_STATE_VERSION, 2);
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "q2a-v0133-r3-"));
     try {
       const stateFile = path.join(tmpDir, POOL_STATE_FILENAME);
+      const envFile = path.join(tmpDir, ".env");
       // Case A: missing sanitizeClientSystemPrompt must NOT override .env "strip"
       fs.writeFileSync(stateFile, JSON.stringify({ version: 1, activeKeys: [] }));
       const loadedMissing = loadPoolStateFromDisk(stateFile);
@@ -2270,16 +2339,36 @@ describe("v0.1.30 Red-Team P0/P1 comprehensive hardening regressions", () => {
       );
       assert.equal(poolA.getSettings().sanitizeClientSystemPrompt, "strip");
 
-      // Case B: v1 pool-state.json with old default "false" upgrades to new "whitelist" default
+      // Case B1: v1 pool-state.json + v0.1.32 auto-mirrored .env SANITIZE_CLIENT_SYSTEM_PROMPT=false both upgrade cleanly to v2 "whitelist"
+      fs.writeFileSync(envFile, "QUICK_TOKENS=\nSANITIZE_CLIENT_SYSTEM_PROMPT=false\n");
       fs.writeFileSync(stateFile, JSON.stringify({ version: 1, activeKeys: [], sanitizeClientSystemPrompt: "false" }));
       const poolB = new UpstreamKeyPool(
+        loadConfigFromEnv(
+          {
+            DATA_DIR: tmpDir,
+            QUICK_TOKENS: "",
+            SANITIZE_CLIENT_SYSTEM_PROMPT: "false",
+          },
+          envFile,
+        ),
+      );
+      assert.equal(poolB.getSettings().sanitizeClientSystemPrompt, "whitelist");
+      const upgradedDiskState = loadPoolStateFromDisk(stateFile);
+      assert.equal(upgradedDiskState?.version, 2);
+      assert.equal(upgradedDiskState?.sanitizeClientSystemPrompt, "whitelist");
+      assert.match(fs.readFileSync(envFile, "utf8"), /SANITIZE_CLIENT_SYSTEM_PROMPT=whitelist/);
+
+      // Case B2: v1 pool-state.json "false" with explicit .env "strip" preserves "strip" while bumping state to v2
+      fs.writeFileSync(stateFile, JSON.stringify({ version: 1, activeKeys: [], sanitizeClientSystemPrompt: "false" }));
+      const poolBStrip = new UpstreamKeyPool(
         loadConfigFromEnv({
           DATA_DIR: tmpDir,
           QUICK_TOKENS: "",
-          SANITIZE_CLIENT_SYSTEM_PROMPT: "whitelist",
+          SANITIZE_CLIENT_SYSTEM_PROMPT: "strip",
         }),
       );
-      assert.equal(poolB.getSettings().sanitizeClientSystemPrompt, "whitelist");
+      assert.equal(poolBStrip.getSettings().sanitizeClientSystemPrompt, "strip");
+      assert.equal(loadPoolStateFromDisk(stateFile)?.version, 2);
 
       // Case C: v2 pool-state.json with explicit "false" is preserved across restarts
       fs.writeFileSync(stateFile, JSON.stringify({ version: 2, activeKeys: [], sanitizeClientSystemPrompt: "false" }));

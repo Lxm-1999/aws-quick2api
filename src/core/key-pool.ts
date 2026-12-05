@@ -478,12 +478,19 @@ export class UpstreamKeyPool {
       if (typeof persistedState.toolBridgeExtraNote === "string") {
         this.toolBridgeExtraNote = persistedState.toolBridgeExtraNote.trim().slice(0, 600) || undefined;
       }
+      let migratedV1Sanitize = false;
       if (persistedState.sanitizeClientSystemPrompt !== undefined) {
         const persistedSanitize = parseSanitizeClientSystemPromptMode(persistedState.sanitizeClientSystemPrompt);
-        // One-time v1 -> v2 upgrade: pre-v0.1.33 pool-state.json serialized the old default `"false"`
-        // on every save. Let upgraded instances inherit `.env` (if explicitly set) or the new `"whitelist"`
-        // default; once persisted at version >= 2, explicit `"false"` is always honored.
-        if (!(persistedState.version < 2 && persistedSanitize === "false")) {
+        // One-time v1 -> v2 upgrade: pre-v0.1.33 serialized the old default `"false"` into BOTH
+        // `pool-state.json` (version 1) and `.env` (via `mirrorToEnv`). Promote `"false"` to the new
+        // `"whitelist"` default (while preserving an explicit `"strip"` in `.env`), and flush `version: 2`
+        // so any subsequent explicit `"false"` selection at version >= 2 is permanently honored.
+        if (persistedState.version < 2 && persistedSanitize === "false") {
+          if (this.sanitizeClientSystemPrompt === "false") {
+            this.sanitizeClientSystemPrompt = "whitelist";
+          }
+          migratedV1Sanitize = true;
+        } else {
           this.sanitizeClientSystemPrompt = persistedSanitize;
         }
       }
@@ -606,8 +613,11 @@ export class UpstreamKeyPool {
       };
       for (const k of config.quickTokens) tryImportNewEnvKey(k, true);
       for (const k of config.disabledQuickTokens) tryImportNewEnvKey(k, false);
-      if (mergedNewEnvKeys) {
+      if (mergedNewEnvKeys || migratedV1Sanitize) {
         this.persist();
+        if (migratedV1Sanitize) {
+          this.poolStateWriter?.flushSync(this.buildPersistedState());
+        }
       }
     } else {
       // First boot / seamless migration from `.env`

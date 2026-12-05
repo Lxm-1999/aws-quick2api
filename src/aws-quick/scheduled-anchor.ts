@@ -67,6 +67,17 @@ function readBool(raw: unknown): boolean {
   return false;
 }
 
+function readOptionalBool(raw: unknown): boolean | undefined {
+  if (raw === true) return true;
+  if (raw === false) return false;
+  if (typeof raw === "string") {
+    const norm = raw.trim().toLowerCase();
+    if (norm === "true") return true;
+    if (norm === "false") return false;
+  }
+  return undefined;
+}
+
 function asRecord(raw: unknown): Record<string, unknown> | undefined {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
   return raw as Record<string, unknown>;
@@ -134,7 +145,7 @@ export async function listScheduledAgentsDetailed(
     if (!Array.isArray(agents)) continue;
     sawAgentConfigs = true;
     const totalCount = Number(payload.total ?? payload.total_count);
-    const explicitHasMore = readBool(payload.has_more) ?? readBool(payload.hasMore);
+    const explicitHasMore = readOptionalBool(payload.has_more) ?? readOptionalBool(payload.hasMore);
     if (
       explicitHasMore === true ||
       (typeof payload.next_token === "string" && payload.next_token.trim().length > 0) ||
