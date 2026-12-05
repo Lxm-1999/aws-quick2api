@@ -11,6 +11,7 @@ import {
   TaskLaneRegistry,
   TaskLaneStrategy,
   _taskLaneThreadIdForTest,
+  hashSystemPromptForTaskLane,
   normalizeSystemPromptForHash,
   type RetiredTaskThread,
 } from "../src/core/task-lane.js";
@@ -725,6 +726,137 @@ describe("task lane thread derivation", () => {
       normalizeSystemPromptForHash("Secret code: FALCON-99"),
       normalizeSystemPromptForHash("Secret code: WOLF-11"),
     );
+  });
+
+  it("keeps the thread incremental when the client appends a per-turn system notice, while still isolating distinct clients and re-sending a genuinely changed prompt", () => {
+    const reg = new TaskLaneRegistry();
+    const instructions = "You are a coding agent. ".repeat(60) + "Follow the user's instructions carefully.";
+    const toolSig = "Bash,Read";
+    const keyHash = (prompt: string) => hashSystemPromptForTaskLane(prompt);
+    const fullHash = (prompt: string) => hashSystemPromptForTaskLane(prompt);
+
+    // Turn 1: the client's instructions only.
+    const t1 = reg.plan({
+      anchorAgentId: ANCHOR,
+      conversationKey: "hdr_zcode",
+      scope: "master",
+      priorAssistantTurns: 0,
+      systemPromptHash: keyHash(instructions),
+      fullSystemPromptHash: fullHash(instructions),
+      toolSignature: toolSig,
+      incognito: false,
+    });
+    assert.equal(t1.incremental, false);
+    assert.equal(t1.systemPromptChanged, false);
+    assert.equal(
+      reg.markCompleted(t1.key, t1.threadId, 0, ["h1"], t1.generation, toolSig, undefined, undefined, fullHash(instructions)),
+      true,
+    );
+    reg.releaseInflight(t1.key, t1.threadId);
+
+    // Turn 2: ZCode-style clients merge a fresh `role: "system"` notice (token budget, cwd, todo reminder)
+    // after every turn. The leading instructions are unchanged, so the thread must be reused incrementally
+    // and the changed prompt must be re-sent in full.
+    const withNotice = `${instructions}\n\n<total_token>14909199 tokens left</total_token>`;
+    const t2 = reg.plan({
+      anchorAgentId: ANCHOR,
+      conversationKey: "hdr_zcode",
+      scope: "master",
+      priorAssistantTurns: 1,
+      priorPrefixHash: "h1",
+      // Key hash stays on the stable instructions; only the full hash moves.
+      systemPromptHash: keyHash(instructions),
+      fullSystemPromptHash: fullHash(withNotice),
+      toolSignature: toolSig,
+      incognito: false,
+    });
+    assert.equal(t2.incremental, true, "an appended per-turn notice must not rotate the thread");
+    assert.equal(t2.threadId, t1.threadId);
+    assert.equal(t2.toolSignatureUnchanged, true);
+    assert.equal(t2.systemPromptChanged, true, "the changed prompt must be re-sent");
+    assert.equal(
+      reg.markCompleted(t2.key, t2.threadId, 1, ["h2"], t2.generation, toolSig, undefined, undefined, fullHash(withNotice)),
+      true,
+    );
+    reg.releaseInflight(t2.key, t2.threadId);
+
+    // Turn 3: another new notice. Still the same thread; the full hash recorded on turn 2 drives the flag.
+    const withNotice2 = `${withNotice}\n\nThe TodoWrite tool hasn't been used recently.`;
+    const t3 = reg.plan({
+      anchorAgentId: ANCHOR,
+      conversationKey: "hdr_zcode",
+      scope: "master",
+      priorAssistantTurns: 2,
+      priorPrefixHash: "h2",
+      systemPromptHash: keyHash(instructions),
+      fullSystemPromptHash: fullHash(withNotice2),
+      toolSignature: toolSig,
+      incognito: false,
+    });
+    assert.equal(t3.incremental, true);
+    assert.equal(t3.threadId, t1.threadId);
+    assert.equal(t3.systemPromptChanged, true);
+    reg.releaseInflight(t3.key, t3.threadId);
+
+    // An unchanged full prompt needs no re-send. The thread last received `withNotice` (turn 2; turn 3
+    // was only planned), so re-asking with exactly that prompt is a no-op re-send wise.
+    const t3b = reg.plan({
+      anchorAgentId: ANCHOR,
+      conversationKey: "hdr_zcode",
+      scope: "master",
+      priorAssistantTurns: 2,
+      priorPrefixHash: "h2",
+      systemPromptHash: keyHash(instructions),
+      fullSystemPromptHash: fullHash(withNotice),
+      toolSignature: toolSig,
+      incognito: false,
+    });
+    assert.equal(t3b.systemPromptChanged, false);
+    reg.releaseInflight(t3b.key, t3b.threadId);
+
+    // Isolation is untouched: different leading instructions never share a thread, even with the same
+    // first message and prefix hash.
+    assert.notEqual(keyHash(instructions), keyHash("You are a translator. " + instructions.slice(60)));
+    const a0 = reg.plan({
+      anchorAgentId: ANCHOR,
+      conversationKey: "anc_same_msg",
+      scope: "master",
+      priorAssistantTurns: 0,
+      systemPromptHash: keyHash(instructions),
+      fullSystemPromptHash: fullHash(instructions),
+      incognito: false,
+    });
+    assert.equal(
+      reg.markCompleted(a0.key, a0.threadId, 0, ["same_ok"], a0.generation, undefined, undefined, undefined, fullHash(instructions)),
+      true,
+    );
+    reg.releaseInflight(a0.key, a0.threadId);
+    const b0 = reg.plan({
+      anchorAgentId: ANCHOR,
+      conversationKey: "anc_same_msg",
+      scope: "master",
+      priorAssistantTurns: 0,
+      systemPromptHash: keyHash("You are a translator. Follow the user's instructions carefully."),
+      fullSystemPromptHash: fullHash("You are a translator. Follow the user's instructions carefully."),
+      incognito: false,
+    });
+    assert.notEqual(b0.key, a0.key, "distinct leading instructions must stay on separate registry keys");
+    assert.notEqual(b0.threadId, a0.threadId);
+    reg.releaseInflight(b0.key, b0.threadId);
+    const a1 = reg.plan({
+      anchorAgentId: ANCHOR,
+      conversationKey: "anc_same_msg",
+      scope: "master",
+      priorAssistantTurns: 1,
+      priorPrefixHash: "same_ok",
+      systemPromptHash: keyHash(instructions),
+      fullSystemPromptHash: fullHash(instructions),
+      incognito: false,
+    });
+    assert.equal(a1.incremental, true, "session A keeps its own thread");
+    assert.equal(a1.threadId, a0.threadId);
+    assert.equal(a1.systemPromptChanged, false);
+    reg.releaseInflight(a1.key, a1.threadId);
   });
 
   it("keeps TASK_LANE_ANCHOR_PROMPT high-trust tool-bridge friendly and pins <caller_context> schemas in the final chunk across multi-chunk cold replays", async () => {

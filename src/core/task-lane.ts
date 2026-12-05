@@ -66,6 +66,8 @@ export interface TaskLanePlan {
   ephemeral: boolean;
   /** True => active tool list matches the previous turn on this thread (skip resending full customPrompt). */
   toolSignatureUnchanged: boolean;
+  /** True => system prompt hash differs from the one this thread was last sent (must re-send full customPrompt). */
+  systemPromptChanged: boolean;
   /** How many assistant turns the upstream thread is expected to hold after this turn. */
   expectedNextPriorTurns: number;
   /** Registry global generation captured at plan time (fences late `markCompleted` after global reset/retireAll). */
@@ -81,6 +83,8 @@ interface ThreadState {
   expectedNextPriorTurns: number;
   expectedPrefixHashes?: ReadonlySet<string>;
   toolSignature?: string;
+  /** Full hash of the system prompt the thread was last sent; a change forces a full re-send on the next turn. */
+  fullSystemPromptHash?: string;
   updatedAt: number;
   accountKey?: string;
   retireMeta?: unknown;
@@ -96,8 +100,17 @@ export interface TaskLanePlanParams {
   priorAssistantTurns: number;
   /** Cryptographic hash of prior conversation history (must match `expectedPrefixHashes` for incremental). */
   priorPrefixHash?: string;
-  /** Hash of the effective `customPrompt` (since task_stream inlines system prompts into Turn 1). */
+  /**
+   * Hash identifying the client's own instructions (`turn.systemPromptStable`, without per-turn
+   * runtime notices). Part of the registry key, so two clients with different instructions never
+   * share an upstream thread even when their conversations open with the same message.
+   */
   systemPromptHash?: string;
+  /**
+   * Hash of the whole effective `customPrompt`. Not part of the key: when it differs from the one the
+   * thread last received, the next turn stays incremental but re-sends the full prompt.
+   */
+  fullSystemPromptHash?: string;
   /** Sorted active client tool-name signature (detects mid-conversation tool list changes). */
   toolSignature?: string;
   /** Incognito/stateless mode: never reuse a thread, never send incremental. */
@@ -280,6 +293,7 @@ export class TaskLaneRegistry {
         incremental: false,
         ephemeral: true,
         toolSignatureUnchanged: false,
+        systemPromptChanged: false,
         expectedNextPriorTurns: priorTurns + 1,
         generation: gen,
         accountGeneration: acctGen,
@@ -318,6 +332,9 @@ export class TaskLaneRegistry {
         incremental: true,
         ephemeral: false,
         toolSignatureUnchanged,
+        systemPromptChanged: Boolean(
+          params.fullSystemPromptHash && state.fullSystemPromptHash !== params.fullSystemPromptHash,
+        ),
         expectedNextPriorTurns: priorTurns + 1,
         generation: gen,
         accountGeneration: this.getAccountGeneration(state.accountKey),
@@ -338,6 +355,7 @@ export class TaskLaneRegistry {
       threadId,
       expectedNextPriorTurns: priorTurns + 1,
       toolSignature: params.toolSignature,
+      fullSystemPromptHash: params.fullSystemPromptHash,
       updatedAt: now,
       accountKey: params.accountKey,
       retireMeta: params.retireMeta,
@@ -350,6 +368,7 @@ export class TaskLaneRegistry {
       incremental: false,
       ephemeral: false,
       toolSignatureUnchanged: false,
+      systemPromptChanged: false,
       expectedNextPriorTurns: priorTurns + 1,
       generation: gen,
       accountGeneration: acctGen,
@@ -371,6 +390,8 @@ export class TaskLaneRegistry {
     toolSignature?: string,
     now = Date.now(),
     expectedAccountGeneration?: number,
+    /** Full hash of the prompt actually sent on this turn; omitted keeps the thread's previous value. */
+    fullSystemPromptHash?: string,
   ): boolean {
     if (expectedGeneration !== this.generation) return false;
     if (!nextPrefixHashes.length) return false;
@@ -388,6 +409,7 @@ export class TaskLaneRegistry {
       expectedNextPriorTurns: priorTurns + 1,
       expectedPrefixHashes: new Set(nextPrefixHashes),
       toolSignature: toolSignature ?? prev.toolSignature,
+      fullSystemPromptHash: fullSystemPromptHash ?? prev.fullSystemPromptHash,
       updatedAt: now,
       accountKey: prev.accountKey,
       retireMeta: prev.retireMeta,
@@ -524,6 +546,18 @@ export function normalizeSystemPromptForHash(raw: string): string {
     .replace(/\b1[6-9]\d{8,11}\b/g, "<TS>");
 }
 
+/**
+ * Hash of the normalized prompt. The registry key hashes `turn.systemPromptStable` (the client's own
+ * instructions), the re-send decision hashes the whole prompt; see `TaskLanePlanParams`.
+ */
+export function hashSystemPromptForTaskLane(prompt: string): string {
+  return crypto
+    .createHash("sha256")
+    .update(normalizeSystemPromptForHash(prompt))
+    .digest("hex")
+    .slice(0, 16);
+}
+
 function buildToolSignature(tools: readonly { name: string }[]): string {
   if (!tools.length) return "";
   return tools.map((t) => t.name.trim()).sort().join(",");
@@ -631,20 +665,22 @@ export class TaskLaneStrategy implements ExecutionLaneStrategy {
       this.scheduleOrphanSweep(accountKey, oauthCred, anchor.agentId, input.effectiveProxy);
       const stateless = !this.resolveStateful(input.runtimeConfig);
       const toolSignature = input.hasActiveClientTools ? buildToolSignature(input.turn.tools) : "";
-      const systemPromptHash = input.customPrompt
-        ? crypto
-            .createHash("sha256")
-            .update(normalizeSystemPromptForHash(input.customPrompt))
-            .digest("hex")
-            .slice(0, 16)
+      // `TASK_LANE_KEY_SYSTEM_PROMPT=full` restores the upstream key, which hashed the whole prompt and so
+      // rotated the thread on every system-prompt change.
+      const promptKeyHash = input.customPrompt
+        ? process.env.TASK_LANE_KEY_SYSTEM_PROMPT === "full"
+          ? hashSystemPromptForTaskLane(input.customPrompt)
+          : hashSystemPromptForTaskLane(input.turn.systemPromptStable ?? input.customPrompt)
         : "";
+      const promptFullHash = input.customPrompt ? hashSystemPromptForTaskLane(input.customPrompt) : undefined;
       const plan = this.registry.plan({
         anchorAgentId: anchor.agentId,
         conversationKey: input.turn.conversationKey,
         scope: input.turn.scope,
         priorAssistantTurns: input.turn.priorAssistantTurns ?? 0,
         priorPrefixHash: input.turn.priorPrefixHash,
-        systemPromptHash,
+        systemPromptHash: promptKeyHash,
+        fullSystemPromptHash: promptFullHash,
         toolSignature,
         incognito: stateless,
         forceColdReplay: Boolean(input.forceColdReplay),
@@ -666,7 +702,11 @@ export class TaskLaneStrategy implements ExecutionLaneStrategy {
       let laneCustomPrompt: string | null = null;
       let inlineCustomPromptMode: "caller_context" | "raw" | undefined;
       if (input.customPrompt) {
-        if (!plan.incremental || (input.hasActiveClientTools && !plan.toolSignatureUnchanged)) {
+        if (
+          !plan.incremental ||
+          plan.systemPromptChanged ||
+          (input.hasActiveClientTools && !plan.toolSignatureUnchanged)
+        ) {
           laneCustomPrompt = input.customPrompt;
           inlineCustomPromptMode = "caller_context";
         } else if (input.hasActiveClientTools) {
@@ -700,6 +740,9 @@ export class TaskLaneStrategy implements ExecutionLaneStrategy {
               toolSignature,
               undefined,
               plan.accountGeneration,
+              // The thread now holds the prompt actually sent this turn: the full one, or whatever it
+              // held before when only the compact reminder went out.
+              laneCustomPrompt === input.customPrompt ? promptFullHash : undefined,
             );
           }
         },

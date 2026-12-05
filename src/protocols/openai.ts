@@ -432,6 +432,10 @@ export function parseChatCompletionsRequest(
   const takenToolLowerNames = new Set(parsedCustomTools.map((t) => t.name.trim().toLowerCase()));
 
   const systemParts: string[] = [];
+  // `system`/`developer` messages before the first user/assistant/tool message carry the client's
+  // instructions; later ones are per-turn runtime notices (see `ParsedProtocolTurn.systemPromptStable`).
+  const leadingSystemParts: string[] = [];
+  let seenNonSystemMessage = false;
   const items: ChatTurnLine[] = [];
   const allImages: NormalizedImage[] = [];
   const allFiles: NormalizedFile[] = [];
@@ -444,9 +448,13 @@ export function parseChatCompletionsRequest(
     allFiles.push(...files);
 
     if (role === "system" || role === "developer") {
-      if (text.trim()) systemParts.push(text.trim());
+      if (text.trim()) {
+        systemParts.push(text.trim());
+        if (!seenNonSystemMessage) leadingSystemParts.push(text.trim());
+      }
       continue;
     }
+    seenNonSystemMessage = true;
 
     if (role === "tool") {
       const callId = typeof rawMsg.tool_call_id === "string" ? rawMsg.tool_call_id : "";
@@ -525,6 +533,7 @@ export function parseChatCompletionsRequest(
     : items.map((it) => it.formattedLine).join("\n\n");
 
   const systemJoined = systemParts.join("\n\n");
+  const systemStableJoined = leadingSystemParts.join("\n\n");
   const toolSig = (toolChoice === "none" ? [] : tools).map((t) => t.name).join(",");
   const prefixHashes = computeDialogPrefixHashes({
     systemPrompt: systemJoined,
@@ -576,6 +585,7 @@ export function parseChatCompletionsRequest(
     rawBody: body,
     ...(conversationKey ? { conversationKey } : {}),
     ...(systemJoined ? { systemPrompt: systemJoined } : {}),
+    ...(systemStableJoined ? { systemPromptStable: systemStableJoined } : {}),
     ...(structuredPrompt ? { structuredOutputPrompt: structuredPrompt } : {}),
     fullTranscriptText,
     ...prefixHashes,
@@ -625,8 +635,13 @@ export function parseResponsesRequest(
   const tools = filterOpenAiToolsByAllowedTools(parsedCustomTools, body.tool_choice);
   const takenToolLowerNames = new Set(parsedCustomTools.map((t) => t.name.trim().toLowerCase()));
   const systemParts: string[] = [];
+  // `instructions` is the client's own directive and stays stable across turns; `system`/`developer`
+  // items inside `input` are treated as per-turn notices (see `ParsedProtocolTurn.systemPromptStable`).
+  const instructionsPart: string[] = [];
   if (typeof body.instructions === "string" && body.instructions.trim()) {
-    systemParts.push(body.instructions.trim());
+    const trimmed = body.instructions.trim();
+    systemParts.push(trimmed);
+    instructionsPart.push(trimmed);
   }
 
   const transcriptLines: string[] = [];
@@ -853,6 +868,7 @@ export function parseResponsesRequest(
     rawBody: body,
     ...(conversationKey ? { conversationKey } : {}),
     ...(systemJoined ? { systemPrompt: systemJoined } : {}),
+    ...(instructionsPart.length > 0 ? { systemPromptStable: instructionsPart.join("\n\n") } : {}),
     ...(structuredPrompt ? { structuredOutputPrompt: structuredPrompt } : {}),
     fullTranscriptText,
     ...prefixHashes,
