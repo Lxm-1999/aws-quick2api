@@ -346,6 +346,17 @@ export function extendHashWithAssistantTurn(
     .slice(0, 32);
 }
 
+/**
+ * Canonical tool-list signature used to seed the prefix hash chain. Sorted so a client that sends
+ * the same tools in a different order still matches the thread parked on the previous turn.
+ */
+export function buildToolNamesSignature(tools: readonly { name: string }[]): string {
+  return tools
+    .map((t) => t.name.trim())
+    .sort()
+    .join(",");
+}
+
 export interface HashableDialogItem {
   role: "user" | "assistant" | "tool";
   text: string;

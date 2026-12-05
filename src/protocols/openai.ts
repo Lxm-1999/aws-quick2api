@@ -9,7 +9,7 @@ import {
   type ToolChoiceMode,
   type TurnTokenMetrics
 } from "../core/types.js";
-import { computeDialogPrefixHashes, extractFirstUserTurnText, type HashableDialogItem } from "../utils/hash.js";
+import { buildToolNamesSignature, computeDialogPrefixHashes, extractFirstUserTurnText, type HashableDialogItem } from "../utils/hash.js";
 import { deriveConversationAffinityKey } from "../core/session-affinity.js";
 import { isTextOrCodeFilename } from "../core/media-utils.js";
 import { parseStopSequences } from "../core/stop-sequence-matcher.js";
@@ -559,7 +559,7 @@ export function parseChatCompletionsRequest(
   const systemStableJoined = leadingSystemParts.join("\n\n");
   const perTurnNotices = keptNotices.filter((n) => n.isPerTurn).map((n) => n.text);
   const systemPerTurnJoined = perTurnNotices.join("\n\n");
-  const toolSig = (toolChoice === "none" ? [] : tools).map((t) => t.name).join(",");
+  const toolSig = buildToolNamesSignature(toolChoice === "none" ? [] : tools);
   const prefixHashes = computeDialogPrefixHashes({
     systemPrompt: systemJoined,
     toolNamesSignature: toolSig,
@@ -910,7 +910,7 @@ export function parseResponsesRequest(
     items.length === 1 && items[0].role === "user"
       ? (items[0].text || (items[0].images.length ? "[Image]" : allFiles.length ? `[File: ${allFiles.map((f) => f.filename).join(", ")}]` : ""))
       : transcriptLines.join("\n\n");
-  const toolSig = (toolChoice === "none" ? [] : tools).map((t) => t.name).join(",");
+  const toolSig = buildToolNamesSignature(toolChoice === "none" ? [] : tools);
   const prefixHashes = computeDialogPrefixHashes({
     systemPrompt: systemJoined,
     toolNamesSignature: toolSig,

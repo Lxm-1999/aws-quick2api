@@ -1320,4 +1320,39 @@ describe("task lane thread derivation", () => {
       "turn N+1 must be able to reuse the thread: its priorPrefixHash must be among the recorded candidates",
     );
   });
+
+  it("keeps the prefix hash chain stable when the client sends the same tools in a different order", async () => {
+    const { parseAnthropicMessagesRequest } = await import("../src/protocols/anthropic.js");
+    const { buildToolNamesSignature } = await import("../src/utils/hash.js");
+
+    const schema = { type: "object", properties: { arg: { type: "string" } } };
+    const toolsA = [
+      { name: "Bash", description: "run", input_schema: schema },
+      { name: "Read", description: "read", input_schema: schema },
+      { name: "Edit", description: "edit", input_schema: schema },
+    ];
+    const toolsB = [...toolsA].reverse();
+    const messages = [
+      { role: "user", content: "look at the repo" },
+      { role: "assistant", content: "Sure, looking now." },
+      { role: "user", content: "and summarize it" },
+    ];
+
+    const a = parseAnthropicMessagesRequest({ model: "quick-opus55", max_tokens: 100, messages, tools: toolsA }, {}, undefined);
+    const b = parseAnthropicMessagesRequest({ model: "quick-opus55", max_tokens: 100, messages, tools: toolsB }, {}, undefined);
+
+    assert.ok(a.priorPrefixHash, "a two-turn conversation must carry a priorPrefixHash");
+    assert.equal(b.priorPrefixHash, a.priorPrefixHash, "tool order must not change the hash the parked thread is looked up by");
+    assert.equal(b.currentInputPrefixHash, a.currentInputPrefixHash, "tool order must not change the hash registered for the next turn");
+
+    const withoutEdit = parseAnthropicMessagesRequest(
+      { model: "quick-opus55", max_tokens: 100, messages, tools: toolsA.filter((t) => t.name !== "Edit") },
+      {},
+      undefined,
+    );
+    assert.notEqual(withoutEdit.priorPrefixHash, a.priorPrefixHash, "a genuinely different tool set must still isolate the thread");
+
+    assert.equal(buildToolNamesSignature(toolsA), buildToolNamesSignature(toolsB));
+    assert.equal(buildToolNamesSignature(toolsA), "Bash,Edit,Read");
+  });
 });
