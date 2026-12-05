@@ -647,7 +647,10 @@ export const DASHBOARD_MARKUP = `
                 <div style="display:flex;align-items:center;gap:8px;flex-shrink:0;">
                   <span id="agentPromptStateBadge" class="pill">默认模板</span>
                   <button type="button" class="btn-xs" id="editAgentPromptBtn">编辑模板</button>
-                  <button type="button" class="btn-xs" id="syncAgentPromptAllBtn">同步存量</button>
+                  <div class="sync-split" id="routingAgentSyncSplit">
+                    <button type="button" class="btn-xs" id="syncAgentPromptAllBtn">同步存量</button>
+                    <button type="button" class="btn-xs sync-split-stop" id="routingCancelBatchBtn" style="display:none;" title="停止后续未发出的批次（已完成批次的结果会保留）">停止</button>
+                  </div>
                   <label class="switch"><input type="checkbox" id="cfgAutoEnsureCodingAgent" checked aria-label="自动配置编程专用助手" /><span class="slider"></span></label>
                 </div>
               </div>

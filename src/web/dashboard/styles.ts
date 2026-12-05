@@ -924,7 +924,7 @@ export const DASHBOARD_STYLES = `    :root[data-theme="dark"] {
 
     /* Split Quota Sync Button */
     .sync-split { position: relative; display: inline-flex; align-items: stretch; }
-    .sync-split-main, .sync-split.is-batching > [data-sync-quota] { border-top-right-radius: 0; border-bottom-right-radius: 0; }
+    .sync-split-main, .sync-split.is-batching > [data-sync-quota], .sync-split.is-batching > #syncAgentPromptAllBtn { border-top-right-radius: 0; border-bottom-right-radius: 0; }
     .sync-split-caret {
       border-top-left-radius: 0; border-bottom-left-radius: 0; border-left: none;
       padding: 0 7px; min-width: 28px;
@@ -937,6 +937,7 @@ export const DASHBOARD_STYLES = `    :root[data-theme="dark"] {
       border-color: color-mix(in srgb, var(--err) 28%, var(--border));
       transition: background-color 0.15s, border-color 0.15s, color 0.15s;
     }
+    .btn-xs.sync-split-stop { padding: 0 8px; font-size: 11.5px; }
     .sync-split-stop:hover:not(:disabled) {
       color: var(--err);
       background: color-mix(in srgb, var(--err) 14%, var(--panel));

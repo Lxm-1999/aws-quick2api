@@ -955,7 +955,8 @@ export const DASHBOARD_CLIENT_ACCOUNTS_SCRIPT = `    // ==================== COR
                 if ($("oauthStatusText")) $("oauthStatusText").textContent = tr("授权成功，已自动入池！", "Authorized & added!");
                 closeAddModal();
                 notify(tr("OAuth 90天自动续期凭证已成功入池。", "OAuth 90-day credential added."));
-                await loadConsoleData("?force=1");
+                await loadConsoleData("");
+                void executeQuotaSync({ includeDisabled: false, skipConfirm: true, silentToast: true });
               } else if (st.status === "error") {
                 stopOAuthPoll();
                 if ($("oauthStatusText")) $("oauthStatusText").textContent = st.error || "Error";
@@ -993,7 +994,8 @@ export const DASHBOARD_CLIENT_ACCOUNTS_SCRIPT = `    // ==================== COR
           $("oauthCallbackInput").value = "";
           closeAddModal();
           notify(tr("OAuth 90天自动续期凭证已成功入池。", "OAuth 90-day credential added."));
-          await loadConsoleData("?force=1");
+          await loadConsoleData("");
+          void executeQuotaSync({ includeDisabled: false, skipConfirm: true, silentToast: true });
         } catch (e) {
           notify(e.message, true);
         } finally {
@@ -1177,13 +1179,19 @@ export const DASHBOARD_CLIENT_ACCOUNTS_SCRIPT = `    // ==================== COR
       const group = $("modalGroupSelect") ? $("modalGroupSelect").value.trim() : "";
       const enabled = $("modalEnabledSelect").value === "true";
       $("confirmAddKeyBtn").disabled = true;
+      const origImportBtnText = $("confirmAddKeyBtn").textContent;
       try {
+        const addedSlotIds = [];
         for (let i = 0; i < lines.length; i++) {
+          if (lines.length > 1) {
+            $("confirmAddKeyBtn").textContent = tr("导入中 (" + (i + 1) + "/" + lines.length + ")...", "Importing (" + (i + 1) + "/" + lines.length + ")...");
+          }
           const itemLabel = lines.length > 1 && label ? (label + " #" + (i + 1)) : label;
-          await api("/v1/admin/keys", {
+          const addedRes = await api("/v1/admin/keys", {
             method: "POST",
             body: JSON.stringify({ apiKey: lines[i], enabled, label: itemLabel, proxyUrl: proxyUrl || undefined, chatAgentId: chatAgentId || undefined, group: group || undefined })
           });
+          if (addedRes && addedRes.slotId) addedSlotIds.push(addedRes.slotId);
         }
         $("modalKeysInput").value = "";
         $("modalLabelInput").value = "";
@@ -1191,11 +1199,19 @@ export const DASHBOARD_CLIENT_ACCOUNTS_SCRIPT = `    // ==================== COR
         if ($("modalChatAgentInput")) $("modalChatAgentInput").value = "";
         closeAddModal();
         notify(tr("成功导入 " + lines.length + " 把凭证。", "Imported " + lines.length + " key(s)."));
-        await loadConsoleData(enabled ? "?force=1" : "");
+        await loadConsoleData("");
+        if (enabled) {
+          void executeQuotaSync({
+            ...(addedSlotIds.length > 0 ? { explicitIds: addedSlotIds } : { includeDisabled: false }),
+            skipConfirm: true,
+            silentToast: true,
+          });
+        }
       } catch (e) {
         notify(e.message, true);
       } finally {
         $("confirmAddKeyBtn").disabled = false;
+        $("confirmAddKeyBtn").textContent = origImportBtnText;
       }
     };
 
@@ -1353,31 +1369,187 @@ export const DASHBOARD_CLIENT_ACCOUNTS_SCRIPT = `    // ==================== COR
       };
     }
 
+    function getDefaultAgentSyncSlotIds() {
+      return (poolSlotsCache || [])
+        .filter((s) => {
+          const isOauth = (s.authType || (String(s.maskedKey || "").startsWith("oauth:") ? "oauth" : "")) === "oauth";
+          if (!isOauth) return false;
+          return s.enabled || (s.autoDisabledKind === "quota" && !s.authPermanentlyRevoked);
+        })
+        .map((s) => s.slotId);
+    }
+
+    window.executeBatchAgentSync = async (opts = {}) => {
+      if (activeCredBatch) return;
+      const rawIds = Array.isArray(opts.targetIds) && opts.targetIds.length > 0
+        ? opts.targetIds
+        : getDefaultAgentSyncSlotIds();
+      const targetIds = sortTargetIdsByVisualOrder(rawIds);
+      if (!targetIds.length) {
+        notify(tr("当前没有符合条件的可用 OAuth 账号可同步云端智能体。", "No eligible OAuth accounts available to sync cloud agents."), true);
+        return;
+      }
+      if (!opts.skipConfirm) {
+        const ok = await uiConfirm({
+          title: tr("同步至存量账号 (" + targetIds.length + " 项)", "Sync Cloud Agents (" + targetIds.length + ")"),
+          desc: tr(
+            "将当前 Cloud 默认智能体指令按 5 个一批依次推送到 " + targetIds.length + " 个账号（已有同名助手将原地更新，无则自动创建并设为默认，中途可随时点停止）。确认立即同步吗？",
+            "Progressively push and publish the current Cloud Default Agent Prompt in batches of 5 to " + targetIds.length + " account(s) (can be stopped anytime). Continue?"
+          ),
+          okText: tr("开始同步", "Sync Now"),
+        });
+        if (!ok || activeCredBatch) return;
+      }
+
+      const mode = opts.mode === "upgrade" ? "upgrade" : "create";
+      const setAsDefault = opts.setAsDefault !== false;
+      const name = typeof opts.name === "string" ? opts.name.trim() : "";
+      const description = typeof opts.description === "string" ? opts.description.trim() : "";
+      const instructions = typeof opts.instructions === "string" ? opts.instructions.trim() : "";
+      const fromRouting = opts.source === "routing";
+
+      activeCredBatch = { kind: "agents", total: targetIds.length, done: 0, cancelled: false };
+      targetIds.forEach((id) => queuedSyncIds.add(id));
+      syncCredBatchHeaderUi();
+      setCredPanelLoading();
+      renderCredTable();
+
+      let upgraded = 0;
+      let created = 0;
+      let unchanged = 0;
+      let failedCount = 0;
+      let firstErr = "";
+      let hardErr = "";
+      let wasCancelled = false;
+      let doneCount = 0;
+
+      try {
+        for (let offset = 0; offset < targetIds.length; offset += CRED_BATCH_SIZE) {
+          if (!activeCredBatch || activeCredBatch.cancelled) break;
+          const chunk = targetIds.slice(offset, offset + CRED_BATCH_SIZE);
+          chunk.forEach((id) => {
+            queuedSyncIds.delete(id);
+            busySyncIds.add(id);
+          });
+          syncCredBatchHeaderUi();
+          setCredPanelLoading();
+          renderCredTable();
+
+          try {
+            const payload = {
+              slotIds: chunk,
+              mode,
+              ...(name ? { name } : {}),
+              ...(description ? { description } : {}),
+              ...(instructions ? { instructions } : {}),
+              setAsDefault,
+            };
+            const r = await api("/v1/admin/keys/sync-agents", {
+              method: "POST",
+              body: JSON.stringify(payload),
+            });
+            upgraded += Number(r.upgraded || 0);
+            created += Number(r.created || 0);
+            unchanged += Number(r.unchanged || 0);
+            failedCount += Number(r.failedCount || 0);
+            if (!firstErr && Array.isArray(r.results)) {
+              const errItem = r.results.find((x) => x && x.status === "error" && x.error);
+              if (errItem) firstErr = String(errItem.error).slice(0, 120);
+            }
+            if (Array.isArray(r.keyPool)) {
+              poolSlotsCache = r.keyPool;
+              updateAccountFilterDropdown(poolSlotsCache);
+            }
+            chunk.forEach((id) => busySyncIds.delete(id));
+            markSlotsJustDone(chunk);
+            if (activeCredBatch) activeCredBatch.done += chunk.length;
+            syncCredBatchHeaderUi();
+            setCredPanelLoading();
+            renderCredTable();
+          } catch (chunkErr) {
+            chunk.forEach((id) => busySyncIds.delete(id));
+            hardErr = chunkErr && chunkErr.message ? chunkErr.message : String(chunkErr);
+            break;
+          }
+        }
+      } finally {
+        wasCancelled = Boolean(activeCredBatch && activeCredBatch.cancelled);
+        doneCount = activeCredBatch ? activeCredBatch.done : 0;
+        busySyncIds.clear();
+        queuedSyncIds.clear();
+        activeCredBatch = null;
+        syncCredBatchHeaderUi();
+        setCredPanelLoading();
+        renderCredTable();
+      }
+
+      void loadConsoleData("");
+      if (hardErr) {
+        notify(tr("同步云端智能体失败: ", "Cloud agent sync failed: ") + hardErr, true);
+        return;
+      }
+      if (wasCancelled) {
+        notify(
+          tr(
+            "已停止后续智能体同步：已完成 " + doneCount + " / " + targetIds.length + " 个账号（升级 " + upgraded + "、新建 " + created + (unchanged ? "、未变化 " + unchanged : "") + (failedCount ? "、失败 " + failedCount : "") + "）。",
+            "Agent sync stopped: " + doneCount + " / " + targetIds.length + " completed (upgraded " + upgraded + ", created " + created + (unchanged ? ", unchanged " + unchanged : "") + (failedCount ? ", failed " + failedCount : "") + ")."
+          )
+        );
+        return;
+      }
+      if (fromRouting) {
+        notify(
+          tr(
+            "存量账号助手同步完成：升级 " + upgraded + "、新建 " + created + (unchanged ? "、未变化 " + unchanged : "") + (failedCount ? "、失败 " + failedCount + (firstErr ? "（" + firstErr + "）" : "") : "") + "。",
+            "Existing accounts synced: upgraded " + upgraded + ", created " + created + (unchanged ? ", unchanged " + unchanged : "") + (failedCount ? ", failed " + failedCount + (firstErr ? " (" + firstErr + ")" : "") : "") + "."
+          ),
+          failedCount > 0
+        );
+      } else {
+        const defaultSuffix = setAsDefault
+          ? tr("，已设为默认并刷新热会话。", ", bound as default & warm sessions refreshed.")
+          : tr("（未改动默认绑定）。", " (default binding unchanged).");
+        if (failedCount === 0) {
+          notify(tr(
+            "云端智能体同步完成：新建 " + created + " 个、升级 " + upgraded + " 个、已是最新 " + unchanged + " 个" + defaultSuffix,
+            "Cloud agents synced: " + created + " created, " + upgraded + " upgraded, " + unchanged + " up-to-date" + defaultSuffix
+          ));
+        } else {
+          const errHint = firstErr || tr("未知错误", "Unknown error");
+          notify(tr(
+            "同步完成：新建 " + created + " / 升级 " + upgraded + " / 最新 " + unchanged + "，失败 " + failedCount + " 个（" + errHint + "）",
+            "Synced: " + created + " created, " + upgraded + " upgraded, " + failedCount + " failed (" + errHint + ")"
+          ), true);
+        }
+      }
+    };
+
     if ($("credSyncAgentsBtn")) {
       $("credSyncAgentsBtn").onclick = () => {
+        if (activeCredBatch) return;
         const ids = [...selectedCredIds];
         const filterActive = ids.length === 0 && isCredFilterActive();
         const filteredIds = filterActive ? getFilteredCreds().map((s) => s.slotId) : [];
         const explicitIds = ids.length > 0 ? ids : (filterActive ? filteredIds : []);
-        const defaultEnabledSlots = poolSlotsCache.filter((s) => s.enabled);
-        const totalCount = explicitIds.length > 0 ? explicitIds.length : (filterActive ? 0 : defaultEnabledSlots.length);
+        const defaultEligibleIds = getDefaultAgentSyncSlotIds();
+        const totalCount = explicitIds.length > 0 ? explicitIds.length : (filterActive ? 0 : defaultEligibleIds.length);
         if (!totalCount) {
           return notify(
             filterActive
               ? tr("当前筛选结果为空，没有可同步云端智能体的账号。", "No matching accounts to sync cloud agents.")
-              : tr("当前没有已启用的账号可同步云端智能体。", "No enabled accounts available to sync cloud agents."),
+              : tr("当前没有可用的 OAuth 账号可同步云端智能体。", "No eligible OAuth accounts available to sync cloud agents."),
             true
           );
         }
         syncAgentUseExplicitSlots = explicitIds.length > 0;
-        syncAgentTargetSlotIds = explicitIds.length > 0 ? explicitIds : defaultEnabledSlots.map((s) => s.slotId);
+        syncAgentTargetSlotIds = explicitIds.length > 0 ? explicitIds : defaultEligibleIds;
 
         if ($("syncAgentTargetInfo")) {
           $("syncAgentTargetInfo").textContent = ids.length > 0
-            ? tr("目标范围：已勾选的 " + ids.length + " 个账号", "Target: " + ids.length + " selected account(s)")
+            ? tr("目标范围：已勾选的 " + ids.length + " 个账号（按 5 个一批依次同步，中途可停止）", "Target: " + ids.length + " selected account(s) (batches of 5, stoppable)")
             : (filterActive
-              ? tr("目标范围：当前筛选展示的 " + totalCount + " 个账号", "Target: " + totalCount + " filtered account(s)")
-              : tr("目标范围：全部 " + totalCount + " 个已启用账号（可先勾选指定账号）", "Target: all " + totalCount + " enabled account(s) (or check specific rows first)"));
+              ? tr("目标范围：当前筛选展示的 " + totalCount + " 个账号（按 5 个一批依次同步，中途可停止）", "Target: " + totalCount + " filtered account(s) (batches of 5, stoppable)")
+              : tr("目标范围：全部 " + totalCount + " 个可用 OAuth 账号（按 5 个一批依次同步，可先勾选指定账号）", "Target: all " + totalCount + " eligible OAuth account(s) (batches of 5)"));
         }
         if ($("syncAgentNameInput")) $("syncAgentNameInput").value = "Coding Assistant";
         if ($("syncAgentDescInput")) $("syncAgentDescInput").value = "General-purpose precise assistant.";
@@ -1396,8 +1568,7 @@ export const DASHBOARD_CLIENT_ACCOUNTS_SCRIPT = `    // ==================== COR
 
     if ($("syncAgentConfirmBtn")) {
       $("syncAgentConfirmBtn").onclick = async () => {
-        const confirmBtn = $("syncAgentConfirmBtn");
-        const toolbarBtn = $("credSyncAgentsBtn");
+        if (activeCredBatch) return;
         const name = $("syncAgentNameInput") ? $("syncAgentNameInput").value.trim() : "";
         const description = $("syncAgentDescInput") ? $("syncAgentDescInput").value.trim() : "";
         const mode = $("syncAgentModeSelect") ? $("syncAgentModeSelect").value : "create";
@@ -1409,67 +1580,18 @@ export const DASHBOARD_CLIENT_ACCOUNTS_SCRIPT = `    // ==================== COR
           return;
         }
         const targetIds = [...syncAgentTargetSlotIds];
-        if (!targetIds.length) {
-          closeSyncAgentModal();
-          return;
-        }
-        confirmBtn.disabled = true;
-        const origConfirmText = confirmBtn.textContent;
-        confirmBtn.textContent = tr("同步发布中...", "Syncing...");
-        if (toolbarBtn) {
-          toolbarBtn.disabled = true;
-          toolbarBtn.textContent = tr("同步中...", "Syncing...");
-        }
-        targetIds.forEach((id) => busySyncIds.add(id));
-        setCredPanelLoading();
-        renderCredTable();
-        try {
-          const payload = {
-            ...(syncAgentUseExplicitSlots ? { slotIds: targetIds } : {}),
-            mode: mode === "upgrade" ? "upgrade" : "create",
-            name,
-            ...(description ? { description } : {}),
-            ...(instructions ? { instructions } : {}),
-            setAsDefault
-          };
-          const r = await api("/v1/admin/keys/sync-agents", {
-            method: "POST",
-            body: JSON.stringify(payload)
-          });
-          if (Array.isArray(r.keyPool)) {
-            poolSlotsCache = r.keyPool;
-          }
-          const upgraded = Number(r.upgraded || 0);
-          const created = Number(r.created || 0);
-          const unchanged = Number(r.unchanged || 0);
-          const failedCount = Number(r.failedCount || 0);
-          const defaultSuffix = setAsDefault
-            ? tr("，已设为默认并刷新热会话。", ", bound as default & warm sessions refreshed.")
-            : tr("（未改动默认绑定）。", " (default binding unchanged).");
-          if (failedCount === 0) {
-            notify(tr(
-              "云端智能体同步完成：新建 " + created + " 个、升级 " + upgraded + " 个、已是最新 " + unchanged + " 个" + defaultSuffix,
-              "Cloud agents synced: " + created + " created, " + upgraded + " upgraded, " + unchanged + " up-to-date" + defaultSuffix
-            ));
-          } else {
-            const firstErr = String((Array.isArray(r.results) ? r.results.find((x) => x.status === "error")?.error : "") || tr("未知错误", "Unknown error")).slice(0, 120);
-            notify(tr(
-              "同步完成：新建 " + created + " / 升级 " + upgraded + " / 最新 " + unchanged + "，失败 " + failedCount + " 个（" + firstErr + "）",
-              "Synced: " + created + " created, " + upgraded + " upgraded, " + failedCount + " failed (" + firstErr + ")"
-            ), true);
-          }
-          closeSyncAgentModal();
-          await loadConsoleData("");
-        } catch (e) {
-          notify(tr("同步云端智能体失败: ", "Cloud agent sync failed: ") + e.message, true);
-        } finally {
-          targetIds.forEach((id) => busySyncIds.delete(id));
-          setCredPanelLoading();
-          confirmBtn.disabled = false;
-          confirmBtn.textContent = origConfirmText;
-          if (toolbarBtn) toolbarBtn.disabled = false;
-          renderCredTable();
-        }
+        closeSyncAgentModal();
+        if (!targetIds.length) return;
+        await window.executeBatchAgentSync({
+          targetIds,
+          mode: mode === "upgrade" ? "upgrade" : "create",
+          name,
+          description,
+          instructions,
+          setAsDefault,
+          skipConfirm: true,
+          source: "modal",
+        });
       };
     }
 `;

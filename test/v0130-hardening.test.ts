@@ -2401,8 +2401,14 @@ describe("v0.1.30 Red-Team P0/P1 comprehensive hardening regressions", () => {
     assert.ok(!/\bcopyText\s*\(/.test(html), "dashboard must not reference undefined copyText()");
     assert.ok(html.includes("copyPlainText(item.text)"), "Prompt Inspector must call copyPlainText");
     assert.ok(html.includes("renderOverviewAccounts(poolSlotsCache)"), "renderCredTable must sync overviewAccountsBody spinner");
-    assert.ok(html.includes("const CRED_BATCH_SIZE = 5;"), "dashboard must batch sync/recheck/clear 5 accounts at a time");
-    assert.ok(html.includes('id="credCancelBatchBtn"') && html.includes('id="ovCancelBatchBtn"'), "dashboard must render Stop batch buttons");
+    assert.ok(html.includes("const CRED_BATCH_SIZE = 5;"), "dashboard must batch sync/recheck/clear/agents 5 accounts at a time");
+    assert.ok(
+      html.includes('id="credCancelBatchBtn"') &&
+        html.includes('id="ovCancelBatchBtn"') &&
+        html.includes('id="routingCancelBatchBtn"') &&
+        html.includes("window.executeBatchAgentSync"),
+      "dashboard must render Stop batch buttons across Overview, Credentials, and Routing agent sync",
+    );
     assert.ok(html.includes("row-just-synced") && html.includes("cred-queue-tag"), "dashboard must render queued and completion flash row states");
     assert.equal(resolveKnownModelId("opus-5-5", { taskLaneEnabled: true }), "quick-opus55");
     assert.equal(resolveKnownModelId("claude-opus-5-5-think", { taskLaneEnabled: true }), "quick-opus55");

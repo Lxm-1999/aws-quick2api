@@ -434,52 +434,18 @@ export const DASHBOARD_CLIENT_SETTINGS_SCRIPT = `    function setRoutingAutoSave
     function closePromptEditor() {
       $("promptEditorModal").classList.remove("open");
     }
-    async function syncAllExistingCloudAgentsFromPromptRow(btnEl) {
-      const ok = await uiConfirm({
-        title: tr("同步至全部存量账号", "Sync to All Existing Accounts"),
-        desc: tr(
-          "将当前 Cloud 默认智能体指令原地推送并发布到全部已启用账号（已有同名助手将原地更新，无则自动创建并设为默认）。确认立即同步吗？",
-          "Push and publish the current Cloud Default Agent Prompt in-place to all enabled accounts (upgrades matching agents or creates one if missing). Continue?"
-        ),
-        okText: tr("开始同步", "Sync Now")
-      });
-      if (!ok) return;
-      const origText = btnEl ? btnEl.textContent : "";
-      if (btnEl) {
-        btnEl.disabled = true;
-        btnEl.textContent = tr("同步中...", "Syncing...");
-      }
-      try {
-        const res = await api("/v1/admin/keys/sync-agents", {
-          method: "POST",
-          body: JSON.stringify({ mode: "upgrade", setAsDefault: true })
+    async function syncAllExistingCloudAgentsFromPromptRow(skipConfirm = false) {
+      if (typeof window.executeBatchAgentSync === "function") {
+        await window.executeBatchAgentSync({
+          mode: "upgrade",
+          setAsDefault: true,
+          source: "routing",
+          skipConfirm: Boolean(skipConfirm),
         });
-        const created = Number(res.created || 0);
-        const upgraded = Number(res.upgraded || 0);
-        const failed = Number(res.failedCount || 0);
-        const skipped = Number(res.unchanged || 0);
-        const firstErr = Array.isArray(res.results)
-          ? (res.results.find((r) => r && r.status === "error" && r.error) || {}).error || ""
-          : "";
-        notify(
-          tr(
-            "存量账号助手同步完成：升级 " + upgraded + "、新建 " + created + (skipped ? "、未变化 " + skipped : "") + (failed ? "、失败 " + failed + (firstErr ? "（" + firstErr + "）" : "") : "") + "。",
-            "Existing accounts synced: upgraded " + upgraded + ", created " + created + (skipped ? ", unchanged " + skipped : "") + (failed ? ", failed " + failed + (firstErr ? " (" + firstErr + ")" : "") : "") + "."
-          ),
-          failed > 0
-        );
-        await loadConsoleData("");
-      } catch (e) {
-        notify(e.message, true);
-      } finally {
-        if (btnEl) {
-          btnEl.disabled = false;
-          btnEl.textContent = origText;
-        }
       }
     }
     if ($("editAgentPromptBtn")) $("editAgentPromptBtn").onclick = () => openPromptEditor("agent");
-    if ($("syncAgentPromptAllBtn")) $("syncAgentPromptAllBtn").onclick = () => void syncAllExistingCloudAgentsFromPromptRow($("syncAgentPromptAllBtn"));
+    if ($("syncAgentPromptAllBtn")) $("syncAgentPromptAllBtn").onclick = () => void syncAllExistingCloudAgentsFromPromptRow(false);
     if ($("editAnchorPromptBtn")) $("editAnchorPromptBtn").onclick = () => openPromptEditor("anchor");
     if ($("editExtraNoteBtn")) $("editExtraNoteBtn").onclick = () => openPromptEditor("extra");
     if ($("promptEditorCloseBtn")) $("promptEditorCloseBtn").onclick = closePromptEditor;
@@ -541,7 +507,13 @@ export const DASHBOARD_CLIENT_SETTINGS_SCRIPT = `    function setRoutingAutoSave
         closePromptEditor();
         setRoutingAutoSaveState("saved", tr("已自动保存", "Auto-saved"));
         if (alsoSyncExisting && activePromptEditorMode === "agent") {
-          await syncAllExistingCloudAgentsFromPromptRow($("syncAgentPromptAllBtn"));
+          const psBox = $("promptStrategyBox");
+          const psBtn = $("promptStrategyToggleBtn");
+          if (psBox && !psBox.classList.contains("open")) {
+            psBox.classList.add("open");
+            if (psBtn) psBtn.setAttribute("aria-expanded", "true");
+          }
+          await syncAllExistingCloudAgentsFromPromptRow(true);
         } else {
           notify(tr("提示词配置已保存并热生效。", "Prompt setting saved and hot-applied."));
         }

@@ -75,10 +75,15 @@ export const DASHBOARD_CLIENT_CREDS_SCRIPT = `    const selectedCredIds = new Se
       const caretBtn = $("credSyncMoreBtn");
       const stopCredBtn = $("credCancelBatchBtn");
       const stopOvBtn = $("ovCancelBatchBtn");
+      const stopRoutingBtn = $("routingCancelBatchBtn");
       const credSplit = $("credSyncSplit");
       const ovSplit = $("ovSyncSplit");
+      const routingSplit = $("routingAgentSyncSplit");
+      const routingSyncBtn = $("syncAgentPromptAllBtn");
       const recheckBtn = $("credBatchRecheckBtn");
       const bulkRecheckBtn = $("credBulkRecheckBtn");
+      const syncAgentsBtn = $("credSyncAgentsBtn");
+      const bulkSyncAgentsBtn = $("credBulkSyncAgentsBtn");
       const clearBtn = $("credClearSessionsBtn");
 
       if (activeCredBatch) {
@@ -91,7 +96,9 @@ export const DASHBOARD_CLIENT_CREDS_SCRIPT = `    const selectedCredIds = new Se
             ? tr("重测中 (" + d + "/" + t + ")...", "Checking (" + d + "/" + t + ")...")
             : activeCredBatch.kind === "clear"
               ? tr("清理中 (" + d + "/" + t + ")...", "Clearing (" + d + "/" + t + ")...")
-              : tr("同步中 (" + d + "/" + t + ")...", "Syncing (" + d + "/" + t + ")...");
+              : activeCredBatch.kind === "agents"
+                ? tr("智能体 (" + d + "/" + t + ")...", "Agents (" + d + "/" + t + ")...")
+                : tr("同步中 (" + d + "/" + t + ")...", "Syncing (" + d + "/" + t + ")...");
         syncBtns.forEach((b) => {
           b.disabled = true;
           b.textContent = progText;
@@ -99,12 +106,31 @@ export const DASHBOARD_CLIENT_CREDS_SCRIPT = `    const selectedCredIds = new Se
         if (credSplit) credSplit.classList.add("is-batching");
         if (ovSplit) ovSplit.classList.add("is-batching");
         if (caretBtn) caretBtn.style.display = "none";
-        [stopCredBtn, stopOvBtn].forEach((sb) => {
+        const stopBtns = activeCredBatch.kind === "agents"
+          ? [stopCredBtn, stopOvBtn, stopRoutingBtn]
+          : [stopCredBtn, stopOvBtn];
+        stopBtns.forEach((sb) => {
           if (!sb) return;
           sb.style.display = "inline-flex";
           sb.disabled = Boolean(activeCredBatch.cancelled);
           sb.textContent = activeCredBatch.cancelled ? tr("停止中", "Stopping") : tr("停止", "Stop");
         });
+        if (activeCredBatch.kind === "agents") {
+          if (routingSplit) routingSplit.classList.add("is-batching");
+          if (routingSyncBtn) {
+            routingSyncBtn.disabled = true;
+            routingSyncBtn.textContent = activeCredBatch.cancelled
+              ? tr("正在收尾...", "Stopping...")
+              : tr("同步中 (" + d + "/" + t + ")...", "Syncing (" + d + "/" + t + ")...");
+          }
+        } else {
+          if (routingSplit) routingSplit.classList.remove("is-batching");
+          if (stopRoutingBtn) stopRoutingBtn.style.display = "none";
+          if (routingSyncBtn) {
+            routingSyncBtn.disabled = true;
+            routingSyncBtn.textContent = tr("同步存量", "Sync All");
+          }
+        }
         if (recheckBtn) recheckBtn.disabled = true;
         if (bulkRecheckBtn) {
           bulkRecheckBtn.disabled = true;
@@ -112,22 +138,34 @@ export const DASHBOARD_CLIENT_CREDS_SCRIPT = `    const selectedCredIds = new Se
             ? tr("重测 (" + d + "/" + t + ")", "Recheck (" + d + "/" + t + ")")
             : tr("重测", "Recheck");
         }
+        if (syncAgentsBtn) syncAgentsBtn.disabled = true;
+        if (bulkSyncAgentsBtn) {
+          bulkSyncAgentsBtn.disabled = true;
+          bulkSyncAgentsBtn.textContent = activeCredBatch.kind === "agents"
+            ? tr("同步智能体 (" + d + "/" + t + ")", "Sync Agents (" + d + "/" + t + ")")
+            : tr("同步智能体", "Sync Agents");
+        }
         if (clearBtn) clearBtn.disabled = true;
         return;
       }
 
       if (credSplit) credSplit.classList.remove("is-batching");
       if (ovSplit) ovSplit.classList.remove("is-batching");
+      if (routingSplit) routingSplit.classList.remove("is-batching");
       if (caretBtn) {
         caretBtn.style.display = "";
         caretBtn.disabled = false;
       }
-      [stopCredBtn, stopOvBtn].forEach((sb) => {
+      [stopCredBtn, stopOvBtn, stopRoutingBtn].forEach((sb) => {
         if (!sb) return;
         sb.style.display = "none";
         sb.disabled = false;
         sb.textContent = tr("停止", "Stop");
       });
+      if (routingSyncBtn) {
+        routingSyncBtn.disabled = false;
+        routingSyncBtn.textContent = tr("同步存量", "Sync All");
+      }
       syncBtns.forEach((b) => {
         b.disabled = false;
         if (b.id === "credSyncQuotaBtn") {
@@ -140,6 +178,11 @@ export const DASHBOARD_CLIENT_CREDS_SCRIPT = `    const selectedCredIds = new Se
       if (bulkRecheckBtn) {
         bulkRecheckBtn.disabled = false;
         bulkRecheckBtn.textContent = tr("重测", "Recheck");
+      }
+      if (syncAgentsBtn) syncAgentsBtn.disabled = false;
+      if (bulkSyncAgentsBtn) {
+        bulkSyncAgentsBtn.disabled = false;
+        bulkSyncAgentsBtn.textContent = tr("同步智能体", "Sync Agents");
       }
       if (clearBtn) clearBtn.disabled = false;
     }
@@ -155,6 +198,7 @@ export const DASHBOARD_CLIENT_CREDS_SCRIPT = `    const selectedCredIds = new Se
     };
     if ($("credCancelBatchBtn")) $("credCancelBatchBtn").onclick = window.cancelActiveCredBatch;
     if ($("ovCancelBatchBtn")) $("ovCancelBatchBtn").onclick = window.cancelActiveCredBatch;
+    if ($("routingCancelBatchBtn")) $("routingCancelBatchBtn").onclick = window.cancelActiveCredBatch;
     function fmtRelTime(ms) {
       if (!ms || !Number.isFinite(ms)) return "—";
       const sec = Math.max(0, Math.floor((Date.now() - ms) / 1000));

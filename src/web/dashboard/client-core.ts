@@ -1086,11 +1086,14 @@ export const DASHBOARD_CLIENT_CORE_SCRIPT = `    function applyTheme(t) {
         ? '<span class="pill pill-ok" title="' + esc(tr("该账号已获 AWS Quick Advanced 高阶模式授权", "Account has AWS Quick Advanced entitlement") + (slotModesHint ? (" · slots: " + slotModesHint) : "")) + '">Advanced</span>'
         : "";
       const globalAgentId = (window.__globalChatAgentId || "").trim();
-      const agentChipHtml = s.chatAgentId
-        ? '<span class="agent-chip agent-chip-custom" data-tip-title="' + esc(tr("自定义智能体 ID", "Custom Agent ID")) + '" data-tip-val="' + esc(s.chatAgentId) + '">' + esc(tr("自定义智能体", "Custom Agent")) + '</span>'
-        : globalAgentId
-          ? '<span class="agent-chip agent-chip-custom" data-tip-title="' + esc(tr("继承全局智能体 ID", "Inherited Global Agent ID")) + '" data-tip-val="' + esc(globalAgentId) + '">' + esc(tr("全局智能体", "Global Agent")) + '</span>'
-          : '<span class="agent-chip agent-chip-official" data-tip-title="' + esc(tr("官方默认智能体", "Official Default Agent")) + '" data-tip-val="' + esc(tr("当前未绑定自定义智能体，可在「更多 → 同步云端智能体」或行尾管理菜单一键绑定", "Using official default assistant; bind a custom coding agent via More → Sync Cloud Agents")) + '">' + esc(tr("官方智能体", "Official Agent")) + '</span>';
+      const isAgentSyncing = typeof activeCredBatch === "object" && activeCredBatch && activeCredBatch.kind === "agents" && busySyncIds.has(s.slotId);
+      const agentChipHtml = isAgentSyncing
+        ? '<span style="display:inline-flex;align-items:center;gap:5px;font-size:11px;color:var(--fg-muted);"><span class="inline-spin"></span>' + esc(tr("同步智能体中...", "Syncing agent...")) + '</span>'
+        : s.chatAgentId
+          ? '<span class="agent-chip agent-chip-custom" data-tip-title="' + esc(tr("自定义智能体 ID", "Custom Agent ID")) + '" data-tip-val="' + esc(s.chatAgentId) + '">' + esc(tr("自定义智能体", "Custom Agent")) + '</span>'
+          : globalAgentId
+            ? '<span class="agent-chip agent-chip-custom" data-tip-title="' + esc(tr("继承全局智能体 ID", "Inherited Global Agent ID")) + '" data-tip-val="' + esc(globalAgentId) + '">' + esc(tr("全局智能体", "Global Agent")) + '</span>'
+            : '<span class="agent-chip agent-chip-official" data-tip-title="' + esc(tr("官方默认智能体", "Official Default Agent")) + '" data-tip-val="' + esc(tr("当前未绑定自定义智能体，可在「更多 → 同步云端智能体」或行尾管理菜单一键绑定", "Using official default assistant; bind a custom coding agent via More → Sync Cloud Agents")) + '">' + esc(tr("官方智能体", "Official Agent")) + '</span>';
       const proxyChipHtml = s.maskedProxy
         ? '<span class="agent-chip agent-chip-proxy" data-tip-title="' + esc(tr("独立出口代理", "Dedicated Proxy")) + '" data-tip-val="' + esc(s.maskedProxy) + '">' + esc(tr("独立代理", "Proxy")) + '</span>'
         : "";
@@ -1100,8 +1103,9 @@ export const DASHBOARD_CLIENT_CORE_SCRIPT = `    function applyTheme(t) {
         '</div>';
     };
     const buildCompactQuotaHtml = (s, isSyncing) => {
-      if (isSyncing) {
-        const isRecheck = typeof activeCredBatch === "object" && activeCredBatch && activeCredBatch.kind === "recheck";
+      const batchKind = typeof activeCredBatch === "object" && activeCredBatch ? activeCredBatch.kind : "";
+      if (isSyncing && batchKind !== "agents") {
+        const isRecheck = batchKind === "recheck";
         return '<div style="display:inline-flex;align-items:center;gap:6px;font-size:11.5px;color:var(--fg-muted);"><span class="inline-spin"></span><span>' + esc(isRecheck ? tr("正在重测连通...", "Checking health...") : tr("正在同步额度...", "Syncing quota...")) + '</span></div>';
       }
       const q = s.quota || {};
