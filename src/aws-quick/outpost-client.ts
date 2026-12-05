@@ -1,6 +1,7 @@
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { QUICK_APP_VERSION, QUICK_DESKTOP_USER_AGENT } from './oauth-client.js';
 import { assertSafeWsHost } from './outpost-singleton.js';
@@ -77,10 +78,23 @@ export class OutpostHandle {
     const child = spawn(agentPath, ['--outpost-only', '--manifest', 'desktop', '--port', String(port)], {
       stdio: ['pipe', 'pipe', 'pipe'],
       env: {
-        HOME: process.env.HOME || '',
-        PATH: `${process.env.PATH || ''}:/usr/bin:/bin`,
-        USER: process.env.USER || '',
-        TMPDIR: process.env.TMPDIR || '/tmp',
+        HOME: process.env.HOME || process.env.USERPROFILE || os.homedir(),
+        PATH: process.platform === 'win32'
+          ? process.env.PATH || process.env.Path || ''
+          : `${process.env.PATH || ''}${path.delimiter}/usr/bin${path.delimiter}/bin`,
+        USER: process.env.USER || process.env.USERNAME || '',
+        TMPDIR: process.env.TMPDIR || os.tmpdir(),
+        ...(process.platform === 'win32'
+          ? {
+              USERPROFILE: process.env.USERPROFILE || os.homedir(),
+              USERNAME: process.env.USERNAME || '',
+              SystemRoot: process.env.SystemRoot || 'C:\\Windows',
+              TEMP: process.env.TEMP || os.tmpdir(),
+              TMP: process.env.TMP || os.tmpdir(),
+              ...(process.env.APPDATA ? { APPDATA: process.env.APPDATA } : {}),
+              ...(process.env.LOCALAPPDATA ? { LOCALAPPDATA: process.env.LOCALAPPDATA } : {}),
+            }
+          : {}),
         LANG: process.env.LANG || 'en_US.UTF-8',
         PYTHONUTF8: '1',
         QUICKWORK_BUILD_STAGE: 'prod',
