@@ -653,6 +653,11 @@ export class StreamingToolCallFilter {
             deltaOut += ch;
           } else if (ch === "}") {
             call.argsDepth -= 1;
+            // Drop unclosed "[" so bracketStack stays in sync with argsDepth.
+            while (call.bracketStack.length > 0 && call.bracketStack[call.bracketStack.length - 1] === "[") {
+              call.bracketStack.pop();
+              call.expectingKeyStack.pop();
+            }
             if (call.bracketStack.length > 0 && call.bracketStack[call.bracketStack.length - 1] === "{") {
               call.bracketStack.pop();
               call.expectingKeyStack.pop();
