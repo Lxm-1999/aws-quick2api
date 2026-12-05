@@ -16,6 +16,7 @@ import type {
   ExecutionLaneTurnHandle,
 } from "./execution-lanes.js";
 import { buildFastClientToolPromptReminder } from "./tool-bridge.js";
+import type { NormalizedTool } from "./types.js";
 
 /**
  * Task-lane thread derivation (`quick-opus55` over the existing WebSocket transport).
@@ -66,8 +67,6 @@ export interface TaskLanePlan {
   ephemeral: boolean;
   /** True => active tool list matches the previous turn on this thread (skip resending full customPrompt). */
   toolSignatureUnchanged: boolean;
-  /** True => system prompt hash differs from the one this thread was last sent (must re-send full customPrompt). */
-  systemPromptChanged: boolean;
   /** How many assistant turns the upstream thread is expected to hold after this turn. */
   expectedNextPriorTurns: number;
   /** Registry global generation captured at plan time (fences late `markCompleted` after global reset/retireAll). */
@@ -83,8 +82,6 @@ interface ThreadState {
   expectedNextPriorTurns: number;
   expectedPrefixHashes?: ReadonlySet<string>;
   toolSignature?: string;
-  /** Full hash of the system prompt the thread was last sent; a change forces a full re-send on the next turn. */
-  fullSystemPromptHash?: string;
   updatedAt: number;
   accountKey?: string;
   retireMeta?: unknown;
@@ -106,11 +103,6 @@ export interface TaskLanePlanParams {
    * share an upstream thread even when their conversations open with the same message.
    */
   systemPromptHash?: string;
-  /**
-   * Hash of the whole effective `customPrompt`. Not part of the key: when it differs from the one the
-   * thread last received, the next turn stays incremental but re-sends the full prompt.
-   */
-  fullSystemPromptHash?: string;
   /** Sorted active client tool-name signature (detects mid-conversation tool list changes). */
   toolSignature?: string;
   /** Incognito/stateless mode: never reuse a thread, never send incremental. */
@@ -304,7 +296,6 @@ export class TaskLaneRegistry {
         incremental: false,
         ephemeral: true,
         toolSignatureUnchanged: false,
-        systemPromptChanged: false,
         expectedNextPriorTurns: priorTurns + 1,
         generation: gen,
         accountGeneration: acctGen,
@@ -343,9 +334,6 @@ export class TaskLaneRegistry {
         incremental: true,
         ephemeral: false,
         toolSignatureUnchanged,
-        systemPromptChanged: Boolean(
-          params.fullSystemPromptHash && state.fullSystemPromptHash !== params.fullSystemPromptHash,
-        ),
         expectedNextPriorTurns: priorTurns + 1,
         generation: gen,
         accountGeneration: this.getAccountGeneration(state.accountKey),
@@ -366,7 +354,6 @@ export class TaskLaneRegistry {
       threadId,
       expectedNextPriorTurns: priorTurns + 1,
       toolSignature: params.toolSignature,
-      fullSystemPromptHash: params.fullSystemPromptHash,
       updatedAt: now,
       accountKey: params.accountKey,
       retireMeta: params.retireMeta,
@@ -379,7 +366,6 @@ export class TaskLaneRegistry {
       incremental: false,
       ephemeral: false,
       toolSignatureUnchanged: false,
-      systemPromptChanged: false,
       expectedNextPriorTurns: priorTurns + 1,
       generation: gen,
       accountGeneration: acctGen,
@@ -401,8 +387,6 @@ export class TaskLaneRegistry {
     toolSignature?: string,
     now = Date.now(),
     expectedAccountGeneration?: number,
-    /** Full hash of the prompt actually sent on this turn; omitted keeps the thread's previous value. */
-    fullSystemPromptHash?: string,
   ): boolean {
     if (expectedGeneration !== this.generation) return false;
     if (!nextPrefixHashes.length) return false;
@@ -420,7 +404,6 @@ export class TaskLaneRegistry {
       expectedNextPriorTurns: priorTurns + 1,
       expectedPrefixHashes: new Set(nextPrefixHashes),
       toolSignature: toolSignature ?? prev.toolSignature,
-      fullSystemPromptHash: fullSystemPromptHash ?? prev.fullSystemPromptHash,
       updatedAt: now,
       accountKey: prev.accountKey,
       retireMeta: prev.retireMeta,
@@ -575,6 +558,39 @@ function buildToolSignature(tools: readonly { name: string }[]): string {
 }
 
 /**
+ * Decides what the task lane sends as the prompt for one turn.
+ *
+ * - Cold turn, or a tool list that changed since the thread was last used: the whole prompt, so the
+ *   thread gets the client's instructions and the current schemas.
+ * - Incremental turn with client tools: the thread already holds the instructions and schemas, so
+ *   only the formatting reminder plus the `role: "system"` notices this turn brought (token budget,
+ *   changed working directory, todo reminder). Re-sending the whole prompt would carry every earlier
+ *   notice again and grow with the conversation.
+ * - Incremental turn without tools: nothing, as before.
+ */
+export function resolveTaskLanePrompt(params: {
+  customPrompt: string | null;
+  incremental: boolean;
+  toolSignatureUnchanged: boolean;
+  hasActiveClientTools: boolean;
+  tools: readonly NormalizedTool[];
+  perTurnSystemNotice?: string;
+}): { customPrompt: string | null; inlineCustomPromptMode?: "caller_context" | "raw" } {
+  if (!params.customPrompt) return { customPrompt: null };
+  if (!params.incremental || (params.hasActiveClientTools && !params.toolSignatureUnchanged)) {
+    return { customPrompt: params.customPrompt, inlineCustomPromptMode: "caller_context" };
+  }
+  if (!params.hasActiveClientTools) return { customPrompt: null };
+  const compactReminder = buildFastClientToolPromptReminder(params.tools);
+  if (!compactReminder) return { customPrompt: null };
+  const notice = params.perTurnSystemNotice?.trim();
+  return {
+    customPrompt: notice ? `${compactReminder}\n\n${notice}` : compactReminder,
+    inlineCustomPromptMode: "raw",
+  };
+}
+
+/**
  * Self-contained pluggable strategy for the Opus 5.5 `task_stream` lane.
  * Unregistering this strategy (or setting `taskLaneEnabled=false` at runtime) cleanly
  * reverts the gateway to the standard `cloud` lane with zero side effects.
@@ -683,7 +699,6 @@ export class TaskLaneStrategy implements ExecutionLaneStrategy {
           ? hashSystemPromptForTaskLane(input.customPrompt)
           : hashSystemPromptForTaskLane(input.turn.systemPromptStable ?? input.customPrompt)
         : "";
-      const promptFullHash = input.customPrompt ? hashSystemPromptForTaskLane(input.customPrompt) : undefined;
       const plan = this.registry.plan({
         anchorAgentId: anchor.agentId,
         conversationKey: input.turn.conversationKey,
@@ -691,7 +706,6 @@ export class TaskLaneStrategy implements ExecutionLaneStrategy {
         priorAssistantTurns: input.turn.priorAssistantTurns ?? 0,
         priorPrefixHash: input.turn.priorPrefixHash,
         systemPromptHash: promptKeyHash,
-        fullSystemPromptHash: promptFullHash,
         toolSignature,
         incognito: stateless,
         forceColdReplay: Boolean(input.forceColdReplay),
@@ -710,24 +724,14 @@ export class TaskLaneStrategy implements ExecutionLaneStrategy {
       // pass it as `customPrompt` with `inlineCustomPromptMode` so `finalizePromptChunksAndOutOfBandText`
       // reserves exact byte headroom and folds it directly into the FINAL WS message frame right
       // beside the user's latest turn.
-      let laneCustomPrompt: string | null = null;
-      let inlineCustomPromptMode: "caller_context" | "raw" | undefined;
-      if (input.customPrompt) {
-        if (
-          !plan.incremental ||
-          plan.systemPromptChanged ||
-          (input.hasActiveClientTools && !plan.toolSignatureUnchanged)
-        ) {
-          laneCustomPrompt = input.customPrompt;
-          inlineCustomPromptMode = "caller_context";
-        } else if (input.hasActiveClientTools) {
-          const compactReminder = buildFastClientToolPromptReminder(input.turn.tools);
-          if (compactReminder) {
-            laneCustomPrompt = compactReminder;
-            inlineCustomPromptMode = "raw";
-          }
-        }
-      }
+      const lanePrompt = resolveTaskLanePrompt({
+        customPrompt: input.customPrompt,
+        incremental: plan.incremental,
+        toolSignatureUnchanged: plan.toolSignatureUnchanged,
+        hasActiveClientTools: input.hasActiveClientTools,
+        tools: input.turn.tools,
+        perTurnSystemNotice: input.turn.systemPromptPerTurn,
+      });
 
       let released = false;
       let completed = false;
@@ -736,8 +740,8 @@ export class TaskLaneStrategy implements ExecutionLaneStrategy {
         threadId: plan.threadId,
         incremental: plan.incremental,
         allowTaskStreamScope: true,
-        customPrompt: laneCustomPrompt,
-        ...(inlineCustomPromptMode ? { inlineCustomPromptMode } : {}),
+        customPrompt: lanePrompt.customPrompt,
+        ...(lanePrompt.inlineCustomPromptMode ? { inlineCustomPromptMode: lanePrompt.inlineCustomPromptMode } : {}),
         overridePromptText: input.overridePromptText,
         onTurnCompleted: (nextPrefixHashes) => {
           completed = true;
@@ -751,9 +755,6 @@ export class TaskLaneStrategy implements ExecutionLaneStrategy {
               toolSignature,
               undefined,
               plan.accountGeneration,
-              // The thread now holds the prompt actually sent this turn: the full one, or whatever it
-              // held before when only the compact reminder went out.
-              laneCustomPrompt === input.customPrompt ? promptFullHash : undefined,
             );
           }
         },

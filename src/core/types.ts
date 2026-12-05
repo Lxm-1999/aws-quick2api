@@ -106,6 +106,12 @@ export interface ParsedProtocolTurn {
    * task lane can hash this for thread isolation without rotating on every turn.
    */
   systemPromptStable?: string;
+  /**
+   * The `role: "system"` notices that arrived with this turn (those after the last user/assistant
+   * message), such as a token budget or a changed working directory. A warm thread already holds the
+   * stable instructions, so an incremental turn only needs to send these.
+   */
+  systemPromptPerTurn?: string;
   /** Gateway-generated JSON/JSON-Schema constraint bridged from `response_format` / `text.format` / `output_config.format` (preserved even when `SANITIZE_CLIENT_SYSTEM_PROMPT=strip`). */
   structuredOutputPrompt?: string;
   fullTranscriptText: string;

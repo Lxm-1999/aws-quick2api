@@ -387,6 +387,8 @@ export function parseAnthropicMessagesRequest(
   // `role: "system"` messages before the first user/assistant message carry the client's instructions;
   // later ones are per-turn runtime notices (see `ParsedProtocolTurn.systemPromptStable`).
   const leadingSystemParts: string[] = [];
+  // Notices that arrived with this turn: the `role: "system"` messages after the last user/assistant one.
+  const perTurnSystemParts: string[] = [];
   let seenNonSystemMessage = false;
   const { customTools: tools, nativeSdkTools } = parseAnthropicTools(body.tools);
   const takenToolLowerNames = new Set(tools.map((t) => t.name.trim().toLowerCase()));
@@ -436,6 +438,7 @@ export function parseAnthropicMessagesRequest(
         const joined = parts.join("\n\n");
         midConversationSystemParts.push(joined);
         if (!seenNonSystemMessage) leadingSystemParts.push(joined);
+        if (msgIndex > lastNonSystemIndex) perTurnSystemParts.push(joined);
       }
       return;
     }
@@ -573,6 +576,7 @@ export function parseAnthropicMessagesRequest(
   const systemPrompt = combinedSystemParts.length > 0 ? combinedSystemParts.join("\n\n") : undefined;
   const stableSystemParts = [rawSystemPrompt, ...leadingSystemParts].filter((s): s is string => Boolean(s));
   const systemPromptStable = stableSystemParts.length > 0 ? stableSystemParts.join("\n\n") : undefined;
+  const systemPromptPerTurn = perTurnSystemParts.length > 0 ? perTurnSystemParts.join("\n\n") : undefined;
 
   const lastItem = items[items.length - 1];
   const hasAssistantPrefill = Boolean(
@@ -607,6 +611,7 @@ export function parseAnthropicMessagesRequest(
     ...(conversationKey ? { conversationKey } : {}),
     ...(systemPrompt ? { systemPrompt } : {}),
     ...(systemPromptStable ? { systemPromptStable } : {}),
+    ...(systemPromptPerTurn ? { systemPromptPerTurn } : {}),
     ...(structuredOutputPrompt ? { structuredOutputPrompt } : {}),
     fullTranscriptText,
     ...prefixHashes,
