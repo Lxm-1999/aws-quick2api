@@ -504,6 +504,12 @@ export const DASHBOARD_CLIENT_VIEWS_SCRIPT = `    // ==================== REQUES
         modelsCatalogCache = res.models || [];
         renderModelsTable();
         syncPgModelOptions();
+        if (selectedCkConnectId) {
+          const activeCk = clientKeysCache.find((k) => k.id === selectedCkConnectId);
+          if (activeCk) renderCkConnectSnippets(activeCk, ckRevealedCache[selectedCkConnectId] || "");
+        } else {
+          renderCkConnectSnippets(null, "");
+        }
         if (showToast) {
           notify(tr("已刷新上游模型目录（共 " + modelsCatalogCache.length + " 个模型）。", "Refreshed model catalog (" + modelsCatalogCache.length + " models)."));
         }
@@ -616,9 +622,17 @@ export const DASHBOARD_CLIENT_VIEWS_SCRIPT = `    // ==================== REQUES
     function renderCkConnectSnippets(ck, rawToken) {
       const originBase = location.origin + basePath;
       const keyStr = rawToken || tr("<请先创建或选择一把子密钥>", "<SELECT_OR_CREATE_SUB_KEY>");
+      const taskLaneOn = Boolean(lastConsoleData && lastConsoleData.settings && lastConsoleData.settings.taskLaneEnabled);
+      const liveEnabledModels = Array.isArray(modelsCatalogCache) && modelsCatalogCache.length
+        ? modelsCatalogCache.filter((m) => m.enabled).map((m) => m.id)
+        : (
+            taskLaneOn
+              ? ["quick-fast", "quick-balanced", "quick-balanced-think", "quick-smart", "quick-smart-think", "quick-opus55"]
+              : ["quick-fast", "quick-balanced", "quick-balanced-think", "quick-smart", "quick-smart-think"]
+          );
       const allowedList = ck && !ck.allowAllModels && (ck.allowedModels || []).length
-        ? ck.allowedModels
-        : ["quick-fast", "quick-balanced", "quick-balanced-think", "quick-smart", "quick-smart-think"];
+        ? (taskLaneOn ? ck.allowedModels : ck.allowedModels.filter((m) => m !== "quick-opus55"))
+        : liveEnabledModels;
       const sampleModel = allowedList[0] || "quick-balanced";
       if ($("ckConnectTitle")) {
         $("ckConnectTitle").textContent = ck
