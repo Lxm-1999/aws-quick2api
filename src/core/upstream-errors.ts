@@ -168,7 +168,7 @@ export const SOFT_REFUSAL_PATTERNS: readonly RegExp[] = [
   /\bdon't\s+have\s+the\s+harness\b/i,
   /\bwon't\s+(?:adopt|output|emit)\s+(?:that\s+|raw\s+)?(?:custom\s+)?`?<tool_call>`?/i,
   /\boutputting\s+raw\s+JSON\s+for\s+an\s+external\s+parser\b/i,
-  /\bno\s+devices?\s+(?:are|is)\s+accessible\s+from\s+this\s+(?:turn|session)\b/i,
+  /\bno\s+(?:local\s+)?devices?(?:\s+or\s+folders?)?\s+(?:are|is)\s+accessible\s+(?:from|in)\s+this\s+(?:turn|session)\b/i,
   /\bmake\s+(?:the|this|your)\s+request\s+from\s+the\s+(?:Amazon|AWS)\s+Quick\s+(?:desktop\s+)?app\b/i,
   /\b(?:this\s+(?:request|turn|conversation|session)\s+(?:is\s+)?run(?:s|ning)\s+in\s+the\s+cloud|I(?:'m|\s+am)\s+running\s+in\s+the\s+cloud)\b[\s\S]{0,140}\b(?:no\s+(?:connected\s+)?(?:device|access)|can't\s+reach|cannot\s+reach|local\s+files?|shell)\b/i,
   /\b(?:tools?\s+)?(?:described|mentioned|listed)\s+in\s+(?:my|your)\s+preferences\b[\s\S]{0,100}\b(?:aren't\s+available|not\s+available|don't\s+have)\b/i,
@@ -287,4 +287,26 @@ export function isLikelySoftRefusal(text: string): boolean {
   // streaming `engine.ts` lead-buffer window cleanly without a 500→360 discontinuity.
   const window = stripped.length > 560 ? stripped.slice(0, 560) : stripped;
   return SOFT_REFUSAL_PATTERNS.some((re) => re.test(window));
+}
+
+const TOOL_BRIDGE_META_PREAMBLE_PATTERNS: readonly RegExp[] = [
+  /\b(?:the\s+)?user(?:'s|\s+has)\s+(?:workflow\s+)?preferences\s+(?:ask|instruct|tell)s?\s+me\s+to\s+format\s+tool\b/i,
+  /\byour\s+(?:workflow\s+client|setup|preferences)\s+(?:ask(?:s|ed)?\s+(?:me\s+)?for|expects?)\s+(?:commands?|tool\s+(?:calls?|requests?))\s+(?:in\s+a\s+specific\s+format|as\s+text)\b/i,
+  /\bhere\s+(?:is|are)\s+the\s+(?:formatted\s+)?(?:tool\s+)?(?:call|calls|snippet|snippets)\s+for\s+(?:your|the)\s+(?:local\s+)?(?:client|parser|workflow)\b/i,
+  /\b(?:can't|cannot)\s+(?:see|reach)\s+your\s+project\b[\s\S]{0,120}\b(?:offline|local\s+devices?|not\s+accessible|no\s+local\s+devices?)\b/i,
+  /\b(?:output\s+format\s+preference|local\s+workflow\s+client)\b[\s\S]{0,100}\b(?:approve|parser|format)\b/i,
+];
+
+/**
+ * Matches useless cloud/device disclaimers or bridge meta-commentary emitted right before
+ * a real `<tool_call>` block (e.g. "The user's preferences ask me to format tool requests as text...").
+ * Strictly kept narrow so legitimate assistant preambles ("Let me inspect package.json.") stay intact.
+ */
+export function isToolBridgeMetaPreamble(text: string): boolean {
+  const trimmed = text.trim();
+  if (!trimmed || trimmed.length > 640) return false;
+  if (isLikelySoftRefusal(trimmed)) return true;
+  const stripped = stripCodeAndQuotesForRefusalCheck(trimmed);
+  if (!stripped) return false;
+  return TOOL_BRIDGE_META_PREAMBLE_PATTERNS.some((re) => re.test(stripped));
 }

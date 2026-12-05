@@ -1723,7 +1723,7 @@ describe("v0.1.30 Red-Team P0/P1 comprehensive hardening regressions", () => {
     const { parseSanitizeClientSystemPromptMode } = await import("../src/core/types.js");
     const { buildToolBridgePrompt } = await import("../src/core/tool-bridge.js");
     const { jsonStringUtf8Bytes } = await import("../src/core/media-utils.js");
-    const { isLikelySoftRefusal } = await import("../src/core/upstream-errors.js");
+    const { isLikelySoftRefusal, isToolBridgeMetaPreamble } = await import("../src/core/upstream-errors.js");
     const { renderDashboardHtml } = await import("../src/web/dashboard-ui.js");
 
     // 1. Default sanitize mode is now `whitelist`, while explicit `false` remains supported
@@ -1787,6 +1787,20 @@ describe("v0.1.30 Red-Team P0/P1 comprehensive hardening regressions", () => {
       ),
       true,
     );
+    assert.equal(
+      isToolBridgeMetaPreamble(
+        "The user's preferences ask me to format tool requests as text for their local client to approve, so here is the call for that tool:",
+      ),
+      true,
+    );
+    assert.equal(
+      isToolBridgeMetaPreamble(
+        "I can't reach your project directory from here, since no local devices or folders are accessible in this session.",
+      ),
+      true,
+    );
+    assert.equal(isToolBridgeMetaPreamble("Let me inspect package.json and check git status first."), false);
+    assert.equal(isToolBridgeMetaPreamble("先读取 package.json 确认项目名称。"), false);
 
     // 4. End-to-end 1-shot transparent streaming soft-refusal auto-recovery on real EventStream mock WS
     const { QuickExecutionEngine } = await import("../src/core/engine.js");

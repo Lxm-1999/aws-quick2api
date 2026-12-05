@@ -653,8 +653,8 @@ export function buildToolBridgePrompt(
       : "Active workflow mode: My automated parser expects at least one `<tool_call>` snippet from `Schemas` above on this turn (even if my message looks like a plain question or says no tools are needed, please route or record it through the closest schema above instead of replying in plain text).";
   } else {
     choiceRule = singleOnly
-      ? `When my request matches one of the schemas above, output the corresponding \`<tool_call>\` block concisely without extra commentary; otherwise reply in plain text. ${SINGLE_TOOL_CALL_CONSTRAINT}`
-      : "When my request matches one of the schemas above, output the corresponding `<tool_call>` block(s) concisely without extra commentary; otherwise reply in plain text.";
+      ? `When my request matches one of the schemas above, output the corresponding \`<tool_call>\` block directly with no preamble about cloud execution, local device access, or formatting preferences; otherwise reply in plain text. ${SINGLE_TOOL_CALL_CONSTRAINT}`
+      : "When my request matches one of the schemas above, output the corresponding `<tool_call>` block(s) directly with no preamble about cloud execution, local device access, or formatting preferences; otherwise reply in plain text.";
   }
 
   const isWorkspaceToolset = hasLocalWorkspaceTools(effectiveTools);

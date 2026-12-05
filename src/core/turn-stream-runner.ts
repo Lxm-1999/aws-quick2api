@@ -36,6 +36,7 @@ import {
 import type { StreamingUiTagSanitizer } from "./ui-tag-sanitizer.js";
 import {
   isLikelySoftRefusal,
+  isToolBridgeMetaPreamble,
   isPseudo200ContentFilterPrefix,
   isPseudo200ContentFilterText,
   isPseudo200UsageLimitPrefix,
@@ -729,8 +730,22 @@ export async function* runTurnStream(
   let hasEmittedToolCall = false;
 
   const flushBufferedTextBeforeToolCall = (): boolean => {
-    if (flushHijackGuardBuffer()) return true;
-    if (flushSoftRefusalGuardBuffer()) return true;
+    if (hijackGuardActive || hijackGuardBuf) {
+      if (hijackGuardBuf && isToolBridgeMetaPreamble(hijackGuardBuf)) {
+        hijackGuardActive = false;
+        hijackGuardBuf = "";
+      } else if (flushHijackGuardBuffer()) {
+        return true;
+      }
+    }
+    if (softRefusalGuardActive || softRefusalGuardBuf) {
+      if (softRefusalGuardBuf && isToolBridgeMetaPreamble(softRefusalGuardBuf)) {
+        softRefusalGuardActive = false;
+        softRefusalGuardBuf = "";
+      } else if (flushSoftRefusalGuardBuffer()) {
+        return true;
+      }
+    }
     if (usageLimitPrefixBuf || contentFilterPrefixBuf) {
       usageLimitChecked = true;
       contentFilterPrefixChecked = true;
