@@ -404,7 +404,7 @@ export async function buildPromptAndAttachmentsForTurn(
 
   const fileBanner =
     uploadedFileNames.length > 0
-      ? `[Attached file(s) in workspace: ${uploadedFileNames.map((n) => `\`${n}\``).join(", ")}. Read the attached file(s) to answer the user's request.]`
+      ? `[Attached file(s) included with this message: ${uploadedFileNames.map((n) => `\`${n}\``).join(", ")} (attached directly to this turn, not a path on the user's local machine). Read the attached file(s) directly to answer the user's request.]`
       : "";
   const combinedText = [omissionBanner, fileBanner, ...inlineDocTexts, rawPromptText?.trim() || ""]
     .filter(Boolean)
@@ -584,8 +584,8 @@ export async function finalizePromptChunksAndOutOfBandText(params: {
           !customPrompt.includes("explicitly attached to this turn")
         ) {
           customPrompt = customPrompt.replace(
-            "to execute locally.",
-            "to execute locally; read files explicitly attached to this turn directly when I ask about them.",
+            "for my local client to run.",
+            "for my local client; read files explicitly attached to this turn directly when I ask about them.",
           );
         }
       } catch (uploadErr) {

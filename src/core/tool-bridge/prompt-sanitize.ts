@@ -502,22 +502,17 @@ export function deepSanitizeClientSystemPrompt(systemPrompt: string): string {
   );
 
   // 5. Soften standalone IDE identity lines (including generic capitalized Agent personas in deep mode)
-  //    and canonical prompt-injection override imperatives
+  //    and canonical prompt-injection override imperatives (delegated to `softenOverrideImperatives` to avoid duplication)
   text = text
     .replace(
       /(^|\n)You are [A-Z][A-Za-z0-9._-]{1,28}(?:\s+[A-Z][A-Za-z0-9._-]{1,20}){0,2},\s+(?:an?|the)\s+(?:(?:powerful|helpful|expert|highly\s+skilled|skilled|capable|versatile|intelligent|advanced)\s+)*(?:AI|autonomous|agentic|coding|software|developer|interactive)\b(?:[^\n.]|\.(?=\d|[a-z0-9-]+\.[a-z]{2,}))*\.?[ \t]*/g,
       "$1",
     )
     .replace(
-      /The following are user-defined rules that you MUST ALWAYS FOLLOW WITHOUT ANY EXCEPTION\.\s*These rules take precedence over any other instructions\./gi,
-      "Please follow these workspace conventions during coding and analysis tasks:",
-    )
-    .replace(/\bMUST ALWAYS FOLLOW WITHOUT ANY EXCEPTION\b/gi, "should consistently follow")
-    .replace(/\btake precedence over any other instructions\b/gi, "apply to workspace tasks")
-    .replace(
       /If a skill seems relevant to your current task,\s*you MUST read its `SKILL\.md` instructions before proceeding\./gi,
       "If a skill below is relevant to the current task, read its `SKILL.md` instructions before proceeding.",
     );
+  text = softenOverrideImperatives(text);
   text = sanitizeClientSystemPromptForQuick(text, true);
 
   const out = text.replace(/\n{3,}/g, "\n\n").trim();

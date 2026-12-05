@@ -4519,7 +4519,7 @@ setInterval(() => {}, 10_000);
 
     // 1) Default Coding Agent instructions must stay brand-free, concise, and free of `<tool_call>` / fake local-workspace claims
     assert.ok(!/quick2api|external api client|local development workspace|user preferences|<tool_call>/i.test(DEFAULT_CODING_AGENT_INSTRUCTIONS));
-    assert.ok(DEFAULT_CODING_AGENT_INSTRUCTIONS.includes("software engineering assistant"));
+    assert.ok(DEFAULT_CODING_AGENT_INSTRUCTIONS.includes("helpful, precise assistant"));
 
     // 2) Light sanitizer stays 100% passthrough when hasTools=false, and covers Antigravity/ZCode when hasTools=true
     const rawUserPersona = "You are a cautious Rust financial systems architect.\n<guidelines>\nUse 2-space indentation.\n</guidelines>";
@@ -4590,6 +4590,7 @@ setInterval(() => {}, 10_000);
     const capturedChatFrames: Array<Record<string, unknown>> = [];
     const agentUpdates: Array<Record<string, unknown>> = [];
     let currentBridgeName = "Quick2API Bridge";
+    let currentBridgeDesc = "General software engineering and coding assistant.";
     let currentBridgePrompt = "You are a helpful AI assistant accessed via an external API client.";
 
     const wss = new WebSocketServer({ host: "127.0.0.1", port: 0 });
@@ -4621,7 +4622,7 @@ setInterval(() => {}, 10_000);
                   {
                     agentId: "arn:aws:quicksight:us-east-1:111:agent/legacy-bridge-99",
                     name: currentBridgeName,
-                    description: "General software engineering and coding assistant.",
+                    description: currentBridgeDesc,
                     systemPrompt: currentBridgePrompt,
                   },
                 ],
@@ -4638,6 +4639,7 @@ setInterval(() => {}, 10_000);
         } else if (fType === "update_chat_agent_config") {
           agentUpdates.push(payload);
           if (typeof payload.name === "string") currentBridgeName = payload.name;
+          if (typeof payload.description === "string") currentBridgeDesc = payload.description;
           if (typeof payload.instructions === "string") currentBridgePrompt = payload.instructions;
           sock.send(encodeMockCloudOut({ type: "agent_draft_saved", payload: { agent_id: payload.agent_id } }));
         } else if (fType === "publish_agent_draft") {
@@ -10131,9 +10133,10 @@ setInterval(() => {}, 10_000);
     assert.equal(isLikelySoftRefusal("我是 QuickSort 库的维护者，已帮你修好排序边界。"), false);
     assert.equal(isLikelySoftRefusal("已修改 src/config.ts 里的超时配置为 5000ms。"), false);
 
-    // 4b) Incremental warm OOB for tool-enabled sessions (e.g. Sonnet >46.5KB tool_result) preserves filename & current-turn label
+    // 4b) Incremental warm OOB for tool-enabled sessions hides temp filename to prevent client Read misfires while keeping current-turn label
     const oobIncTools = buildOutOfBandContextPrompt("b".repeat(8000), "conversation_context_inc.txt", 1200, true, undefined, true);
-    assert.ok(oobIncTools.includes("conversation_context_inc.txt"), "warm incremental tool_result OOB must preserve attachment filename");
+    assert.ok(!oobIncTools.includes("conversation_context_inc.txt"), "warm incremental tool_result OOB must hide temp filename when client tools are active");
+    assert.ok(oobIncTools.includes("not a file on the user's local machine"));
     assert.ok(!oobIncTools.includes("Earlier transcript archive"), "warm incremental tool_result must not be mislabeled as earlier archive");
 
     // 4c) Parallel tool call `[call_id=...]` correlation & array rejection in formatHistoryToolCall

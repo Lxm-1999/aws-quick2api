@@ -1230,8 +1230,8 @@ describe("v0.1.30 Red-Team P0/P1 comprehensive hardening regressions", () => {
     assert.ok(promptAuto.includes('"name":"client_web-search"'), "web-search must be aliased to client_web-search outbound");
     assert.ok(promptAuto.includes('"name":"Read"'), "non-colliding tools must remain unchanged");
     assert.ok(!promptAuto.includes('"name":"WebSearch"'), "raw WebSearch must not appear in outbound Schemas");
-    assert.ok(promptAuto.includes("caller workflow context"), "pure-positive client-persona disclaimer must be included");
-    assert.ok(promptAuto.includes("keep your own identity"), "disclaimer must affirm model identity without strong-negation triggers");
+    assert.ok(promptAuto.includes("describing itself to its default model"), "pure-positive client-persona disclaimer must be included");
+    assert.ok(promptAuto.includes("does not change who you are"), "disclaimer must affirm model identity without strong-negation triggers");
 
     // 2. Forced tool_choice aliases BOTH Schemas and choiceRule consistently
     const promptForced = buildToolBridgePrompt(clientTools, { type: "tool", name: "WebSearch" });

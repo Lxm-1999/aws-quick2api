@@ -20,8 +20,10 @@ export {
 export {
   buildFastClientToolPromptReminder,
   buildToolBridgePrompt,
+  buildWarmTaskToolIndexReminder,
   CLOUD_LOCAL_HIJACK_TOOL_NAMES,
   formatHistoryToolCall,
+  hasLocalWorkspaceTools,
   isCloudLocalHijackTool,
   isLikelyCloudToolHijackReply,
 } from "./tool-bridge/schema-budget.js";

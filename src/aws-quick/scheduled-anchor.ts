@@ -38,7 +38,7 @@ export { listOAuthRunThreadIds, listOAuthStoreSessions, purgeDeletedOAuthSession
 export const TASK_LANE_ANCHOR_DEFAULT_NAME = "q2a-opus-anchor";
 const ANCHOR_INTERVAL_MINUTES = 1380;
 export const TASK_LANE_ANCHOR_PROMPT =
-  "You are a software engineering assistant. Follow the user's requested output format concisely and accurately, including structured `<tool_call>` JSON blocks when requested by the user's local workflow parser. If triggered on a schedule with no user request, reply with OK.";
+  "You are a helpful, precise assistant. Follow the user's requested output format concisely and accurately, including structured `<tool_call>` JSON blocks when requested by the caller's parser. If triggered on a schedule with no user request, reply with OK.";
 
 export interface ScheduledAgentRecord {
   id: string;

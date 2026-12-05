@@ -13,9 +13,11 @@ import type {
   ExecutionLanePrepareInput,
   ExecutionLaneRuntimeConfig,
   ExecutionLaneStrategy,
+  ExecutionLaneTurnCompletedMeta,
   ExecutionLaneTurnHandle,
 } from "./execution-lanes.js";
-import { buildFastClientToolPromptReminder } from "./tool-bridge.js";
+import { buildWarmTaskToolIndexReminder } from "./tool-bridge.js";
+import { isLikelySoftRefusal } from "./upstream-errors.js";
 
 /**
  * Task-lane thread derivation (`quick-opus55` over the existing WebSocket transport).
@@ -46,6 +48,7 @@ export const TASK_LANE_ANCHOR_PREFIX = "scheduled-";
 const MAX_TURNS_PER_THREAD = 200;
 const DEFAULT_MAX_ENTRIES = 4096;
 const DEFAULT_IDLE_TTL_MS = 30 * 60_000;
+const DEFAULT_TOOL_SPEC_EVERY = 6;
 
 export interface RetiredTaskThread {
   key: string;
@@ -66,6 +69,8 @@ export interface TaskLanePlan {
   ephemeral: boolean;
   /** True => active tool list matches the previous turn on this thread (skip resending full customPrompt). */
   toolSignatureUnchanged: boolean;
+  /** True => re-inject full `<caller_context>` tool spec on this turn (cold, signature changed, periodic cadence, or prior turn drifted). */
+  needsToolSpecRefresh: boolean;
   /** How many assistant turns the upstream thread is expected to hold after this turn. */
   expectedNextPriorTurns: number;
   /** Registry global generation captured at plan time (fences late `markCompleted` after global reset/retireAll). */
@@ -81,6 +86,8 @@ interface ThreadState {
   expectedNextPriorTurns: number;
   expectedPrefixHashes?: ReadonlySet<string>;
   toolSignature?: string;
+  turnsSinceToolSpec: number;
+  drifted?: boolean;
   updatedAt: number;
   accountKey?: string;
   retireMeta?: unknown;
@@ -112,6 +119,18 @@ export interface TaskLanePlanParams {
   now?: number;
   /** Optional idle TTL override (ms). Defaults to `getTaskLaneIdleTtlMs()`. */
   idleTtlMs?: number;
+  /** Optional override for periodic full tool-spec refresh cadence (turns). Defaults to `getTaskLaneToolSpecEvery()`. */
+  toolSpecEvery?: number;
+}
+
+/** Re-inject full tool schemas on stateful task-lane threads every N turns (`0` disables periodic refresh). Default: 6. */
+export function getTaskLaneToolSpecEvery(): number {
+  const raw = process.env.TASK_LANE_TOOL_SPEC_EVERY;
+  if (!raw || !raw.trim()) return DEFAULT_TOOL_SPEC_EVERY;
+  const parsed = Number.parseInt(raw.trim(), 10);
+  if (!Number.isFinite(parsed)) return DEFAULT_TOOL_SPEC_EVERY;
+  if (parsed <= 0) return 0;
+  return Math.max(1, Math.min(50, parsed));
 }
 
 /** Whether the task lane reuses `scheduled-*` threads independently of global `INCOGNITO`. Default: true. */
@@ -280,6 +299,7 @@ export class TaskLaneRegistry {
         incremental: false,
         ephemeral: true,
         toolSignatureUnchanged: false,
+        needsToolSpecRefresh: true,
         expectedNextPriorTurns: priorTurns + 1,
         generation: gen,
         accountGeneration: acctGen,
@@ -312,12 +332,18 @@ export class TaskLaneRegistry {
         params.toolSignature !== undefined &&
         state.toolSignature !== undefined &&
         params.toolSignature === state.toolSignature;
+      const specEvery = params.toolSpecEvery ?? getTaskLaneToolSpecEvery();
+      const needsToolSpecRefresh =
+        !toolSignatureUnchanged ||
+        Boolean(state.drifted) ||
+        (specEvery > 0 && state.turnsSinceToolSpec >= specEvery);
       return {
         key,
         threadId: state.threadId,
         incremental: true,
         ephemeral: false,
         toolSignatureUnchanged,
+        needsToolSpecRefresh,
         expectedNextPriorTurns: priorTurns + 1,
         generation: gen,
         accountGeneration: this.getAccountGeneration(state.accountKey),
@@ -338,6 +364,8 @@ export class TaskLaneRegistry {
       threadId,
       expectedNextPriorTurns: priorTurns + 1,
       toolSignature: params.toolSignature,
+      turnsSinceToolSpec: 0,
+      drifted: false,
       updatedAt: now,
       accountKey: params.accountKey,
       retireMeta: params.retireMeta,
@@ -350,6 +378,7 @@ export class TaskLaneRegistry {
       incremental: false,
       ephemeral: false,
       toolSignatureUnchanged: false,
+      needsToolSpecRefresh: true,
       expectedNextPriorTurns: priorTurns + 1,
       generation: gen,
       accountGeneration: acctGen,
@@ -371,6 +400,7 @@ export class TaskLaneRegistry {
     toolSignature?: string,
     now = Date.now(),
     expectedAccountGeneration?: number,
+    toolSpecMeta?: { sentFullToolSpec?: boolean; drifted?: boolean },
   ): boolean {
     if (expectedGeneration !== this.generation) return false;
     if (!nextPrefixHashes.length) return false;
@@ -383,11 +413,16 @@ export class TaskLaneRegistry {
       return false;
     }
     const priorTurns = Number.isFinite(priorAssistantTurns) ? Math.max(0, Math.trunc(priorAssistantTurns)) : 0;
+    const nextTurnsSinceToolSpec = toolSpecMeta?.sentFullToolSpec
+      ? 1
+      : (prev.turnsSinceToolSpec ?? 0) + 1;
     const updated: ThreadState = {
       threadId,
       expectedNextPriorTurns: priorTurns + 1,
       expectedPrefixHashes: new Set(nextPrefixHashes),
       toolSignature: toolSignature ?? prev.toolSignature,
+      turnsSinceToolSpec: nextTurnsSinceToolSpec,
+      drifted: Boolean(toolSpecMeta?.drifted),
       updatedAt: now,
       accountKey: prev.accountKey,
       retireMeta: prev.retireMeta,
@@ -665,18 +700,22 @@ export class TaskLaneStrategy implements ExecutionLaneStrategy {
       // beside the user's latest turn.
       let laneCustomPrompt: string | null = null;
       let inlineCustomPromptMode: "caller_context" | "raw" | undefined;
+      let sentFullToolSpec = false;
       if (input.customPrompt) {
-        if (!plan.incremental || (input.hasActiveClientTools && !plan.toolSignatureUnchanged)) {
+        if (!plan.incremental || (input.hasActiveClientTools && plan.needsToolSpecRefresh)) {
           laneCustomPrompt = input.customPrompt;
           inlineCustomPromptMode = "caller_context";
+          sentFullToolSpec = true;
         } else if (input.hasActiveClientTools) {
-          const compactReminder = buildFastClientToolPromptReminder(input.turn.tools);
+          const compactReminder = buildWarmTaskToolIndexReminder(input.turn.tools);
           if (compactReminder) {
             laneCustomPrompt = compactReminder;
             inlineCustomPromptMode = "raw";
           }
         }
       }
+
+      const hadToolResults = input.turn.trailingToolResults.length > 0;
 
       let released = false;
       let completed = false;
@@ -688,9 +727,17 @@ export class TaskLaneStrategy implements ExecutionLaneStrategy {
         customPrompt: laneCustomPrompt,
         ...(inlineCustomPromptMode ? { inlineCustomPromptMode } : {}),
         overridePromptText: input.overridePromptText,
-        onTurnCompleted: (nextPrefixHashes) => {
+        onTurnCompleted: (nextPrefixHashes, meta?: ExecutionLaneTurnCompletedMeta) => {
           completed = true;
           if (!plan.ephemeral) {
+            const emittedCount = meta?.emittedToolCallsCount ?? 0;
+            const respText = meta?.responseText || "";
+            const drifted =
+              input.hasActiveClientTools &&
+              emittedCount === 0 &&
+              (hadToolResults ||
+                /<tool_call>|client_tool_call/i.test(respText) ||
+                isLikelySoftRefusal(respText));
             this.registry.markCompleted(
               plan.key,
               plan.threadId,
@@ -700,6 +747,7 @@ export class TaskLaneStrategy implements ExecutionLaneStrategy {
               toolSignature,
               undefined,
               plan.accountGeneration,
+              { sentFullToolSpec, drifted },
             );
           }
         },

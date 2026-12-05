@@ -26,9 +26,7 @@ function upgradeRoutedHeaderExact(thinking: string, actualModel: string): string
     const nlIdx = thinking.indexOf("\n");
     const firstLine = nlIdx >= 0 ? thinking.slice(0, nlIdx) : thinking;
     const rest = nlIdx >= 0 ? thinking.slice(nlIdx) : "";
-    const updatedFirst = firstLine.includes(" · rephrased")
-      ? firstLine.replace(" · rephrased", ` · ${exactTag} · rephrased`)
-      : `${firstLine} · ${exactTag}`;
+    const updatedFirst = `${firstLine} · ${exactTag}`;
     return `${updatedFirst}${rest}`;
   }
   return thinking;

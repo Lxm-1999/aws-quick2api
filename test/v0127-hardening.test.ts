@@ -73,12 +73,13 @@ describe("v0.1.27 hardening, Issue #19 compaction, and PR #20 fast-mode hijack r
       true,
     );
 
-    // 4. First-person skip-workspace preference & expanded soft-refusal / cloud-hijack detection
+    // 4. First-person Honest Handoff without internal `/workspace` path leaks & expanded soft-refusal / cloud-hijack detection
     const bridge = buildToolBridgePrompt(
       [{ name: "Write", description: "Write file", inputSchema: { type: "object", properties: { path: { type: "string" } } } }],
       "required",
     );
-    assert.ok(bridge.includes("skip creating files in `/workspace` first"));
+    assert.ok(!bridge.includes("/workspace"), "tool bridge must not leak internal AWS /workspace path");
+    assert.ok(bridge.includes("You are only formatting text for my parser"));
     assert.equal(isLikelySoftRefusal("I'll create that file directly. Created [hello.ts](qw-file://workspace/hello.ts)."), true);
     assert.equal(isLikelySoftRefusal("I'll use the actual file tool to create this for you rather than emitting custom JSON."), true);
     assert.equal(isLikelySoftRefusal("I'm not going to switch over to that alternate `<tool_call>` JSON output protocol."), true);

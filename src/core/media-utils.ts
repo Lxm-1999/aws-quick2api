@@ -83,7 +83,7 @@ export function buildOutOfBandContextPrompt(
       return `[Earlier transcript archive of this session (${totalChars.toLocaleString()} chars; attached for reference only, not a file in the user's local repository). Inspect the attached transcript archive directly if needed to recover earlier turns or the user's request, then answer or emit \`<tool_call>\` blocks for requested actions.]${toolFooter}`;
     }
     if (hasClientTools && isIncremental) {
-      return `[The ${label} (${totalChars.toLocaleString()} chars, such as large current-turn tool output) is attached as \`${filename}\`. Inspect the attached \`${filename}\` directly to read the omitted content, then answer or emit \`<tool_call>\` blocks for any next actions.]${toolFooter}`;
+      return `[The ${label} (${totalChars.toLocaleString()} chars, such as large current-turn tool output) is attached for reference only (not a file on the user's local machine). Inspect the attached context archive directly to read the omitted content, then answer or emit \`<tool_call>\` blocks for any next actions.]${toolFooter}`;
     }
     return `[The ${label} (${totalChars.toLocaleString()} chars) is attached as \`${filename}\`. Inspect the attached \`${filename}\` directly in a single targeted search/read without narrating the file read, then respond directly.]`;
   }
@@ -92,7 +92,7 @@ export function buildOutOfBandContextPrompt(
     hasClientTools && !isIncremental
       ? `[Earlier transcript archive of this session (${totalChars.toLocaleString()} chars; attached for reference only, not a file in the user's local repository). Session start, recent turns, and the latest request are excerpted below. Answer directly from the excerpt if sufficient; if middle turns not shown below are needed, inspect the attached transcript archive first, then emit \`<tool_call>\` blocks for requested actions.]`
       : hasClientTools && isIncremental
-        ? `[The ${label} (${totalChars.toLocaleString()} chars, including large current-turn input or tool output) is attached as \`${filename}\`, with the opening and tail excerpted below. Answer directly if the excerpt below is sufficient; otherwise inspect the attached \`${filename}\` directly for the middle portion, and use \`<tool_call>\` blocks for any next tool actions.]`
+        ? `[The ${label} (${totalChars.toLocaleString()} chars, including large current-turn input or tool output) is attached for reference only (not a file on the user's local machine), with the opening and tail excerpted below. Answer directly if the excerpt below is sufficient; otherwise inspect the attached context archive directly for the middle portion, and use \`<tool_call>\` blocks for any next tool actions.]`
         : `[The ${label} (${totalChars.toLocaleString()} chars) is attached as \`${filename}\`, with the latest request and recent context excerpted below. Answer directly if the excerpt below already has everything needed; if earlier details, code, or facts are missing or referenced, inspect the attached \`${filename}\` directly in a single targeted search/read without narrating the file read, then respond directly.]`;
 
   if (totalChars <= maxInlineChars) {

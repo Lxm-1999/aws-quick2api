@@ -23,6 +23,11 @@ export interface ExecutionLanePrepareInput {
   runtimeConfig?: ExecutionLaneRuntimeConfig;
 }
 
+export interface ExecutionLaneTurnCompletedMeta {
+  emittedToolCallsCount?: number;
+  responseText?: string;
+}
+
 /**
  * Per-turn lifecycle handle returned by an `ExecutionLaneStrategy`.
  * Keeps `QuickExecutionEngine` completely agnostic of lane-specific internals.
@@ -41,7 +46,7 @@ export interface ExecutionLaneTurnHandle {
   readonly inlineCustomPromptMode?: "caller_context" | "raw";
   readonly overridePromptText?: string;
   onResolvedModel?(modelId: string): void;
-  onTurnCompleted?(nextPrefixHashes: string[]): void;
+  onTurnCompleted?(nextPrefixHashes: string[], meta?: ExecutionLaneTurnCompletedMeta): void;
   onTurnError?(err: unknown): void;
   onTurnFinally?(): void;
 }

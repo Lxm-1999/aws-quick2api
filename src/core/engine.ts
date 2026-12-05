@@ -61,6 +61,7 @@ import {
   buildToolBridgePrompt,
   deepSanitizeClientSystemPrompt,
   extractWhitelistClientSystemPrompt,
+  hasLocalWorkspaceTools,
   StreamingToolCallFilter,
 } from "./tool-bridge.js";
 import {
@@ -1683,7 +1684,7 @@ export class QuickExecutionEngine {
     const toolBridgePrompt = buildToolBridgePrompt(turn.tools, turn.toolChoice, {
       compactForCustomAgent: hasCustomAgent,
       preferClientToolsOverWorkspace: true,
-      preferLocalToolsStrictly: true,
+      preferLocalToolsStrictly: selection.agentMode === "fast" && hasLocalWorkspaceTools(turn.tools),
       hasTurnAttachments: hasNonInlineableFiles || (turn.images?.length ?? 0) > 0,
       ...(disableParallelToolUse ? { disableParallelToolUse: true } : {}),
       ...(effectiveSysPromptWireBytes > 0 ? { systemPromptBytes: effectiveSysPromptWireBytes } : {}),
@@ -2658,8 +2659,8 @@ export class QuickExecutionEngine {
         onExecMeta?.({ ...buildBaseExecMeta(), resolvedModel: modelId });
         laneHandle?.onResolvedModel?.(modelId);
       },
-      onTurnCompleted: (nextPrefixHashes) => {
-        laneHandle?.onTurnCompleted?.(nextPrefixHashes);
+      onTurnCompleted: (nextPrefixHashes, meta) => {
+        laneHandle?.onTurnCompleted?.(nextPrefixHashes, meta);
       },
       webSearchEnabled: this.webSearchEnabled,
       usageTracker: this.usageTracker,

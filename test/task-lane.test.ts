@@ -21,7 +21,15 @@ import {
   resolveKnownModelId,
   resolveModelSelection,
 } from "../src/services/model-catalog.js";
-import { StreamingToolCallFilter, formatHistoryToolCall } from "../src/core/tool-bridge.js";
+import {
+  buildToolBridgePrompt,
+  buildWarmTaskToolIndexReminder,
+  formatHistoryToolCall,
+  hasLocalWorkspaceTools,
+  StreamingToolCallFilter,
+} from "../src/core/tool-bridge.js";
+import { defaultPromptPipeline } from "../src/core/prompt-pipeline.js";
+import { buildOutOfBandContextPrompt } from "../src/core/media-utils.js";
 import {
   TASK_LANE_ANCHOR_PROMPT,
   selectExpiredOrphanAnchorRunIds,
@@ -848,5 +856,127 @@ describe("task lane thread derivation", () => {
       `scheduled-${ANCHOR}--1111222233334444`,
       "scheduled-task-dead0001--6a049516",
     ]);
+  });
+
+  it("prompt polish: removes /workspace leak, separates workspace vs business API framing, disambiguates tools+json, and hides incremental OOB filename", () => {
+    const wsTools = [
+      { name: "Bash", description: "Run shell", inputSchema: { type: "object", properties: { command: { type: "string" } }, required: ["command"] } },
+      { name: "Read", description: "Read file", inputSchema: { type: "object", properties: { file_path: { type: "string" } }, required: ["file_path"] } },
+    ];
+    const bizTools = [
+      { name: "get_order_status", description: "Lookup order", inputSchema: { type: "object", properties: { order_id: { type: "string" } }, required: ["order_id"] } },
+    ];
+
+    assert.equal(hasLocalWorkspaceTools(wsTools), true);
+    assert.equal(hasLocalWorkspaceTools(bizTools), false);
+
+    const wsBridge = buildToolBridgePrompt(wsTools, "auto", { preferLocalToolsStrictly: false });
+    assert.ok(!wsBridge.includes("/workspace"), "must not leak internal AWS /workspace path");
+    assert.ok(!wsBridge.includes("Local scope note:"), "non-fast models must not carry redundant fastPriorityLine");
+    assert.ok(wsBridge.includes("inspect them with the matching `<tool_call>` tools first"), "workspace auto mode must include proactive lookup nudge");
+
+    const bizBridge = buildToolBridgePrompt(bizTools, "auto", { preferLocalToolsStrictly: true });
+    assert.ok(!bizBridge.includes("/workspace"));
+    assert.ok(!bizBridge.includes("Local scope note:"), "business API tools must never trigger repository/local scope note");
+    assert.ok(!bizBridge.includes("Repository files"), "business API tools must not mention repository files");
+    assert.ok(bizBridge.includes("external workflow script"), "business API tools must use neutral external workflow framing");
+
+    // tools + response_format coexistence disambiguation
+    const pipeOut = defaultPromptPipeline.run({
+      rawSystemPrompt: "You are a support assistant.",
+      structuredOutputPrompt: "## Structured JSON Output Requirement\nOutput a single valid JSON object.",
+      toolBridgePrompt: bizBridge,
+      sanitizeMode: "whitelist",
+      hasActiveClientTools: true,
+    });
+    assert.ok(
+      pipeOut.customPrompt?.includes("Tool coexistence rule:"),
+      "PromptPipeline must disambiguate tools + structured JSON output coexistence",
+    );
+
+    // Incremental OOB must hide temp filename when client tools are active
+    const incOob = buildOutOfBandContextPrompt("x".repeat(70_000), "conversation_context_abcd1234.txt", 3500, true, undefined, true);
+    assert.ok(!incOob.includes("conversation_context_abcd1234.txt"), "incremental OOB with tools must not expose temp filename");
+    assert.ok(incOob.includes("not a file on the user's local machine"));
+
+    // Warm task tool index reminder must stay context-accurate and bounded
+    const warmReminder = buildWarmTaskToolIndexReminder(wsTools);
+    assert.ok(!warmReminder.includes("from the schema list above"), "warm reminder must not reference non-existent schema list above");
+    assert.ok(warmReminder.includes("Bash") && warmReminder.includes("Read"));
+    const manyTools = Array.from({ length: 180 }, (_, i) => ({
+      name: `custom_mcp_tool_operation_number_${i}`,
+      inputSchema: { type: "object" },
+    }));
+    const bounded = buildWarmTaskToolIndexReminder(manyTools);
+    assert.ok(bounded.length <= 1550 && bounded.includes("more)"), `expected bounded warm reminder, got len=${bounded.length}`);
+  });
+
+  it("TaskLaneRegistry triggers periodic tool-spec refresh every N turns and immediate refresh after drift", () => {
+    const reg = new TaskLaneRegistry();
+    const base = {
+      anchorAgentId: ANCHOR,
+      conversationKey: "hdr_drift_test",
+      scope: "s1",
+      systemPromptHash: "sys1234",
+      toolSignature: "Bash,Read",
+      incognito: false,
+      toolSpecEvery: 3,
+    };
+
+    // Turn 1 (cold): needs full spec
+    const p1 = reg.plan({ ...base, priorAssistantTurns: 0 });
+    assert.equal(p1.incremental, false);
+    assert.equal(p1.needsToolSpecRefresh, true);
+    reg.markCompleted(p1.key, p1.threadId, 0, ["h1"], p1.generation, base.toolSignature, undefined, p1.accountGeneration, {
+      sentFullToolSpec: true,
+      drifted: false,
+    });
+    reg.releaseInflight(p1.key, p1.threadId);
+
+    // Turn 2 (warm, 1 turn since spec): compact reminder only
+    const p2 = reg.plan({ ...base, priorAssistantTurns: 1, priorPrefixHash: "h1" });
+    assert.equal(p2.incremental, true);
+    assert.equal(p2.needsToolSpecRefresh, false);
+    reg.markCompleted(p2.key, p2.threadId, 1, ["h2"], p2.generation, base.toolSignature, undefined, p2.accountGeneration, {
+      sentFullToolSpec: false,
+      drifted: false,
+    });
+    reg.releaseInflight(p2.key, p2.threadId);
+
+    // Turn 3 (warm, 2 turns since spec): compact reminder, mark drifted=true on completion
+    const p3 = reg.plan({ ...base, priorAssistantTurns: 2, priorPrefixHash: "h2" });
+    assert.equal(p3.incremental, true);
+    assert.equal(p3.needsToolSpecRefresh, false);
+    reg.markCompleted(p3.key, p3.threadId, 2, ["h3"], p3.generation, base.toolSignature, undefined, p3.accountGeneration, {
+      sentFullToolSpec: false,
+      drifted: true,
+    });
+    reg.releaseInflight(p3.key, p3.threadId);
+
+    // Turn 4 (warm): drifted=true forces full spec refresh even before periodic cadence!
+    const p4 = reg.plan({ ...base, priorAssistantTurns: 3, priorPrefixHash: "h3" });
+    assert.equal(p4.incremental, true);
+    assert.equal(p4.needsToolSpecRefresh, true);
+    reg.markCompleted(p4.key, p4.threadId, 3, ["h4"], p4.generation, base.toolSignature, undefined, p4.accountGeneration, {
+      sentFullToolSpec: true,
+      drifted: false,
+    });
+    reg.releaseInflight(p4.key, p4.threadId);
+
+    // Turns 5, 6: compact; Turn 7 (3 turns since Turn 4 spec): periodic refresh fires!
+    const p5 = reg.plan({ ...base, priorAssistantTurns: 4, priorPrefixHash: "h4" });
+    assert.equal(p5.needsToolSpecRefresh, false);
+    reg.markCompleted(p5.key, p5.threadId, 4, ["h5"], p5.generation, base.toolSignature, undefined, p5.accountGeneration, { sentFullToolSpec: false });
+    reg.releaseInflight(p5.key, p5.threadId);
+
+    const p6 = reg.plan({ ...base, priorAssistantTurns: 5, priorPrefixHash: "h5" });
+    assert.equal(p6.needsToolSpecRefresh, false);
+    reg.markCompleted(p6.key, p6.threadId, 5, ["h6"], p6.generation, base.toolSignature, undefined, p6.accountGeneration, { sentFullToolSpec: false });
+    reg.releaseInflight(p6.key, p6.threadId);
+
+    const p7 = reg.plan({ ...base, priorAssistantTurns: 6, priorPrefixHash: "h6" });
+    assert.equal(p7.incremental, true);
+    assert.equal(p7.needsToolSpecRefresh, true, "periodic refresh must fire when turnsSinceToolSpec >= toolSpecEvery");
+    reg.releaseInflight(p7.key, p7.threadId);
   });
 });

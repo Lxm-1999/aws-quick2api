@@ -218,8 +218,12 @@ export class PromptPipeline {
     slotId?: string;
     disabledStages?: ReadonlySet<string>;
   }): PromptPipelineResult {
-    const structRule = input.structuredOutputPrompt?.trim() || "";
+    const rawStructRule = input.structuredOutputPrompt?.trim() || "";
     const toolBridgePrompt = input.toolBridgePrompt || "";
+    const structRule =
+      rawStructRule && input.hasActiveClientTools && toolBridgePrompt
+        ? `${rawStructRule}\nTool coexistence rule: When you need to invoke a client tool first, output only the matching \`<tool_call>\` block(s); once you have all needed information and are giving the final reply to the user, output only the single valid JSON value above.`
+        : rawStructRule;
 
     if (input.sanitizeMode === "strip" || input.forceStripSystemPrompt) {
       const stripStrategy = this.strategyRegistry.resolve("strip");

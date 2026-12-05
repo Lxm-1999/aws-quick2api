@@ -111,7 +111,7 @@ export interface RunTurnStreamParams {
   /** Most recently observed upstream resolved model for this slot/agentMode (real `turn_usage` telemetry). */
   observedModelHint?: string;
   onResolvedModel?: (modelId: string) => void;
-  onTurnCompleted?: (nextPrefixHashes: string[]) => void;
+  onTurnCompleted?: (nextPrefixHashes: string[], meta?: { emittedToolCallsCount?: number; responseText?: string }) => void;
   webSearchEnabled: boolean;
   usageTracker: UsageTracker;
   warmPool: WarmSessionPool;
@@ -892,7 +892,10 @@ export async function* runTurnStream(
         }
       }
       if (nextHashes.length > 0) {
-        params.onTurnCompleted?.(nextHashes);
+        params.onTurnCompleted?.(nextHashes, {
+          emittedToolCallsCount: emittedToolCalls.length,
+          responseText: assistantOutputText,
+        });
         ws.off("message", onWsMessage);
         ws.off("error", onWsError);
         ws.off("close", onWsClose);
