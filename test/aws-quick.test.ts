@@ -4217,7 +4217,10 @@ describe("Security hardening regressions (SSRF, CBOR/EventStream, wsHost, redact
       fs.mkdirSync(roDir, { recursive: true });
       fs.chmodSync(roDir, 0o555);
       const isRoot = typeof process.getuid === "function" && process.getuid() === 0;
-      if (!isRoot) {
+      // POSIX mode bits are not enforced for directories on win32 (a 0o555 dir stays writable), so the
+      // root-owned Docker case cannot be reproduced there — same reason root is skipped below.
+      const canSimulateReadOnlyDir = process.platform !== "win32";
+      if (!isRoot && canSimulateReadOnlyDir) {
         assert.throws(
           () => assertDataDirWritable(roDir),
           (err: unknown) => (err as NodeJS.ErrnoException)?.code === "EACCES",
