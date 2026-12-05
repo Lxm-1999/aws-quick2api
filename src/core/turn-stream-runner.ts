@@ -671,6 +671,15 @@ export async function* runTurnStream(
   const completedStreamToolCalls: import("./types.js").NormalizedToolCall[] = [];
   let trimmedParallelToolCalls = false;
   let hasEmittedToolCall = false;
+  /**
+   * Length of `assistantOutputText` when the first client-visible tool call started, i.e. where the
+   * reply's prose is split into the part before the tool calls and the part after. Streaming replies
+   * deliver those as two separate `text` blocks (tool_use sits between them), and clients send them
+   * back as two text blocks which protocol parsers join with "\n". The joined text is one newline
+   * longer than what was generated, so the next turn's `priorPrefixHash` only matches a hash that
+   * inserts a newline at this offset.
+   */
+  let textLenAtFirstToolCall: number | undefined;
 
   const flushBufferedTextBeforeToolCall = (): boolean => {
     if (flushHijackGuardBuffer()) return true;
@@ -707,6 +716,7 @@ export async function* runTurnStream(
         allowedStreamToolIndices.add(te.index);
         onBeforeToolStart?.();
         if (flushBufferedTextBeforeToolCall()) return;
+        if (textLenAtFirstToolCall === undefined) textLenAtFirstToolCall = assistantOutputText.length;
         hasEmittedToolCall = true;
         push({ type: "tool_call_start", index: te.index, id: te.id, name: te.name });
       } else if (te.kind === "tool_call_delta") {
@@ -889,6 +899,20 @@ export async function* runTurnStream(
         );
         if (assistantOutputText.trim().length > 0) {
           nextHashes.push(extendHashWithAssistantTurn(turn.currentInputPrefixHash, "", emittedToolCalls));
+        }
+        // Clients concatenate the two text blocks with "\n" (see `textLenAtFirstToolCall`), so the text
+        // they send back is `before + "\n" + after` while `assistantOutputText` is `before + after`.
+        const splitAt = textLenAtFirstToolCall;
+        if (
+          splitAt !== undefined &&
+          splitAt > 0 &&
+          splitAt < assistantOutputText.length &&
+          assistantOutputText.length + 1 !== splitAt
+        ) {
+          const rejoined = `${assistantOutputText.slice(0, splitAt)}\n${assistantOutputText.slice(splitAt)}`;
+          nextHashes.push(
+            extendHashWithAssistantTurn(turn.currentInputPrefixHash, rejoined, emittedToolCalls),
+          );
         }
       }
       if (nextHashes.length > 0) {

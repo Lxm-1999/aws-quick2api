@@ -903,4 +903,128 @@ describe("task lane thread derivation", () => {
       `final chunk must fit within 62KB WS frame budget (got ${jsonStringUtf8Bytes(lastChunk)})`,
     );
   });
+
+  it("accepts the priorPrefixHash of a reply whose prose was split around the tool calls by the stream", async () => {
+    // Upstream emits `prose <tool_call>…</tool_call> tail`. The gateway streams that as text, tool_use,
+    // text — two separate text blocks. The client sends those blocks back verbatim, and the Anthropic
+    // parser joins a message's text blocks with "\n", so turn N+1's `priorPrefixHash` is hashed over
+    // `prose + "\n" + tail` while the generated text was `prose + tail`.
+    const { runTurnStream } = await import("../src/core/turn-stream-runner.js");
+    const { UsageTracker } = await import("../src/services/usage-tracker.js");
+    const { StreamingUiTagSanitizer } = await import("../src/core/ui-tag-sanitizer.js");
+    const { encodeCloudInputFrame, decodeCloudOutputFrame, encodeEventStream } = await import("../src/aws-quick/event-stream-cbor.js");
+    const { WarmSessionPool } = await import("../src/core/warm-session-pool.js");
+    const { parseAnthropicMessagesRequest } = await import("../src/protocols/anthropic.js");
+    const { EventEmitter } = await import("node:events");
+
+    const tools = [{ name: "Bash", description: "run", input_schema: { type: "object", properties: { command: { type: "string" } } } }];
+    const userTurn = { role: "user", content: "run pwd" };
+    const turnN = parseAnthropicMessagesRequest({ model: "quick-opus55", max_tokens: 100, messages: [userTurn], tools }, {}, undefined);
+
+    const encodeMockServerOut = (ev: Record<string, unknown>) => {
+      const b64 = Buffer.from(JSON.stringify(ev), "utf8").toString("base64");
+      return encodeEventStream(
+        { ":event-type": "rawOutputEvent", ":content-type": "application/json", ":message-type": "event" },
+        Buffer.from(JSON.stringify({ payload: b64 }), "utf8"),
+      );
+    };
+    const makeMockWs = (emitPayloads: Array<Record<string, unknown>>) => {
+      const ws = new EventEmitter() as unknown as import("ws").WebSocket & {
+        readyState: number;
+        send: (data: Buffer) => void;
+        close: () => void;
+        terminate: () => void;
+        ping: () => void;
+      };
+      ws.readyState = 1;
+      ws.ping = () => { };
+      ws.close = () => { ws.readyState = 3; };
+      ws.terminate = () => { ws.readyState = 3; };
+      let sent = 0;
+      ws.send = () => {
+        sent += 1;
+        if (sent === 1) {
+          setImmediate(() => ws.emit("message", encodeMockServerOut({ type: "session_established", payload: {} })));
+        } else if (sent === 2) {
+          setImmediate(() => {
+            for (const p of emitPayloads) ws.emit("message", encodeMockServerOut(p));
+          });
+        }
+      };
+      return ws;
+    };
+
+    const ws = makeMockWs([
+      { type: "text_delta", payload: { delta: "I will check.\n\n<tool_call>{\"name\":\"Bash\",\"arguments\":{\"command\":\"pwd\"}}</tool_call>\n\nNow wait for the result." } },
+      { type: "turn_usage", payload: { input_tokens: 10, output_tokens: 12 } },
+      { type: "message_complete", thread_id: "thr-split", payload: {} },
+    ]);
+    const collected: string[] = [];
+    const order: string[] = [];
+    let toolCallId = "";
+    let nextHashes: string[] = [];
+    for await (const ev of runTurnStream({
+      ws,
+      isReusedOpenWs: false,
+      encodeFrame: encodeCloudInputFrame,
+      decodeFrame: decodeCloudOutputFrame,
+      isWeb: false,
+      surfaceType: "DESKTOP",
+      appVersion: "1.0.0",
+      surfaceName: "desktop",
+      outpostId: "op-1",
+      turn: turnN,
+      apiKey: "oauth:test",
+      slotId: "slot-split",
+      execMode: "cloud",
+      selection: { model: "quick-opus55", agentMode: "smart", thinkingEffort: "off" },
+      chunks: ["run pwd"],
+      effectiveCustomPrompt: null,
+      attachments: [],
+      toolFilter: new StreamingToolCallFilter(new Set(["Bash"]), undefined, { allDeclaredToolNames: new Set(["Bash"]) }),
+      uiTagSanitizer: new StreamingUiTagSanitizer(),
+      threadId: "thr-split",
+      effectiveRootThreadId: "thr-split",
+      isIncognito: false,
+      isWarmIncremental: false,
+      isInternalHelperCall: false,
+      webSearchEnabled: false,
+      showRoutedModelInThinking: "true",
+      runIdleTimeoutMs: 10_000,
+      runMaxTimeoutMs: 10_000,
+      usageTracker: new UsageTracker(),
+      warmPool: new WarmSessionPool({ maxWarmSessions: 2, warmSessionTtlMs: 60_000 }),
+      allowTaskStreamScope: true,
+      onTurnCompleted: (hashes) => { nextHashes = hashes; },
+    })) {
+      if (ev.type === "text") { collected.push(ev.text); order.push("text"); }
+      else if (ev.type === "tool_call_start") { order.push("tool"); toolCallId = ev.id; }
+    }
+    assert.deepEqual(order, ["text", "tool", "text"], `prose must stream as text, tool_use, text (got ${order.join(",")})`);
+    assert.equal(collected.join(""), "I will check.\n\n\n\nNow wait for the result.");
+
+    // What the client sends back: the two text blocks as they arrived, followed by tool_use.
+    const turnN1 = parseAnthropicMessagesRequest({
+      model: "quick-opus55",
+      max_tokens: 100,
+      messages: [
+        userTurn,
+        {
+          role: "assistant",
+          content: [
+            { type: "text", text: collected[0]! },
+            { type: "text", text: collected[1]! },
+            { type: "tool_use", id: toolCallId, name: "Bash", input: { command: "pwd" } },
+          ],
+        },
+        { role: "user", content: [{ type: "tool_result", tool_use_id: toolCallId, content: "/repo" }] },
+      ],
+      tools,
+    }, {}, undefined);
+    assert.ok(nextHashes.length >= 3, `expected plain, empty-text and joined candidates, got ${nextHashes.length}`);
+    assert.ok(
+      nextHashes.includes(turnN1.priorPrefixHash!),
+      "turn N+1 must be able to reuse the thread: its priorPrefixHash must be among the recorded candidates",
+    );
+  });
 });
