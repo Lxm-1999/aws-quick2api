@@ -15,6 +15,7 @@ import { isTextOrCodeFilename } from "../core/media-utils.js";
 import { parseStopSequences } from "../core/stop-sequence-matcher.js";
 import { formatHistoryToolCall } from "../core/tool-bridge.js";
 import { buildStructuredOutputBridgePrompt, officialErrorType, requireModelField, collectTurnEvents, toolRecoverySetsForTurn, estimateImageTokens, isRecord, parseDataUrlOrRemoteImage, type ProtocolAdapter } from "./common.js";
+import { splitSupersededSystemNotices } from "./system-notices.js";
 
 function inferFileMimeFromName(filename: string): string {
   const lower = filename.trim().toLowerCase();
@@ -431,16 +432,29 @@ export function parseChatCompletionsRequest(
   const tools = filterOpenAiToolsByAllowedTools(parsedCustomTools, body.tool_choice);
   const takenToolLowerNames = new Set(parsedCustomTools.map((t) => t.name.trim().toLowerCase()));
 
-  const systemParts: string[] = [];
   // `system`/`developer` messages before the first user/assistant/tool message carry the client's
   // instructions; later ones are per-turn runtime notices (see `ParsedProtocolTurn.systemPromptStable`).
   const leadingSystemParts: string[] = [];
+  // Notices sent after the conversation started; split into current and superseded below.
+  const midSystemNotices: Array<{ text: string; index: number; isPerTurn: boolean; round: number }> = [];
   let seenNonSystemMessage = false;
+  let lastNonSystemSeen = -1;
   const items: ChatTurnLine[] = [];
   const allImages: NormalizedImage[] = [];
   const allFiles: NormalizedFile[] = [];
+  const lastNonSystemIndex = (() => {
+    for (let i = body.messages.length - 1; i >= 0; i--) {
+      const m = body.messages[i];
+      if (isRecord(m)) {
+        const r = typeof m.role === "string" ? m.role.toLowerCase() : "user";
+        if (r !== "system" && r !== "developer") return i;
+      }
+    }
+    return body.messages.length - 1;
+  })();
 
-  for (const rawMsg of body.messages) {
+  for (let msgIndex = 0; msgIndex < body.messages.length; msgIndex++) {
+    const rawMsg = body.messages[msgIndex];
     if (!isRecord(rawMsg)) continue;
     const role = typeof rawMsg.role === "string" ? rawMsg.role.toLowerCase() : "user";
     const { text, images, files } = extractContentParts(rawMsg.content, allFiles.length);
@@ -449,12 +463,17 @@ export function parseChatCompletionsRequest(
 
     if (role === "system" || role === "developer") {
       if (text.trim()) {
-        systemParts.push(text.trim());
-        if (!seenNonSystemMessage) leadingSystemParts.push(text.trim());
+        if (!seenNonSystemMessage) {
+          leadingSystemParts.push(text.trim());
+        } else {
+          // Only notices sent after the conversation started can have been superseded by a later one.
+          midSystemNotices.push({ text: text.trim(), index: msgIndex, isPerTurn: msgIndex > lastNonSystemIndex, round: lastNonSystemSeen });
+        }
       }
       continue;
     }
     seenNonSystemMessage = true;
+    lastNonSystemSeen = msgIndex;
 
     if (role === "tool") {
       const callId = typeof rawMsg.tool_call_id === "string" ? rawMsg.tool_call_id : "";
@@ -523,6 +542,10 @@ export function parseChatCompletionsRequest(
     });
   }
 
+  const splitNotices = splitSupersededSystemNotices(midSystemNotices);
+  const keptNotices = splitNotices.kept;
+  const systemParts = [...leadingSystemParts, ...keptNotices.map((n) => n.text)];
+
   if (items.length === 0 && systemParts.length > 0) {
     const lastSys = systemParts.pop()!;
     items.push({ role: "user", text: lastSys, images: [], hasTools: false, formattedLine: lastSys });
@@ -534,6 +557,8 @@ export function parseChatCompletionsRequest(
 
   const systemJoined = systemParts.join("\n\n");
   const systemStableJoined = leadingSystemParts.join("\n\n");
+  const perTurnNotices = keptNotices.filter((n) => n.isPerTurn).map((n) => n.text);
+  const systemPerTurnJoined = perTurnNotices.join("\n\n");
   const toolSig = (toolChoice === "none" ? [] : tools).map((t) => t.name).join(",");
   const prefixHashes = computeDialogPrefixHashes({
     systemPrompt: systemJoined,
@@ -586,6 +611,7 @@ export function parseChatCompletionsRequest(
     ...(conversationKey ? { conversationKey } : {}),
     ...(systemJoined ? { systemPrompt: systemJoined } : {}),
     ...(systemStableJoined ? { systemPromptStable: systemStableJoined } : {}),
+    ...(systemPerTurnJoined ? { systemPromptPerTurn: systemPerTurnJoined } : {}),
     ...(structuredPrompt ? { structuredOutputPrompt: structuredPrompt } : {}),
     fullTranscriptText,
     ...prefixHashes,
@@ -638,6 +664,20 @@ export function parseResponsesRequest(
   // `instructions` is the client's own directive and stays stable across turns; `system`/`developer`
   // items inside `input` are treated as per-turn notices (see `ParsedProtocolTurn.systemPromptStable`).
   const instructionsPart: string[] = [];
+  // Notices sent after the conversation started; split into current and superseded below.
+  const midSystemNotices: Array<{ text: string; index: number; isPerTurn: boolean; round: number }> = [];
+  /** Index of the last user/assistant/tool item seen: the turn a notice belongs to. */
+  let lastNonSystemSeen = -1;
+  const inputItems: unknown[] = Array.isArray(body.input) ? body.input : [];
+  const lastNonSystemIndex = (() => {
+    for (let i = inputItems.length - 1; i >= 0; i--) {
+      const it = inputItems[i];
+      if (!isRecord(it)) return i;
+      const r = typeof it.role === "string" ? it.role.toLowerCase() : "";
+      if (r !== "system" && r !== "developer") return i;
+    }
+    return inputItems.length - 1;
+  })();
   if (typeof body.instructions === "string" && body.instructions.trim()) {
     const trimmed = body.instructions.trim();
     systemParts.push(trimmed);
@@ -657,8 +697,12 @@ export function parseResponsesRequest(
     transcriptLines.push(body.input);
     items.push({ role: "user", text: body.input, images: [], hasTools: false });
   } else if (Array.isArray(body.input)) {
-    for (const item of body.input) {
+    for (let itemIndex = 0; itemIndex < body.input.length; itemIndex++) {
+      const item = body.input[itemIndex];
       if (!isRecord(item)) continue;
+      // Every non-system item advances the round, so a notice knows which turn it arrived on.
+      const roleAtItem = typeof item.role === "string" ? item.role.toLowerCase() : "";
+      if (roleAtItem !== "system" && roleAtItem !== "developer") lastNonSystemSeen = itemIndex;
       const itemType = typeof item.type === "string" ? item.type : "message";
       if (
         itemType === "function_call_output" ||
@@ -813,7 +857,14 @@ export function parseResponsesRequest(
       allImages.push(...images);
       allFiles.push(...files);
       if (role === "system" || role === "developer") {
-        if (text.trim()) systemParts.push(text.trim());
+        if (text.trim()) {
+          midSystemNotices.push({
+            text: text.trim(),
+            index: itemIndex,
+            isPerTurn: itemIndex > lastNonSystemIndex,
+            round: lastNonSystemSeen,
+          });
+        }
       } else if (role === "assistant") {
         trailingToolResults.length = 0;
         trailingUserText = undefined;
@@ -840,6 +891,10 @@ export function parseResponsesRequest(
     throw new GatewayError("`input` must be a string or array.", 400, "invalid_request_error", "input");
   }
 
+  const splitNotices = splitSupersededSystemNotices(midSystemNotices);
+  const keptNotices = splitNotices.kept;
+  systemParts.push(...keptNotices.map((n) => n.text));
+
   if (items.length === 0 && systemParts.length > 0) {
     const lastSys = systemParts.pop()!;
     items.push({ role: "user", text: lastSys, images: [], hasTools: false, formattedLine: lastSys });
@@ -847,6 +902,10 @@ export function parseResponsesRequest(
   }
 
   const systemJoined = systemParts.join("\n\n");
+  const systemPerTurnJoined = keptNotices
+    .filter((n) => n.isPerTurn)
+    .map((n) => n.text)
+    .join("\n\n");
   const fullTranscriptText =
     items.length === 1 && items[0].role === "user"
       ? (items[0].text || (items[0].images.length ? "[Image]" : allFiles.length ? `[File: ${allFiles.map((f) => f.filename).join(", ")}]` : ""))
@@ -869,6 +928,7 @@ export function parseResponsesRequest(
     ...(conversationKey ? { conversationKey } : {}),
     ...(systemJoined ? { systemPrompt: systemJoined } : {}),
     ...(instructionsPart.length > 0 ? { systemPromptStable: instructionsPart.join("\n\n") } : {}),
+    ...(systemPerTurnJoined ? { systemPromptPerTurn: systemPerTurnJoined } : {}),
     ...(structuredPrompt ? { structuredOutputPrompt: structuredPrompt } : {}),
     fullTranscriptText,
     ...prefixHashes,
