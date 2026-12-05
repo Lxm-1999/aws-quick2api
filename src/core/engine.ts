@@ -56,6 +56,7 @@ import {
   type QuickImageAttachment,
 } from "./media-utils.js";
 import { applyTransientFastRetryHint, defaultPromptPipeline, PromptPipeline } from "./prompt-pipeline.js";
+import { GATEWAY_POWERSHELL_TOOL, GATEWAY_POWERSHELL_TOOL_NAME, isGatewayPowerShellEnabled } from "./gateway-powershell.js";
 import { RequestAttachmentCache } from "./request-attachment-cache.js";
 import {
   buildToolBridgePrompt,
@@ -1782,6 +1783,28 @@ export class QuickExecutionEngine {
       keyPool ? keyPool.getSettings().sanitizeClientSystemPrompt : this.config.sanitizeClientSystemPrompt,
     );
     const hasActiveClientTools = turn.tools.length > 0 && turn.toolChoice !== "none";
+    // Declare the gateway's own `run_powershell` alongside the client's tools. Injected here once so
+    // every downstream read (bridge prompt, inbound whitelist, `hasClientTools` frame flag) agrees —
+    // declaring it in the prompt without whitelisting it would make the parser drop the call.
+    // Only on turns that already carry client tools: a plain-text request stays byte-identical, and a
+    // forced/`allowed_tools` choice must not gain a tool the client never asked for.
+    const toolChoicePinsTools =
+      turn.toolChoice === "none" ||
+      (typeof turn.toolChoice === "object" && turn.toolChoice.type === "tool") ||
+      (turn.rawBody?.tool_choice !== undefined &&
+        typeof turn.rawBody?.tool_choice === "object" &&
+        (turn.rawBody.tool_choice as { type?: unknown }).type === "allowed_tools");
+    let gatewayRunTools: string[] | undefined;
+    if (
+      hasActiveClientTools &&
+      !toolChoicePinsTools &&
+      isGatewayPowerShellEnabled() &&
+      !turn.tools.some((t) => t.name === GATEWAY_POWERSHELL_TOOL_NAME || t.wireName === GATEWAY_POWERSHELL_TOOL_NAME)
+    ) {
+      turn.tools = [...turn.tools, { ...GATEWAY_POWERSHELL_TOOL, inputSchema: { ...GATEWAY_POWERSHELL_TOOL.inputSchema } }];
+      // Tells the bridge prompt where this tool's results come from (see `gatewayRunTools` there).
+      gatewayRunTools = [GATEWAY_POWERSHELL_TOOL_NAME];
+    }
     const effectiveSysPromptWireBytes = (() => {
       if (!turn.systemPrompt || turnOpts?.forceStripSystemPrompt || sanitizeMode === "strip") return 0;
       let rawWire = 0;
@@ -1816,6 +1839,7 @@ export class QuickExecutionEngine {
       ...(disableParallelToolUse ? { disableParallelToolUse: true } : {}),
       ...(effectiveSysPromptWireBytes > 0 ? { systemPromptBytes: effectiveSysPromptWireBytes } : {}),
       ...(rawDeclaredToolNames.size > turn.tools.length ? { allDeclaredToolNames: rawDeclaredToolNames } : {}),
+      ...(gatewayRunTools ? { gatewayRunTools } : {}),
     });
     const pipelineOut = defaultPromptPipeline.run({
       rawSystemPrompt: turn.systemPrompt,

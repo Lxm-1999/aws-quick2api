@@ -13,6 +13,13 @@ import {
   loadDotEnv,
 } from "./core/config.js";
 import { QuickExecutionEngine, mapSdkError, type AgentFactory } from "./core/engine.js";
+import {
+  formatPowerShellResult,
+  GATEWAY_POWERSHELL_TOOL_NAME,
+  isGatewayPowerShellTool,
+  runGatewayPowerShell,
+} from "./core/gateway-powershell.js";
+import { resolveGatewayToolLoop, wrapWithGatewayToolLoop } from "./core/gateway-tool-loop.js";
 import { UpstreamKeyPool } from "./core/key-pool.js";
 import { GatewayError, type GatewayConfig, type GatewayStreamEvent } from "./core/types.js";
 import {
@@ -1137,43 +1144,76 @@ export function createGatewayServer(options: GatewayServerOptions): GatewayServe
               };
             },
           };
-          const rawEvents = engine.executeTurnWithPool(
-            turn,
-            keyPool,
-            (meta) => {
-              traceLogger.bindExecutionMeta(traceId, meta);
-              ledgerMeta.account = meta.accountLabel || meta.maskedKey;
-              ledgerMeta.execMode = meta.execMode;
-              ledgerMeta.usedProxy = Boolean(meta.usedProxy);
-              if (meta.agentMode) routingHeadersState.mode = meta.agentMode;
-              if (meta.thinkingEffort) routingHeadersState.effort = meta.thinkingEffort;
-              if (meta.flushEarlyReady === false) {
-                routingHeadersState.routedModel = undefined;
-              }
-              if (meta.resolvedModel) {
-                routingHeadersState.routedModel = meta.resolvedModel;
-              } else if (!routingHeadersState.routedModel && meta.agentMode) {
-                const hinted = engine.getObservedModelHint(meta.slotId || "", meta.agentMode);
-                if (hinted) routingHeadersState.routedModel = hinted;
-              }
-              if (meta.flushEarlyReady !== undefined) {
-                setFlushEarlyArmed(meta.flushEarlyReady !== false);
-              }
+          // Every gateway-tool round re-enters the engine behind the SAME trace wrappers so account
+          // selection, routing headers and usage stay consistent across rounds. The loop owns how
+          // many times this factory runs.
+          const createEvents = (turnForRound: typeof turn): AsyncIterable<GatewayStreamEvent, void, unknown> =>
+            tapStreamWithLedger(
+              tapStreamWithTrace(
+                engine.executeTurnWithPool(
+                  turnForRound,
+                  keyPool,
+                  (meta) => {
+                    traceLogger.bindExecutionMeta(traceId, meta);
+                    ledgerMeta.account = meta.accountLabel || meta.maskedKey;
+                    ledgerMeta.execMode = meta.execMode;
+                    ledgerMeta.usedProxy = Boolean(meta.usedProxy);
+                    if (meta.agentMode) routingHeadersState.mode = meta.agentMode;
+                    if (meta.thinkingEffort) routingHeadersState.effort = meta.thinkingEffort;
+                    if (meta.flushEarlyReady === false) {
+                      routingHeadersState.routedModel = undefined;
+                    }
+                    if (meta.resolvedModel) {
+                      routingHeadersState.routedModel = meta.resolvedModel;
+                    } else if (!routingHeadersState.routedModel && meta.agentMode) {
+                      const hinted = engine.getObservedModelHint(meta.slotId || "", meta.agentMode);
+                      if (hinted) routingHeadersState.routedModel = hinted;
+                    }
+                    if (meta.flushEarlyReady !== undefined) {
+                      setFlushEarlyArmed(meta.flushEarlyReady !== false);
+                    }
+                  },
+                  { accountGroup: clientAuth.accountGroup },
+                ),
+                traceId,
+                clientKeyId,
+              ),
+              {
+                model: turnForRound.requestedModel,
+                key: clientAuth.keyName || "master",
+                ip: recordedIp,
+                ua,
+                protocol: protocolEntry.tag,
+                stream: Boolean(turnForRound.stream),
+                meta: ledgerMeta,
+              },
+            );
+
+          // Gateway-side tool execution: when the model emits a call for a tool the gateway runs
+          // itself (`run_powershell`), execute it here and feed the result back for another round.
+          // Client-declared tools are forwarded untouched for the client's own tool loop.
+          const gatewayToolLoop = resolveGatewayToolLoop();
+          const events = wrapWithGatewayToolLoop(turn, {
+            enabled: gatewayToolLoop.enabled && turn.tools.length > 0 && turn.toolChoice !== "none",
+            isGatewayTool: (name) => isGatewayPowerShellTool(name),
+            execute: async (call) => {
+              const command = typeof call.argsObject?.command === "string" ? call.argsObject.command : "";
+              const started = Date.now();
+              const result = await runGatewayPowerShell(command);
+              console.info(
+                JSON.stringify({
+                  event: "gateway_tool_executed",
+                  tool: GATEWAY_POWERSHELL_TOOL_NAME,
+                  durationMs: Date.now() - started,
+                  exitCode: result.exitCode,
+                  timedOut: result.timedOut,
+                  stdoutChars: result.stdout.length,
+                }),
+              );
+              return formatPowerShellResult(result);
             },
-            { accountGroup: clientAuth.accountGroup },
-          );
-          const events = tapStreamWithLedger(
-            tapStreamWithTrace(rawEvents, traceId, clientKeyId),
-            {
-              model: turn.requestedModel,
-              key: clientAuth.keyName || "master",
-              ip: recordedIp,
-              ua,
-              protocol: protocolEntry.tag,
-              stream: Boolean(turn.stream),
-              meta: ledgerMeta
-            }
-          );
+            createEvents,
+          });
 
           if (turn.stream) {
             let flushEarly = false;
