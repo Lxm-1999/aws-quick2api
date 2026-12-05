@@ -105,17 +105,44 @@ async function callRpc(
   return extractFrames(data);
 }
 
-export async function listScheduledAgents(
+export interface ScheduledAgentsListResult {
+  agents: ScheduledAgentRecord[];
+  /** True when upstream indicated additional pages (`has_more` / `next_token` / `cursor`) that were not fetched. */
+  truncated: boolean;
+}
+
+export async function listScheduledAgentsDetailed(
   cred: OAuthCredential,
   proxyUrl?: string,
-): Promise<ScheduledAgentRecord[]> {
+): Promise<ScheduledAgentsListResult> {
   const frames = await callRpc(cred, proxyUrl, { type: "get_agent_configs", payload: {} });
   const out: ScheduledAgentRecord[] = [];
+  let sawAgentConfigs = false;
+  let truncated = false;
   for (const frame of frames) {
+    if (frame?.type === "error") {
+      const errPayload = asRecord(frame.payload);
+      const errMsg =
+        (typeof errPayload?.message === "string" && errPayload.message.trim()) ||
+        (typeof errPayload?.error === "string" && errPayload.error.trim()) ||
+        "upstream ws-rpc error frame";
+      throw new Error(`get_agent_configs failed: ${errMsg}`);
+    }
     if (frame?.type !== "agent_configs") continue;
     const payload = asRecord(frame.payload) ?? {};
     const agents = payload.agents;
     if (!Array.isArray(agents)) continue;
+    sawAgentConfigs = true;
+    if (
+      payload.has_more === true ||
+      payload.hasMore === true ||
+      (typeof payload.next_token === "string" && payload.next_token.trim().length > 0) ||
+      (typeof payload.nextToken === "string" && payload.nextToken.trim().length > 0) ||
+      (typeof payload.cursor === "string" && payload.cursor.trim().length > 0) ||
+      (typeof payload.next_cursor === "string" && payload.next_cursor.trim().length > 0)
+    ) {
+      truncated = true;
+    }
     for (const item of agents) {
       const rec = asRecord(item);
       if (!rec) continue;
@@ -132,7 +159,18 @@ export async function listScheduledAgents(
       });
     }
   }
-  return out;
+  if (!sawAgentConfigs) {
+    throw new Error("get_agent_configs returned no valid agent_configs frame");
+  }
+  return { agents: out, truncated };
+}
+
+export async function listScheduledAgents(
+  cred: OAuthCredential,
+  proxyUrl?: string,
+): Promise<ScheduledAgentRecord[]> {
+  const { agents } = await listScheduledAgentsDetailed(cred, proxyUrl);
+  return agents;
 }
 
 async function createAnchorAgent(
@@ -263,7 +301,9 @@ export async function ensureScheduledAnchor(
         return { agentId: chosen.id, name: chosen.name || wanted, created: false, repaired: true };
       }
       if (chosen.visible === true && chosen.enabled === true) {
-        // Prompt upgrade best-effort failed, but the anchor is still usable.
+        // Prompt upgrade best-effort failed, but the anchor is still usable for this turn.
+        // Evict cache so the next request retries the `prompt_override` upgrade cleanly.
+        anchorCache.delete(key);
         return { agentId: chosen.id, name: chosen.name || wanted, created: false, repaired: false };
       }
       throw new Error(`scheduled anchor ${chosen.id} exists but could not be made visible/enabled`);
@@ -453,15 +493,16 @@ export function selectExpiredOrphanAnchorRunIds(
   return out;
 }
 
-const SCHEDULED_TASK_THREAD_RE = /^scheduled-(task-[a-z0-9-]+)--/i;
+const SCHEDULED_TASK_THREAD_RE = /^scheduled-(task-[a-z0-9-]+?)--/i;
 
 /**
  * Pure filter selecting backing `store/sessions` task-thread IDs safe to delete during manual
  * `clear-cloud-sessions`:
  *   - Class A: all `scheduled-<gatewayAnchorId>--*` threads owned by this gateway's anchors.
- *   - Class B (ONLY when `aliveScheduledAgentIds` is provided from a successful `listScheduledAgents`
- *     call): dead-anchor orphans matching `scheduled-task-<id>--*` whose `<id>` is no longer in
- *     `aliveScheduledAgentIds` (parent task already deleted, invisible to `api/runs` & desktop UI).
+ *   - Class B (ONLY when `aliveScheduledAgentIds` is provided from a complete, non-truncated
+ *     `listScheduledAgentsDetailed` call): dead-anchor orphans matching `scheduled-task-<id>--*`
+ *     whose `<id>` is no longer in `aliveScheduledAgentIds` (parent task already deleted, invisible
+ *     to `api/runs` & desktop UI).
  *
  * Strictly exempts `home`, non-task sessions, AWS built-in agents (`scheduled-feed-agent*`,
  * `scheduled-profile-synthesis-agent*`), and any still-alive user-created scheduled task.
@@ -481,11 +522,17 @@ export function selectStoreSessionTaskIdsForManualClear(
       : Array.isArray(rec?.items)
         ? rec.items
         : [];
-  const gatewayPrefixes = opts.gatewayAnchorIds
-    .map((id) => id.trim())
+  const gatewayPrefixesLower = opts.gatewayAnchorIds
+    .map((id) => id.trim().toLowerCase())
     .filter(Boolean)
     .map((id) => `scheduled-${id}--`);
-  const aliveIds = opts.aliveScheduledAgentIds;
+  const aliveIdsLower = opts.aliveScheduledAgentIds
+    ? new Set(
+        [...opts.aliveScheduledAgentIds]
+          .map((id) => id.trim().toLowerCase())
+          .filter(Boolean),
+      )
+    : undefined;
 
   const out: string[] = [];
   const seen = new Set<string>();
@@ -494,20 +541,21 @@ export function selectStoreSessionTaskIdsForManualClear(
     if (!row) continue;
     if (row.deleted_at !== undefined && row.deleted_at !== null) continue;
     const id = typeof row.id === "string" ? row.id.trim() : "";
-    if (!id || id === "home" || seen.has(id)) continue;
+    const idLower = id.toLowerCase();
+    if (!id || idLower === "home" || seen.has(id)) continue;
     // Class A: explicitly belongs to a gateway anchor prefix (regardless of session_type)
-    if (gatewayPrefixes.some((pfx) => id.startsWith(pfx))) {
+    if (gatewayPrefixesLower.some((pfx) => idLower.startsWith(pfx))) {
       seen.add(id);
       out.push(id);
       continue;
     }
-    // Class B: dead-anchor orphan `scheduled-task-<id>--*` (requires confirmed alive-agent set)
-    if (!aliveIds) continue;
+    // Class B: dead-anchor orphan `scheduled-task-<id>--*` (requires confirmed complete alive-agent set)
+    if (!aliveIdsLower) continue;
     if (row.session_type !== "task") continue;
     const match = SCHEDULED_TASK_THREAD_RE.exec(id);
     if (!match) continue;
-    const ownerTaskId = match[1]!;
-    if (aliveIds.has(ownerTaskId)) continue;
+    const ownerTaskIdLower = match[1]!.toLowerCase();
+    if (aliveIdsLower.has(ownerTaskIdLower)) continue;
     seen.add(id);
     out.push(id);
   }

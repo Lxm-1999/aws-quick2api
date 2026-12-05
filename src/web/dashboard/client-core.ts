@@ -175,10 +175,11 @@ export const DASHBOARD_CLIENT_CORE_SCRIPT = `    function applyTheme(t) {
         '</div></td>';
     }
     function renderTokenCellHtml(inputTok, cacheReadTok, cacheWriteTok, outputTok) {
-      const inp = Number(inputTok || 0);
-      const cr = Number(cacheReadTok || 0);
-      const cw = Number(cacheWriteTok || 0);
-      const out = Number(outputTok || 0);
+      const safeNum = (v) => { const n = Number(v || 0); return Number.isFinite(n) && n > 0 ? n : 0; };
+      const inp = safeNum(inputTok);
+      const cr = safeNum(cacheReadTok);
+      const cw = safeNum(cacheWriteTok);
+      const out = safeNum(outputTok);
       const promptTotal = inp + cr + cw;
       const grandTotal = promptTotal + out;
       if (grandTotal <= 0) {
@@ -287,10 +288,10 @@ export const DASHBOARD_CLIENT_CORE_SCRIPT = `    function applyTheme(t) {
       document.querySelectorAll(".view-pane").forEach((p) => p.classList.toggle("active", p.id === "pane-" + tab));
       $("topbarTitle").textContent = tabTitles[tab] ? tabTitles[tab]() : tr("控制台", "Console");
       if (tab === "logs") fetchLogs();
-      if (tab === "models" && modelsCatalogCache.length === 0) loadModelsCatalog();
+      if (tab === "models") loadModelsCatalog();
       if (tab === "clientkeys") {
         loadClientKeys();
-        if (modelsCatalogCache.length === 0) loadModelsCatalog();
+        loadModelsCatalog();
       }
     }
 

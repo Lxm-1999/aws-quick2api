@@ -569,10 +569,11 @@ export const DASHBOARD_CLIENT_VIEWS_SCRIPT = `    // ==================== REQUES
               ? ["quick-fast", "quick-balanced", "quick-balanced-think", "quick-smart", "quick-smart-think", "quick-opus55"]
               : ["quick-fast", "quick-balanced", "quick-balanced-think", "quick-smart", "quick-smart-think"]
           );
+      const liveEnabledSet = new Set(liveEnabledModels);
       const allowedList = ck && !ck.allowAllModels && (ck.allowedModels || []).length
-        ? (taskLaneOn ? ck.allowedModels : ck.allowedModels.filter((m) => m !== "quick-opus55"))
+        ? ck.allowedModels.filter((m) => liveEnabledSet.has(m) && (taskLaneOn || m !== "quick-opus55"))
         : liveEnabledModels;
-      const sampleModel = allowedList[0] || "quick-balanced";
+      const sampleModel = allowedList[0] || (ck && !ck.allowAllModels ? "<NO_ENABLED_MODEL>" : "quick-balanced");
       if ($("ckConnectTitle")) {
         $("ckConnectTitle").textContent = ck
           ? tr("快捷接入与在线测试 · 当前密钥：", "Quick Connect & Test · ") + ck.name
@@ -582,7 +583,7 @@ export const DASHBOARD_CLIENT_VIEWS_SCRIPT = `    // ==================== REQUES
         $("snippetShare").textContent =
           tr("接口地址 (Base URL): ", "Base URL: ") + originBase + "/v1\\n" +
           "API Key: " + keyStr + "\\n" +
-          tr("可用模型: ", "Models: ") + allowedList.join(" | ");
+          tr("可用模型: ", "Models: ") + (allowedList.length ? allowedList.join(" | ") : tr("（当前无可用模型，请检查模型权限或白名单）", "(No enabled models available; check Model Access or allowlist)"));
       }
       if ($("snippetOpenai")) {
         $("snippetOpenai").textContent =
@@ -979,7 +980,10 @@ export const DASHBOARD_CLIENT_VIEWS_SCRIPT = `    // ==================== REQUES
         renderCkGroupWarn();
       }
       ckPickedModels.clear();
-      (found.allowedModels || []).forEach((m) => ckPickedModels.add(m));
+      const visibleCatalogIds = new Set((modelsCatalogCache || []).map((m) => m.id));
+      (found.allowedModels || []).forEach((m) => {
+        if (!visibleCatalogIds.size || visibleCatalogIds.has(m)) ckPickedModels.add(m);
+      });
       $("ckModelsPickerWrap").style.display = found.allowAllModels ? "none" : "block";
       renderCkChecklist();
       ckActiveExpDays = 0;

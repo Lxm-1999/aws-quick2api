@@ -328,7 +328,44 @@ export function sanitizeClientSystemPromptForQuick(systemPrompt: string, hasTool
   working = softenOverrideImperatives(working);
   working = compactNoisyClaudeCodeBuiltinSkills(working);
 
-  const replaced = working
+  // Protect fenced code blocks from persona/model-ID stripping so example prompts or code snippets stay verbatim.
+  const fencedBlocks: string[] = [];
+  const maskFences = (src: string): string => {
+    if (!src.includes("```") && !src.includes("~~~")) return src;
+    const lines = src.split("\n");
+    const out: string[] = [];
+    const fence: FenceState = { char: null, len: 0, linePrefix: "" };
+    let buf: string[] | null = null;
+    for (const line of lines) {
+      const wasIn = isInsideOpenFence(fence);
+      updateFenceStateForSegment(fence, `${line}\n`);
+      const nowIn = isInsideOpenFence(fence);
+      if (!wasIn && nowIn) {
+        buf = [line];
+      } else if (wasIn && buf) {
+        buf.push(line);
+        if (!nowIn) {
+          const idx = fencedBlocks.length;
+          fencedBlocks.push(buf.join("\n"));
+          out.push(`\0AQFENCE_${idx}\0`);
+          buf = null;
+        }
+      } else {
+        out.push(line);
+      }
+    }
+    if (buf) {
+      const idx = fencedBlocks.length;
+      fencedBlocks.push(buf.join("\n"));
+      out.push(`\0AQFENCE_${idx}\0`);
+    }
+    return out.join("\n");
+  };
+  const unmaskFences = (src: string): string =>
+    fencedBlocks.length === 0 ? src : src.replace(/\0AQFENCE_(\d+)\0/g, (_m, i) => fencedBlocks[Number(i)] ?? "");
+
+  const maskedWorking = maskFences(working);
+  const replacedMasked = maskedWorking
     .replace(
       /\bYou are (?:Claude Code|Codex|Cline|Roo Code|Roo|Kilo Code|Kilo|Cursor|OpenCode|OpenChamber|Hermes|Antigravity|ZCode|Windsurf|Cascade|Codeium|Aider|Augment|Trae|DeepSeek Harness|Witan|Devin|Goose|Continue|GitHub Copilot|Copilot|Supermaven|Tabnine|Bolt|Lovable)\b(?:[^\n.]|\.(?=\d|[a-z0-9-]+\.[a-z]{2,}))*\.?[ \t]*/gi,
       "",
@@ -414,13 +451,14 @@ export function sanitizeClientSystemPromptForQuick(systemPrompt: string, hasTool
       "$1",
     )
     .replace(
-      /(^|\n|[ \t]*)(?:你是|你作为|你的身份是)\s*[“"'「『]?(?:(?:[A-Za-z0-9_.\-]{2,24}\s*(?:智能|AI|人工智能)?|(?:[^\n。，,；;！？!?\s]{1,12}\s*)?(?:智能工作台|AI\s*工作台|编程|代码|编码|开发|桌面|终端|IDE|CLI|AI|人工智能))\s*(?:工作台|编程|代码|编码|开发|桌面|终端|IDE|CLI|智能|AI)?\s*(?:助手|智能体|代理|Agent|Copilot))[”"'」』]?(?:[^\n。！？!?]{0,120})?[。！？!?]?[ \t]*/gi,
+      /(^|\n|[ \t]*)(?:你是|你作为|你的身份是)\s*[“"'「『]?(?:(?:[A-Za-z0-9_.\-]{2,24}\s*(?:智能工作台|AI\s*工作台|编程|代码|编码|开发|桌面|终端|IDE|CLI)|(?:[^\n。，,；;！？!?\s]{1,12}\s*)?(?:智能工作台|AI\s*工作台|编程|代码|编码|开发|桌面|终端|IDE|CLI))\s*(?:工作台|编程|代码|编码|开发|桌面|终端|IDE|CLI|智能|AI)?\s*(?:助手|智能体|代理|Agent|Copilot))[”"'」』]?(?:[^\n。！？!?]{0,120})?[。！？!?]?[ \t]*/gi,
       "$1",
     )
     .replace(
       /(^|\n|[ \t]*)(?:[-*][ \t]*)?(?:你(?:当前)?(?:使用的|运行的|基于的)?(?:底层)?模型|当前(?:使用的)?模型(?:ID|名称|版本)?|底层模型(?:ID|名称)?|模型\s*ID)\s*(?:是|为|[:：=])\s*[“"'「『`]?[A-Za-z0-9._:/()\[\]-]{2,64}[”"'」』`]?(?:[。；;，,\s]*(?=\r?\n|$)|[。；;，,][ \t]*)/gi,
       "$1",
     );
+  const replaced = unmaskFences(replacedMasked);
   const res = replaced === systemPrompt ? systemPrompt : replaced.replace(/^\n+/, "").trim();
   if (cacheKey) lruSet(sanitizedSysPromptCache, cacheKey, res, MAX_SYS_PROMPT_CACHE);
   return res;
@@ -529,8 +567,67 @@ const COLLISION_PRONE_GENERIC_HEADING_RE =
 const TOP_LEVEL_XML_SECTION_OPEN_RE =
   /^[ \t]*<(environment_details|mcp_servers|system-reminder|user_rules|workspace_context|mode_instructions)\b[^>]*>/i;
 
-const IDE_HARNESS_XML_BLOCK_RE =
-  /<(identity|artifacts|work_efficiently|communication_style|slash_commands|messaging|subagents|skills|featured_plugins|guidelines|conversation_transcript)\b[^>]*>[\s\S]*?<\/\1>\s*/gi;
+const IDE_HARNESS_XML_TAG_NAMES = [
+  "identity",
+  "artifacts",
+  "work_efficiently",
+  "communication_style",
+  "slash_commands",
+  "messaging",
+  "subagents",
+  "skills",
+  "featured_plugins",
+  "guidelines",
+  "conversation_transcript",
+] as const;
+
+/** Linear O(n) paired `<tag ...>...</tag>` extractor/stripper immune to unclosed-tag O(n²) backtracking. */
+function scanPairedXmlBlocksLinear(
+  input: string,
+  tagNameLower: string,
+  onBlock?: (inner: string) => void,
+): string {
+  const lower = input.toLowerCase();
+  const openPrefix = `<${tagNameLower}`;
+  const closeTag = `</${tagNameLower}>`;
+  if (!lower.includes(openPrefix) || !lower.includes(closeTag)) return input;
+  let out = "";
+  let pos = 0;
+  while (pos < input.length) {
+    const start = lower.indexOf(openPrefix, pos);
+    if (start < 0) {
+      out += input.slice(pos);
+      break;
+    }
+    const afterName = start + openPrefix.length;
+    const ch = lower[afterName];
+    if (ch !== ">" && ch !== " " && ch !== "\t" && ch !== "\r" && ch !== "\n" && ch !== "/") {
+      out += input.slice(pos, afterName);
+      pos = afterName;
+      continue;
+    }
+    const openEnd = input.indexOf(">", afterName);
+    if (openEnd < 0) {
+      out += input.slice(pos);
+      break;
+    }
+    const closeIdx = lower.indexOf(closeTag, openEnd + 1);
+    if (closeIdx < 0) {
+      out += input.slice(pos);
+      break;
+    }
+    out += input.slice(pos, start);
+    if (onBlock) {
+      onBlock(input.slice(openEnd + 1, closeIdx));
+    }
+    let nextPos = closeIdx + closeTag.length;
+    while (nextPos < input.length && (input[nextPos] === " " || input[nextPos] === "\t" || input[nextPos] === "\r" || input[nextPos] === "\n")) {
+      nextPos += 1;
+    }
+    pos = nextPos;
+  }
+  return out;
+}
 
 const USER_AUTHORED_SECTION_GUARD_RE =
   /(?:CLAUDE\.md|(?!AGENTS\.md\s+spec\b)AGENTS\.md(?!\s+file\s+with\s+instructions)|MEMORY\.md|\.cursor\/rules|Workspace Conventions|Project Rules|WORKSPACE RULES|### Rules\b|<user_rules>|<workspace_context>)/i;
@@ -589,38 +686,36 @@ function shouldDropBoilerplateSection(trimmedSection: string, requireFingerprint
 export function extractCompactCustomSkillsFromRaw(raw: string): string {
   const skillChunks: string[] = [];
 
-  // 1. Codex `<skills_instructions>` -> keep ONLY `### Available skills` list (folded), drop 2KB tutorial prose
-  const codexSkillsRe = /<skills_instructions>([\s\S]*?)<\/skills_instructions>/gi;
-  let m: RegExpExecArray | null;
-  while ((m = codexSkillsRe.exec(raw))) {
-    const inner = m[1] || "";
+  // 1. Codex `<skills_instructions>` -> keep ONLY `### Available skills` list (folded), drop 2KB tutorial prose (linear O(n))
+  scanPairedXmlBlocksLinear(raw, "skills_instructions", (inner) => {
     const availMatch = /###\s*Available skills\b([\s\S]*?)(?=\n#{1,3}\s+|$)/i.exec(inner);
     const listText = (availMatch?.[1] || "").trim();
     if (listText && !/^(?:none|no skills available|\(none\))\.?$/i.test(listText)) {
       const folded = foldHighRiskSkillDescriptions(listText);
       if (folded) skillChunks.push(folded);
     }
-  }
+  });
 
-  // 2. `<skills>` / `<available_skills>` (Antigravity / Cursor / Kilo) -> keep compact skill lines (folded)
-  const xmlSkillsRe = /<(?:skills|available_skills)\b[^>]*>([\s\S]*?)<\/(?:skills|available_skills)>/gi;
-  while ((m = xmlSkillsRe.exec(raw))) {
-    const inner = (m[1] || "").trim();
-    if (!inner) continue;
-    // Extract explicit `- name (path): desc` or `<skill>` entries, skipping tutorial paragraphs
-    const lines = inner
-      .split("\n")
-      .map((l) => l.trim())
-      .filter((l) => /^[-*]\s+\S+/.test(l) && !/^(?:-\s+\*\*(?:SKILL\.md|scripts|examples|resources|references))/i.test(l));
-    if (lines.length > 0) {
-      const folded = foldHighRiskSkillDescriptions(lines.join("\n"));
-      if (folded) skillChunks.push(folded);
-    }
+  // 2. `<skills>` / `<available_skills>` (Antigravity / Cursor / Kilo) -> keep compact skill lines (folded, linear O(n))
+  for (const tag of ["skills", "available_skills"] as const) {
+    scanPairedXmlBlocksLinear(raw, tag, (rawInner) => {
+      const inner = rawInner.trim();
+      if (!inner) return;
+      const lines = inner
+        .split("\n")
+        .map((l) => l.trim())
+        .filter((l) => /^[-*]\s+\S+/.test(l) && !/^(?:-\s+\*\*(?:SKILL\.md|scripts|examples|resources|references))/i.test(l));
+      if (lines.length > 0) {
+        const folded = foldHighRiskSkillDescriptions(lines.join("\n"));
+        if (folded) skillChunks.push(folded);
+      }
+    });
   }
 
   // 3. Claude Code `The following skills are available for use with the Skill tool:` -> drop 6 noisy built-in meta-skills, keep custom skills
   const ccSkillsRe =
     /(?:^|\n)(The following skills are available for use with the Skill tool[^\n]*\n[\s\S]+?)(?=\n#{1,2}\s+|\n<[a-z_]+>|$)/gi;
+  let m: RegExpExecArray | null;
   while ((m = ccSkillsRe.exec(raw))) {
     const compacted = compactNoisyClaudeCodeBuiltinSkills(m[1] || "");
     const customLines = compacted
@@ -657,7 +752,10 @@ function isOfficialCodexCliBoilerplateText(sysText: string): boolean {
 
 function dropKnownIdeBoilerplateSections(sysText: string, requireFingerprints = true): string {
   // Strip known IDE harness wrapper XML blocks first (e.g. Antigravity <identity>, <artifacts>, <work_efficiently>, etc.)
-  let cleaned = sysText.replace(IDE_HARNESS_XML_BLOCK_RE, "");
+  let cleaned = sysText;
+  for (const tagName of IDE_HARNESS_XML_TAG_NAMES) {
+    cleaned = scanPairedXmlBlocksLinear(cleaned, tagName);
+  }
 
   // Collapse Codex CLI `<skills_instructions>` 2.5KB tutorial into compact custom skills (or empty if no user skills)
   cleaned = cleaned.replace(/<skills_instructions>([\s\S]*?)<\/skills_instructions>\s*/gi, (full) => {

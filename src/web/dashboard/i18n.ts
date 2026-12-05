@@ -198,6 +198,8 @@ export function renderDashboardI18nScript(serializedDashPath: string): string {
       "实时刷新(3s): 开": "Live Poll (3s): ON",
       "刷新": "Refresh",
       "清空": "Clear",
+      "全部": "All",
+      "保存并生效": "Save & Apply",
       "模型 / 协议": "Model / Protocol",
       "执行账号 / 模式": "Account / Mode",
       "执行账号": "Account",

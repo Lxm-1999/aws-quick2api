@@ -836,6 +836,15 @@ export const anthropicMessagesAdapter: ProtocolAdapter = {
 
     try {
       let step = await iter.next();
+      // Skip filtered-out empty thinking events before emitting `message_start` so we do not
+      // prematurely commit HTTP 200 if the upstream stream subsequently retries or fails cleanly.
+      while (
+        !step.done &&
+        step.value.type === "thinking" &&
+        !filterAnthropicThinkingChunk(step.value.text, thinkingPolicy)
+      ) {
+        step = await iter.next();
+      }
 
       yield sse("message_start", {
         type: "message_start",

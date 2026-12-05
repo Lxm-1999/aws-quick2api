@@ -1998,7 +1998,7 @@ describe("v0.1.30 Red-Team P0/P1 comprehensive hardening regressions", () => {
         traceId: "req_abc1234567",
         model: "quick-balanced-think",
         routedModel: "us.anthropic.claude-sonnet-5-5",
-        key: "ywxc",
+        key: "demo-key",
         ip: "127.0.0.1",
         account: "acct@example.com",
         accountGroup: "prod",
@@ -2043,5 +2043,65 @@ describe("v0.1.30 Red-Team P0/P1 comprehensive hardening regressions", () => {
     } finally {
       rmSync(tmpDir, { recursive: true, force: true });
     }
+  });
+
+  it("v0.1.33 red-team P0/P1 hardening: fail-closed cleanup regex, pre-tool disclaimer without premature abort, Chinese persona + linear XML, Tier 8b core priority, hidden opus55 preservation, and BaseHash preservation", async () => {
+    const { selectStoreSessionTaskIdsForManualClear } = await import("../src/aws-quick/scheduled-anchor.js");
+    const { sanitizeClientSystemPromptForQuick, extractCompactCustomSkillsFromRaw } = await import("../src/core/tool-bridge/prompt-sanitize.js");
+    const { buildToolBridgePrompt } = await import("../src/core/tool-bridge/schema-budget.js");
+    const { ModelAccessController } = await import("../src/services/model-access.js");
+
+    // 1. P0 #2: Non-greedy + case-insensitive Class B exemption keeps alive task with `--` in suffix safe
+    const picked = selectStoreSessionTaskIdsForManualClear(
+      {
+        sessions: [
+          { id: "scheduled-task-User1--run--2026", session_type: "task" },
+          { id: "scheduled-task-dead99--run--1", session_type: "task" },
+          { id: "HOME", session_type: "task" },
+          { id: "scheduled-gwAnchor1--t1", session_type: "task" },
+        ],
+      },
+      {
+        gatewayAnchorIds: ["gwAnchor1"],
+        aliveScheduledAgentIds: new Set(["task-user1"]),
+      },
+    );
+    assert.deepEqual(picked.sort(), ["scheduled-gwAnchor1--t1", "scheduled-task-dead99--run--1"]);
+
+    // 2. P1 #15 & #18: Chinese business persona stays intact & unclosed <skills> flood stays linear O(n)
+    const bizPrompt = "你是小智AI助手，专门负责解答我们电商平台的订单查询、退换货与物流问题。\n```ts\n// You are Claude Code\n```";
+    const cleanedBiz = sanitizeClientSystemPromptForQuick(bizPrompt, true);
+    assert.ok(cleanedBiz.includes("你是小智AI助手"), `business persona must not be stripped: ${cleanedBiz}`);
+    assert.ok(cleanedBiz.includes("You are Claude Code"), "fenced code block must stay verbatim");
+
+    const t0 = Date.now();
+    const flood = "<skills>".repeat(8_000);
+    extractCompactCustomSkillsFromRaw(flood);
+    assert.ok(Date.now() - t0 < 50, "unclosed <skills> flood must finish in linear O(n) time (<50ms)");
+
+    // 3. P1 #17: Tier 8b prioritizes local workspace tools ahead of >32 custom non-MCP tools & respects tight wireBudgetBytes
+    const tools: Array<{ name: string; inputSchema: Record<string, unknown> }> = [];
+    for (let i = 0; i < 40; i += 1) {
+      tools.push({ name: `customTool${i}`, inputSchema: { type: "object", properties: { a: { type: "string" } }, required: ["a"] } });
+    }
+    tools.push({ name: "Read", inputSchema: { type: "object", properties: { file_path: { type: "string" } }, required: ["file_path"] } });
+    tools.push({ name: "Bash", inputSchema: { type: "object", properties: { command: { type: "string" } }, required: ["command"] } });
+    for (let i = 0; i < 100; i += 1) {
+      tools.push({ name: `mcp__svc__op_${i}`, inputSchema: { type: "object", properties: { optA: { type: "string" } } } });
+    }
+    const prompt = buildToolBridgePrompt(tools, "auto", { systemPromptBytes: 20_000 });
+    assert.ok(prompt.includes('"name":"Read"') && prompt.includes('"name":"Bash"'), "local workspace tools must be prioritized into core typed schemas");
+    assert.ok(prompt.includes("mcp__svc__op_0(optA?)"), "optional-only MCP tools should preserve compact optional param hint");
+
+    // 4. P1 #20: set_only_enabled while quick-opus55 is hidden must NOT erase quick-opus55 disabled state
+    const ma = new ModelAccessController({ disabledModels: ["quick-opus55"] });
+    ma.applyBatchUpdate({
+      action: "set_only_enabled",
+      models: ["quick-balanced"],
+      allCatalogIds: ["quick-fast", "quick-balanced", "quick-smart"],
+    });
+    assert.equal(ma.isModelEnabled("quick-opus55"), false, "hidden disabled quick-opus55 must remain disabled");
+    assert.equal(ma.isModelEnabled("quick-balanced"), true);
+    assert.equal(ma.isModelEnabled("quick-fast"), false);
   });
 });

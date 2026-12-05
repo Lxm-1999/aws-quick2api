@@ -468,7 +468,9 @@ export function createGatewayServer(options: GatewayServerOptions): GatewayServe
     }
   };
   const keyPool = new UpstreamKeyPool(config);
-  const modelAccess = new ModelAccessController(config);
+  const getRuntimeTaskLaneEnabled = () => keyPool.getSettings().taskLaneEnabled;
+  clientKeys.setTaskLaneEnabledResolver(getRuntimeTaskLaneEnabled);
+  const modelAccess = new ModelAccessController(config, { getTaskLaneEnabled: getRuntimeTaskLaneEnabled });
   const usageTracker = new UsageTracker();
   const usageLedger = new UsageLedger(config.usageLedgerFile, config.recordClientIp !== false);
   const traceFilePath = config.dataDir ? path.join(config.dataDir, "request-traces.json") : undefined;
@@ -691,6 +693,9 @@ export function createGatewayServer(options: GatewayServerOptions): GatewayServe
       for await (const ev of events) {
         if (ev.type === "reset") {
           ttftMs = undefined;
+          usage = { inputTokens: 0, cacheReadTokens: 0, outputTokens: 0 };
+          cacheWriteTokens = 0;
+          routedModel = undefined;
         } else if (
           ttftMs === undefined &&
           (ev.type === "text" || ev.type === "thinking" || ev.type === "tool_call_start" || ev.type === "tool_calls")

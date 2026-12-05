@@ -48,7 +48,7 @@ export interface PersistedPoolState {
   taskLaneEnabled?: boolean;
   taskLaneStateful?: boolean;
   autoEnsureCodingAgent: boolean;
-  customAgentPrompt: string;
+  customAgentPrompt?: string;
   customAgentPromptBaseHash?: string;
   taskLaneAnchorPrompt?: string;
   taskLaneAnchorPromptBaseHash?: string;
@@ -169,7 +169,7 @@ export function loadPoolStateFromDisk(stateFilePath: string): PersistedPoolState
       ...(typeof parsed.taskLaneEnabled === "boolean" ? { taskLaneEnabled: parsed.taskLaneEnabled } : {}),
       ...(typeof parsed.taskLaneStateful === "boolean" ? { taskLaneStateful: parsed.taskLaneStateful } : {}),
       autoEnsureCodingAgent: typeof parsed.autoEnsureCodingAgent === "boolean" ? parsed.autoEnsureCodingAgent : true,
-      customAgentPrompt: typeof parsed.customAgentPrompt === "string" ? parsed.customAgentPrompt : "",
+      ...(typeof parsed.customAgentPrompt === "string" ? { customAgentPrompt: parsed.customAgentPrompt } : {}),
       ...(typeof parsed.customAgentPromptBaseHash === "string" && parsed.customAgentPromptBaseHash.trim()
         ? { customAgentPromptBaseHash: parsed.customAgentPromptBaseHash.trim().slice(0, 16) }
         : {}),

@@ -249,26 +249,31 @@ export class ClientProfileRegistry {
    */
   isForeignCodingIdePrompt(raw: string): boolean {
     if (!raw || raw.length < 240) return false;
+    // Strip fenced code blocks first so docs/prompts showing XML examples never false-trigger IDE detection.
+    const prose = raw.includes("```") || raw.includes("~~~")
+      ? raw.replace(/^(?:`{3,}|~{3,})[^\n]*\n[\s\S]*?^(?:`{3,}|~{3,})[ \t]*$/gm, "")
+      : raw;
+    if (prose.length < 240) return false;
     const personaRe = this.getPersonaRegex();
-    if (personaRe && personaRe.test(raw)) return true;
+    if (personaRe && personaRe.test(prose)) return true;
 
-    const brandHit = this.getBrandRegex().test(raw);
+    const brandHit = this.getBrandRegex().test(prose);
     let hits = 0;
     for (const re of this.getStructuralMarkers()) {
-      if (re.test(raw)) {
+      if (re.test(prose)) {
         hits += 1;
         if (brandHit || hits >= 2) return true;
       }
     }
     if (brandHit) {
       for (const re of COMMON_IDE_CORROBORATORS) {
-        if (re.test(raw)) return true;
+        if (re.test(prose)) return true;
       }
       const ruleFileRe = this.getRuleFileRegex();
-      if (ruleFileRe && /^Contents of [^\n]{1,512}$/im.test(raw)) {
+      if (ruleFileRe && /^Contents of [^\n]{1,512}$/im.test(prose)) {
         const headerRe = /^Contents of ([^\n]{1,512})$/gim;
         let hm: RegExpExecArray | null;
-        while ((hm = headerRe.exec(raw))) {
+        while ((hm = headerRe.exec(prose))) {
           if (ruleFileRe.test(hm[1] || "")) return true;
         }
       }

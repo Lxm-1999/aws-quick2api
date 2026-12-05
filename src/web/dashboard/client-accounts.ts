@@ -1241,7 +1241,7 @@ export const DASHBOARD_CLIENT_ACCOUNTS_SCRIPT = `    // ==================== COR
               : tr("目标范围：全部 " + totalCount + " 个已启用账号（可先勾选指定账号）", "Target: all " + totalCount + " enabled account(s) (or check specific rows first)"));
         }
         if ($("syncAgentNameInput")) $("syncAgentNameInput").value = "Coding Assistant";
-        if ($("syncAgentDescInput")) $("syncAgentDescInput").value = "General software engineering and coding assistant.";
+        if ($("syncAgentDescInput")) $("syncAgentDescInput").value = "General-purpose precise assistant.";
         if ($("syncAgentModeSelect")) {
           $("syncAgentModeSelect").value = "create";
           if (typeof syncSelectUi === "function") syncSelectUi($("syncAgentModeSelect"));

@@ -409,6 +409,16 @@ export class ClientGatewayKeyManager {
     throw new GatewayError("Invalid or missing gateway API key.", 401, "authentication_error");
   }
 
+  private getTaskLaneEnabled?: () => boolean;
+
+  setTaskLaneEnabledResolver(fn: () => boolean): void {
+    this.getTaskLaneEnabled = fn;
+  }
+
+  private laneOpts(): { taskLaneEnabled: boolean } | undefined {
+    return this.getTaskLaneEnabled ? { taskLaneEnabled: this.getTaskLaneEnabled() } : undefined;
+  }
+
   filterModelsForClient<T extends { id: string }>(
     auth: AuthenticatedClientIdentity,
     models: readonly T[]
@@ -416,7 +426,8 @@ export class ClientGatewayKeyManager {
     if (auth.kind !== "gateway_key" || auth.allowAllModels) {
       return [...models];
     }
-    return models.filter((m) => auth.allowedModels.has(normalizeBaseModelId(m.id)));
+    const opts = this.laneOpts();
+    return models.filter((m) => auth.allowedModels.has(normalizeBaseModelId(m.id, opts)));
   }
 
   assertModelPermitted(
@@ -425,7 +436,8 @@ export class ClientGatewayKeyManager {
     rawBody?: Record<string, unknown>,
   ): void {
     if (auth.kind !== "gateway_key" || auth.allowAllModels) return;
-    const norm = normalizeBaseModelId(requestedModel);
+    const opts = this.laneOpts();
+    const norm = normalizeBaseModelId(requestedModel, opts);
     if (!auth.allowedModels.has(norm)) {
       throw new GatewayError(
         `Gateway key '${auth.keyName}' is not authorized to access model '${norm}'.`,
@@ -434,9 +446,9 @@ export class ClientGatewayKeyManager {
         "model"
       );
     }
-    if (resolveKnownModelId(requestedModel)) {
+    if (resolveKnownModelId(requestedModel, opts)) {
       try {
-        const { selection } = resolveModelSelection(requestedModel, rawBody ?? {});
+        const { selection } = resolveModelSelection(requestedModel, rawBody ?? {}, undefined, opts);
         const effectiveId = resolveEffectiveCapabilityModelId(selection);
         if (!auth.allowedModels.has(effectiveId)) {
           throw new GatewayError(

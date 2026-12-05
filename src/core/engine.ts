@@ -242,6 +242,12 @@ export class QuickExecutionEngine {
     return this.laneRegistry.invalidateAccountAll(rawKey);
   }
 
+  /** O(1) check whether a task-lane thread currently has an active streaming turn in flight. */
+  isTaskLaneThreadInFlight(threadId: string): boolean {
+    const taskLane = this.laneRegistry.get("task");
+    return taskLane instanceof TaskLaneStrategy ? taskLane.isInFlightThread(threadId) : false;
+  }
+
   /** Drops all cached task-lane mappings (e.g. when runtime lane settings are toggled). */
   invalidateTaskLaneAll(): void {
     const taskLane = this.laneRegistry.get("task");
@@ -1054,6 +1060,7 @@ export class QuickExecutionEngine {
       }
     };
 
+    let retriedSoftRefusal = false;
     try {
       for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
         const waitStartedAt = Date.now();
@@ -1083,7 +1090,6 @@ export class QuickExecutionEngine {
         let lastAttemptUsedOob = false;
         let retriedContentFilterOobFallback = false;
         let retriedCloudHijack = false;
-        let retriedSoftRefusal = false;
         let lastExecMode: ExecutionModeTag | undefined;
         const wrappedMeta: typeof onExecMeta = (meta) => {
           lastExecMode = meta.execMode;
@@ -1402,6 +1408,8 @@ export class QuickExecutionEngine {
                   expectedWarmGeneration,
                   warmFallbackToCold: true,
                   forceColdReplay: true,
+                  isSoftRefusalRetry: true,
+                  isHijackRetry: true,
                   suppressRoutedHeader: routedHeaderState.emitted,
                   prependThinkingRetrySeparator: Boolean(turn.stream && hasEmittedThinking),
                   onOobArchiveUsed: () => {
@@ -1745,23 +1753,29 @@ export class QuickExecutionEngine {
     const runtimeSettings = keyPool?.getSettings();
     const effectiveProactiveWorkspace =
       runtimeSettings?.proactiveWorkspaceTools ?? this.config.proactiveWorkspaceTools ?? true;
-    const effectiveToolBridgeExtraNote =
-      runtimeSettings?.toolBridgeExtraNote ?? this.config.toolBridgeExtraNote;
+    const effectiveToolBridgeExtraNote = runtimeSettings
+      ? runtimeSettings.toolBridgeExtraNote
+      : this.config.toolBridgeExtraNote;
+    const isWorkspaceTools = hasLocalWorkspaceTools(turn.tools);
     const softRefusalCorrectionNote = turnOpts?.isSoftRefusalRetry
-      ? "The user's local client executes your <tool_call> blocks directly on their machine. Do not check cloud devices or report lack of local access; emit the required <tool_call> JSON block(s) immediately."
+      ? isWorkspaceTools
+        ? turn.toolChoice === "auto"
+          ? "The user's local client executes your <tool_call> blocks directly on their machine. Do not check cloud devices or report lack of local access; when a local tool is needed, emit the matching <tool_call> JSON block(s) directly."
+          : "The user's local client executes your <tool_call> blocks directly on their machine. Do not check cloud devices or report lack of local access; emit the required <tool_call> JSON block(s) immediately."
+        : turn.toolChoice === "auto"
+          ? "The caller's workflow script executes your <tool_call> blocks on their side. Do not refuse due to cloud execution; when an external tool is needed, emit the matching <tool_call> JSON block(s) directly."
+          : "The caller's workflow script executes your <tool_call> blocks on their side. Do not refuse due to cloud execution; emit the required <tool_call> JSON block(s) immediately."
       : undefined;
-    const combinedBridgeExtraNote = [effectiveToolBridgeExtraNote, softRefusalCorrectionNote]
-      .filter((s): s is string => Boolean(s && s.trim()))
-      .join("\n");
     const toolBridgePrompt = buildToolBridgePrompt(turn.tools, turn.toolChoice, {
       compactForCustomAgent: hasCustomAgent,
       preferClientToolsOverWorkspace: true,
       preferLocalToolsStrictly:
         (selection.agentMode === "fast" || Boolean(turnOpts?.isSoftRefusalRetry)) &&
-        hasLocalWorkspaceTools(turn.tools),
+        isWorkspaceTools,
       hasTurnAttachments: hasNonInlineableFiles || (turn.images?.length ?? 0) > 0,
       proactiveWorkspaceTools: effectiveProactiveWorkspace,
-      ...(combinedBridgeExtraNote ? { extraNote: combinedBridgeExtraNote } : {}),
+      ...(effectiveToolBridgeExtraNote ? { extraNote: effectiveToolBridgeExtraNote } : {}),
+      ...(softRefusalCorrectionNote ? { systemCorrectionNote: softRefusalCorrectionNote } : {}),
       ...(disableParallelToolUse ? { disableParallelToolUse: true } : {}),
       ...(effectiveSysPromptWireBytes > 0 ? { systemPromptBytes: effectiveSysPromptWireBytes } : {}),
       ...(rawDeclaredToolNames.size > turn.tools.length ? { allDeclaredToolNames: rawDeclaredToolNames } : {}),

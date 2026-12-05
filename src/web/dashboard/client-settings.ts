@@ -449,18 +449,21 @@ export const DASHBOARD_CLIENT_SETTINGS_SCRIPT = `    function setRoutingAutoSave
       try {
         const res = await api("/v1/admin/keys/sync-agents", {
           method: "POST",
-          body: JSON.stringify({ mode: "upgrade", setDefault: true })
+          body: JSON.stringify({ mode: "upgrade", setAsDefault: true })
         });
         const created = Number(res.created || 0);
         const upgraded = Number(res.upgraded || 0);
-        const failed = Number(res.failed || 0);
-        const skipped = Number(res.skipped || 0);
+        const failed = Number(res.failedCount || 0);
+        const skipped = Number(res.unchanged || 0);
+        const firstErr = Array.isArray(res.results)
+          ? (res.results.find((r) => r && !r.ok && r.error) || {}).error || ""
+          : "";
         notify(
           tr(
-            "存量账号助手同步完成：升级 " + upgraded + "、新建 " + created + (skipped ? "、跳过 " + skipped : "") + (failed ? "、失败 " + failed : "") + "。",
-            "Existing accounts synced: upgraded " + upgraded + ", created " + created + (skipped ? ", skipped " + skipped : "") + (failed ? ", failed " + failed : "") + "."
+            "存量账号助手同步完成：升级 " + upgraded + "、新建 " + created + (skipped ? "、未变化 " + skipped : "") + (failed ? "、失败 " + failed + (firstErr ? "（" + firstErr + "）" : "") : "") + "。",
+            "Existing accounts synced: upgraded " + upgraded + ", created " + created + (skipped ? ", unchanged " + skipped : "") + (failed ? ", failed " + failed + (firstErr ? " (" + firstErr + ")" : "") : "") + "."
           ),
-          failed > 0 && upgraded + created === 0
+          failed > 0
         );
         await loadConsoleData("");
       } catch (e) {
@@ -493,29 +496,35 @@ export const DASHBOARD_CLIENT_SETTINGS_SCRIPT = `    function setRoutingAutoSave
       };
     }
     async function savePromptEditorValue(alsoSyncExisting) {
+      const saveBtn = $("promptEditorSaveBtn");
+      const saveSyncBtn = $("promptEditorSaveAndSyncBtn");
+      if (saveBtn && saveBtn.disabled) return;
       const val = $("promptEditorTextarea").value.trim();
       let bodyPatch = {};
       if (activePromptEditorMode === "anchor") {
         const defVal = (window.__defaultTaskLaneAnchorPrompt || "").trim();
-        const normalized = val === defVal ? "" : val;
+        const normalized = val === defVal ? "" : val.slice(0, 2000);
         bodyPatch = { taskLaneAnchorPrompt: normalized };
       } else if (activePromptEditorMode === "extra") {
         bodyPatch = { toolBridgeExtraNote: val.slice(0, 600) };
       } else {
         const defVal = (window.__defaultCustomAgentPrompt || "").trim();
-        const normalized = val === defVal ? "" : val;
+        const normalized = val === defVal ? "" : val.slice(0, 4000);
         bodyPatch = { customAgentPrompt: normalized };
       }
+      if (saveBtn) saveBtn.disabled = true;
+      if (saveSyncBtn) saveSyncBtn.disabled = true;
+      routingSaveSeq += 1;
       try {
         const res = await api("/v1/admin/settings", { method: "POST", body: JSON.stringify(bodyPatch) });
         if (lastConsoleData && res && res.settings) lastConsoleData.settings = res.settings;
         if (activePromptEditorMode === "anchor") {
-          window.__activeTaskLaneAnchorPrompt = bodyPatch.taskLaneAnchorPrompt || "";
+          window.__activeTaskLaneAnchorPrompt = (res && res.settings && res.settings.taskLaneAnchorPrompt) || "";
           window.__taskLaneAnchorPromptBaseHash = (res && res.settings && res.settings.taskLaneAnchorPromptBaseHash) || "";
         } else if (activePromptEditorMode === "extra") {
-          window.__activeToolBridgeExtraNote = bodyPatch.toolBridgeExtraNote || "";
+          window.__activeToolBridgeExtraNote = (res && res.settings && res.settings.toolBridgeExtraNote) || "";
         } else {
-          window.__activeCustomAgentPrompt = bodyPatch.customAgentPrompt || "";
+          window.__activeCustomAgentPrompt = (res && res.settings && res.settings.customAgentPrompt) || "";
           window.__customAgentPromptBaseHash = (res && res.settings && res.settings.customAgentPromptBaseHash) || "";
         }
         window.__syncPromptUiState();
@@ -528,6 +537,10 @@ export const DASHBOARD_CLIENT_SETTINGS_SCRIPT = `    function setRoutingAutoSave
           notify(tr("提示词配置已保存并热生效。", "Prompt setting saved and hot-applied."));
         }
       } catch (e) { notify(e.message, true); }
+      finally {
+        if (saveBtn) saveBtn.disabled = false;
+        if (saveSyncBtn) saveSyncBtn.disabled = false;
+      }
     }
     if ($("promptEditorSaveBtn")) {
       $("promptEditorSaveBtn").onclick = () => void savePromptEditorValue(false);
@@ -556,8 +569,8 @@ export const DASHBOARD_CLIENT_SETTINGS_SCRIPT = `    function setRoutingAutoSave
         const title = currentLang === "en" ? (it.titleEn || it.titleZh) : it.titleZh;
         const desc = currentLang === "en" ? (it.descEn || it.descZh) : it.descZh;
         const catTag = it.category === "editable"
-          ? (it.customized ? '<span class="tag ok">' + esc(tr("已自定义", "Custom")) + '</span>' : '<span class="tag">' + esc(tr("可热改 · 默认", "Editable · Default")) + '</span>')
-          : '<span class="tag">' + esc(tr("协议内置只读", "Built-In Read-Only")) + '</span>';
+          ? (it.customized ? '<span class="pill pill-ok">' + esc(tr("已自定义", "Custom")) + '</span>' : '<span class="pill">' + esc(tr("可热改 · 默认", "Editable · Default")) + '</span>')
+          : '<span class="pill">' + esc(tr("协议内置只读", "Built-In Read-Only")) + '</span>';
         const envChip = it.envKey ? '<code class="env-chip">' + esc(it.envKey) + '</code>' : '';
         return '<div class="prompt-insp-card">' +
           '<div class="prompt-insp-hdr">' +
@@ -599,7 +612,7 @@ export const DASHBOARD_CLIENT_SETTINGS_SCRIPT = `    function setRoutingAutoSave
         promptInspectorItemsCache = Array.isArray(res && res.items) ? res.items : [];
         renderPromptInspectorList();
       } catch (e) {
-        listEl.innerHTML = '<div style="padding:18px;text-align:center;color:var(--danger);font-size:12px;">' + esc(e.message || tr("加载失败", "Failed to load")) + '</div>';
+        listEl.innerHTML = '<div style="padding:18px;text-align:center;color:var(--err);font-size:12px;">' + esc(e.message || tr("加载失败", "Failed to load")) + '</div>';
       }
     }
     function closePromptInspector() {
@@ -701,6 +714,7 @@ export const DASHBOARD_CLIENT_SETTINGS_SCRIPT = `    function setRoutingAutoSave
       else if (openTraceId) closeTraceDrawer();
       else if ($("syncAgentModal") && $("syncAgentModal").classList.contains("open")) closeSyncAgentModal();
       else if ($("promptEditorModal") && $("promptEditorModal").classList.contains("open")) closePromptEditor();
+      else if ($("promptInspectorModal") && $("promptInspectorModal").classList.contains("open")) closePromptInspector();
       else if ($("updateModal") && $("updateModal").classList.contains("open")) window.closeUpdateModal();
       else if ($("assignGroupModal") && $("assignGroupModal").classList.contains("open")) window.closeAssignGroupModal(null);
       else if ($("batchProxyModal") && $("batchProxyModal").classList.contains("open")) window.closeBatchProxyModal();

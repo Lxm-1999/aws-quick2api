@@ -660,22 +660,26 @@ export async function* runTurnStream(
     if (!textPart || ended) return ended;
     if (hijackGuardActive) {
       hijackGuardBuf += textPart;
-      if (hijackGuardBuf.length >= 60 && isLikelySoftRefusal(hijackGuardBuf)) {
-        abortForSoftRefusal("AWS Quick emitted local-device/identity soft refusal instead of client <tool_call>.");
-        return true;
-      }
       if (hijackGuardBuf.length >= HIJACK_GUARD_MAX_BUFFER_CHARS) {
+        if (isLikelyCloudToolHijackReply(hijackGuardBuf)) {
+          abortForCloudToolHijack("AWS Quick fast mode emitted cloud-tool hijack refusal instead of client <tool_call>.");
+          return true;
+        }
+        if (isLikelySoftRefusal(hijackGuardBuf)) {
+          abortForSoftRefusal("AWS Quick emitted local-device/identity soft refusal instead of client <tool_call>.");
+          return true;
+        }
         return flushHijackGuardBuffer();
       }
       return false;
     }
     if (softRefusalGuardActive) {
       softRefusalGuardBuf += textPart;
-      if (softRefusalGuardBuf.length >= 60 && isLikelySoftRefusal(softRefusalGuardBuf)) {
-        abortForSoftRefusal("AWS Quick emitted local-device/identity soft refusal instead of client <tool_call>.");
-        return true;
-      }
       if (softRefusalGuardBuf.length >= SOFT_REFUSAL_GUARD_MAX_BUFFER_CHARS) {
+        if (isLikelySoftRefusal(softRefusalGuardBuf)) {
+          abortForSoftRefusal("AWS Quick emitted local-device/identity soft refusal instead of client <tool_call>.");
+          return true;
+        }
         return flushSoftRefusalGuardBuffer();
       }
       return false;
@@ -730,10 +734,12 @@ export async function* runTurnStream(
   let hasEmittedToolCall = false;
 
   const flushBufferedTextBeforeToolCall = (): boolean => {
+    let droppedMetaPreamble = false;
     if (hijackGuardActive || hijackGuardBuf) {
       if (hijackGuardBuf && isToolBridgeMetaPreamble(hijackGuardBuf)) {
         hijackGuardActive = false;
         hijackGuardBuf = "";
+        droppedMetaPreamble = true;
       } else if (flushHijackGuardBuffer()) {
         return true;
       }
@@ -742,6 +748,7 @@ export async function* runTurnStream(
       if (softRefusalGuardBuf && isToolBridgeMetaPreamble(softRefusalGuardBuf)) {
         softRefusalGuardActive = false;
         softRefusalGuardBuf = "";
+        droppedMetaPreamble = true;
       } else if (flushSoftRefusalGuardBuffer()) {
         return true;
       }
@@ -750,16 +757,18 @@ export async function* runTurnStream(
       usageLimitChecked = true;
       contentFilterPrefixChecked = true;
       flushPendingRoutedThinking();
-      const flushed = usageLimitPrefixBuf + contentFilterPrefixBuf;
+      const rawFlushed = usageLimitPrefixBuf + contentFilterPrefixBuf;
       usageLimitPrefixBuf = "";
       contentFilterPrefixBuf = "";
-      if (flushed && emitAssistantTextChunk(flushed)) return true;
+      const flushed = droppedMetaPreamble ? rawFlushed.trimStart() : rawFlushed;
+      if (flushed && !isToolBridgeMetaPreamble(flushed) && emitAssistantTextChunk(flushed)) return true;
     } else {
       usageLimitChecked = true;
       contentFilterPrefixChecked = true;
       flushPendingRoutedThinking();
     }
-    const pendingUi = uiTagSanitizer.flush();
+    const rawPendingUi = uiTagSanitizer.flush();
+    const pendingUi = droppedMetaPreamble ? rawPendingUi.trimStart() : rawPendingUi;
     if (pendingUi && emitAssistantTextChunk(pendingUi)) return true;
     flushStopMatcherTail();
     return ended;
@@ -858,8 +867,12 @@ export async function* runTurnStream(
       if (flushSoftRefusalGuardBuffer()) return;
       if (deferredTail && emitAssistantTextChunk(deferredTail)) return;
     } else {
-      if (flushHijackGuardBuffer()) return;
-      if (flushSoftRefusalGuardBuffer()) return;
+      if (hasFinalToolEvents) {
+        if (flushBufferedTextBeforeToolCall()) return;
+      } else {
+        if (flushHijackGuardBuffer()) return;
+        if (flushSoftRefusalGuardBuffer()) return;
+      }
       for (const item of finalOrdered) {
         if (ended) return;
         if (item.kind === "text") {
@@ -1495,7 +1508,8 @@ export async function* runTurnStream(
           assistantOutputText.length +
           usageLimitPrefixBuf.length +
           contentFilterPrefixBuf.length +
-          hijackGuardBuf.length;
+          hijackGuardBuf.length +
+          softRefusalGuardBuf.length;
         // On streaming `smart`/`balanced` turns (0ms direct streaming, no downstream text holdback),
         // only abort with `cloud_tool_hijack` while `!hasEmittedText` so `engine.ts` is ALWAYS
         // guaranteed to catch it via `fast_cloud_hijack_retry` and NEVER leak raw `cloud_tool_hijack`
@@ -1612,14 +1626,16 @@ export async function* runTurnStream(
           }
           const isFirstRealThinking = !sawRealThinking;
           sawRealThinking = true;
-          flushPendingRoutedThinking();
+          if (!suppressDownstreamThinking) {
+            flushPendingRoutedThinking();
+          }
           if (usageLimitPrefixBuf || contentFilterPrefixBuf) {
             const flushed = usageLimitPrefixBuf + contentFilterPrefixBuf;
             usageLimitPrefixBuf = "";
             contentFilterPrefixBuf = "";
             if (flushed.trim()) {
               contentFilterPrefixChecked = true;
-              if (emitAssistantTextChunk(flushed)) return;
+              if (emitPostGuardText(flushed)) return;
             }
           }
           if (!suppressDownstreamThinking) {
@@ -1676,7 +1692,7 @@ export async function* runTurnStream(
           contextPercent: rawContextPercent,
           ...(resolvedModelId ? { resolvedModel: resolvedModelId } : {}),
         });
-        if (!proto.hasActiveCloudTools() && (hasEmittedText || usageLimitPrefixBuf.length > 0 || contentFilterPrefixBuf.length > 0 || hijackGuardBuf.length > 0 || outputTokens > 0)) {
+        if (!proto.hasActiveCloudTools() && (hasEmittedText || usageLimitPrefixBuf.length > 0 || contentFilterPrefixBuf.length > 0 || hijackGuardBuf.length > 0 || softRefusalGuardBuf.length > 0 || outputTokens > 0)) {
           clearPostUsageTimer();
           const usageThreadId = String(ev.thread_id || threadId);
           postUsageTimer = setTimeout(() => finalizeTurn(usageThreadId, false), 20_000);
@@ -1685,7 +1701,7 @@ export async function* runTurnStream(
         finalizeTurn(String(ev.thread_id || threadId), evType === "message_complete");
         return;
       } else if (evType === "turn_aborted" || evType === "session_end") {
-        if (hasEmittedText || hasEmittedToolCall || usageLimitPrefixBuf.length > 0 || contentFilterPrefixBuf.length > 0 || hijackGuardBuf.length > 0) {
+        if (hasEmittedText || hasEmittedToolCall || usageLimitPrefixBuf.length > 0 || contentFilterPrefixBuf.length > 0 || hijackGuardBuf.length > 0 || softRefusalGuardBuf.length > 0) {
           finalizeTurn(String(ev.thread_id || threadId), false);
         } else {
           clearAllStreamTimers();
@@ -1756,7 +1772,7 @@ export async function* runTurnStream(
     if (!ended) {
       // If upstream already delivered usage & text/tool call (with no pending cloud tools) and dropped the
       // socket right before `turn_complete`, finalize cleanly instead of failing the turn with 502.
-      if (proto.hasUsage() && !proto.hasActiveCloudTools() && (hasEmittedText || hasEmittedToolCall || usageLimitPrefixBuf.length > 0 || contentFilterPrefixBuf.length > 0 || hijackGuardBuf.length > 0)) {
+      if (proto.hasUsage() && !proto.hasActiveCloudTools() && (hasEmittedText || hasEmittedToolCall || usageLimitPrefixBuf.length > 0 || contentFilterPrefixBuf.length > 0 || hijackGuardBuf.length > 0 || softRefusalGuardBuf.length > 0)) {
         finalizeTurn(activeKernelThreadId || threadId, false);
         return;
       }

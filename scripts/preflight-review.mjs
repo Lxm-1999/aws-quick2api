@@ -41,15 +41,15 @@ function assertRepoBoundary() {
 }
 
 const FORBIDDEN_TRACKED_FILES = [
-  /^\.env($|\.)/i,
-  /^gateway-keys\.json$/i,
-  /^usage-ledger\.json$/i,
-  /^request-traces\.json$/i,
-  /^pool-state\.json$/i,
-  /^model-access\.json$/i,
-  /^admin-password\.json$/i,
-  /^account-identities\.json$/i,
-  /^admin-session\.key$/i,
+  /(?:^|\/)\.env($|\.)/i,
+  /(?:^|\/)gateway-keys\.json$/i,
+  /(?:^|\/)usage-ledger\.json$/i,
+  /(?:^|\/)request-traces\.json$/i,
+  /(?:^|\/)pool-state\.json$/i,
+  /(?:^|\/)model-access\.json$/i,
+  /(?:^|\/)admin-password\.json$/i,
+  /(?:^|\/)account-identities\.json$/i,
+  /(?:^|\/)admin-session\.key$/i,
   /\.(key|pem|p12|pfx)$/i,
   /-star$/i,
 ];
@@ -57,14 +57,14 @@ const FORBIDDEN_TRACKED_FILES = [
 const SECRET_RULES = [
   { name: "BytePlus Ark API Key", re: /\bark-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}(?:-[0-9a-f]{4,})?\b/i },
   { name: "AWS Access Key ID", re: /\bAKIA[0-9A-Z]{16}\b/ },
-  { name: "Private Key Block", re: /-----BEGIN (?:RSA |EC |OPENSSH |DSA )?PRIVATE KEY-----/ },
+  { name: "Private Key Block", re: /-----BEGIN (?:RSA |EC |OPENSSH |DSA |ENCRYPTED )?PRIVATE KEY-----/ },
   { name: "Real AWS Quick Access Cookie", re: /aws-ds-access-token=(?!dummy_tok\b)[A-Za-z0-9._~%+-]{28,}/ },
   { name: "Real JSESSIONID Cookie", re: /JSESSIONID=(?!DUMMY_JSESS\b)[A-Za-z0-9._~%+-]{20,}/ },
-  { name: "Real OAuth Refresh/Access Token", re: /\b(?:aor|aoa)(?:_|AAAAA)[A-Za-z0-9._~%+-]{30,}\b/ },
-  { name: "Real Serialized OAuth Bundle", re: /\boauth:eyJ[A-Za-z0-9+/=_-]{120,}\b/ },
+  { name: "Real OAuth Refresh/Access Token", re: /\b(?:aor|aoa)(?:_|AAAAA)[A-Za-z0-9._~%+/=-]{30,}/ },
+  { name: "Real Serialized OAuth Bundle", re: /\boauth:eyJ[A-Za-z0-9+/=_-]{120,}/ },
   { name: "Local macOS User Path", re: /\/Users\/[A-Za-z0-9._-]+\// },
   { name: "Local Linux User Path", re: /\/home\/(?!runner\b|node\b|ubuntu\b|user\b)[A-Za-z0-9._-]+\// },
-  { name: "Real Proxy Credentials", re: /https?:\/\/(?!(?:user:pass|alice:secret|\*\*\*))[^/\s:@]+:[^/\s@]+@[A-Za-z0-9.-]+:\d+/ },
+  { name: "Real Proxy Credentials", re: /(?:https?|socks5h?):\/\/(?!(?:user:pass|alice:secret|\*\*\*))[^/\s:@]+:[^/\s@]+@[A-Za-z0-9.-]+:\d+/i },
 ];
 
 const SKIP_SCAN_EXTS = new Set([".png", ".jpg", ".jpeg", ".gif", ".webp", ".ico", ".woff", ".woff2", ".lock"]);
@@ -105,15 +105,20 @@ function checkGitIdentity(repoRoot) {
   }
 
   // 2. Check all unpushed commits so personal emails can never slip into a push
-  let range = "";
+  let logArgs = [];
   try {
     execGit(["rev-parse", "--verify", "@{u}"], repoRoot);
-    range = "@{u}..HEAD";
+    logArgs = ["log", "--format=%h|%ae|%ce", "@{u}..HEAD"];
   } catch {
-    range = "";
+    logArgs = ["log", "--format=%h|%ae|%ce", "HEAD", "--not", "--remotes"];
   }
-  if (range) {
-    const raw = execGit(["log", "--format=%h|%ae|%ce", range], repoRoot).trim();
+  if (logArgs.length > 0) {
+    let raw = "";
+    try {
+      raw = execGit(logArgs, repoRoot).trim();
+    } catch {
+      raw = "";
+    }
     if (raw) {
       for (const line of raw.split(/\r?\n/)) {
         const [hash, aeRaw, ceRaw] = line.split("|");
@@ -148,10 +153,11 @@ function runDeterministicPreflight(repoRoot) {
   const violations = [...checkGitIdentity(repoRoot)];
 
   for (const rel of files) {
-    if (rel === ".env.example") continue;
-    for (const bad of FORBIDDEN_TRACKED_FILES) {
-      if (bad.test(rel)) {
-        violations.push(`Forbidden file in repository: ${rel}`);
+    if (rel !== ".env.example") {
+      for (const bad of FORBIDDEN_TRACKED_FILES) {
+        if (bad.test(rel)) {
+          violations.push(`Forbidden file in repository: ${rel}`);
+        }
       }
     }
     const ext = path.extname(rel).toLowerCase();

@@ -260,7 +260,11 @@ function formatCompactMcpToolSig(name: string, schema: unknown): string {
   const req = Array.isArray(obj?.required)
     ? (obj.required as unknown[]).filter((r): r is string => typeof r === "string").slice(0, 5)
     : [];
-  return req.length > 0 ? `${name}(${req.join(",")})` : name;
+  if (req.length > 0) return `${name}(${req.join(",")})`;
+  const props = obj?.properties && typeof obj.properties === "object" && !Array.isArray(obj.properties)
+    ? Object.keys(obj.properties as Record<string, unknown>).slice(0, 3)
+    : [];
+  return props.length > 0 ? `${name}(${props.map((p) => `${p}?`).join(",")})` : name;
 }
 
 function serializeMassiveMcpHybrid(
@@ -269,13 +273,24 @@ function serializeMassiveMcpHybrid(
   maxWireBytes: number,
 ): { serialized: string; keptTools: number; truncated: boolean } {
   const coreTools: NormalizedTool[] = [];
+  const otherNonMcp: NormalizedTool[] = [];
   const mcpTools: NormalizedTool[] = [];
+  // Prioritize local workspace tools (Read/Bash/Edit/Grep/Glob/etc.) first inside the 32-slot core budget
+  // so they never get crowded out by >32 custom non-MCP tools without `__`.
   for (const t of tools) {
-    if (isNonMcpCoreTool(t) && coreTools.length < 32) {
-      coreTools.push(t);
+    if (isNonMcpCoreTool(t)) {
+      if (LOCAL_WORKSPACE_TOOL_NAME_RE.test(t.name.trim()) && coreTools.length < 32) {
+        coreTools.push(t);
+      } else {
+        otherNonMcp.push(t);
+      }
     } else {
       mcpTools.push(t);
     }
+  }
+  for (const t of otherNonMcp) {
+    if (coreTools.length < 32) coreTools.push(t);
+    else mcpTools.push(t);
   }
   const coreSpecs = coreTools.map((t) => ({
     name: wireNameOf(t),
@@ -433,17 +448,17 @@ function serializeCompactedToolSchemas(
     }));
     serialized = JSON.stringify(skeletonSpecs);
   }
+  const hasAnyMcp = tools.some((t) => !isNonMcpCoreTool(t));
   if (
-    tools.length >= CORE_MCP_HYBRID_TRIGGER_TOOLS ||
+    (tools.length >= CORE_MCP_HYBRID_TRIGGER_TOOLS && hasAnyMcp) ||
     utf8ByteLengthExceeds(serialized, 30_000) ||
     exceedsLiveWireBudget(serialized)
   ) {
     // Tier 8 (120+ massive MCP toolsets, e.g. Claude Code Desktop with 150-400+ MCP tools):
     // Keep core non-MCP local workspace tools (`Read`/`Bash`/`Edit`/`Grep`/`Glob`, etc.) with typed schemas,
-    // and pack MCP tools into ultra-dense `"name(req1,req2)"` signatures strictly under the 22KB soft ceiling
-    // to avoid repetitive JSON bloat that triggers Bedrock `BUILT_IN` HTTP 400.
-    const hybridMaxWire = Math.min(HARD_SCHEMA_WIRE_CEILING, Math.max(MASSIVE_MCP_WIRE_SOFT_CEILING, Math.min(wireBudgetBytes, MASSIVE_MCP_WIRE_SOFT_CEILING)));
-    const hasAnyMcp = tools.some((t) => !isNonMcpCoreTool(t));
+    // and pack MCP tools into ultra-dense `"name(req1,req2)"` signatures strictly under the live wire budget
+    // (capped at the 22KB soft ceiling) to avoid repetitive JSON bloat that triggers Bedrock `BUILT_IN` HTTP 400.
+    const hybridMaxWire = Math.max(4_096, Math.min(wireBudgetBytes, MASSIVE_MCP_WIRE_SOFT_CEILING));
     if (tools.length >= CORE_MCP_HYBRID_TRIGGER_TOOLS && hasAnyMcp) {
       const hybrid = serializeMassiveMcpHybrid(tools, wireNameOf, hybridMaxWire);
       serialized = hybrid.serialized;
@@ -604,6 +619,8 @@ export function buildToolBridgePrompt(
     proactiveWorkspaceTools?: boolean;
     /** Optional operator-supplied extra preference line appended safely after the core tool-bridge protocol. */
     extraNote?: string;
+    /** Optional internal runtime correction note (e.g. soft-refusal retry nudge), never truncated by `extraNote`. */
+    systemCorrectionNote?: string;
   },
 ): string {
   if (!tools.length) return "";
@@ -663,6 +680,7 @@ export function buildToolBridgePrompt(
       ? "When I ask about my project, codebase, files, logs, or commands, inspect them with the matching `<tool_call>` tools first rather than asking which project or pasting full file edits inline."
       : "";
   const extraNoteLine = opts?.extraNote?.trim() ? opts.extraNote.trim().slice(0, 600) : "";
+  const systemCorrectionLine = opts?.systemCorrectionNote?.trim() || "";
 
   // Pure-positive first-person local scope note for fast mode (Haiku) with workspace tools:
   // avoids negative prohibitions or internal AWS path strings while keeping local repo actions
@@ -689,5 +707,6 @@ export function buildToolBridgePrompt(
     ...(proactiveWorkspaceLine ? [proactiveWorkspaceLine] : []),
     ...(fastPriorityLine ? [fastPriorityLine] : []),
     ...(extraNoteLine ? [extraNoteLine] : []),
+    ...(systemCorrectionLine ? [systemCorrectionLine] : []),
   ].join("\n");
 }

@@ -18,7 +18,7 @@ import {
 import { parseQuickCredential, withSharedOutpostLock } from "../aws-quick/outpost-singleton.js";
 import {
   clearAllScheduledAnchorCaches,
-  listScheduledAgents,
+  listScheduledAgentsDetailed,
   selectStoreSessionTaskIdsForManualClear,
   TASK_LANE_ANCHOR_DEFAULT_NAME,
   TASK_LANE_ANCHOR_PROMPT,
@@ -380,14 +380,25 @@ export async function tryHandleWebAdminRoute(
     if (typeof body.autoEnsureCodingAgent === "boolean") {
       patch.autoEnsureCodingAgent = body.autoEnsureCodingAgent;
     }
+    const prevSettingsForPatch = keyPool.getSettings();
     if (typeof body.customAgentPrompt === "string") {
       const clean = body.customAgentPrompt.trim().slice(0, 4000);
       patch.customAgentPrompt = clean;
+      const prevClean = (prevSettingsForPatch.customAgentPrompt || "").trim();
+      const explicitHash =
+        typeof body.customAgentPromptBaseHash === "string" && body.customAgentPromptBaseHash.trim()
+          ? body.customAgentPromptBaseHash.trim().slice(0, 16)
+          : "";
       if (clean && clean !== DEFAULT_CODING_AGENT_INSTRUCTIONS.trim()) {
-        patch.customAgentPromptBaseHash =
-          typeof body.customAgentPromptBaseHash === "string" && body.customAgentPromptBaseHash.trim()
-            ? body.customAgentPromptBaseHash.trim().slice(0, 16)
-            : crypto.createHash("sha256").update(DEFAULT_CODING_AGENT_INSTRUCTIONS.trim()).digest("hex").slice(0, 8);
+        if (explicitHash) {
+          patch.customAgentPromptBaseHash = explicitHash;
+        } else if (clean !== prevClean) {
+          patch.customAgentPromptBaseHash = crypto
+            .createHash("sha256")
+            .update(DEFAULT_CODING_AGENT_INSTRUCTIONS.trim())
+            .digest("hex")
+            .slice(0, 8);
+        }
       } else {
         patch.customAgentPromptBaseHash = "";
       }
@@ -395,11 +406,21 @@ export async function tryHandleWebAdminRoute(
     if (typeof body.taskLaneAnchorPrompt === "string") {
       const clean = body.taskLaneAnchorPrompt.trim().slice(0, 2000);
       patch.taskLaneAnchorPrompt = clean;
+      const prevClean = (prevSettingsForPatch.taskLaneAnchorPrompt || "").trim();
+      const explicitHash =
+        typeof body.taskLaneAnchorPromptBaseHash === "string" && body.taskLaneAnchorPromptBaseHash.trim()
+          ? body.taskLaneAnchorPromptBaseHash.trim().slice(0, 16)
+          : "";
       if (clean && clean !== TASK_LANE_ANCHOR_PROMPT.trim()) {
-        patch.taskLaneAnchorPromptBaseHash =
-          typeof body.taskLaneAnchorPromptBaseHash === "string" && body.taskLaneAnchorPromptBaseHash.trim()
-            ? body.taskLaneAnchorPromptBaseHash.trim().slice(0, 16)
-            : crypto.createHash("sha256").update(TASK_LANE_ANCHOR_PROMPT.trim()).digest("hex").slice(0, 8);
+        if (explicitHash) {
+          patch.taskLaneAnchorPromptBaseHash = explicitHash;
+        } else if (clean !== prevClean) {
+          patch.taskLaneAnchorPromptBaseHash = crypto
+            .createHash("sha256")
+            .update(TASK_LANE_ANCHOR_PROMPT.trim())
+            .digest("hex")
+            .slice(0, 8);
+        }
       } else {
         patch.taskLaneAnchorPromptBaseHash = "";
       }
@@ -513,13 +534,16 @@ export async function tryHandleWebAdminRoute(
     }
     if (prevSettings.incognitoMode !== nextSettings.incognitoMode) {
       engine.invalidateWarmSessionsAll();
-    } else if (
+    }
+    if (
       (prevSettings.chatAgentId || "") !== (nextSettings.chatAgentId || "") ||
       prevSettings.sanitizeClientSystemPrompt !== nextSettings.sanitizeClientSystemPrompt ||
       prevSettings.proactiveWorkspaceTools !== nextSettings.proactiveWorkspaceTools ||
       (prevSettings.toolBridgeExtraNote || "") !== (nextSettings.toolBridgeExtraNote || "")
     ) {
-      engine.invalidateWarmSessionsAll({ keepStandby: true });
+      if (prevSettings.incognitoMode === nextSettings.incognitoMode) {
+        engine.invalidateWarmSessionsAll({ keepStandby: true });
+      }
       engine.invalidateTaskLaneAll();
     }
     sendJson(res, 200, {
@@ -645,8 +669,12 @@ export async function tryHandleWebAdminRoute(
         category: "protocol",
         titleZh: "Opus 5.5 热续聊防漂移紧凑索引",
         titleEn: "Opus 5.5 Warm-Turn Compact Tool Index",
-        descZh: `热续聊中间轮发送的紧凑工具索引（每 ${s.taskLaneToolSpecEvery || "关闭"} 轮或漂移时自动重发完整 Schema）。`,
-        descEn: `Compact tool-name index sent on intermediate warm turns (full schema refreshes every ${s.taskLaneToolSpecEvery || "off"} turns or on drift).`,
+        descZh: s.taskLaneToolSpecEvery > 0
+          ? `热续聊中间轮发送的紧凑工具索引（每 ${s.taskLaneToolSpecEvery} 轮或漂移时自动重发完整 Schema）。`
+          : "热续聊中间轮发送的紧凑工具索引（已关闭定期重发，仅检测到漂移或拒答时重发完整 Schema）。",
+        descEn: s.taskLaneToolSpecEvery > 0
+          ? `Compact tool-name index sent on intermediate warm turns (full schema refreshes every ${s.taskLaneToolSpecEvery} turns or on drift).`
+          : "Compact tool-name index sent on intermediate warm turns (periodic refresh off; refreshes full schema on drift or refusal).",
         envKey: "TASK_LANE_TOOL_SPEC_EVERY",
         text: warmWsReminderPreview,
       }),
@@ -1596,10 +1624,13 @@ export async function tryHandleWebAdminRoute(
         const wantedAnchor =
           (process.env.TASK_LANE_ANCHOR_NAME || TASK_LANE_ANCHOR_DEFAULT_NAME).trim() ||
           TASK_LANE_ANCHOR_DEFAULT_NAME;
-        const scheduledAgents = await listScheduledAgents(cred.oauth, target.proxyUrl);
-        const aliveScheduledAgentIds = new Set(
-          scheduledAgents.map((a) => a.id.trim()).filter(Boolean),
+        const { agents: scheduledAgents, truncated: agentsTruncated } = await listScheduledAgentsDetailed(
+          cred.oauth,
+          target.proxyUrl,
         );
+        const aliveScheduledAgentIds = agentsTruncated
+          ? undefined
+          : new Set(scheduledAgents.map((a) => a.id.trim()).filter(Boolean));
         const gatewayAnchorIds = scheduledAgents
           .filter((a) => a.id && (a.name === wantedAnchor || a.name === "opus-proxy-slot0"))
           .map((a) => a.id);
@@ -1626,7 +1657,7 @@ export async function tryHandleWebAdminRoute(
         if (storeRes.status === "fulfilled") {
           const storeTaskIds = selectStoreSessionTaskIdsForManualClear(storeRes.value, {
             gatewayAnchorIds,
-            aliveScheduledAgentIds,
+            ...(aliveScheduledAgentIds ? { aliveScheduledAgentIds } : {}),
           });
           for (const tid of storeTaskIds) {
             idSet.add(tid);
@@ -1644,7 +1675,10 @@ export async function tryHandleWebAdminRoute(
         runsError = err instanceof Error ? err.message.slice(0, 160) : String(err).slice(0, 160);
       }
     }
-    const allIds = [...idSet];
+    // Never delete threads that currently have an active streaming turn in flight.
+    const allIds = [...idSet].filter((tid) => !engine.isTaskLaneThreadInFlight(tid));
+    engine.invalidateWarmSessionsForSlot(target.slotId, { keepStandby: true });
+    engine.invalidateTaskLaneForKey(target.rawKey);
     const deletedViaWs = allIds.length > 0
       ? await engine.deleteCloudSessionsForKey(target.rawKey, allIds, target.proxyUrl)
       : [];
@@ -1672,12 +1706,11 @@ export async function tryHandleWebAdminRoute(
         purgeError = err instanceof Error ? err.message.slice(0, 160) : String(err).slice(0, 160);
       }
     }
-    engine.invalidateTaskLaneForKey(target.rawKey);
     const softRemaining = Math.max(0, allIds.length - deletedSet.size);
     const remaining = purgeOk ? softRemaining : allIds.length;
     const partial = !runsOk || !purgeOk || softRemaining > 0;
     const warning = [
-      !runsOk ? `api/runs failed: ${runsError}` : "",
+      !runsOk ? `cloud scan failed: ${runsError}` : "",
       !purgeOk ? `hard-purge failed: ${purgeError}` : "",
     ]
       .filter(Boolean)

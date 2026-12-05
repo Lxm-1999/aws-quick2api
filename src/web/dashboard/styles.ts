@@ -1062,7 +1062,7 @@ export const DASHBOARD_STYLES = `    :root[data-theme="dark"] {
       border: 1px solid var(--border); border-radius: 8px; background: var(--panel); overflow: hidden; flex-shrink: 0;
     }
     .prompt-insp-hdr {
-      display: flex; align-items: flex-start; justify-content: space-between; gap: 10px;
+      display: flex; align-items: flex-start; justify-content: space-between; gap: 10px; flex-wrap: wrap;
       padding: 10px 12px; border-bottom: 1px solid var(--border); background: var(--subtle);
     }
     .prompt-insp-title { font-size: 12.5px; font-weight: 600; color: var(--fg); display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
@@ -1131,7 +1131,7 @@ export const DASHBOARD_STYLES = `    :root[data-theme="dark"] {
     .modal-body > * { flex-shrink: 0; }
     .modal-foot {
       padding: 12px 16px; border-top: 1px solid var(--border); background: var(--subtle);
-      display: flex; justify-content: flex-end; gap: 8px; flex-shrink: 0;
+      display: flex; justify-content: flex-end; gap: 8px; flex-shrink: 0; flex-wrap: wrap;
     }
     .ag-list { display: flex; flex-direction: column; gap: 10px; max-height: 300px; overflow-y: auto; }
     .ag-item {

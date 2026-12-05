@@ -12,6 +12,8 @@ import {
   type QuickAccountCapabilities,
 } from "../aws-quick/oauth-client.js";
 import { parseWebCurlOrCredential, serializeWebCredential } from "../aws-quick/web-client.js";
+import { TASK_LANE_ANCHOR_PROMPT } from "../aws-quick/scheduled-anchor.js";
+import { DEFAULT_CODING_AGENT_INSTRUCTIONS } from "../aws-quick/ws-transport.js";
 import { resolveKnownModelId } from "../services/model-catalog.js";
 import type { BotQuotaView, QuickPlanQuotaView } from "../services/quota-service.js";
 import { evictQuotaCachesForKey, FORCE_REFRESH_MIN_INTERVAL_MS } from "../services/quota-service.js";
@@ -387,6 +389,20 @@ export class UpstreamKeyPool {
     this.autoEnsureCodingAgent = config.autoEnsureCodingAgent !== false;
     this.customAgentPrompt = config.customAgentPrompt?.trim() || undefined;
     this.taskLaneAnchorPrompt = config.taskLaneAnchorPrompt?.trim() || undefined;
+    if (this.customAgentPrompt && this.customAgentPrompt !== DEFAULT_CODING_AGENT_INSTRUCTIONS.trim()) {
+      this.customAgentPromptBaseHash = crypto
+        .createHash("sha256")
+        .update(DEFAULT_CODING_AGENT_INSTRUCTIONS.trim())
+        .digest("hex")
+        .slice(0, 8);
+    }
+    if (this.taskLaneAnchorPrompt && this.taskLaneAnchorPrompt !== TASK_LANE_ANCHOR_PROMPT.trim()) {
+      this.taskLaneAnchorPromptBaseHash = crypto
+        .createHash("sha256")
+        .update(TASK_LANE_ANCHOR_PROMPT.trim())
+        .digest("hex")
+        .slice(0, 8);
+    }
     this.taskLaneToolSpecEvery =
       typeof config.taskLaneToolSpecEvery === "number" && Number.isFinite(config.taskLaneToolSpecEvery)
         ? Math.max(0, Math.min(50, Math.trunc(config.taskLaneToolSpecEvery)))
@@ -427,15 +443,28 @@ export class UpstreamKeyPool {
         this.taskLaneStateful = persistedState.taskLaneStateful;
       }
       this.autoEnsureCodingAgent = persistedState.autoEnsureCodingAgent;
-      this.customAgentPrompt = persistedState.customAgentPrompt.trim() || undefined;
+      if (typeof persistedState.customAgentPrompt === "string") {
+        this.customAgentPrompt = persistedState.customAgentPrompt.trim() || undefined;
+      }
       if (typeof persistedState.customAgentPromptBaseHash === "string") {
         this.customAgentPromptBaseHash = persistedState.customAgentPromptBaseHash.trim().slice(0, 16) || undefined;
+      } else if (
+        this.customAgentPrompt &&
+        this.customAgentPrompt !== DEFAULT_CODING_AGENT_INSTRUCTIONS.trim()
+      ) {
+        // Legacy pre-v0.1.33 pool-state.json had custom prompt without BaseHash: mark "legacy" so user sees default diff notice once.
+        this.customAgentPromptBaseHash = "legacy";
       }
       if (typeof persistedState.taskLaneAnchorPrompt === "string") {
         this.taskLaneAnchorPrompt = persistedState.taskLaneAnchorPrompt.trim() || undefined;
       }
       if (typeof persistedState.taskLaneAnchorPromptBaseHash === "string") {
         this.taskLaneAnchorPromptBaseHash = persistedState.taskLaneAnchorPromptBaseHash.trim().slice(0, 16) || undefined;
+      } else if (
+        this.taskLaneAnchorPrompt &&
+        this.taskLaneAnchorPrompt !== TASK_LANE_ANCHOR_PROMPT.trim()
+      ) {
+        this.taskLaneAnchorPromptBaseHash = "legacy";
       }
       if (typeof persistedState.taskLaneToolSpecEvery === "number") {
         this.taskLaneToolSpecEvery = Math.max(0, Math.min(50, Math.trunc(persistedState.taskLaneToolSpecEvery)));

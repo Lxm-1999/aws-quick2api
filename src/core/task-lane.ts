@@ -2,6 +2,7 @@ import crypto from "node:crypto";
 import type { OAuthCredential } from "../aws-quick/oauth-client.js";
 import { parseQuickCredential } from "../aws-quick/outpost-singleton.js";
 import {
+  TASK_LANE_ANCHOR_PROMPT,
   ensureScheduledAnchor,
   flushScheduledPurges,
   forgetScheduledAnchor,
@@ -531,6 +532,11 @@ export class TaskLaneRegistry {
     );
   }
 
+  /** O(1) check whether `threadId` currently has an active streaming turn in flight. */
+  isThreadInFlight(threadId: string): boolean {
+    return (this.inflightThreads.get(threadId) ?? 0) > 0;
+  }
+
   private prune(): void {
     if (this.states.size <= this.maxEntries) return;
     let overflow = this.states.size - this.maxEntries;
@@ -662,7 +668,9 @@ export class TaskLaneStrategy implements ExecutionLaneStrategy {
     try {
       this.ensureSweepTimer();
       const anchor = await ensureScheduledAnchor(oauthCred, input.effectiveProxy, {
-        ...(input.runtimeConfig?.taskLaneAnchorPrompt ? { promptOverride: input.runtimeConfig.taskLaneAnchorPrompt } : {}),
+        ...(input.runtimeConfig
+          ? { promptOverride: input.runtimeConfig.taskLaneAnchorPrompt?.trim() || TASK_LANE_ANCHOR_PROMPT }
+          : {}),
       });
       const accountKey = `${oauthCred.wsHost}::${oauthCred.clientId}`;
       this.scheduleOrphanSweep(accountKey, oauthCred, anchor.agentId, input.effectiveProxy);
@@ -735,13 +743,16 @@ export class TaskLaneStrategy implements ExecutionLaneStrategy {
           if (!plan.ephemeral) {
             const emittedCount = meta?.emittedToolCallsCount ?? 0;
             const respText = meta?.responseText || "";
+            // Strip fenced code blocks before checking raw `<tool_call>` mentions so legitimate
+            // explanations showing protocol examples never falsely mark a turn as drifted.
+            const proseRespText = respText.replace(/```[\s\S]*?(?:```|$)/g, "");
             // Only mark drifted on genuine tool-protocol breakdown (talking about `<tool_call>`
             // without emitting one, or emitting a soft refusal). A normal final text answer after
             // `[TOOL_RESULT]` is expected task completion, NOT drift.
             const drifted =
               input.hasActiveClientTools &&
               emittedCount === 0 &&
-              (/<tool_call>|client_tool_call/i.test(respText) || isLikelySoftRefusal(respText));
+              (/<tool_call>|client_tool_call/i.test(proseRespText) || isLikelySoftRefusal(respText));
             this.registry.markCompleted(
               plan.key,
               plan.threadId,
@@ -804,6 +815,11 @@ export class TaskLaneStrategy implements ExecutionLaneStrategy {
       return this.registry.invalidateByAccountKey(`${cred.oauth.wsHost}::${cred.oauth.clientId}`);
     }
     return 0;
+  }
+
+  /** O(1) check whether a task-lane thread currently has an active streaming turn in flight. */
+  isInFlightThread(threadId: string): boolean {
+    return this.registry.isThreadInFlight(threadId) || this.activeEphemerals.has(threadId);
   }
 
   /** Retires all cached task-lane mappings (e.g. when runtime lane settings are toggled). */
