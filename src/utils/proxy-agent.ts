@@ -608,7 +608,14 @@ const MAX_PROXY_RESPONSE_BYTES = 16 * 1024 * 1024;
 function doProxiedHttpsRequest(
   u: URL,
   agent: http.Agent | https.Agent | undefined,
-  init: { method?: string; headers?: Record<string, string>; body?: string | Buffer | Uint8Array; signal?: AbortSignal },
+  init: {
+    method?: string;
+    headers?: Record<string, string>;
+    body?: string | Buffer | Uint8Array;
+    signal?: AbortSignal;
+    /** Socket idle timeout in ms (default 20s). Uploads pass a larger value. */
+    timeoutMs?: number;
+  },
 ): Promise<{ ok: boolean; status: number; text: () => Promise<string>; json: () => Promise<unknown> }> {
   return new Promise((resolve, reject) => {
     let settled = false;
@@ -664,8 +671,9 @@ function doProxiedHttpsRequest(
         });
       },
     );
-    req.setTimeout(20_000, () => {
-      req.destroy(new Error("Proxy HTTP request timed out after 20s"));
+    const idleTimeoutMs = init.timeoutMs && init.timeoutMs > 0 ? init.timeoutMs : 20_000;
+    req.setTimeout(idleTimeoutMs, () => {
+      req.destroy(new Error(`Proxy HTTP request timed out after ${Math.round(idleTimeoutMs / 1000)}s`));
     });
     req.on("error", fail);
     if (init.body) req.write(init.body);
@@ -786,7 +794,14 @@ const NATIVE_FETCH = globalThis.fetch;
  */
 export async function fetchViaOptionalProxy(
   url: string,
-  init: { method?: string; headers?: Record<string, string>; body?: string | Buffer | Uint8Array; signal?: AbortSignal },
+  init: {
+    method?: string;
+    headers?: Record<string, string>;
+    body?: string | Buffer | Uint8Array;
+    signal?: AbortSignal;
+    /** Socket idle timeout in ms for the proxied/direct request (default 20s). */
+    timeoutMs?: number;
+  },
   proxyUrl?: string,
   options?: { maxRetries?: number; retryDelayMs?: number },
 ): Promise<{ ok: boolean; status: number; text: () => Promise<string>; json: () => Promise<unknown> }> {

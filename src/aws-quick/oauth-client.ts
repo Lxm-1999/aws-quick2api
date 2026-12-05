@@ -1540,6 +1540,7 @@ export async function uploadOAuthBinaryAttachment(
           "x-amzn-qs-internal-trace-id": crypto.randomUUID(),
         },
         body: buf,
+        timeoutMs: 60_000,
         ...(signal ? { signal } : {}),
       },
       proxyUrl,
