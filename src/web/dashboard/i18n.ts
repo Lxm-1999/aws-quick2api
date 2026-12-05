@@ -120,7 +120,7 @@ export function renderDashboardI18nScript(serializedDashPath: string): string {
       "切换语言": "Switch language",
       "总览监控": "Overview",
       "实时请求日志": "Request Logs",
-      "凭证与额度池": "Credentials & Quotas",
+      "凭证与额度池": "Credentials",
       "网关子密钥管理": "Client Sub-Keys",
       "模型权限管理": "Model Access",
       "路由与亲和策略": "Routing & Affinity",
@@ -281,7 +281,7 @@ export function renderDashboardI18nScript(serializedDashPath: string): string {
       "第 1 步 · 识别账号归属": "Step 1 · Identify Account Region",
       "先识别你的账号所在区域：复制下方链接到已登录 AWS Quick 的浏览器打开，页面跳转报错后，把地址栏 URL 粘贴回来。": "First identify your account region: copy the URL below, open it in a browser signed into AWS Quick, and paste back the redirected localhost URL.",
       "复制第 1 步链接（识别账号）": "Copy Step 1 URL (Identify Account)",
-      "粘贴 localhost:18080/callback?... 地址（粘贴自动进第 2 步）": "Paste localhost:18080/callback?... URL (auto-advances to Step 2)",
+      "粘贴 localhost:18080/callback?... 地址（粘贴自动进第 2 步）": "Paste localhost:18080/callback?... URL",
       "下一步": "Next",
       "第 1 步已完成": "Step 1 completed",
       "← 返回上一步": "← Back to Step 1",
@@ -327,7 +327,7 @@ export function renderDashboardI18nScript(serializedDashPath: string): string {
       "并发保护与有效期": "Concurrency & Expiration",
       "留空或 0 表示不限制": "Blank or 0 = unlimited",
       "单 IP 最大并发": "Max Concurrent per IP",
-      "不限（公益站建议 2）": "Unlimited (2 recommended for public)",
+      "不限（公益站建议 2）": "Unlimited (e.g. 2 for public)",
       "不限": "None",
       "1 并发": "1",
       "2 并发": "2",
@@ -385,7 +385,7 @@ export function renderDashboardI18nScript(serializedDashPath: string): string {
       "直接复制以下配置发给同事或填入任意 AI 客户端（Claude Code / Cherry Studio / Cline / NextChat）": "Copy this config to share or paste into any AI client (Claude Code / Cherry Studio / Cline / NextChat)",
       "思考档位传法：① 模型名后缀如": "Reasoning effort: ① model suffix like",
       "；② 标准参数": "; ② standard param",
-      "（网关自动映射）": "(auto-mapped by gateway)",
+      "（网关自动映射）": " (auto-mapped by gateway)",
       "Opus 5.5 任务通道 (": "Opus 5.5 Task Lane (",
       "默认关闭。开启后可使用": "Off by default. Enables",
       "（自带轻度思考，支持按需调高档位）；关闭后立即隐藏并拦截调用。": " (adaptive low thinking, raise effort on demand); hides & blocks requests when off.",
@@ -469,7 +469,21 @@ export function renderDashboardI18nScript(serializedDashPath: string): string {
       "内置提示词全景检查器（只读）": "Built-In Prompt Inspector (Read-Only)",
       "实时展示当前网关发往 AWS 上游的全部生效提示词与协议模板": "Live view of all active prompt templates sent upstream to AWS Quick",
       "可热改配置": "Editable Settings",
-      "协议内置（只读）": "Protocol Built-In"
+      "协议内置（只读）": "Protocol Built-In",
+      "系统注入提示词集": "System Injected Prompt Suite",
+      "完整展示网关全部 11 组注入提示词与工具策略，支持按需热改默认助手、锚点与偏好（建议交由 AI 辅助修改）。": "Inspect all 11 gateway prompt groups and tool policies; customize default agent, anchor, or extra notes anytime (AI-assisted editing recommended).",
+      "默认预设": "Default",
+      "查看与管理": "Inspect & Edit",
+      "0 条绑定": "0 pinned",
+      "当前内存中固定复用账号的活跃对话数": "Active conversations currently pinned to an upstream account in memory",
+      "完整展示网关发往 AWS 上游的全部 11 组提示词与策略；前 3 组支持自定义热改，协议内置组只读防破坏": "Complete live view of all 11 gateway prompt groups & policies; first 3 support live customization while core protocol templates remain read-only",
+      "新号自动绑定默认助手": "Auto-Bind Default Agent",
+      "将当前 Cloud 默认智能体指令按 5 个一批同步到存量账号": "Sync current Cloud Default Agent prompt to existing accounts in batches of 5",
+      "工作区主动行动力提示": "Proactive Workspace Lookup",
+      "Opus 5.5 工具防漂移": "Opus 5.5 Anti-Drift",
+      "可自定义": "Customizable",
+      "一键复制全部（发给 AI）": "Copy All for AI",
+      "复制全部提示词 Markdown 摘要，方便粘贴给 AI 辅助评估或改写": "Copy all prompt groups as Markdown to paste into an AI assistant for review or tuning"
     };
 
 
@@ -684,6 +698,8 @@ export function renderDashboardI18nScript(serializedDashPath: string): string {
       localStorage.setItem(LANG_KEY, currentLang);
       document.documentElement.lang = currentLang === "en" ? "en" : "zh-CN";
       applyDomI18n();
+      if ($("credBatchEnableBtn")) $("credBatchEnableBtn").textContent = currentLang === "en" ? "Enable" : "启用";
+      if ($("batchEnableBtn")) $("batchEnableBtn").textContent = currentLang === "en" ? "Enable" : "启用";
       if (typeof syncAllSelects === 'function') syncAllSelects();
       if (typeof window.__syncPromptUiState === 'function') window.__syncPromptUiState();
       if ($("langToggleBtn")) $("langToggleBtn").querySelector(".tb-lbl").textContent = currentLang === "en" ? "EN" : "中文";
@@ -710,6 +726,7 @@ export function renderDashboardI18nScript(serializedDashPath: string): string {
         renderCkConnectSnippets(activeCk, activeCk ? (ckRevealedCache[selectedCkConnectId] || "") : "");
       }
       if ($("groupsModal") && $("groupsModal").classList.contains("open")) renderGroupsModalList();
+      if ($("promptInspectorModal") && $("promptInspectorModal").classList.contains("open") && typeof window.__rerenderPromptInspector === "function") window.__rerenderPromptInspector();
       if (cachedVersionInfo) {
         updateVersionPill(cachedVersionInfo);
         if ($("updateModal") && $("updateModal").classList.contains("open")) renderUpdateModal(cachedVersionInfo);

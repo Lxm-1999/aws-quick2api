@@ -1349,22 +1349,11 @@ export const DASHBOARD_CLIENT_CORE_SCRIPT = `    function applyTheme(t) {
       }
 
       if ($("affinityCountBadge")) {
-        $("affinityCountBadge").textContent = tr(affinities.length + " 条", affinities.length + " active");
+        $("affinityCountBadge").textContent = tr(affinities.length + " 条绑定", affinities.length + " pinned");
       }
-      if ($("affinityCollapseSummary")) {
-        $("affinityCollapseSummary").textContent = affinities.length
-          ? tr("当前有 " + affinities.length + " 条活跃对话绑定 · 点击展开管理", affinities.length + " active sticky binding(s) · click to inspect")
-          : tr("暂无活跃绑定 · 点击展开查看", "No active bindings · click to inspect");
+      if ($("clearAffinityBtn")) {
+        $("clearAffinityBtn").disabled = affinities.length === 0;
       }
-      $("affinityTableBody").innerHTML = affinities.length ? affinities.map((a) =>
-        '<tr>' +
-          '<td class="mono">' + esc(a.conversationKey) + '</td>' +
-          '<td class="mono">' + esc(a.maskedKey) + ' <span style="color:var(--fg-muted);">(' + esc(a.slotId) + ')</span></td>' +
-          '<td class="mono">' + fmt(a.hitCount) + '</td>' +
-          '<td class="mono" style="color:var(--fg-muted);">' + new Date(a.lastHitAt).toLocaleTimeString() + '</td>' +
-          '<td class="mono">' + fmt(a.expiresInSeconds) + 's</td>' +
-        '</tr>'
-      ).join("") : '<tr><td colspan="5" style="text-align:center;color:var(--fg-muted);padding:20px;">' + esc(tr("当前无活跃粘性绑定会话", "No active sticky bindings")) + '</td></tr>';
 
       $("syncTimeLabel").textContent = tr("更新于 ", "Updated ") + new Date().toLocaleTimeString();
     }

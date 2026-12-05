@@ -254,7 +254,7 @@ export const DASHBOARD_STYLES = `    :root[data-theme="dark"] {
       grid-template-columns: 220px minmax(0, 1fr);
     }
     @media (max-width: 860px) {
-      #appShell { grid-template-columns: 1fr; }
+      #appShell { grid-template-columns: 1fr; grid-template-rows: auto 1fr; }
       aside {
         position: static !important;
         height: auto !important;
@@ -328,6 +328,7 @@ export const DASHBOARD_STYLES = `    :root[data-theme="dark"] {
     .nav-item {
       width: 100%; justify-content: flex-start; border: 1px solid transparent; background: transparent;
       color: var(--fg-muted); padding: 7px 10px; border-radius: 6px; font-size: 13px; font-weight: 500;
+      overflow: hidden;
     }
     .nav-item:hover { background: var(--panel-hover); color: var(--fg); border-color: transparent; }
     .nav-item.active { background: var(--subtle); color: var(--fg); border-color: var(--border); }
@@ -395,10 +396,13 @@ export const DASHBOARD_STYLES = `    :root[data-theme="dark"] {
       margin-bottom: 18px;
       box-shadow: 0 1px 2px rgba(0, 0, 0, 0.03);
     }
-    @media (max-width: 1120px) { .metric-strip { grid-template-columns: repeat(3, 1fr); } }
+    @media (max-width: 1120px) {
+      .metric-strip { grid-template-columns: repeat(3, 1fr); }
+      .metric-strip .metric-cell:nth-child(5) { grid-column: span 2; }
+    }
     @media (max-width: 720px) {
       .metric-strip { grid-template-columns: repeat(2, 1fr); }
-      .metric-strip .metric-cell:last-child:nth-child(odd) { grid-column: 1 / -1; }
+      .metric-strip .metric-cell:nth-child(5) { grid-column: 1 / -1; }
     }
     .metric-cell { background: var(--panel); padding: 15px 16px; min-width: 0; }
     .metric-k { font-size: 12px; color: var(--fg-muted); margin-bottom: 6px; display: flex; justify-content: space-between; align-items: center; gap: 6px; white-space: nowrap; }
@@ -720,7 +724,7 @@ export const DASHBOARD_STYLES = `    :root[data-theme="dark"] {
     }
     .acct-title {
       font-weight: 500; font-size: 12.5px; color: var(--fg); line-height: 1.35;
-      overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 280px;
+      overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 195px;
     }
     .cred-type-badge {
       display: inline-flex; align-items: center; justify-content: center;
@@ -933,7 +937,8 @@ export const DASHBOARD_STYLES = `    :root[data-theme="dark"] {
       color: var(--fg-muted);
       border-color: var(--border);
     }
-    .sync-split.is-batching > #syncAgentPromptAllBtn {
+    .sync-split.is-batching > #syncAgentPromptAllBtn,
+    .sync-split.is-batching > #routingRowAgentSyncBtn {
       border-radius: 4px;
       opacity: 0.86;
       background: var(--subtle);
@@ -1095,12 +1100,21 @@ export const DASHBOARD_STYLES = `    :root[data-theme="dark"] {
       border: 1px solid var(--border); font-size: 11.5px; line-height: 1.5;
       color: var(--fg); white-space: pre-wrap; word-break: break-word; max-height: 150px; overflow-y: auto;
     }
+    .prompt-suite-controls {
+      display: flex; align-items: center; justify-content: space-between; gap: 10px 16px; flex-wrap: wrap;
+      padding: 9px 12px; border: 1px solid var(--border); border-radius: 8px; background: var(--subtle);
+    }
+    .prompt-suite-ctrl {
+      display: inline-flex; align-items: center; gap: 8px; flex-wrap: wrap;
+    }
+    .prompt-suite-ctrl .c-sel-trigger { height: 26px; font-size: 12px; padding: 0 26px 0 8px; }
+    .prompt-suite-lbl { font-size: 12px; font-weight: 500; color: var(--fg); white-space: nowrap; }
     .prompt-insp-toolbar {
       display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;
     }
     .prompt-insp-pills { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
     .prompt-insp-list {
-      display: flex; flex-direction: column; gap: 10px; overflow-y: auto; max-height: 62vh; padding-right: 2px;
+      display: flex; flex-direction: column; gap: 10px; overflow-y: auto; max-height: 56vh; padding-right: 2px;
     }
     .prompt-insp-card {
       border: 1px solid var(--border); border-radius: 8px; background: var(--panel); overflow: hidden; flex-shrink: 0;
@@ -1171,6 +1185,9 @@ export const DASHBOARD_STYLES = `    :root[data-theme="dark"] {
       display: flex; flex-direction: column;
       box-shadow: 0 20px 48px rgba(0, 0, 0, 0.22);
     }
+    .modal-card > .panel-hdr { flex-wrap: nowrap; align-items: flex-start; }
+    .modal-card > .panel-hdr > div:first-child { flex: 1; min-width: 0; }
+    .modal-card > .panel-hdr > button { flex-shrink: 0; }
     .modal-body { padding: 16px; display: flex; flex-direction: column; gap: 14px; overflow-y: auto; flex: 1; min-height: 0; }
     .modal-body > * { flex-shrink: 0; }
     .modal-foot {
@@ -1500,7 +1517,7 @@ export const DASHBOARD_STYLES = `    :root[data-theme="dark"] {
 
     /* Per-row compact quota refresh button */
     .quota-cell-wrap {
-      display: inline-flex; align-items: center; gap: 8px; width: 100%; max-width: 248px; min-width: 185px;
+      display: inline-flex; align-items: center; gap: 8px; width: 100%; max-width: 222px; min-width: 175px;
     }
     .quota-cell-main { flex: 1; min-width: 0; }
     .quota-refresh-btn {

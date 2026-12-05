@@ -195,9 +195,9 @@ export const DASHBOARD_MARKUP = `
                 <thead>
                   <tr>
                     <th>账号信息</th>
-                    <th style="width:215px;min-width:170px;">套餐与智能体</th>
-                    <th style="width:265px;min-width:215px;">额度余量</th>
-                    <th style="width:195px;min-width:170px;">运行状态</th>
+                    <th style="width:128px;min-width:114px;">套餐与智能体</th>
+                    <th style="width:218px;min-width:192px;">额度余量</th>
+                    <th style="width:162px;min-width:150px;">运行状态</th>
                   </tr>
                 </thead>
                 <tbody id="overviewAccountsBody"></tbody>
@@ -392,9 +392,9 @@ export const DASHBOARD_MARKUP = `
                     <th style="width:36px;"><input type="checkbox" id="credSelectAllCb" title="全选当前筛选列表" aria-label="全选当前筛选列表" /></th>
                     <th style="width:52px;">启用</th>
                     <th>账号信息</th>
-                    <th style="width:215px;min-width:170px;">套餐与智能体</th>
-                    <th style="width:265px;min-width:215px;">额度余量</th>
-                    <th style="width:195px;min-width:170px;">运行状态</th>
+                    <th style="width:128px;min-width:114px;">套餐与智能体</th>
+                    <th style="width:218px;min-width:192px;">额度余量</th>
+                    <th style="width:162px;min-width:150px;">运行状态</th>
                     <th class="ops-cell" style="width:1%;">操作</th>
                   </tr>
                 </thead>
@@ -627,80 +627,19 @@ export const DASHBOARD_MARKUP = `
                 <option value="false">不显示（仅后台日志记录）</option>
               </select>
             </div>
-          </div>
 
-          <div class="panel-box adv-collapse-box" id="promptStrategyBox">
-            <button type="button" class="adv-collapse-hdr" id="promptStrategyToggleBtn" aria-expanded="false" aria-controls="promptStrategyBody">
-              <span class="adv-collapse-left">
-                <svg class="adv-collapse-chev" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="9 6 15 12 9 18"/></svg>
-                <span class="adv-collapse-title">提示词与工具策略</span>
-                <span class="adv-collapse-count">5 项</span>
-              </span>
-              <span class="adv-collapse-summary" id="promptStrategySummary">默认助手 · 默认锚点 · 6 轮防漂移 · 主动查项目</span>
-            </button>
-            <div class="adv-collapse-body" id="promptStrategyBody">
-              <div class="setting-row">
-                <div class="setting-info">
-                  <h3>Cloud 默认智能体指令 <code class="env-chip" title="对应 .env 配置项">CUSTOM_AGENT_PROMPT</code></h3>
-                  <p>首次使用新账号时自动创建并绑定轻量助手；存量账号可点右侧按钮一键同步发布。</p>
-                </div>
-                <div style="display:flex;align-items:center;gap:8px;flex-shrink:0;">
-                  <span id="agentPromptStateBadge" class="pill">默认模板</span>
-                  <button type="button" class="btn-xs" id="editAgentPromptBtn">编辑模板</button>
-                  <div class="sync-split" id="routingAgentSyncSplit">
-                    <button type="button" class="btn-xs" id="syncAgentPromptAllBtn">同步存量</button>
-                    <button type="button" class="btn-xs sync-split-stop" id="routingCancelBatchBtn" style="display:none;" title="停止后续未发出的批次（已完成批次的结果会保留）">停止</button>
-                  </div>
-                  <label class="switch"><input type="checkbox" id="cfgAutoEnsureCodingAgent" checked aria-label="自动配置编程专用助手" /><span class="slider"></span></label>
-                </div>
+            <div class="setting-row">
+              <div class="setting-info">
+                <h3>系统注入提示词集</h3>
+                <p>完整展示网关全部 11 组注入提示词与工具策略，支持按需热改默认助手、锚点与偏好（建议交由 AI 辅助修改）。</p>
               </div>
-
-              <div class="setting-row">
-                <div class="setting-info">
-                  <h3>Opus 5.5 定时锚点指令 <code class="env-chip" title="对应 .env 配置项">TASK_LANE_ANCHOR_PROMPT</code></h3>
-                  <p>Opus 5.5 任务通道高信任锚点指令；修改保存后下次请求自动原地热升级。</p>
+              <div style="display:flex;align-items:center;gap:8px;flex-shrink:0;flex-wrap:wrap;">
+                <span id="promptSuiteStateBadge" class="pill">默认预设</span>
+                <div class="sync-split" id="routingRowAgentSyncSplit" style="display:none;">
+                  <button type="button" class="btn-xs" id="routingRowAgentSyncBtn" disabled>同步中...</button>
+                  <button type="button" class="btn-xs sync-split-stop" id="routingRowCancelBatchBtn" title="停止后续未发出的批次（已完成批次的结果会保留）">停止</button>
                 </div>
-                <div style="display:flex;align-items:center;gap:8px;flex-shrink:0;">
-                  <span id="anchorPromptStateBadge" class="pill">默认模板</span>
-                  <button type="button" class="btn-xs" id="editAnchorPromptBtn">编辑模板</button>
-                </div>
-              </div>
-
-              <div class="setting-row">
-                <div class="setting-info">
-                  <h3>Opus 5.5 长对话工具防漂移周期 <code class="env-chip" title="对应 .env 配置项">TASK_LANE_TOOL_SPEC_EVERY</code></h3>
-                  <p>热续聊每隔指定轮次（或检测到漂移/拒答时）自动重发完整工具表，防止超长会话失忆。</p>
-                </div>
-                <select id="cfgTaskLaneToolSpecEvery" style="width:276px;min-width:276px;flex-shrink:0;" aria-label="Opus 5.5 长对话工具防漂移周期">
-                  <option value="6">每 6 轮重发（默认 · 推荐）</option>
-                  <option value="4">每 4 轮重发（高频工具场景）</option>
-                  <option value="10">每 10 轮重发（更省输入）</option>
-                  <option value="0">关闭定期重发（仅漂移时补发）</option>
-                </select>
-              </div>
-
-              <div class="setting-row">
-                <div class="setting-info">
-                  <h3>工作区工具主动行动力提示 <code class="env-chip" title="对应 .env 配置项">PROACTIVE_WORKSPACE_TOOLS</code></h3>
-                  <p>仅对含 Bash/Read/Edit 等本地工作区工具的请求生效，引导优先查目录并直接用工具改文件。</p>
-                </div>
-                <label class="switch"><input type="checkbox" id="cfgProactiveWorkspaceTools" checked aria-label="工作区工具主动行动力提示" /><span class="slider"></span></label>
-              </div>
-
-              <div class="setting-row">
-                <div class="setting-info">
-                  <h3>工具桥接自定义追加偏好 <code class="env-chip" title="对应 .env 配置项">TOOL_BRIDGE_EXTRA_NOTE</code></h3>
-                  <p>可选在工具桥接模板末尾追加一句自定义偏好（最多 600 字），不破坏核心解析协议。</p>
-                </div>
-                <div style="display:flex;align-items:center;gap:8px;flex-shrink:0;">
-                  <span id="extraNoteStateBadge" class="pill">未设置</span>
-                  <button type="button" class="btn-xs" id="editExtraNoteBtn">编辑备注</button>
-                </div>
-              </div>
-
-              <div class="prompt-policy-foot">
-                <span class="prompt-policy-foot-text">底层协议模板受解析器与防风控约束保护，可随时只读查看实时生效全文与字节数。</span>
-                <button type="button" class="btn-xs" id="openPromptInspectorBtn">查看内置提示词全景</button>
+                <button type="button" id="openPromptInspectorBtn">查看与管理</button>
               </div>
             </div>
           </div>
@@ -732,9 +671,12 @@ export const DASHBOARD_MARKUP = `
                   <h3>同一对话固定用同一账号</h3>
                   <p>有效期内同会话复用同一账号续聊（热缓存更快）；原账号受限时自动切往其他健康账号。</p>
                 </div>
-                <div style="display:flex;align-items:center;gap:12px;">
-                  <label for="cfgAffinityTtl" style="font-size:12px;color:var(--fg-muted);">保留时长(秒):</label>
-                  <input id="cfgAffinityTtl" type="number" min="60" max="86400" style="width:90px;" class="mono" />
+                <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
+                  <span class="pill" id="affinityCountBadge" title="当前内存中固定复用账号的活跃对话数">0 条绑定</span>
+                  <button type="button" class="btn-xs" id="clearAffinityBtn">清空绑定</button>
+                  <span class="bulk-sep"></span>
+                  <label for="cfgAffinityTtl" style="font-size:12px;color:var(--fg-muted);white-space:nowrap;">保留时长(秒):</label>
+                  <input id="cfgAffinityTtl" type="number" min="60" max="86400" style="width:84px;" class="mono" />
                   <label class="switch"><input type="checkbox" id="cfgAffinityEnabled" aria-label="开启粘性会话" /><span class="slider"></span></label>
                 </div>
               </div>
@@ -745,37 +687,6 @@ export const DASHBOARD_MARKUP = `
                   <p>遇到耗尽或登录过期的账号时无感切换并自动暂停，待额度重置后自动恢复。</p>
                 </div>
                 <label class="switch"><input type="checkbox" id="cfgAutoDisable" aria-label="自动熔断故障账号" /><span class="slider"></span></label>
-              </div>
-            </div>
-          </div>
-
-          <div class="panel-box adv-collapse-box" id="affinityCollapseBox">
-            <button type="button" class="adv-collapse-hdr" id="affinityToggleBtn" aria-expanded="false" aria-controls="affinityCollapseBody">
-              <span class="adv-collapse-left">
-                <svg class="adv-collapse-chev" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="9 6 15 12 9 18"/></svg>
-                <span class="adv-collapse-title">当前固定绑定的活跃对话</span>
-                <span class="adv-collapse-count" id="affinityCountBadge">0 条</span>
-              </span>
-              <span class="adv-collapse-summary" id="affinityCollapseSummary">点击展开查看或清空粘性绑定</span>
-            </button>
-            <div class="adv-collapse-body" id="affinityCollapseBody">
-              <div class="prompt-policy-foot" style="border-top:none;border-bottom:1px solid var(--border);">
-                <span class="prompt-policy-foot-text">查看哪些对话窗口正在固定复用哪个账号，清空后会重新自由分配</span>
-                <button type="button" class="btn-xs" id="clearAffinityBtn">清空绑定</button>
-              </div>
-              <div class="table-wrap">
-                <table>
-                  <thead>
-                    <tr>
-                      <th>对话标识 (Conversation Key)</th>
-                      <th>绑定账号</th>
-                      <th>复用次数</th>
-                      <th>最近活跃</th>
-                      <th>剩余时间</th>
-                    </tr>
-                  </thead>
-                  <tbody id="affinityTableBody"></tbody>
-                </table>
               </div>
             </div>
           </div>
@@ -1018,24 +929,51 @@ export const DASHBOARD_MARKUP = `
     </div>
   </div>
 
-  <!-- Read-Only Built-In Prompt Inspector Modal -->
+  <!-- Unified System Injected Prompt Suite Modal -->
   <div class="modal-mask" id="promptInspectorModal" role="dialog" aria-modal="true" aria-labelledby="promptInspectorTitle" style="z-index:74;">
-    <div class="modal-card" style="max-width: 780px;">
+    <div class="modal-card" style="max-width: 820px;">
       <div class="panel-hdr" style="flex-shrink:0;">
         <div>
-          <h2 id="promptInspectorTitle">内置提示词全景检查器（只读）</h2>
-          <p id="promptInspectorSubtitle">实时展示当前网关发往 AWS 上游的全部生效提示词与协议模板</p>
+          <h2 id="promptInspectorTitle">系统注入提示词集</h2>
+          <p id="promptInspectorSubtitle">完整展示网关发往 AWS 上游的全部 11 组提示词与策略；前 3 组支持自定义热改，协议内置组只读防破坏</p>
         </div>
         <button class="btn-xs btn-ghost" id="promptInspectorCloseBtn" type="button" aria-label="关闭">✕</button>
       </div>
       <div class="modal-body" style="gap:10px;">
+        <div class="prompt-suite-controls" id="promptSuiteControlsBar">
+          <div class="prompt-suite-ctrl">
+            <span class="prompt-suite-lbl">新号自动绑定默认助手</span>
+            <label class="switch"><input type="checkbox" id="cfgAutoEnsureCodingAgent" checked aria-label="自动配置编程专用助手" /><span class="slider"></span></label>
+            <div class="sync-split" id="routingAgentSyncSplit">
+              <button type="button" class="btn-xs" id="syncAgentPromptAllBtn" title="将当前 Cloud 默认智能体指令按 5 个一批同步到存量账号">同步存量</button>
+              <button type="button" class="btn-xs sync-split-stop" id="routingCancelBatchBtn" style="display:none;" title="停止后续未发出的批次（已完成批次的结果会保留）">停止</button>
+            </div>
+            <button type="button" class="btn-xs" id="editAgentPromptBtn" style="display:none;" aria-hidden="true">编辑模板</button>
+          </div>
+          <div class="prompt-suite-ctrl">
+            <span class="prompt-suite-lbl">工作区主动行动力提示</span>
+            <label class="switch"><input type="checkbox" id="cfgProactiveWorkspaceTools" checked aria-label="工作区工具主动行动力提示" /><span class="slider"></span></label>
+          </div>
+          <div class="prompt-suite-ctrl">
+            <span class="prompt-suite-lbl">Opus 5.5 工具防漂移</span>
+            <select id="cfgTaskLaneToolSpecEvery" style="width:196px;min-width:170px;" aria-label="Opus 5.5 长对话工具防漂移周期">
+              <option value="6">每 6 轮重发（默认 · 推荐）</option>
+              <option value="4">每 4 轮重发（高频工具场景）</option>
+              <option value="10">每 10 轮重发（更省输入）</option>
+              <option value="0">关闭定期重发（仅漂移时补发）</option>
+            </select>
+          </div>
+        </div>
         <div class="prompt-insp-toolbar">
           <div class="prompt-insp-pills" id="promptInspectorFilters">
             <button type="button" class="btn-xs btn-solid" data-pinsp-cat="all">全部</button>
-            <button type="button" class="btn-xs" data-pinsp-cat="editable">可热改配置</button>
+            <button type="button" class="btn-xs" data-pinsp-cat="editable">可自定义</button>
             <button type="button" class="btn-xs" data-pinsp-cat="protocol">协议内置（只读）</button>
           </div>
-          <span class="mono" id="promptInspectorCount" style="font-size:11.5px;color:var(--fg-muted);">—</span>
+          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+            <span class="mono" id="promptInspectorCount" style="font-size:11.5px;color:var(--fg-muted);">—</span>
+            <button type="button" class="btn-xs" id="copyAllPromptsForAiBtn" title="复制全部提示词 Markdown 摘要，方便粘贴给 AI 辅助评估或改写">一键复制全部（发给 AI）</button>
+          </div>
         </div>
         <div class="prompt-insp-list" id="promptInspectorList"></div>
       </div>

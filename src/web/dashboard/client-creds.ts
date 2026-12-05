@@ -76,10 +76,13 @@ export const DASHBOARD_CLIENT_CREDS_SCRIPT = `    const selectedCredIds = new Se
       const stopCredBtn = $("credCancelBatchBtn");
       const stopOvBtn = $("ovCancelBatchBtn");
       const stopRoutingBtn = $("routingCancelBatchBtn");
+      const stopRoutingRowBtn = $("routingRowCancelBatchBtn");
       const credSplit = $("credSyncSplit");
       const ovSplit = $("ovSyncSplit");
       const routingSplit = $("routingAgentSyncSplit");
       const routingSyncBtn = $("syncAgentPromptAllBtn");
+      const routingRowSplit = $("routingRowAgentSyncSplit");
+      const routingRowSyncBtn = $("routingRowAgentSyncBtn");
       const recheckBtn = $("credBatchRecheckBtn");
       const bulkRecheckBtn = $("credBulkRecheckBtn");
       const syncAgentsBtn = $("credSyncAgentsBtn");
@@ -107,7 +110,7 @@ export const DASHBOARD_CLIENT_CREDS_SCRIPT = `    const selectedCredIds = new Se
         if (ovSplit) ovSplit.classList.add("is-batching");
         if (caretBtn) caretBtn.style.display = "none";
         const stopBtns = activeCredBatch.kind === "agents"
-          ? [stopCredBtn, stopOvBtn, stopRoutingBtn]
+          ? [stopCredBtn, stopOvBtn, stopRoutingBtn, stopRoutingRowBtn]
           : [stopCredBtn, stopOvBtn];
         stopBtns.forEach((sb) => {
           if (!sb) return;
@@ -116,12 +119,21 @@ export const DASHBOARD_CLIENT_CREDS_SCRIPT = `    const selectedCredIds = new Se
           sb.textContent = activeCredBatch.cancelled ? tr("停止中", "Stopping") : tr("停止", "Stop");
         });
         if (activeCredBatch.kind === "agents") {
+          const agentProg = activeCredBatch.cancelled
+            ? tr("正在收尾...", "Stopping...")
+            : tr("同步中 (" + d + "/" + t + ")...", "Syncing (" + d + "/" + t + ")...");
           if (routingSplit) routingSplit.classList.add("is-batching");
           if (routingSyncBtn) {
             routingSyncBtn.disabled = true;
-            routingSyncBtn.textContent = activeCredBatch.cancelled
-              ? tr("正在收尾...", "Stopping...")
-              : tr("同步中 (" + d + "/" + t + ")...", "Syncing (" + d + "/" + t + ")...");
+            routingSyncBtn.textContent = agentProg;
+          }
+          if (routingRowSplit) {
+            routingRowSplit.style.display = "inline-flex";
+            routingRowSplit.classList.add("is-batching");
+          }
+          if (routingRowSyncBtn) {
+            routingRowSyncBtn.disabled = true;
+            routingRowSyncBtn.textContent = agentProg;
           }
         } else {
           if (routingSplit) routingSplit.classList.remove("is-batching");
@@ -130,6 +142,11 @@ export const DASHBOARD_CLIENT_CREDS_SCRIPT = `    const selectedCredIds = new Se
             routingSyncBtn.disabled = true;
             routingSyncBtn.textContent = tr("同步存量", "Sync All");
           }
+          if (routingRowSplit) {
+            routingRowSplit.style.display = "none";
+            routingRowSplit.classList.remove("is-batching");
+          }
+          if (stopRoutingRowBtn) stopRoutingRowBtn.style.display = "none";
         }
         if (recheckBtn) recheckBtn.disabled = true;
         if (bulkRecheckBtn) {
@@ -152,11 +169,15 @@ export const DASHBOARD_CLIENT_CREDS_SCRIPT = `    const selectedCredIds = new Se
       if (credSplit) credSplit.classList.remove("is-batching");
       if (ovSplit) ovSplit.classList.remove("is-batching");
       if (routingSplit) routingSplit.classList.remove("is-batching");
+      if (routingRowSplit) {
+        routingRowSplit.style.display = "none";
+        routingRowSplit.classList.remove("is-batching");
+      }
       if (caretBtn) {
         caretBtn.style.display = "";
         caretBtn.disabled = false;
       }
-      [stopCredBtn, stopOvBtn, stopRoutingBtn].forEach((sb) => {
+      [stopCredBtn, stopOvBtn, stopRoutingBtn, stopRoutingRowBtn].forEach((sb) => {
         if (!sb) return;
         sb.style.display = "none";
         sb.disabled = false;
@@ -199,6 +220,7 @@ export const DASHBOARD_CLIENT_CREDS_SCRIPT = `    const selectedCredIds = new Se
     if ($("credCancelBatchBtn")) $("credCancelBatchBtn").onclick = window.cancelActiveCredBatch;
     if ($("ovCancelBatchBtn")) $("ovCancelBatchBtn").onclick = window.cancelActiveCredBatch;
     if ($("routingCancelBatchBtn")) $("routingCancelBatchBtn").onclick = window.cancelActiveCredBatch;
+    if ($("routingRowCancelBatchBtn")) $("routingRowCancelBatchBtn").onclick = window.cancelActiveCredBatch;
     function fmtRelTime(ms) {
       if (!ms || !Number.isFinite(ms)) return "—";
       const sec = Math.max(0, Math.floor((Date.now() - ms) / 1000));

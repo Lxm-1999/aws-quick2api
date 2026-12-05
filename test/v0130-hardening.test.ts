@@ -1984,9 +1984,8 @@ describe("v0.1.30 Red-Team P0/P1 comprehensive hardening regressions", () => {
     assert.ok(html.includes('id="navCredCount"'));
     assert.ok(html.includes("<h2>实时请求日志</h2>"));
     assert.ok(html.includes('<th class="num-col">累计 Token / 最近调用</th>'));
-    assert.ok(html.includes('id="agentPromptStateBadge" class="pill"'));
-    assert.ok(html.includes('id="anchorPromptStateBadge" class="pill"'));
-    assert.ok(html.includes('id="extraNoteStateBadge" class="pill"'));
+    assert.ok(html.includes('id="promptSuiteStateBadge" class="pill"'));
+    assert.ok(html.includes('class="pill" id="affinityCountBadge"'));
 
     // 4. UsageLedger persists enriched metadata-only fields across flush + reload while remaining backward compatible
     const tmpDir = mkdtempSync(path.join(os.tmpdir(), "aq-ledger-meta-"));
@@ -2417,6 +2416,9 @@ describe("v0.1.30 Red-Team P0/P1 comprehensive hardening regressions", () => {
     const stopCssMatch = /\.sync-split-stop\s*\{([^}]*)\}/.exec(html);
     assert.ok(stopCssMatch && !stopCssMatch[1].includes("border-left: none") && !stopCssMatch[1].includes("border-top-left-radius: 0"), "Stop button must retain full 4-sided border and corners so its left edge is never visually sliced");
     assert.ok(html.includes(".sync-split.is-batching { gap: 6px; align-items: center; }"), "active batching split container must separate progress pill and Stop button cleanly");
+    assert.ok(!html.includes('id="promptStrategyBox"') && !html.includes('id="affinityCollapseBox"'), "routing view must collapse 5-item prompt card into single suite entry and remove sticky hash table");
+    assert.ok(html.includes('id="promptSuiteStateBadge"') && html.includes('id="copyAllPromptsForAiBtn"') && html.includes("data-pinsp-edit"), "unified System Injected Prompt Suite modal must support editing and Copy All for AI");
+    assert.ok(html.includes("grid-template-rows: auto 1fr") && html.includes(".modal-card > .panel-hdr { flex-wrap: nowrap;"), "responsive 768px header height and modal close button right-pinning must be enforced");
     assert.equal(resolveKnownModelId("opus-5-5", { taskLaneEnabled: true }), "quick-opus55");
     assert.equal(resolveKnownModelId("claude-opus-5-5-think", { taskLaneEnabled: true }), "quick-opus55");
   });

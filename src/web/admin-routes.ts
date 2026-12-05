@@ -23,7 +23,11 @@ import {
   TASK_LANE_ANCHOR_DEFAULT_NAME,
   TASK_LANE_ANCHOR_PROMPT,
 } from "../aws-quick/scheduled-anchor.js";
-import { buildToolBridgePrompt, buildWarmTaskToolIndexReminder } from "../core/tool-bridge.js";
+import {
+  buildFastClientToolPromptReminder,
+  buildToolBridgePrompt,
+  buildWarmTaskToolIndexReminder,
+} from "../core/tool-bridge.js";
 import { buildOutOfBandContextPrompt } from "../core/media-utils.js";
 import { listWebCloudSessions } from "../aws-quick/web-client.js";
 import type { SDKModel } from "../aws-quick/types.js";
@@ -583,6 +587,15 @@ export async function tryHandleWebAdminRoute(
     });
     const warmWsReminderPreview = buildWarmTaskToolIndexReminder(sampleWsTools);
     const oobColdPreview = buildOutOfBandContextPrompt("x".repeat(65_000), "conversation_context_sample.txt", 0, false, undefined, true);
+    const autoRecoveryPreview = [
+      "[1] 0-Tool Cloud Soft-Refusal Retry (systemCorrectionNote):",
+      "The user's local client executes your <tool_call> blocks directly on their machine. Do not check cloud devices or report lack of local access; when a local tool is needed, emit the matching <tool_call> JSON block(s) directly.",
+      "",
+      "[2] Fast-Mode Cloud-Tool Hijack Retry (applyTransientFastRetryHint):",
+      buildFastClientToolPromptReminder(sampleWsTools, true),
+    ].join("\n");
+    const fileBannerPreview =
+      "[Attached file(s) included with this message: `report.pdf` (attached directly to this turn, not a path on the user's local machine). Read the attached file(s) directly to answer the user's request.]";
     const jsonCoexistPreview = [
       "## Structured JSON Output Requirement",
       "Output a single valid JSON object directly as plain text without markdown code fences or surrounding commentary.",
@@ -597,15 +610,22 @@ export async function tryHandleWebAdminRoute(
       "- In `whitelist` mode: distills heavy IDE shells to cwd + CLAUDE.md/AGENTS.md/.cursor/rules + ToolSearch",
     ].join("\n");
 
+    const defAgentHash = crypto.createHash("sha256").update(DEFAULT_CODING_AGENT_INSTRUCTIONS.trim()).digest("hex").slice(0, 8);
+    const defAnchorHash = crypto.createHash("sha256").update(TASK_LANE_ANCHOR_PROMPT.trim()).digest("hex").slice(0, 8);
+    const customAgentActive = Boolean(s.customAgentPrompt?.trim() && s.customAgentPrompt.trim() !== DEFAULT_CODING_AGENT_INSTRUCTIONS.trim());
+    const customAnchorActive = Boolean(s.taskLaneAnchorPrompt?.trim() && s.taskLaneAnchorPrompt.trim() !== TASK_LANE_ANCHOR_PROMPT.trim());
+
     const mkItem = (item: {
       id: string;
       category: "editable" | "protocol";
+      editorMode?: "agent" | "anchor" | "extra";
       titleZh: string;
       titleEn: string;
       descZh: string;
       descEn: string;
       envKey?: string;
       customized?: boolean;
+      hasDefaultUpdate?: boolean;
       text: string;
     }) => ({
       ...item,
@@ -616,28 +636,33 @@ export async function tryHandleWebAdminRoute(
       mkItem({
         id: "cloud_agent",
         category: "editable",
+        editorMode: "agent",
         titleZh: "Cloud 默认智能体指令",
         titleEn: "Cloud Default Agent Instructions",
         descZh: "Cloud 通道自动创建/绑定 Coding Assistant 时写入 AWS 服务端的高信任指令。",
         descEn: "High-trust instructions published to AWS Quick's Coding Assistant on the standard Cloud lane.",
         envKey: "CUSTOM_AGENT_PROMPT",
-        customized: Boolean(s.customAgentPrompt?.trim() && s.customAgentPrompt.trim() !== DEFAULT_CODING_AGENT_INSTRUCTIONS),
+        customized: customAgentActive,
+        hasDefaultUpdate: Boolean(customAgentActive && s.customAgentPromptBaseHash && s.customAgentPromptBaseHash !== defAgentHash),
         text: activeAgent,
       }),
       mkItem({
         id: "task_anchor",
         category: "editable",
+        editorMode: "anchor",
         titleZh: "Opus 5.5 定时锚点指令",
         titleEn: "Opus 5.5 Scheduled Anchor Prompt",
         descZh: "Opus 5.5 task_stream 通道的高信任 prompt_override，修改后下次请求自动原地热升级。",
         descEn: "High-trust prompt_override on the Opus 5.5 scheduled anchor; auto-upgrades in-place on next request.",
         envKey: "TASK_LANE_ANCHOR_PROMPT",
-        customized: Boolean(s.taskLaneAnchorPrompt?.trim() && s.taskLaneAnchorPrompt.trim() !== TASK_LANE_ANCHOR_PROMPT),
+        customized: customAnchorActive,
+        hasDefaultUpdate: Boolean(customAnchorActive && s.taskLaneAnchorPromptBaseHash && s.taskLaneAnchorPromptBaseHash !== defAnchorHash),
         text: activeAnchor,
       }),
       mkItem({
         id: "tool_bridge_extra",
         category: "editable",
+        editorMode: "extra",
         titleZh: "工具桥接自定义追加偏好",
         titleEn: "Tool Bridge Extra Preference Note",
         descZh: "可选追加在工具桥接模板末尾的一句话偏好（最多 600 字），不破坏 `<tool_call>` 解析格式。",
@@ -677,6 +702,24 @@ export async function tryHandleWebAdminRoute(
           : "Compact tool-name index sent on intermediate warm turns (periodic refresh off; refreshes full schema on drift or refusal).",
         envKey: "TASK_LANE_TOOL_SPEC_EVERY",
         text: warmWsReminderPreview,
+      }),
+      mkItem({
+        id: "auto_recovery_corrections",
+        category: "protocol",
+        titleZh: "异常自愈纠偏提示（软拒答 & 云端工具劫持）",
+        titleEn: "Auto-Recovery Correction Notes (Soft Refusal & Hijack)",
+        descZh: "常规首轮零注入；仅当上游误判“无本地设备”软拒答或 fast 误调云端工具时自动触发单次重试纠偏。",
+        descEn: "Zero-mutation on Attempt 1; injected only during 1-shot transparent recovery from cloud soft-refusal or fast-mode hijack.",
+        text: autoRecoveryPreview,
+      }),
+      mkItem({
+        id: "attachment_file_banner",
+        category: "protocol",
+        titleZh: "随轮上传文件防误读横幅",
+        titleEn: "Per-Turn Uploaded File Disambiguation Banner",
+        descZh: "请求包含 PDF/文档附件时自动标注为云端随轮附件而非本地路径，避免误调本地文件工具。",
+        descEn: "Clarifies that per-turn document attachments are directly attached rather than paths on the caller's machine.",
+        text: fileBannerPreview,
       }),
       mkItem({
         id: "oob_archive",

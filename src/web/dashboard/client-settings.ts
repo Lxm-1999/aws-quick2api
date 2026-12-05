@@ -129,17 +129,26 @@ export const DASHBOARD_CLIENT_SETTINGS_SCRIPT = `    function setRoutingAutoSave
       };
     }
     if ($("cfgAutoEnsureCodingAgent")) {
-      $("cfgAutoEnsureCodingAgent").onchange = () => void saveRoutingSettingsNow(tr("自动编程助手策略已自动保存。", "Coding assistant policy saved."));
+      $("cfgAutoEnsureCodingAgent").onchange = async () => {
+        if (typeof window.__syncPromptUiState === "function") window.__syncPromptUiState();
+        await saveRoutingSettingsNow(tr("自动编程助手策略已自动保存。", "Coding assistant policy saved."));
+      };
     }
     if ($("cfgTaskLaneToolSpecEvery")) {
-      $("cfgTaskLaneToolSpecEvery").onchange = () => void saveRoutingSettingsNow(tr("长对话工具防漂移周期已自动保存。", "Long-thread tool refresh interval saved."));
+      $("cfgTaskLaneToolSpecEvery").onchange = async () => {
+        await saveRoutingSettingsNow(tr("长对话工具防漂移周期已自动保存。", "Long-thread tool refresh interval saved."));
+        if (typeof refreshPromptInspectorIfOpen === "function") void refreshPromptInspectorIfOpen();
+      };
     }
     if ($("cfgProactiveWorkspaceTools")) {
-      $("cfgProactiveWorkspaceTools").onchange = () => void saveRoutingSettingsNow(
-        $("cfgProactiveWorkspaceTools").checked
-          ? tr("已开启工作区工具主动行动力提示。", "Proactive workspace tool lookup enabled.")
-          : tr("已关闭工作区工具主动行动力提示。", "Proactive workspace tool lookup disabled.")
-      );
+      $("cfgProactiveWorkspaceTools").onchange = async () => {
+        await saveRoutingSettingsNow(
+          $("cfgProactiveWorkspaceTools").checked
+            ? tr("已开启工作区工具主动行动力提示。", "Proactive workspace tool lookup enabled.")
+            : tr("已关闭工作区工具主动行动力提示。", "Proactive workspace tool lookup disabled.")
+        );
+        if (typeof refreshPromptInspectorIfOpen === "function") void refreshPromptInspectorIfOpen();
+      };
     }
     if ($("cfgShowRoutedModel")) {
       $("cfgShowRoutedModel").onchange = () => void saveRoutingSettingsNow(tr("思考顶部模型标注策略已自动保存。", "Thinking header model display saved."));
@@ -240,16 +249,8 @@ export const DASHBOARD_CLIENT_SETTINGS_SCRIPT = `    function setRoutingAutoSave
         if (typeof window.__syncPromptUiState === "function") window.__syncPromptUiState();
         if (typeof window.__syncAdvRoutingSummary === "function") window.__syncAdvRoutingSummary();
         await saveRoutingSettingsNow(tr("已恢复本面板默认设置并自动保存。", "Routing & policy settings restored to defaults."));
+        if (typeof refreshPromptInspectorIfOpen === "function") void refreshPromptInspectorIfOpen();
         if (typeof loadModelsCatalog === "function") void loadModelsCatalog(false);
-      };
-    }
-    if ($("promptStrategyToggleBtn") && $("promptStrategyBox")) {
-      $("promptStrategyToggleBtn").onclick = () => {
-        const isOpen = $("promptStrategyBox").classList.toggle("open");
-        $("promptStrategyToggleBtn").setAttribute("aria-expanded", isOpen ? "true" : "false");
-        if (isOpen && $("cfgTaskLaneToolSpecEvery") && typeof syncSelectUi === "function") {
-          syncSelectUi($("cfgTaskLaneToolSpecEvery"));
-        }
       };
     }
     if ($("advRoutingToggleBtn") && $("advRoutingBox")) {
@@ -259,12 +260,6 @@ export const DASHBOARD_CLIENT_SETTINGS_SCRIPT = `    function setRoutingAutoSave
         if (isOpen && $("cfgLbStrategy") && typeof syncSelectUi === "function") {
           syncSelectUi($("cfgLbStrategy"));
         }
-      };
-    }
-    if ($("affinityToggleBtn") && $("affinityCollapseBox")) {
-      $("affinityToggleBtn").onclick = () => {
-        const isOpen = $("affinityCollapseBox").classList.toggle("open");
-        $("affinityToggleBtn").setAttribute("aria-expanded", isOpen ? "true" : "false");
       };
     }
 
@@ -342,6 +337,19 @@ export const DASHBOARD_CLIENT_SETTINGS_SCRIPT = `    function setRoutingAutoSave
       if ($("extraNoteStateBadge")) {
         $("extraNoteStateBadge").className = hasExtraNote ? "pill pill-ok" : "pill";
         $("extraNoteStateBadge").textContent = hasExtraNote ? tr("已设置", "Set") : tr("未设置", "Unset");
+      }
+      if ($("promptSuiteStateBadge")) {
+        const anyUpdate = agentHasUpdate || anchorHasUpdate;
+        const customCnt = (hasCustomAgent ? 1 : 0) + (hasCustomAnchor ? 1 : 0) + (hasExtraNote ? 1 : 0) +
+          (($("cfgAutoEnsureCodingAgent") && !$("cfgAutoEnsureCodingAgent").checked) ? 1 : 0) +
+          (($("cfgProactiveWorkspaceTools") && !$("cfgProactiveWorkspaceTools").checked) ? 1 : 0) +
+          (($("cfgTaskLaneToolSpecEvery") && Number($("cfgTaskLaneToolSpecEvery").value) !== 6) ? 1 : 0);
+        $("promptSuiteStateBadge").className = anyUpdate ? "pill pill-warn" : customCnt > 0 ? "pill pill-ok" : "pill";
+        $("promptSuiteStateBadge").textContent = anyUpdate
+          ? tr("默认有更新", "New Default")
+          : customCnt > 0
+            ? tr("已调整 " + customCnt + " 项", customCnt + " Custom")
+            : tr("默认预设", "Default");
       }
     };
 
@@ -427,6 +435,7 @@ export const DASHBOARD_CLIENT_SETTINGS_SCRIPT = `    function setRoutingAutoSave
           }
           if ($("promptUpdateBanner")) $("promptUpdateBanner").style.display = "none";
           window.__syncPromptUiState();
+          if (typeof refreshPromptInspectorIfOpen === "function") void refreshPromptInspectorIfOpen();
           notify(tr("已保留您的自定义模板，本次版本默认更新不再提醒。", "Kept your custom template; update notice dismissed."));
         } catch (e) { notify(e.message, true); }
       };
@@ -505,14 +514,9 @@ export const DASHBOARD_CLIENT_SETTINGS_SCRIPT = `    function setRoutingAutoSave
         window.__syncPromptUiState();
         if (typeof window.__syncAdvRoutingSummary === "function") window.__syncAdvRoutingSummary();
         closePromptEditor();
+        if (typeof refreshPromptInspectorIfOpen === "function") void refreshPromptInspectorIfOpen();
         setRoutingAutoSaveState("saved", tr("已自动保存", "Auto-saved"));
         if (alsoSyncExisting && activePromptEditorMode === "agent") {
-          const psBox = $("promptStrategyBox");
-          const psBtn = $("promptStrategyToggleBtn");
-          if (psBox && !psBox.classList.contains("open")) {
-            psBox.classList.add("open");
-            if (psBtn) psBtn.setAttribute("aria-expanded", "true");
-          }
           await syncAllExistingCloudAgentsFromPromptRow(true);
         } else {
           notify(tr("提示词配置已保存并热生效。", "Prompt setting saved and hot-applied."));
@@ -535,6 +539,10 @@ export const DASHBOARD_CLIENT_SETTINGS_SCRIPT = `    function setRoutingAutoSave
     function renderPromptInspectorList() {
       const listEl = $("promptInspectorList");
       const cntEl = $("promptInspectorCount");
+      const ctrlBar = $("promptSuiteControlsBar");
+      if (ctrlBar) {
+        ctrlBar.style.display = promptInspectorCat === "protocol" ? "none" : "flex";
+      }
       if (!listEl) return;
       const filtered = promptInspectorCat === "all"
         ? promptInspectorItemsCache
@@ -550,24 +558,38 @@ export const DASHBOARD_CLIENT_SETTINGS_SCRIPT = `    function setRoutingAutoSave
         const title = currentLang === "en" ? (it.titleEn || it.titleZh) : it.titleZh;
         const desc = currentLang === "en" ? (it.descEn || it.descZh) : it.descZh;
         const catTag = it.category === "editable"
-          ? (it.customized ? '<span class="pill pill-ok">' + esc(tr("已自定义", "Custom")) + '</span>' : '<span class="pill">' + esc(tr("可热改 · 默认", "Editable · Default")) + '</span>')
+          ? (it.hasDefaultUpdate
+              ? '<span class="pill pill-warn">' + esc(tr("已自定义 · 默认有更新", "Custom · New Default")) + '</span>'
+              : it.customized
+                ? '<span class="pill pill-ok">' + esc(tr("已自定义", "Custom")) + '</span>'
+                : '<span class="pill">' + esc(tr("可自定义 · 默认", "Editable · Default")) + '</span>')
           : '<span class="pill">' + esc(tr("协议内置只读", "Built-In Read-Only")) + '</span>';
         const envChip = it.envKey ? '<code class="env-chip">' + esc(it.envKey) + '</code>' : '';
+        const editBtn = it.category === "editable" && it.editorMode
+          ? '<button type="button" class="btn-xs" data-pinsp-edit="' + esc(it.editorMode) + '">' + esc(tr("编辑", "Edit")) + '</button>'
+          : '';
         return '<div class="prompt-insp-card">' +
           '<div class="prompt-insp-hdr">' +
-            '<div>' +
+            '<div style="min-width:0;flex:1;">' +
               '<div class="prompt-insp-title">' + esc(title) + envChip + '</div>' +
               '<div class="prompt-insp-desc">' + esc(desc) + '</div>' +
             '</div>' +
             '<div class="prompt-insp-actions">' +
               catTag +
               '<span class="tag mono">' + esc(String(it.bytes || 0)) + ' B</span>' +
+              editBtn +
               '<button type="button" class="btn-xs" data-pinsp-copy="' + idx + '">' + esc(tr("复制", "Copy")) + '</button>' +
             '</div>' +
           '</div>' +
           '<pre class="prompt-insp-pre mono">' + esc(it.text || "") + '</pre>' +
         '</div>';
       }).join("");
+      listEl.querySelectorAll("[data-pinsp-edit]").forEach((btn) => {
+        btn.onclick = () => {
+          const mode = btn.getAttribute("data-pinsp-edit") || "agent";
+          openPromptEditor(mode);
+        };
+      });
       listEl.querySelectorAll("[data-pinsp-copy]").forEach((btn) => {
         btn.onclick = async () => {
           const i = Number(btn.getAttribute("data-pinsp-copy"));
@@ -577,6 +599,16 @@ export const DASHBOARD_CLIENT_SETTINGS_SCRIPT = `    function setRoutingAutoSave
           notify(ok ? tr("已复制提示词全文。", "Prompt text copied.") : tr("复制失败，请手动复制。", "Copy failed."), !ok);
         };
       });
+    }
+    window.__rerenderPromptInspector = renderPromptInspectorList;
+    async function refreshPromptInspectorIfOpen() {
+      const modal = $("promptInspectorModal");
+      if (!modal || !modal.classList.contains("open")) return;
+      try {
+        const res = await api("/v1/admin/prompts");
+        promptInspectorItemsCache = Array.isArray(res && res.items) ? res.items : [];
+        renderPromptInspectorList();
+      } catch {}
     }
     async function openPromptInspector() {
       const modal = $("promptInspectorModal");
@@ -588,6 +620,9 @@ export const DASHBOARD_CLIENT_SETTINGS_SCRIPT = `    function setRoutingAutoSave
           b.classList.toggle("btn-solid", b.getAttribute("data-pinsp-cat") === "all");
         });
       }
+      if ($("cfgTaskLaneToolSpecEvery") && typeof syncSelectUi === "function") {
+        syncSelectUi($("cfgTaskLaneToolSpecEvery"));
+      }
       listEl.innerHTML = '<div style="padding:20px;text-align:center;color:var(--fg-muted);font-size:12px;">' + esc(tr("加载中...", "Loading...")) + '</div>';
       modal.classList.add("open");
       try {
@@ -597,6 +632,29 @@ export const DASHBOARD_CLIENT_SETTINGS_SCRIPT = `    function setRoutingAutoSave
       } catch (e) {
         listEl.innerHTML = '<div style="padding:18px;text-align:center;color:var(--err);font-size:12px;">' + esc(e.message || tr("加载失败", "Failed to load")) + '</div>';
       }
+    }
+    if ($("copyAllPromptsForAiBtn")) {
+      $("copyAllPromptsForAiBtn").onclick = async () => {
+        if (!promptInspectorItemsCache.length) return;
+        const md = [
+          "# aws-quick2api System Injected Prompt Suite (" + promptInspectorItemsCache.length + " groups)",
+          "",
+          ...promptInspectorItemsCache.map((it, i) => {
+            const title = currentLang === "en" ? (it.titleEn || it.titleZh) : it.titleZh;
+            const desc = currentLang === "en" ? (it.descEn || it.descZh) : it.descZh;
+            const modeTag = it.category === "editable" ? "[Editable" + (it.envKey ? " · " + it.envKey : "") + "]" : "[Protocol Read-Only]";
+            const fence = "\\x60\\x60\\x60";
+            return "## " + (i + 1) + ". " + title + " " + modeTag + "\\n" + desc + "\\n\\n" + fence + "text\\n" + (it.text || "") + "\\n" + fence;
+          }),
+        ].join("\\n\\n");
+        const ok = await copyPlainText(md);
+        notify(
+          ok
+            ? tr("已复制全部 " + promptInspectorItemsCache.length + " 组提示词（Markdown 格式），可直接粘贴发给 AI 分析或辅助改写。", "Copied all " + promptInspectorItemsCache.length + " prompt groups as Markdown — ready to paste into AI.")
+            : tr("复制失败，请重试。", "Copy failed."),
+          !ok
+        );
+      };
     }
     function closePromptInspector() {
       if ($("promptInspectorModal")) $("promptInspectorModal").classList.remove("open");
