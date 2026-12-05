@@ -166,7 +166,8 @@ function matchKnownModel(
   let baseId = baseRaw;
 
   // Extract optional hyphenated effort suffix e.g. `claude-opus-5-5-high`, `quick-smart-low`, `quick-balanced-thinking`
-  if (!AWS_QUICK_MODELS.some((m) => m.id === baseId)) {
+  // `gpt-max` is an alias of quick-advanced, not `gpt` + `max` effort.
+  if (!AWS_QUICK_MODELS.some((m) => m.id === baseId) && !/^gpt[-_ ]?max$/i.test(baseId)) {
     const hypMatch = /^(.+?)-(off|none|disabled|low|medium|mid|high|xhigh|max|thinking)$/i.exec(baseId);
     if (hypMatch) {
       const parsed = hypMatch[2]!.toLowerCase() === "thinking" ? "high" : parseEffort(hypMatch[2]);
