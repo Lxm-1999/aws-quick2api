@@ -8,6 +8,7 @@ import {
   isPermanentOAuthRevocationError,
   listOAuthCloudSessions,
   listOAuthRunThreadIds,
+  listOAuthStoreSessions,
   parseOAuthCredential,
   purgeDeletedOAuthSessions,
   serializeOAuthCredential,
@@ -15,7 +16,11 @@ import {
   startOAuthPkceFlow,
 } from "../aws-quick/oauth-client.js";
 import { parseQuickCredential, withSharedOutpostLock } from "../aws-quick/outpost-singleton.js";
-import { listScheduledAgents, TASK_LANE_ANCHOR_DEFAULT_NAME } from "../aws-quick/scheduled-anchor.js";
+import {
+  listScheduledAgents,
+  selectStoreSessionTaskIdsForManualClear,
+  TASK_LANE_ANCHOR_DEFAULT_NAME,
+} from "../aws-quick/scheduled-anchor.js";
 import { listWebCloudSessions } from "../aws-quick/web-client.js";
 import type { SDKModel } from "../aws-quick/types.js";
 import {
@@ -1360,16 +1365,47 @@ export async function tryHandleWebAdminRoute(
           (process.env.TASK_LANE_ANCHOR_NAME || TASK_LANE_ANCHOR_DEFAULT_NAME).trim() ||
           TASK_LANE_ANCHOR_DEFAULT_NAME;
         const scheduledAgents = await listScheduledAgents(cred.oauth, target.proxyUrl);
-        const gatewayAnchorPrefixes = scheduledAgents
+        const aliveScheduledAgentIds = new Set(
+          scheduledAgents.map((a) => a.id.trim()).filter(Boolean),
+        );
+        const gatewayAnchorIds = scheduledAgents
           .filter((a) => a.id && (a.name === wantedAnchor || a.name === "opus-proxy-slot0"))
-          .map((a) => `scheduled-${a.id}--`);
-        if (gatewayAnchorPrefixes.length > 0) {
-          const runThreadIds = await listOAuthRunThreadIds(cred.oauth, 200, target.proxyUrl);
-          for (const tid of runThreadIds) {
+          .map((a) => a.id);
+        const gatewayAnchorPrefixes = gatewayAnchorIds.map((id) => `scheduled-${id}--`);
+
+        const [runsRes, storeRes] = await Promise.allSettled([
+          gatewayAnchorPrefixes.length > 0
+            ? listOAuthRunThreadIds(cred.oauth, 200, target.proxyUrl)
+            : Promise.resolve([] as string[]),
+          listOAuthStoreSessions(cred.oauth, 200, target.proxyUrl),
+        ]);
+
+        const scanErrors: string[] = [];
+        if (runsRes.status === "fulfilled") {
+          for (const tid of runsRes.value) {
             if (gatewayAnchorPrefixes.some((pfx) => tid.startsWith(pfx))) {
               idSet.add(tid);
             }
           }
+        } else {
+          scanErrors.push(`api/runs: ${runsRes.reason instanceof Error ? runsRes.reason.message.slice(0, 120) : String(runsRes.reason).slice(0, 120)}`);
+        }
+
+        if (storeRes.status === "fulfilled") {
+          const storeTaskIds = selectStoreSessionTaskIdsForManualClear(storeRes.value, {
+            gatewayAnchorIds,
+            aliveScheduledAgentIds,
+          });
+          for (const tid of storeTaskIds) {
+            idSet.add(tid);
+          }
+        } else {
+          scanErrors.push(`store/sessions: ${storeRes.reason instanceof Error ? storeRes.reason.message.slice(0, 120) : String(storeRes.reason).slice(0, 120)}`);
+        }
+
+        if (scanErrors.length > 0) {
+          runsOk = false;
+          runsError = scanErrors.join("; ");
         }
       } catch (err) {
         runsOk = false;

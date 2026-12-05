@@ -2,11 +2,12 @@ import type { OAuthCredential } from "./oauth-client.js";
 import {
   callOAuthQbsEvent,
   listOAuthRunThreadIds,
+  listOAuthStoreSessions,
   purgeDeletedOAuthSessions,
   softDeleteOAuthSession,
 } from "./oauth-client.js";
 
-export { listOAuthRunThreadIds, purgeDeletedOAuthSessions, softDeleteOAuthSession };
+export { listOAuthRunThreadIds, listOAuthStoreSessions, purgeDeletedOAuthSessions, softDeleteOAuthSession };
 
 /**
  * Scheduled-agent anchor management for the experimental **task lane** (`quick-opus55`).
@@ -431,6 +432,7 @@ export function selectExpiredOrphanAnchorRunIds(
     if (!row) continue;
     const tid = String(row.thread_id || row.session_id || row.id || "").trim();
     if (!tid || !tid.startsWith(prefix) || seen.has(tid)) continue;
+    if (row.deleted_at !== undefined && row.deleted_at !== null) continue;
     if (opts.isTracked?.(tid)) continue;
     const ts = parseQuickUtcTimestamp(row.updated_at ?? row.started_at ?? row.created_at);
     if (ts === null) continue;
@@ -441,9 +443,72 @@ export function selectExpiredOrphanAnchorRunIds(
   return out;
 }
 
+const SCHEDULED_TASK_THREAD_RE = /^scheduled-(task-[a-z0-9-]+)--/i;
+
+/**
+ * Pure filter selecting backing `store/sessions` task-thread IDs safe to delete during manual
+ * `clear-cloud-sessions`:
+ *   - Class A: all `scheduled-<gatewayAnchorId>--*` threads owned by this gateway's anchors.
+ *   - Class B (ONLY when `aliveScheduledAgentIds` is provided from a successful `listScheduledAgents`
+ *     call): dead-anchor orphans matching `scheduled-task-<id>--*` whose `<id>` is no longer in
+ *     `aliveScheduledAgentIds` (parent task already deleted, invisible to `api/runs` & desktop UI).
+ *
+ * Strictly exempts `home`, non-task sessions, AWS built-in agents (`scheduled-feed-agent*`,
+ * `scheduled-profile-synthesis-agent*`), and any still-alive user-created scheduled task.
+ */
+export function selectStoreSessionTaskIdsForManualClear(
+  rawSessions: unknown,
+  opts: {
+    gatewayAnchorIds: readonly string[];
+    aliveScheduledAgentIds?: ReadonlySet<string>;
+  },
+): string[] {
+  const rec = asRecord(rawSessions);
+  const list = Array.isArray(rawSessions)
+    ? rawSessions
+    : Array.isArray(rec?.sessions)
+      ? rec.sessions
+      : Array.isArray(rec?.items)
+        ? rec.items
+        : [];
+  const gatewayPrefixes = opts.gatewayAnchorIds
+    .map((id) => id.trim())
+    .filter(Boolean)
+    .map((id) => `scheduled-${id}--`);
+  const aliveIds = opts.aliveScheduledAgentIds;
+
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const item of list) {
+    const row = asRecord(item);
+    if (!row) continue;
+    if (row.deleted_at !== undefined && row.deleted_at !== null) continue;
+    const id = typeof row.id === "string" ? row.id.trim() : "";
+    if (!id || id === "home" || seen.has(id)) continue;
+    // Class A: explicitly belongs to a gateway anchor prefix (regardless of session_type)
+    if (gatewayPrefixes.some((pfx) => id.startsWith(pfx))) {
+      seen.add(id);
+      out.push(id);
+      continue;
+    }
+    // Class B: dead-anchor orphan `scheduled-task-<id>--*` (requires confirmed alive-agent set)
+    if (!aliveIds) continue;
+    if (row.session_type !== "task") continue;
+    const match = SCHEDULED_TASK_THREAD_RE.exec(id);
+    if (!match) continue;
+    const ownerTaskId = match[1]!;
+    if (aliveIds.has(ownerTaskId)) continue;
+    seen.add(id);
+    out.push(id);
+  }
+  return out;
+}
+
 /**
  * Off-hot-path orphan sweeper: discovers and retires expired `scheduled-<anchorAgentId>--*` threads
- * left behind by prior crashes, `kill -9`, or restarts. Never throws and never touches active hot sessions.
+ * left behind by prior crashes, `kill -9`, proxy timeouts, or `api/runs` pagination roll-off.
+ * Merges `GET store/sessions?limit=200` and `GET api/runs` under the same triple safety fence
+ * (strictly this gateway's anchor prefix only, skips tracked threads, requires >= 30m idle).
  */
 export async function sweepOrphanAnchorRunsAsync(
   cred: OAuthCredential,
@@ -456,15 +521,32 @@ export async function sweepOrphanAnchorRunsAsync(
   },
 ): Promise<number> {
   try {
-    const rawRuns = await callOAuthQbsEvent(cred, "api/runs", "GET", {}, opts.proxyUrl);
-    const expiredIds = selectExpiredOrphanAnchorRunIds(rawRuns, anchorAgentId, {
-      minAgeMs: opts.minAgeMs,
-      maxDelete: opts.maxDelete ?? 20,
-      isTracked: opts.isTracked,
-    });
-    if (expiredIds.length === 0) return 0;
+    const maxDelete = Math.max(1, Math.trunc(opts.maxDelete ?? 20));
+    const [storeRes, runsRes] = await Promise.allSettled([
+      listOAuthStoreSessions(cred, 200, opts.proxyUrl),
+      callOAuthQbsEvent(cred, "api/runs", "GET", {}, opts.proxyUrl),
+    ]);
+    const merged: string[] = [];
+    const seen = new Set<string>();
+    const collect = (raw: unknown) => {
+      const ids = selectExpiredOrphanAnchorRunIds(raw, anchorAgentId, {
+        minAgeMs: opts.minAgeMs,
+        maxDelete,
+        isTracked: opts.isTracked,
+      });
+      for (const tid of ids) {
+        if (merged.length >= maxDelete) break;
+        if (!seen.has(tid)) {
+          seen.add(tid);
+          merged.push(tid);
+        }
+      }
+    };
+    if (storeRes.status === "fulfilled") collect(storeRes.value);
+    if (runsRes.status === "fulfilled" && merged.length < maxDelete) collect(runsRes.value);
+    if (merged.length === 0) return 0;
     let deleted = 0;
-    for (const tid of expiredIds) {
+    for (const tid of merged) {
       try {
         await softDeleteOAuthSession(cred, tid, opts.proxyUrl);
         deleted += 1;

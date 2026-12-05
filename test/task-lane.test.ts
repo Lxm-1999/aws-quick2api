@@ -22,7 +22,11 @@ import {
   resolveModelSelection,
 } from "../src/services/model-catalog.js";
 import { StreamingToolCallFilter, formatHistoryToolCall } from "../src/core/tool-bridge.js";
-import { TASK_LANE_ANCHOR_PROMPT } from "../src/aws-quick/scheduled-anchor.js";
+import {
+  TASK_LANE_ANCHOR_PROMPT,
+  selectExpiredOrphanAnchorRunIds,
+  selectStoreSessionTaskIdsForManualClear,
+} from "../src/aws-quick/scheduled-anchor.js";
 import { finalizePromptChunksAndOutOfBandText } from "../src/core/turn-attachment-builder.js";
 import { jsonStringUtf8Bytes, MAX_WS_PAYLOAD_UTF8_BYTES } from "../src/core/media-utils.js";
 
@@ -770,5 +774,79 @@ describe("task lane thread derivation", () => {
       jsonStringUtf8Bytes(lastChunk) <= MAX_WS_PAYLOAD_UTF8_BYTES,
       `final chunk must fit within 62KB WS frame budget (got ${jsonStringUtf8Bytes(lastChunk)})`,
     );
+  });
+
+  it("selectExpiredOrphanAnchorRunIds handles backing store/sessions rows (epoch seconds + deleted_at skip)", () => {
+    const nowMs = Date.UTC(2026, 11, 5, 10, 0, 0);
+    const oldSec = (nowMs - 45 * 60_000) / 1000;
+    const freshSec = (nowMs - 5 * 60_000) / 1000;
+    const rows = [
+      // Eligible: gateway anchor, idle 45m, untracked, not deleted
+      { id: `scheduled-${ANCHOR}--aaaa1111aaaa1111`, session_type: "task", updated_at: oldSec, deleted_at: null },
+      // Skip: already soft-deleted
+      { id: `scheduled-${ANCHOR}--bbbb2222bbbb2222`, session_type: "task", updated_at: oldSec, deleted_at: oldSec + 10 },
+      // Skip: tracked active hot thread
+      { id: `scheduled-${ANCHOR}--cccc3333cccc3333`, session_type: "task", updated_at: oldSec, deleted_at: null },
+      // Skip: newer than 30m idle fence
+      { id: `scheduled-${ANCHOR}--dddd4444dddd4444`, session_type: "task", updated_at: freshSec, deleted_at: null },
+      // Skip: dead/other anchor (periodic sweeper strictly touches ONLY this gateway anchor)
+      { id: "scheduled-task-dead9999--eeee5555", session_type: "task", updated_at: oldSec, deleted_at: null },
+      // Skip: AWS built-in system agents & home
+      { id: "scheduled-feed-agent--1234abcd", session_type: "task", updated_at: oldSec, deleted_at: null },
+      { id: "scheduled-profile-synthesis-agent--5678ef01", session_type: "task", updated_at: oldSec, deleted_at: null },
+      { id: "home", session_type: "main", updated_at: oldSec, deleted_at: null },
+    ];
+    const picked = selectExpiredOrphanAnchorRunIds(rows, ANCHOR, {
+      minAgeMs: 30 * 60_000,
+      now: nowMs,
+      isTracked: (tid) => tid === `scheduled-${ANCHOR}--cccc3333cccc3333`,
+    });
+    assert.deepEqual(picked, [`scheduled-${ANCHOR}--aaaa1111aaaa1111`]);
+  });
+
+  it("selectStoreSessionTaskIdsForManualClear clears gateway + dead-anchor orphans while preserving user tasks and AWS built-ins", () => {
+    const aliveUserTask = "task-user1234";
+    const rows = [
+      // Class A: gateway anchor thread (always included)
+      { id: `scheduled-${ANCHOR}--1111222233334444`, session_type: "task", deleted_at: null },
+      // Class B: dead-anchor orphan (parent task deleted earlier -> not in aliveScheduledAgentIds)
+      { id: "scheduled-task-dead0001--6a049516", session_type: "task", deleted_at: null },
+      // Exempt: already soft-deleted
+      { id: "scheduled-task-dead0001--deleted9", session_type: "task", deleted_at: 1796454172.0 },
+      // Exempt: still-alive user-owned scheduled task
+      { id: `scheduled-${aliveUserTask}--aabbccdd`, session_type: "task", deleted_at: null },
+      // Exempt: AWS built-in system agents
+      { id: "scheduled-profile-synthesis-agent--b753fc45", session_type: "task", deleted_at: null },
+      { id: "scheduled-profile-synthesis-agent", session_type: "task", deleted_at: null },
+      { id: "scheduled-feed-agent--545dc19f", session_type: "task", deleted_at: null },
+      // Exempt: home and blank main conversations (handled by session_list)
+      { id: "home", session_type: "main", deleted_at: null },
+      { id: "d21a4849-6323-45de-b781-ac4348e583c0", session_type: "main", deleted_at: null },
+    ];
+
+    const withAliveSet = selectStoreSessionTaskIdsForManualClear(rows, {
+      gatewayAnchorIds: [ANCHOR],
+      aliveScheduledAgentIds: new Set([ANCHOR, aliveUserTask]),
+    });
+    assert.deepEqual(withAliveSet, [
+      `scheduled-${ANCHOR}--1111222233334444`,
+      "scheduled-task-dead0001--6a049516",
+    ]);
+
+    // Safety fence: if listScheduledAgents failed (aliveScheduledAgentIds omitted), ONLY Class A is deleted
+    const withoutAliveSet = selectStoreSessionTaskIdsForManualClear(rows, {
+      gatewayAnchorIds: [ANCHOR],
+    });
+    assert.deepEqual(withoutAliveSet, [`scheduled-${ANCHOR}--1111222233334444`]);
+
+    // Even when no gateway anchor exists yet, confirmed alive set still cleans dead-anchor orphans safely
+    const noGatewayAnchor = selectStoreSessionTaskIdsForManualClear(rows, {
+      gatewayAnchorIds: [],
+      aliveScheduledAgentIds: new Set([aliveUserTask]),
+    });
+    assert.deepEqual(noGatewayAnchor, [
+      `scheduled-${ANCHOR}--1111222233334444`,
+      "scheduled-task-dead0001--6a049516",
+    ]);
   });
 });

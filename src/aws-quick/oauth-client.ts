@@ -1811,3 +1811,58 @@ export async function listOAuthRunThreadIds(
   }
   return [...seen];
 }
+
+export interface OAuthStoreSessionRow {
+  id: string;
+  session_type?: string | null;
+  created_at?: unknown;
+  updated_at?: unknown;
+  message_count?: number;
+  deleted_at?: unknown;
+}
+
+/**
+ * Lists raw backing sessions (`GET store/sessions?limit=...`).
+ * Unlike `api/ws-rpc session_list` and `GET api/runs`, this returns all backing rows,
+ * including `session_type === "task"` threads whose anchor was deleted/rotated or that
+ * rolled past `api/runs` pagination.
+ */
+export async function listOAuthStoreSessions(
+  cred: OAuthCredential,
+  limit = 200,
+  proxyUrl?: string,
+): Promise<OAuthStoreSessionRow[]> {
+  const safeLimit = Number.isFinite(limit) ? Math.max(1, Math.min(200, Math.trunc(limit))) : 200;
+  const data = await callOAuthQbsEvent(
+    cred,
+    "store/sessions",
+    "GET",
+    undefined,
+    proxyUrl,
+    undefined,
+    { limit: String(safeLimit) },
+  );
+  const rec = data && typeof data === "object" && !Array.isArray(data) ? (data as Record<string, unknown>) : undefined;
+  const list = Array.isArray(data)
+    ? data
+    : Array.isArray(rec?.sessions)
+      ? rec.sessions
+      : Array.isArray(rec?.items)
+        ? rec.items
+        : [];
+  const out: OAuthStoreSessionRow[] = [];
+  for (const item of list) {
+    const row = item && typeof item === "object" && !Array.isArray(item) ? (item as Record<string, unknown>) : undefined;
+    const id = typeof row?.id === "string" ? row.id.trim() : "";
+    if (!id) continue;
+    out.push({
+      id,
+      session_type: typeof row?.session_type === "string" ? row.session_type : null,
+      created_at: row?.created_at,
+      updated_at: row?.updated_at,
+      message_count: typeof row?.message_count === "number" ? row.message_count : undefined,
+      deleted_at: row?.deleted_at,
+    });
+  }
+  return out;
+}
