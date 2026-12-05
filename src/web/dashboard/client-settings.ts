@@ -321,7 +321,7 @@ export const DASHBOARD_CLIENT_SETTINGS_SCRIPT = `    function setRoutingAutoSave
       const hasCustomAgent = !!(window.__activeCustomAgentPrompt && window.__activeCustomAgentPrompt.trim() && window.__activeCustomAgentPrompt.trim() !== (window.__defaultCustomAgentPrompt || "").trim());
       const agentHasUpdate = hasPromptDefaultUpdate("agent");
       if ($("agentPromptStateBadge")) {
-        $("agentPromptStateBadge").className = agentHasUpdate ? "tag warn" : hasCustomAgent ? "tag ok" : "tag";
+        $("agentPromptStateBadge").className = agentHasUpdate ? "pill pill-warn" : hasCustomAgent ? "pill pill-ok" : "pill";
         $("agentPromptStateBadge").textContent = agentHasUpdate
           ? tr("已自定义 · 默认有更新", "Custom · New Default")
           : hasCustomAgent
@@ -331,7 +331,7 @@ export const DASHBOARD_CLIENT_SETTINGS_SCRIPT = `    function setRoutingAutoSave
       const hasCustomAnchor = !!(window.__activeTaskLaneAnchorPrompt && window.__activeTaskLaneAnchorPrompt.trim() && window.__activeTaskLaneAnchorPrompt.trim() !== (window.__defaultTaskLaneAnchorPrompt || "").trim());
       const anchorHasUpdate = hasPromptDefaultUpdate("anchor");
       if ($("anchorPromptStateBadge")) {
-        $("anchorPromptStateBadge").className = anchorHasUpdate ? "tag warn" : hasCustomAnchor ? "tag ok" : "tag";
+        $("anchorPromptStateBadge").className = anchorHasUpdate ? "pill pill-warn" : hasCustomAnchor ? "pill pill-ok" : "pill";
         $("anchorPromptStateBadge").textContent = anchorHasUpdate
           ? tr("已自定义 · 默认有更新", "Custom · New Default")
           : hasCustomAnchor
@@ -340,7 +340,7 @@ export const DASHBOARD_CLIENT_SETTINGS_SCRIPT = `    function setRoutingAutoSave
       }
       const hasExtraNote = !!(window.__activeToolBridgeExtraNote && window.__activeToolBridgeExtraNote.trim());
       if ($("extraNoteStateBadge")) {
-        $("extraNoteStateBadge").className = hasExtraNote ? "tag ok" : "tag";
+        $("extraNoteStateBadge").className = hasExtraNote ? "pill pill-ok" : "pill";
         $("extraNoteStateBadge").textContent = hasExtraNote ? tr("已设置", "Set") : tr("未设置", "Unset");
       }
     };

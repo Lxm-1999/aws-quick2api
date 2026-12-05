@@ -51,6 +51,7 @@ export const DASHBOARD_MARKUP = `
           <button class="nav-item" data-tab="credentials">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor"><rect x="2" y="5" width="20" height="14" rx="2"/><line x1="2" y1="10" x2="22" y2="10"/></svg>
             凭证与额度池
+            <span class="nav-count mono" id="navCredCount">—</span>
           </button>
           <button class="nav-item" data-tab="clientkeys">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor"><path d="M21 2l-2 2m-7.61 7.61a5.5 5.5 0 1 1-7.778 7.778 5.5 5.5 0 0 1 7.777-7.777zm0 0L15.5 7.5m0 0l3 3L22 7l-3-3m-3.5 3.5L19 4"/></svg>
@@ -235,8 +236,8 @@ export const DASHBOARD_MARKUP = `
           <div class="panel-box">
             <div class="panel-hdr">
               <div>
-                <h2>实时请求日志（仅元数据，点击任意行查看复用诊断）</h2>
-                <p>网关不保存对话内容，仅记录模型、账号、耗时、Token 与单向指纹</p>
+                <h2>实时请求日志</h2>
+                <p>仅元数据（不保存对话内容），点击任意行查看会话复用与耗时诊断</p>
               </div>
               <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
                 <button type="button" id="livePollLogsBtn"><span class="dot dot-ok" id="livePollDot"></span><span id="livePollLabel">实时 3s</span></button>
@@ -418,8 +419,8 @@ export const DASHBOARD_MARKUP = `
                     <th>密钥 Token</th>
                     <th>可访问模型范围</th>
                     <th>次数限制 / 有效期</th>
-                    <th>累计 Token / 最近调用</th>
-                    <th class="ops-cell">操作</th>
+                    <th class="num-col">累计 Token / 最近调用</th>
+                    <th class="ops-cell" style="width:1%;">操作</th>
                   </tr>
                 </thead>
                 <tbody id="clientKeysBody"></tbody>
@@ -640,7 +641,7 @@ export const DASHBOARD_MARKUP = `
                   <p>首次使用新账号时自动创建并绑定轻量助手；存量账号可点右侧按钮一键同步发布。</p>
                 </div>
                 <div style="display:flex;align-items:center;gap:8px;flex-shrink:0;">
-                  <span id="agentPromptStateBadge" class="tag">默认模板</span>
+                  <span id="agentPromptStateBadge" class="pill">默认模板</span>
                   <button type="button" class="btn-xs" id="editAgentPromptBtn">编辑模板</button>
                   <button type="button" class="btn-xs" id="syncAgentPromptAllBtn">同步存量</button>
                   <label class="switch"><input type="checkbox" id="cfgAutoEnsureCodingAgent" checked aria-label="自动配置编程专用助手" /><span class="slider"></span></label>
@@ -653,7 +654,7 @@ export const DASHBOARD_MARKUP = `
                   <p>Opus 5.5 任务通道高信任锚点指令；修改保存后下次请求自动原地热升级。</p>
                 </div>
                 <div style="display:flex;align-items:center;gap:8px;flex-shrink:0;">
-                  <span id="anchorPromptStateBadge" class="tag">默认模板</span>
+                  <span id="anchorPromptStateBadge" class="pill">默认模板</span>
                   <button type="button" class="btn-xs" id="editAnchorPromptBtn">编辑模板</button>
                 </div>
               </div>
@@ -685,7 +686,7 @@ export const DASHBOARD_MARKUP = `
                   <p>可选在工具桥接模板末尾追加一句自定义偏好（最多 600 字），不破坏核心解析协议。</p>
                 </div>
                 <div style="display:flex;align-items:center;gap:8px;flex-shrink:0;">
-                  <span id="extraNoteStateBadge" class="tag">未设置</span>
+                  <span id="extraNoteStateBadge" class="pill">未设置</span>
                   <button type="button" class="btn-xs" id="editExtraNoteBtn">编辑备注</button>
                 </div>
               </div>

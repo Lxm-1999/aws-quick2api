@@ -1978,9 +1978,15 @@ describe("v0.1.30 Red-Team P0/P1 comprehensive hardening regressions", () => {
     const colOrderLogs = ["时间", "状态", "模型 / 协议", "执行账号", "上下文与特征", "耗时", "Token 用量"].map((h) => ovRecentSlice.indexOf(h));
     assert.ok(colOrderLogs.every((i) => i >= 0) && colOrderLogs.every((v, idx) => idx === 0 || colOrderLogs[idx - 1]! < v));
 
-    // 3. Shared client renderers are defined and wired
+    // 3. Shared client renderers and 4 console-wide consistency refinements are wired
     assert.ok(html.includes("function buildRequestLogRowHtml(row)"));
     assert.ok(html.includes("const buildCredRunCellHtml = (s, isClearing) =>"));
+    assert.ok(html.includes('id="navCredCount"'));
+    assert.ok(html.includes("<h2>实时请求日志</h2>"));
+    assert.ok(html.includes('<th class="num-col">累计 Token / 最近调用</th>'));
+    assert.ok(html.includes('id="agentPromptStateBadge" class="pill"'));
+    assert.ok(html.includes('id="anchorPromptStateBadge" class="pill"'));
+    assert.ok(html.includes('id="extraNoteStateBadge" class="pill"'));
 
     // 4. UsageLedger persists enriched metadata-only fields across flush + reload while remaining backward compatible
     const tmpDir = mkdtempSync(path.join(os.tmpdir(), "aq-ledger-meta-"));

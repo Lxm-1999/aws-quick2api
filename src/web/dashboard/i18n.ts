@@ -182,6 +182,7 @@ export function renderDashboardI18nScript(serializedDashPath: string): string {
       "入 / 缓 / 出": "In / Cache / Out",
       "Token 用量": "Tokens",
       "实时请求日志（仅元数据，点击任意行查看复用诊断）": "Live Request Logs (metadata only; click a row for trace diagnostics)",
+      "仅元数据（不保存对话内容），点击任意行查看会话复用与耗时诊断": "Metadata only (no chat content stored); click any row for session reuse & latency diagnostics",
       "网关不保存对话内容，仅记录模型、账号、耗时、Token 与单向指纹": "Metadata only: records model, account, latency, tokens, and one-way hashes (never chat content)",
       "全部执行账号": "All Accounts",
       "全部请求类型": "All Types",

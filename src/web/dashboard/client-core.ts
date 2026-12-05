@@ -1250,6 +1250,7 @@ export const DASHBOARD_CLIENT_CORE_SCRIPT = `    function applyTheme(t) {
 
       $("mStrategyTag").textContent = settings.lbStrategy || "quota-aware";
       $("mActiveKeys").textContent = enabledCount + " / " + pool.length;
+      if ($("navCredCount")) $("navCredCount").textContent = enabledCount + "/" + pool.length;
       $("mInflightSub").innerHTML = esc(tr("并发 ", "In-flight ") + inflight + tr(" · 异常熔断 ", " · Tripped ")) +
         (abnormalCount > 0
           ? '<button type="button" class="metric-link" data-click="jumpToAbnormalCreds" title="' + esc(tr("点击筛选查看所有异常/冻结/耗尽账号", "Click to view all abnormal/suspended/exhausted accounts")) + '">' + abnormalCount + '</button>'

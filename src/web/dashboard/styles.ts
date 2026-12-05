@@ -566,7 +566,7 @@ export const DASHBOARD_STYLES = `    :root[data-theme="dark"] {
       white-space: nowrap;
     }
     td {
-      padding: 9px 10px; border-bottom: 1px solid var(--border); vertical-align: middle;
+      padding: 10px 10px; border-bottom: 1px solid var(--border); vertical-align: middle;
       white-space: nowrap; background: var(--panel);
     }
     table.logs-table { width: 100%; }

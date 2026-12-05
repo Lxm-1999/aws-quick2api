@@ -817,6 +817,12 @@ export const DASHBOARD_CLIENT_VIEWS_SCRIPT = `    // ==================== REQUES
           '<div style="font-size:11px;color:' + (k.isExpired ? 'var(--err)' : 'var(--fg-muted)') + ';">' + esc(expStr) + '</div>' +
         '</div>';
 
+        const ckIn = Number(st.inputTokens || 0);
+        const ckOut = Number(st.outputTokens || 0);
+        const ckTot = ckIn + ckOut;
+        const ckTokTip = ckTot > 0
+          ? tr("输入: ", "Input: ") + fmt(ckIn) + " · " + tr("输出: ", "Output: ") + fmt(ckOut) + " · " + tr("总计: ", "Total: ") + fmt(ckTot)
+          : tr("累计 Token：0", "Total tokens: 0");
         const lastTime = st.lastUsedAt ? new Date(st.lastUsedAt).toLocaleString() : tr("尚未使用", "Never used");
         const isPicked = k.id === selectedCkConnectId;
         const rowCls = [(!k.enabled || k.isExpired || k.isQuotaExhausted) ? 'row-disabled' : '', isPicked ? 'row-picked' : ''].filter(Boolean).join(' ');
@@ -826,7 +832,10 @@ export const DASHBOARD_CLIENT_VIEWS_SCRIPT = `    // ==================== REQUES
           '<td><span class="mono" style="cursor:pointer;text-decoration:underline dotted;text-underline-offset:3px;" title="' + esc(tr('点击在下方回显真实接入示例', 'Click to load real connect snippets below')) + '" data-click="selectCkForConnect" data-arg="' + esc(k.id) + '">' + esc(k.maskedToken) + '</span> <button class="btn-xs" style="margin-left:6px;" data-click="copyCkToken" data-arg="' + esc(k.id) + '">' + esc(tr('复制', 'Copy')) + '</button></td>' +
           '<td>' + scopeHtml + '</td>' +
           '<td>' + limitHtml + '</td>' +
-          '<td class="mono" style="font-size:11.5px;"><div>' + esc(tr('入 ', 'In ')) + fmtTok(st.inputTokens) + esc(tr(' / 出 ', ' / Out ')) + fmtTok(st.outputTokens) + '</div><div style="color:var(--fg-muted);">' + esc(lastTime) + '</div></td>' +
+          '<td class="num-col mono" title="' + esc(ckTokTip) + '"><div class="cell-stack align-right">' +
+            '<div class="tok-main"><span class="tok-in">' + fmtTokCompact(ckIn) + '</span><span class="tok-arrow">→</span><span class="tok-out">' + fmtTokCompact(ckOut) + '</span></div>' +
+            '<div class="tok-sub-muted">' + esc(lastTime) + '</div>' +
+          '</div></td>' +
           '<td class="ops-cell"><div class="ops-stack">' +
             '<button class="btn-xs" data-click="selectCkForConnect" data-arg="' + esc(k.id) + '">' + esc(tr('接入', 'Connect')) + '</button>' +
             '<button class="btn-xs" data-click="openEditCkModal" data-arg="' + esc(k.id) + '">' + esc(tr('编辑', 'Edit')) + '</button>' +
