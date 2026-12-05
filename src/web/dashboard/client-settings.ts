@@ -40,7 +40,7 @@ export const DASHBOARD_CLIENT_SETTINGS_SCRIPT = `    function setRoutingAutoSave
         proactiveWorkspaceTools: $("cfgProactiveWorkspaceTools") ? $("cfgProactiveWorkspaceTools").checked : true,
         toolBridgeExtraNote: extraNoteVal,
         showRoutedModelInThinking: $("cfgShowRoutedModel") ? $("cfgShowRoutedModel").value : "true",
-        sanitizeClientSystemPrompt: $("cfgSanitizeClientSystemPrompt") ? $("cfgSanitizeClientSystemPrompt").value : "false"
+        sanitizeClientSystemPrompt: $("cfgSanitizeClientSystemPrompt") ? $("cfgSanitizeClientSystemPrompt").value : "whitelist"
       };
     }
 
@@ -198,7 +198,7 @@ export const DASHBOARD_CLIENT_SETTINGS_SCRIPT = `    function setRoutingAutoSave
         cur.proactiveWorkspaceTools !== true ||
         Boolean(cur.toolBridgeExtraNote && cur.toolBridgeExtraNote.trim()) ||
         (cur.showRoutedModelInThinking || "true") !== "true" ||
-        (cur.sanitizeClientSystemPrompt || "false") !== "false" ||
+        (cur.sanitizeClientSystemPrompt || "whitelist") !== "whitelist" ||
         (hasTaskLane && (cur.taskLaneEnabled === true || cur.taskLaneStateful === false));
       btn.style.display = isModified ? "inline-flex" : "none";
     };
@@ -234,7 +234,7 @@ export const DASHBOARD_CLIENT_SETTINGS_SCRIPT = `    function setRoutingAutoSave
         if ($("cfgTaskLaneToolSpecEvery")) { $("cfgTaskLaneToolSpecEvery").value = "6"; syncSelectUi($("cfgTaskLaneToolSpecEvery")); }
         if ($("cfgProactiveWorkspaceTools")) $("cfgProactiveWorkspaceTools").checked = true;
         if ($("cfgShowRoutedModel")) { $("cfgShowRoutedModel").value = "true"; syncSelectUi($("cfgShowRoutedModel")); }
-        if ($("cfgSanitizeClientSystemPrompt")) { $("cfgSanitizeClientSystemPrompt").value = "false"; syncSelectUi($("cfgSanitizeClientSystemPrompt")); }
+        if ($("cfgSanitizeClientSystemPrompt")) { $("cfgSanitizeClientSystemPrompt").value = "whitelist"; syncSelectUi($("cfgSanitizeClientSystemPrompt")); }
         if (typeof window.__syncPromptUiState === "function") window.__syncPromptUiState();
         if (typeof window.__syncAdvRoutingSummary === "function") window.__syncAdvRoutingSummary();
         await saveRoutingSettingsNow(tr("已恢复本面板默认设置并自动保存。", "Routing & policy settings restored to defaults."));
@@ -264,7 +264,7 @@ export const DASHBOARD_CLIENT_SETTINGS_SCRIPT = `    function setRoutingAutoSave
       const hintEl = $("sanitizeModeHint");
       const selEl = $("cfgSanitizeClientSystemPrompt");
       if (!hintEl || !selEl) return;
-      const mode = selEl.value || "false";
+      const mode = selEl.value || "whitelist";
       if (mode === "true") {
         hintEl.textContent = tr(
           "旧版柔化规则，保留项目规则；建议改选「白名单瘦身」获得更稳体验。",
@@ -339,12 +339,57 @@ export const DASHBOARD_CLIENT_SETTINGS_SCRIPT = `    function setRoutingAutoSave
         $("promptEditorTextarea").placeholder = "";
         $("promptEditorTextarea").value = curVal.trim() || defVal;
       }
+      if ($("promptEditorSaveAndSyncBtn")) {
+        $("promptEditorSaveAndSyncBtn").style.display = activePromptEditorMode === "agent" ? "inline-flex" : "none";
+      }
       $("promptEditorModal").classList.add("open");
     }
     function closePromptEditor() {
       $("promptEditorModal").classList.remove("open");
     }
+    async function syncAllExistingCloudAgentsFromPromptRow(btnEl) {
+      const ok = await uiConfirm({
+        title: tr("同步至全部存量账号", "Sync to All Existing Accounts"),
+        desc: tr(
+          "将当前 Cloud 默认智能体指令原地推送并发布到全部已启用账号（已有同名助手将原地更新，无则自动创建并设为默认）。确认立即同步吗？",
+          "Push and publish the current Cloud Default Agent Prompt in-place to all enabled accounts (upgrades matching agents or creates one if missing). Continue?"
+        ),
+        okText: tr("开始同步", "Sync Now")
+      });
+      if (!ok) return;
+      const origText = btnEl ? btnEl.textContent : "";
+      if (btnEl) {
+        btnEl.disabled = true;
+        btnEl.textContent = tr("同步中...", "Syncing...");
+      }
+      try {
+        const res = await api("/v1/admin/keys/sync-agents", {
+          method: "POST",
+          body: JSON.stringify({ mode: "upgrade", setDefault: true })
+        });
+        const created = Number(res.created || 0);
+        const upgraded = Number(res.upgraded || 0);
+        const failed = Number(res.failed || 0);
+        const skipped = Number(res.skipped || 0);
+        notify(
+          tr(
+            "存量账号助手同步完成：升级 " + upgraded + "、新建 " + created + (skipped ? "、跳过 " + skipped : "") + (failed ? "、失败 " + failed : "") + "。",
+            "Existing accounts synced: upgraded " + upgraded + ", created " + created + (skipped ? ", skipped " + skipped : "") + (failed ? ", failed " + failed : "") + "."
+          ),
+          failed > 0 && upgraded + created === 0
+        );
+        await loadConsoleData("");
+      } catch (e) {
+        notify(e.message, true);
+      } finally {
+        if (btnEl) {
+          btnEl.disabled = false;
+          btnEl.textContent = origText;
+        }
+      }
+    }
     if ($("editAgentPromptBtn")) $("editAgentPromptBtn").onclick = () => openPromptEditor("agent");
+    if ($("syncAgentPromptAllBtn")) $("syncAgentPromptAllBtn").onclick = () => void syncAllExistingCloudAgentsFromPromptRow($("syncAgentPromptAllBtn"));
     if ($("editAnchorPromptBtn")) $("editAnchorPromptBtn").onclick = () => openPromptEditor("anchor");
     if ($("editExtraNoteBtn")) $("editExtraNoteBtn").onclick = () => openPromptEditor("extra");
     if ($("promptEditorCloseBtn")) $("promptEditorCloseBtn").onclick = closePromptEditor;
@@ -363,38 +408,46 @@ export const DASHBOARD_CLIENT_SETTINGS_SCRIPT = `    function setRoutingAutoSave
         }
       };
     }
-    if ($("promptEditorSaveBtn")) {
-      $("promptEditorSaveBtn").onclick = async () => {
-        const val = $("promptEditorTextarea").value.trim();
-        let bodyPatch = {};
+    async function savePromptEditorValue(alsoSyncExisting) {
+      const val = $("promptEditorTextarea").value.trim();
+      let bodyPatch = {};
+      if (activePromptEditorMode === "anchor") {
+        const defVal = (window.__defaultTaskLaneAnchorPrompt || "").trim();
+        const normalized = val === defVal ? "" : val;
+        bodyPatch = { taskLaneAnchorPrompt: normalized };
+      } else if (activePromptEditorMode === "extra") {
+        bodyPatch = { toolBridgeExtraNote: val.slice(0, 600) };
+      } else {
+        const defVal = (window.__defaultCustomAgentPrompt || "").trim();
+        const normalized = val === defVal ? "" : val;
+        bodyPatch = { customAgentPrompt: normalized };
+      }
+      try {
+        const res = await api("/v1/admin/settings", { method: "POST", body: JSON.stringify(bodyPatch) });
+        if (lastConsoleData && res && res.settings) lastConsoleData.settings = res.settings;
         if (activePromptEditorMode === "anchor") {
-          const defVal = (window.__defaultTaskLaneAnchorPrompt || "").trim();
-          const normalized = val === defVal ? "" : val;
-          bodyPatch = { taskLaneAnchorPrompt: normalized };
+          window.__activeTaskLaneAnchorPrompt = bodyPatch.taskLaneAnchorPrompt || "";
         } else if (activePromptEditorMode === "extra") {
-          bodyPatch = { toolBridgeExtraNote: val.slice(0, 600) };
+          window.__activeToolBridgeExtraNote = bodyPatch.toolBridgeExtraNote || "";
         } else {
-          const defVal = (window.__defaultCustomAgentPrompt || "").trim();
-          const normalized = val === defVal ? "" : val;
-          bodyPatch = { customAgentPrompt: normalized };
+          window.__activeCustomAgentPrompt = bodyPatch.customAgentPrompt || "";
         }
-        try {
-          const res = await api("/v1/admin/settings", { method: "POST", body: JSON.stringify(bodyPatch) });
-          if (lastConsoleData && res && res.settings) lastConsoleData.settings = res.settings;
-          if (activePromptEditorMode === "anchor") {
-            window.__activeTaskLaneAnchorPrompt = bodyPatch.taskLaneAnchorPrompt || "";
-          } else if (activePromptEditorMode === "extra") {
-            window.__activeToolBridgeExtraNote = bodyPatch.toolBridgeExtraNote || "";
-          } else {
-            window.__activeCustomAgentPrompt = bodyPatch.customAgentPrompt || "";
-          }
-          window.__syncPromptUiState();
-          if (typeof window.__syncAdvRoutingSummary === "function") window.__syncAdvRoutingSummary();
-          closePromptEditor();
-          setRoutingAutoSaveState("saved", tr("已自动保存", "Auto-saved"));
+        window.__syncPromptUiState();
+        if (typeof window.__syncAdvRoutingSummary === "function") window.__syncAdvRoutingSummary();
+        closePromptEditor();
+        setRoutingAutoSaveState("saved", tr("已自动保存", "Auto-saved"));
+        if (alsoSyncExisting && activePromptEditorMode === "agent") {
+          await syncAllExistingCloudAgentsFromPromptRow($("syncAgentPromptAllBtn"));
+        } else {
           notify(tr("提示词配置已保存并热生效。", "Prompt setting saved and hot-applied."));
-        } catch (e) { notify(e.message, true); }
-      };
+        }
+      } catch (e) { notify(e.message, true); }
+    }
+    if ($("promptEditorSaveBtn")) {
+      $("promptEditorSaveBtn").onclick = () => void savePromptEditorValue(false);
+    }
+    if ($("promptEditorSaveAndSyncBtn")) {
+      $("promptEditorSaveAndSyncBtn").onclick = () => void savePromptEditorValue(true);
     }
 
     let promptInspectorItemsCache = [];

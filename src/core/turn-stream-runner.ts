@@ -91,6 +91,8 @@ export interface RunTurnStreamParams {
   guardFastCloudToolHijack?: boolean;
   /** Enables early-stop for `smart`/`balanced` if upstream invokes cloud local file tools within the buffered lead window. */
   guardCloudToolStartEarlyStop?: boolean;
+  /** Enables a compact pre-text lead buffer on tool-bearing turns so local-device/identity soft refusals abort cleanly for a 1-shot transparent retry. */
+  guardSoftRefusal?: boolean;
   threadId: string;
   effectiveRootThreadId: string;
   /**
@@ -158,6 +160,7 @@ export async function* runTurnStream(
     prependThinkingRetrySeparator,
     guardFastCloudToolHijack,
     guardCloudToolStartEarlyStop,
+    guardSoftRefusal,
     threadId,
     chunks,
     effectiveCustomPrompt,
@@ -508,6 +511,9 @@ export async function* runTurnStream(
   let hijackGuardActive = Boolean(guardFastCloudToolHijack);
   let hijackGuardBuf = "";
   const HIJACK_GUARD_MAX_BUFFER_CHARS = 600;
+  let softRefusalGuardActive = Boolean(guardSoftRefusal && !guardFastCloudToolHijack);
+  let softRefusalGuardBuf = "";
+  const SOFT_REFUSAL_GUARD_MAX_BUFFER_CHARS = 360;
   const stopMatcher =
     turn.stopSequences && turn.stopSequences.length > 0 ? new StopSequenceMatcher(turn.stopSequences) : null;
 
@@ -516,6 +522,8 @@ export async function* runTurnStream(
     clearAllStreamTimers();
     hijackGuardActive = false;
     hijackGuardBuf = "";
+    softRefusalGuardActive = false;
+    softRefusalGuardBuf = "";
     usageLimitPrefixBuf = "";
     contentFilterPrefixBuf = "";
     pendingRoutedThinking = null;
@@ -585,6 +593,37 @@ export async function* runTurnStream(
     }
   };
 
+  const flushSoftRefusalGuardBuffer = (): boolean => {
+    if (!softRefusalGuardActive && !softRefusalGuardBuf) return false;
+    softRefusalGuardActive = false;
+    if (!softRefusalGuardBuf) return false;
+    const flushed = softRefusalGuardBuf;
+    softRefusalGuardBuf = "";
+    flushPendingRoutedThinking();
+    return emitAssistantTextChunk(flushed);
+  };
+
+  const abortForSoftRefusal = (reason: string): void => {
+    clearAllStreamTimers();
+    ended = true;
+    hijackGuardActive = false;
+    hijackGuardBuf = "";
+    softRefusalGuardActive = false;
+    softRefusalGuardBuf = "";
+    usageLimitPrefixBuf = "";
+    contentFilterPrefixBuf = "";
+    pendingRoutedThinking = null;
+    if (ws.readyState === WebSocket.OPEN) {
+      sendStopGenerationAndGracefulCleanup(150, warmPool.isPrimarySharedWs(slotId, ws));
+    } else {
+      safeCloseWs();
+    }
+    push({
+      type: "__error",
+      error: new GatewayError(reason, 502, "soft_refusal_retry"),
+    });
+  };
+
   const flushHijackGuardBuffer = (): boolean => {
     if (!hijackGuardActive && !hijackGuardBuf) return false;
     hijackGuardActive = false;
@@ -600,6 +639,8 @@ export async function* runTurnStream(
     ended = true;
     hijackGuardActive = false;
     hijackGuardBuf = "";
+    softRefusalGuardActive = false;
+    softRefusalGuardBuf = "";
     usageLimitPrefixBuf = "";
     contentFilterPrefixBuf = "";
     pendingRoutedThinking = null;
@@ -618,8 +659,23 @@ export async function* runTurnStream(
     if (!textPart || ended) return ended;
     if (hijackGuardActive) {
       hijackGuardBuf += textPart;
+      if (hijackGuardBuf.length >= 60 && isLikelySoftRefusal(hijackGuardBuf)) {
+        abortForSoftRefusal("AWS Quick emitted local-device/identity soft refusal instead of client <tool_call>.");
+        return true;
+      }
       if (hijackGuardBuf.length >= HIJACK_GUARD_MAX_BUFFER_CHARS) {
         return flushHijackGuardBuffer();
+      }
+      return false;
+    }
+    if (softRefusalGuardActive) {
+      softRefusalGuardBuf += textPart;
+      if (softRefusalGuardBuf.length >= 60 && isLikelySoftRefusal(softRefusalGuardBuf)) {
+        abortForSoftRefusal("AWS Quick emitted local-device/identity soft refusal instead of client <tool_call>.");
+        return true;
+      }
+      if (softRefusalGuardBuf.length >= SOFT_REFUSAL_GUARD_MAX_BUFFER_CHARS) {
+        return flushSoftRefusalGuardBuffer();
       }
       return false;
     }
@@ -674,6 +730,7 @@ export async function* runTurnStream(
 
   const flushBufferedTextBeforeToolCall = (): boolean => {
     if (flushHijackGuardBuffer()) return true;
+    if (flushSoftRefusalGuardBuffer()) return true;
     if (usageLimitPrefixBuf || contentFilterPrefixBuf) {
       usageLimitChecked = true;
       contentFilterPrefixChecked = true;
@@ -747,13 +804,15 @@ export async function* runTurnStream(
       contentFilterPrefixBuf = "";
       if (hijackGuardActive) {
         hijackGuardBuf += flushed;
+      } else if (softRefusalGuardActive) {
+        softRefusalGuardBuf += flushed;
       } else {
         flushPendingRoutedThinking();
         if (emitAssistantTextChunk(flushed)) return;
       }
     } else {
       contentFilterPrefixChecked = true;
-      if (!hijackGuardActive) {
+      if (!hijackGuardActive && !softRefusalGuardActive) {
         flushPendingRoutedThinking();
       }
     }
@@ -761,7 +820,7 @@ export async function* runTurnStream(
     let emittedToolCalls: Array<{ id: string; name: string }> = [];
     const finalOrdered = toolFilter ? toolFilter.flushIncremental().ordered : [];
     const hasFinalToolEvents = finalOrdered.some((item) => item.kind !== "text");
-    if (hijackGuardActive && completedStreamToolCalls.length === 0 && !hasFinalToolEvents) {
+    if ((hijackGuardActive || softRefusalGuardActive) && completedStreamToolCalls.length === 0 && !hasFinalToolEvents) {
       let deferredTail = "";
       for (const item of finalOrdered) {
         if (item.kind === "text") {
@@ -771,14 +830,21 @@ export async function* runTurnStream(
       }
       const tailText = uiTagSanitizer.flush();
       if (tailText) deferredTail += tailText;
-      if (isLikelyCloudToolHijackReply(hijackGuardBuf + deferredTail)) {
+      const combinedGuarded = (hijackGuardActive ? hijackGuardBuf : softRefusalGuardBuf) + deferredTail;
+      if (hijackGuardActive && isLikelyCloudToolHijackReply(combinedGuarded)) {
         abortForCloudToolHijack("AWS Quick fast mode emitted cloud-tool hijack refusal instead of client <tool_call>.");
         return;
       }
+      if (isLikelySoftRefusal(combinedGuarded)) {
+        abortForSoftRefusal("AWS Quick emitted local-device/identity soft refusal instead of client <tool_call>.");
+        return;
+      }
       if (flushHijackGuardBuffer()) return;
+      if (flushSoftRefusalGuardBuffer()) return;
       if (deferredTail && emitAssistantTextChunk(deferredTail)) return;
     } else {
       if (flushHijackGuardBuffer()) return;
+      if (flushSoftRefusalGuardBuffer()) return;
       for (const item of finalOrdered) {
         if (ended) return;
         if (item.kind === "text") {

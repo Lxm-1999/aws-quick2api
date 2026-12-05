@@ -604,11 +604,11 @@ export const DASHBOARD_MARKUP = `
             <div class="setting-row">
               <div class="setting-info">
                 <h3>客户端系统提示词兼容模式 <code class="env-chip" title="对应 .env 配置项">SANITIZE_CLIENT_SYSTEM_PROMPT</code></h3>
-                <p id="sanitizeModeHint">原样保留客户端提示词，改动最小，适合普通聊天和常规 API 调用。</p>
+                <p id="sanitizeModeHint">自动精简 Claude Code / Cursor 等 IDE 冗余外壳，保留项目规则与工具，减少拒答（推荐）。</p>
               </div>
               <select id="cfgSanitizeClientSystemPrompt" style="width:276px;min-width:276px;flex-shrink:0;" aria-label="客户端系统提示词兼容模式">
-                <option value="false">标准兼容（默认 · 最小改动）</option>
-                <option value="whitelist">白名单瘦身（重型 IDE / smart 推荐）</option>
+                <option value="whitelist">白名单瘦身（默认 · IDE 推荐）</option>
+                <option value="false">标准兼容（最小改动 · 原样透传）</option>
                 <option value="strip">纯净模式（抗误拦最强 · 仅保留工具）</option>
               </select>
             </div>
@@ -639,11 +639,12 @@ export const DASHBOARD_MARKUP = `
               <div class="setting-row">
                 <div class="setting-info">
                   <h3>Cloud 默认智能体指令 <code class="env-chip" title="对应 .env 配置项">CUSTOM_AGENT_PROMPT</code></h3>
-                  <p>首次使用新账号时自动创建并绑定轻量助手；编辑后可在「凭证与额度池」一键同步发布。</p>
+                  <p>首次使用新账号时自动创建并绑定轻量助手；存量账号可点右侧按钮一键同步发布。</p>
                 </div>
                 <div style="display:flex;align-items:center;gap:8px;flex-shrink:0;">
                   <span id="agentPromptStateBadge" class="tag">默认模板</span>
                   <button type="button" class="btn-xs" id="editAgentPromptBtn">编辑模板</button>
+                  <button type="button" class="btn-xs" id="syncAgentPromptAllBtn">同步存量</button>
                   <label class="switch"><input type="checkbox" id="cfgAutoEnsureCodingAgent" checked aria-label="自动配置编程专用助手" /><span class="slider"></span></label>
                 </div>
               </div>
@@ -1046,6 +1047,7 @@ export const DASHBOARD_MARKUP = `
         <button type="button" id="promptEditorResetBtn">恢复默认</button>
         <div style="display:flex;align-items:center;gap:8px;">
           <button type="button" id="promptEditorCancelBtn">取消</button>
+          <button type="button" id="promptEditorSaveAndSyncBtn" style="display:none;">保存并同步存量</button>
           <button type="button" class="btn-solid" id="promptEditorSaveBtn">保存并生效</button>
         </div>
       </div>

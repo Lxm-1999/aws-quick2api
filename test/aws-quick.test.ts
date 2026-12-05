@@ -4677,7 +4677,7 @@ setInterval(() => {}, 10_000);
       },
       envFile,
     );
-    assert.equal(cfg.sanitizeClientSystemPrompt, "false", "must default to 'false'");
+    assert.equal(cfg.sanitizeClientSystemPrompt, "whitelist", "must default to 'whitelist' for out-of-the-box IDE compatibility");
 
     const gw = createGatewayServer({ config: cfg });
     // Inject mock WS factory into engine for offline deterministic testing

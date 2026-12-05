@@ -243,6 +243,85 @@ function setToolSchemaRefCache(tools: readonly NormalizedTool[], budgetBucket: n
   bucketMap.set(budgetBucket, value);
 }
 
+const CORE_MCP_HYBRID_TRIGGER_TOOLS = 120;
+const MASSIVE_MCP_WIRE_SOFT_CEILING = 22_000;
+
+function isNonMcpCoreTool(t: NormalizedTool): boolean {
+  const n = t.name.trim().toLowerCase();
+  if (!n) return false;
+  if (n.startsWith("mcp__") || n.startsWith("mcp_") || n.includes("__")) return false;
+  return true;
+}
+
+function formatCompactMcpToolSig(name: string, schema: unknown): string {
+  const obj = schema && typeof schema === "object" && !Array.isArray(schema)
+    ? (schema as Record<string, unknown>)
+    : undefined;
+  const req = Array.isArray(obj?.required)
+    ? (obj.required as unknown[]).filter((r): r is string => typeof r === "string").slice(0, 5)
+    : [];
+  return req.length > 0 ? `${name}(${req.join(",")})` : name;
+}
+
+function serializeMassiveMcpHybrid(
+  tools: readonly NormalizedTool[],
+  wireNameOf: (t: NormalizedTool) => string,
+  maxWireBytes: number,
+): { serialized: string; keptTools: number; truncated: boolean } {
+  const coreTools: NormalizedTool[] = [];
+  const mcpTools: NormalizedTool[] = [];
+  for (const t of tools) {
+    if (isNonMcpCoreTool(t) && coreTools.length < 32) {
+      coreTools.push(t);
+    } else {
+      mcpTools.push(t);
+    }
+  }
+  const coreSpecs = coreTools.map((t) => ({
+    name: wireNameOf(t),
+    parameters: compactJsonSchemaFlatTypes(t.inputSchema),
+  }));
+  const buildHybrid = (mcpSlice: readonly NormalizedTool[], slimCore: boolean): string => {
+    const corePayload = slimCore
+      ? coreTools.map((t) => ({
+          name: wireNameOf(t),
+          parameters: compactJsonSchemaSkeleton(t.inputSchema),
+        }))
+      : coreSpecs;
+    const mcpPayload = mcpSlice.map((t) => formatCompactMcpToolSig(wireNameOf(t), t.inputSchema));
+    return JSON.stringify([...corePayload, ...mcpPayload]);
+  };
+
+  let candidate = buildHybrid(mcpTools, false);
+  if (jsonStringUtf8Bytes(candidate) <= maxWireBytes) {
+    return { serialized: candidate, keptTools: tools.length, truncated: false };
+  }
+  candidate = buildHybrid(mcpTools, true);
+  if (jsonStringUtf8Bytes(candidate) <= maxWireBytes) {
+    return { serialized: candidate, keptTools: tools.length, truncated: false };
+  }
+
+  // Binary-search only the trailing `mcpTools` so ALL core local workspace tools stay 100% intact.
+  let lo = 0;
+  let hi = mcpTools.length;
+  let best = buildHybrid([], true);
+  while (lo < hi) {
+    const mid = Math.ceil((lo + hi) / 2);
+    const probe = buildHybrid(mcpTools.slice(0, mid), true);
+    if (jsonStringUtf8Bytes(probe) > maxWireBytes) {
+      hi = mid - 1;
+    } else {
+      lo = mid;
+      best = probe;
+    }
+  }
+  return {
+    serialized: best,
+    keptTools: coreTools.length + lo,
+    truncated: coreTools.length + lo < tools.length,
+  };
+}
+
 function serializeCompactedToolSchemas(
   tools: readonly NormalizedTool[],
   systemPromptBytes?: number,
@@ -354,23 +433,51 @@ function serializeCompactedToolSchemas(
     }));
     serialized = JSON.stringify(skeletonSpecs);
   }
-  if (utf8ByteLengthExceeds(serialized, 30_000) || exceedsLiveWireBudget(serialized)) {
-    // Tier 8 (190-350+ ultra-dense MCP toolsets): keep tool name + required parameter names only (~22KB wire JSON for 220 tools)
-    // so `Schemas` JSON can NEVER exceed `MAX_INLINE_CUSTOM_PROMPT_BYTES` (44KB) or spill into `user_message`.
-    const bareSpecs = tools.map((t) => {
-      const obj = t.inputSchema && typeof t.inputSchema === "object" && !Array.isArray(t.inputSchema)
-        ? (t.inputSchema as Record<string, unknown>)
-        : undefined;
-      const req = Array.isArray(obj?.required)
-        ? (obj.required as unknown[]).filter((r): r is string => typeof r === "string")
-        : [];
-      return req.length > 0 ? { name: wireNameOf(t), required: req } : { name: wireNameOf(t) };
-    });
-    serialized = JSON.stringify(bareSpecs);
+  if (
+    tools.length >= CORE_MCP_HYBRID_TRIGGER_TOOLS ||
+    utf8ByteLengthExceeds(serialized, 30_000) ||
+    exceedsLiveWireBudget(serialized)
+  ) {
+    // Tier 8 (120+ massive MCP toolsets, e.g. Claude Code Desktop with 150-400+ MCP tools):
+    // Keep core non-MCP local workspace tools (`Read`/`Bash`/`Edit`/`Grep`/`Glob`, etc.) with typed schemas,
+    // and pack MCP tools into ultra-dense `"name(req1,req2)"` signatures strictly under the 22KB soft ceiling
+    // to avoid repetitive JSON bloat that triggers Bedrock `BUILT_IN` HTTP 400.
+    const hybridMaxWire = Math.min(HARD_SCHEMA_WIRE_CEILING, Math.max(MASSIVE_MCP_WIRE_SOFT_CEILING, Math.min(wireBudgetBytes, MASSIVE_MCP_WIRE_SOFT_CEILING)));
+    const hasAnyMcp = tools.some((t) => !isNonMcpCoreTool(t));
+    if (tools.length >= CORE_MCP_HYBRID_TRIGGER_TOOLS && hasAnyMcp) {
+      const hybrid = serializeMassiveMcpHybrid(tools, wireNameOf, hybridMaxWire);
+      serialized = hybrid.serialized;
+      if (hybrid.truncated) {
+        console.warn(
+          JSON.stringify({
+            event: "tool_schema_truncated",
+            mode: "hybrid_mcp",
+            originalTools: tools.length,
+            keptTools: hybrid.keptTools,
+            wireBytes: jsonStringUtf8Bytes(serialized),
+          }),
+        );
+      }
+    } else {
+      const bareSpecs = tools.map((t) => {
+        const obj = t.inputSchema && typeof t.inputSchema === "object" && !Array.isArray(t.inputSchema)
+          ? (t.inputSchema as Record<string, unknown>)
+          : undefined;
+        const req = Array.isArray(obj?.required)
+          ? (obj.required as unknown[]).filter((r): r is string => typeof r === "string")
+          : [];
+        return req.length > 0 ? { name: wireNameOf(t), required: req } : { name: wireNameOf(t) };
+      });
+      serialized = JSON.stringify(bareSpecs);
+    }
   }
   if (jsonStringUtf8Bytes(serialized) > HARD_SCHEMA_WIRE_CEILING && tools.length > 1) {
-    // Absolute single-frame guard for extreme toolsets (e.g. 300-600+ MCP tools):
-    // binary-search the longest valid bare tool prefix that fits strictly within 44KB wire JSON.
+    // Absolute single-frame guard for extreme toolsets (e.g. 500+ non-MCP tools):
+    // prioritize core local/non-MCP tools first before binary-searching the longest valid bare prefix.
+    const prioritized = [
+      ...tools.filter((t) => isNonMcpCoreTool(t)),
+      ...tools.filter((t) => !isNonMcpCoreTool(t)),
+    ];
     const bareOf = (list: readonly NormalizedTool[]): string =>
       JSON.stringify(
         list.map((t) => {
@@ -384,11 +491,11 @@ function serializeCompactedToolSchemas(
         }),
       );
     let lo = 1;
-    let hi = tools.length;
-    serialized = bareOf(tools.slice(0, 1));
+    let hi = prioritized.length;
+    serialized = bareOf(prioritized.slice(0, 1));
     while (lo < hi) {
       const mid = Math.ceil((lo + hi) / 2);
-      const candidate = bareOf(tools.slice(0, mid));
+      const candidate = bareOf(prioritized.slice(0, mid));
       if (jsonStringUtf8Bytes(candidate) > HARD_SCHEMA_WIRE_CEILING) {
         hi = mid - 1;
       } else {

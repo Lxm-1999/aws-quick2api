@@ -1136,9 +1136,11 @@ export const DASHBOARD_CLIENT_CORE_SCRIPT = `    function applyTheme(t) {
         const sVal =
           settings.sanitizeClientSystemPrompt === true
             ? "true"
-            : settings.sanitizeClientSystemPrompt === false || !settings.sanitizeClientSystemPrompt
+            : settings.sanitizeClientSystemPrompt === false
               ? "false"
-              : String(settings.sanitizeClientSystemPrompt);
+              : !settings.sanitizeClientSystemPrompt
+                ? "whitelist"
+                : String(settings.sanitizeClientSystemPrompt);
         const existingLegacy = sel.querySelector('option[value="true"][data-legacy="1"]');
         if (sVal === "true") {
           const legacyOpt = existingLegacy || document.createElement("option");

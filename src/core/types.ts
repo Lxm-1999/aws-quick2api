@@ -35,10 +35,11 @@ export function parseSanitizeClientSystemPromptMode(raw: unknown): SanitizeClien
   if (raw === true) return "true";
   if (raw === false) return "false";
   const val = typeof raw === "string" ? raw.trim().toLowerCase() : "";
+  if (val === "false" || val === "0" || val === "no" || val === "off" || val === "raw") return "false";
   if (val === "strip" || val === "drop") return "strip";
   if (val === "whitelist" || val === "slim") return "whitelist";
   if (val === "true" || val === "1" || val === "yes" || val === "sanitize") return "true";
-  return "false";
+  return "whitelist";
 }
 
 export interface NormalizedTool {

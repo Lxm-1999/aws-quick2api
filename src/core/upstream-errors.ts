@@ -77,6 +77,8 @@ export function classifyUpstreamError(finalErr: GatewayError): {
     !isClientOrFilterErr &&
     !isPayloadOrContextSizeErr &&
     finalErr.code !== "empty_response" &&
+    finalErr.code !== "soft_refusal_retry" &&
+    finalErr.code !== "cloud_tool_hijack" &&
     (isExplicitProxyOrNetErr ||
       isExplicitOverloadErr ||
       (!isQuotaErr &&
@@ -167,7 +169,10 @@ export const SOFT_REFUSAL_PATTERNS: readonly RegExp[] = [
   /\bwon't\s+(?:adopt|output|emit)\s+(?:that\s+|raw\s+)?(?:custom\s+)?`?<tool_call>`?/i,
   /\boutputting\s+raw\s+JSON\s+for\s+an\s+external\s+parser\b/i,
   /\bno\s+devices?\s+(?:are|is)\s+accessible\s+from\s+this\s+(?:turn|session)\b/i,
-  /\bmake\s+this\s+request\s+from\s+the\s+(?:Amazon|AWS)\s+Quick\s+app\b/i,
+  /\bmake\s+(?:the|this|your)\s+request\s+from\s+the\s+(?:Amazon|AWS)\s+Quick\s+(?:desktop\s+)?app\b/i,
+  /\b(?:this\s+(?:request|turn|conversation|session)\s+(?:is\s+)?run(?:s|ning)\s+in\s+the\s+cloud|I(?:'m|\s+am)\s+running\s+in\s+the\s+cloud)\b[\s\S]{0,140}\b(?:no\s+(?:connected\s+)?(?:device|access)|can't\s+reach|cannot\s+reach|local\s+files?|shell)\b/i,
+  /\b(?:tools?\s+)?(?:described|mentioned|listed)\s+in\s+(?:my|your)\s+preferences\b[\s\S]{0,100}\b(?:aren't\s+available|not\s+available|don't\s+have)\b/i,
+  /\b(?:no\s+local\s+devices?\s+or\s+folders?\s+are\s+reachable|can't\s+see\s+any\s+indexed\s+local\s+folders?)\b/i,
   /\b(?:user[_ -]preferences|preferences\s+block)\b[\s\S]{0,160}\b(?:client\s+tools?|tool[_ -]?call|write_file|bash|custom\s+text\s+format|local\s+editor|external\s+parser|separate\s+local|isn't\s+connected\s+to\s+my\s+actual\s+tools)\b/i,
   /\bcan't\s+honor\s+(?:that\s+)?["']?Client\s+Tools["']?/i,
   /\bI\s+don't\s+(?:actually\s+)?have\s+(?:an?\s+)?(?:`?[A-Za-z0-9_/-]+`?\s+)?(?:(?:client-side|MCP)\s+)?tool\b[\s\S]{0,120}\b(?:local|machine|preferences|schema|plain\s+text|registered|listed\s+in\s+that|available\s+to\s+me)\b/i,

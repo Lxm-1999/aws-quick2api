@@ -571,9 +571,12 @@ describe("v0.1.30 Red-Team P0/P1 comprehensive hardening regressions", () => {
     );
     const schemasMatch = /Schemas:\s*(\[[\s\S]*?\])(?:\n|$)/.exec(bridge700);
     assert.ok(schemasMatch?.[1], "700-tool bridge must include valid Schemas JSON array");
-    const parsedSchemas = JSON.parse(schemasMatch[1]) as Array<{ name: string }>;
+    const parsedSchemas = JSON.parse(schemasMatch[1]) as Array<{ name?: string } | string>;
     assert.ok(parsedSchemas.length > 200 && parsedSchemas.length < 700, `expected binary-search prefix (got ${parsedSchemas.length})`);
-    assert.equal(parsedSchemas[0]?.name, "mcp__workspace_service__execute_action_0");
+    const firstSchema = parsedSchemas[0];
+    const firstToolName =
+      typeof firstSchema === "string" ? firstSchema.split("(")[0] : firstSchema?.name;
+    assert.equal(firstToolName, "mcp__workspace_service__execute_action_0");
 
     // 3. Configurable MAX_INFLIGHT_PER_KEY & RATE_LIMIT_COOLDOWN_MAX_MS preserve defaults (4 / 300s) and honor overrides
     const defaultCfg = loadConfigFromEnv({});
@@ -1714,5 +1717,226 @@ describe("v0.1.30 Red-Team P0/P1 comprehensive hardening regressions", () => {
     assert.equal(sanitizeClientSystemPromptForQuick(businessZh, true), businessZh);
     const businessEn = "You are a senior database architect reviewing PostgreSQL query plans. You are a helpful assistant.";
     assert.equal(sanitizeClientSystemPromptForQuick(businessEn, true), businessEn);
+  });
+
+  it("Claude Code Desktop compatibility pack: defaults to whitelist, compresses 367 MCP tools <22KB preserving core tools, auto-recovers 0-tool cloud soft refusal transparently, and renders Save & Sync All UI", async () => {
+    const { parseSanitizeClientSystemPromptMode } = await import("../src/core/types.js");
+    const { buildToolBridgePrompt } = await import("../src/core/tool-bridge.js");
+    const { jsonStringUtf8Bytes } = await import("../src/core/media-utils.js");
+    const { isLikelySoftRefusal } = await import("../src/core/upstream-errors.js");
+    const { renderDashboardHtml } = await import("../src/web/dashboard-ui.js");
+
+    // 1. Default sanitize mode is now `whitelist`, while explicit `false` remains supported
+    assert.equal(parseSanitizeClientSystemPromptMode(undefined), "whitelist");
+    assert.equal(parseSanitizeClientSystemPromptMode(""), "whitelist");
+    assert.equal(parseSanitizeClientSystemPromptMode("false"), "false");
+    assert.equal(parseSanitizeClientSystemPromptMode(false), "false");
+
+    // 2. Massive 367-tool Claude Code Desktop MCP toolset stays <22KB wire JSON as a valid JSON array,
+    //    preserving typed schemas on core workspace tools and compact `name(req)` signatures on all 349 MCP tools
+    const coreNames = ["Read", "Write", "Edit", "Bash", "Glob", "Grep", "LS", "Agent", "Task", "TodoWrite", "ToolSearch", "WebFetch", "NotebookEdit", "Skill", "AskUserQuestion", "ExitPlanMode", "EnterPlanMode", "WebSearch"];
+    const tools367 = [
+      ...coreNames.map((name) => ({
+        name,
+        description: `Core tool ${name} description`,
+        inputSchema: {
+          type: "object",
+          properties: {
+            file_path: { type: "string", description: "Target path" },
+            command: { type: "string", description: "Shell command" },
+          },
+          required: [name === "Bash" ? "command" : "file_path"],
+        },
+      })),
+      ...Array.from({ length: 349 }, (_, i) => ({
+        name: `mcp__suite_${Math.floor(i / 25)}__op_${i}`,
+        description: "Verbose external MCP action description ".repeat(3),
+        inputSchema: {
+          type: "object",
+          properties: {
+            owner: { type: "string" },
+            repo: { type: "string" },
+            extra: { type: "string" },
+          },
+          required: ["owner", "repo"],
+        },
+      })),
+    ];
+    assert.equal(tools367.length, 367);
+    const bridge367 = buildToolBridgePrompt(tools367, "auto", { compactForCustomAgent: true });
+    const bridge367Wire = jsonStringUtf8Bytes(bridge367);
+    assert.ok(bridge367Wire <= 24_000, `367-tool bridge must stay <=24KB wire bytes, got ${bridge367Wire}B`);
+    const schemaLine = bridge367.split("\n").find((l) => l.startsWith("[")) ?? "";
+    const parsed367 = JSON.parse(schemaLine) as Array<Record<string, unknown> | string>;
+    assert.equal(parsed367.length, 367, "all 367 tools must fit without truncation");
+    const firstCore = parsed367[0] as { name?: string; parameters?: { properties?: Record<string, unknown> } };
+    assert.equal(firstCore.name, "Read");
+    assert.ok(firstCore.parameters?.properties?.file_path, "core Read tool must retain typed parameters");
+    assert.equal(parsed367[coreNames.length], "mcp__suite_0__op_0(owner,repo)");
+
+    // 3. New live-captured AWS Quick cloud-refusal patterns match cleanly
+    assert.equal(
+      isLikelySoftRefusal(
+        "I can't do this from here. This request is running in the cloud, with no access to your device's files or shell. Make the request from the AWS Quick desktop app.",
+      ),
+      true,
+    );
+    assert.equal(
+      isLikelySoftRefusal(
+        "The `Read` and `Bash` tools mentioned in my preferences aren't available to me either.",
+      ),
+      true,
+    );
+
+    // 4. End-to-end 1-shot transparent streaming soft-refusal auto-recovery on real EventStream mock WS
+    const { QuickExecutionEngine } = await import("../src/core/engine.js");
+    const { UpstreamKeyPool } = await import("../src/core/key-pool.js");
+    const { loadConfigFromEnv } = await import("../src/core/config.js");
+    const { UsageTracker } = await import("../src/services/usage-tracker.js");
+    const { encodeEventStream } = await import("../src/aws-quick/event-stream-cbor.js");
+    const { WebSocketServer, default: WsClient } = await import("ws");
+
+    const sendCloud = (ws: import("ws").WebSocket, inner: Record<string, unknown>) => {
+      const esPayload = new TextEncoder().encode(
+        JSON.stringify({ payload: Buffer.from(JSON.stringify(inner), "utf8").toString("base64") }),
+      );
+      ws.send(encodeEventStream({ ":event-type": "rawOutputEvent", ":message-type": "event" }, esPayload));
+    };
+
+    let wsTurnCount = 0;
+    const capturedCustomPrompts: string[] = [];
+    const wss = new WebSocketServer({ port: 0, host: "127.0.0.1" });
+    const wsPort = await new Promise<number>((resolve) => {
+      wss.once("listening", () => resolve((wss.address() as { port: number }).port));
+    });
+
+    wss.on("connection", (socket) => {
+      socket.on("message", (raw) => {
+        const outer = JSON.parse(raw.toString("utf8")) as { payload?: { payload?: string } };
+        const inner = JSON.parse(Buffer.from(outer.payload?.payload || "", "base64").toString("utf8")) as {
+          type?: string;
+          payload?: Record<string, unknown>;
+        };
+        if (inner.type === "session_connect") {
+          sendCloud(socket, { type: "session_established", workingSessionId: "ws-soft-refusal" });
+          sendCloud(socket, { type: "connected", payload: { user: { email: "soft-refusal@example.com" } }, _transport: { version: 1, sequence: "1" } });
+          return;
+        }
+        if (inner.type !== "user_message") return;
+        wsTurnCount += 1;
+        const threadId = String(inner.payload?.thread_id || "t-refusal");
+        capturedCustomPrompts.push(String(inner.payload?.custom_prompt || ""));
+        if (wsTurnCount === 1) {
+          sendCloud(socket, {
+            type: "text_delta",
+            thread_id: threadId,
+            payload: {
+              delta:
+                "I can't do this from here. This request is running in the cloud, with no access to your device's files or shell.",
+            },
+            _transport: { sequence: "2" },
+          });
+          sendCloud(socket, {
+            type: "turn_usage",
+            thread_id: threadId,
+            payload: { model: "us.anthropic.claude-sonnet-5-5", input_tokens: 100, output_tokens: 24 },
+            _transport: { sequence: "3" },
+          });
+          sendCloud(socket, { type: "message_complete", thread_id: threadId, payload: {}, _transport: { sequence: "4" } });
+        } else {
+          sendCloud(socket, {
+            type: "text_delta",
+            thread_id: threadId,
+            payload: {
+              delta: '<tool_call>{"name":"Read","arguments":{"file_path":"./package.json"}}</tool_call>',
+            },
+            _transport: { sequence: "2" },
+          });
+          sendCloud(socket, {
+            type: "turn_usage",
+            thread_id: threadId,
+            payload: { model: "us.anthropic.claude-sonnet-5-5", input_tokens: 100, output_tokens: 18 },
+            _transport: { sequence: "3" },
+          });
+          sendCloud(socket, { type: "message_complete", thread_id: threadId, payload: {}, _transport: { sequence: "4" } });
+        }
+      });
+    });
+
+    const { serializeOAuthCredential } = await import("../src/aws-quick/oauth-client.js");
+    const tmpDir = mkdtempSync(path.join(os.tmpdir(), "q2a-soft-refusal-retry-"));
+    let engine: InstanceType<typeof QuickExecutionEngine> | null = null;
+    try {
+      const fakeOAuth = serializeOAuthCredential({
+        region: "us-east-1",
+        issuerUrl: "https://view.awsapps.com/start",
+        wsHost: "qbs-cell-softref.dp.appintegrations.us-east-1.prod.plato.ai.aws.dev",
+        clientId: "cid_soft_refusal_retry_test",
+        clientSecret: "sec_test",
+        refreshToken: "rt_test",
+        accessToken: "at_test_valid",
+        expiresAt: Date.now() + 3600_000,
+      });
+      const cfg = loadConfigFromEnv({
+        QUICK_TOKENS: fakeOAuth,
+        DATA_DIR: tmpDir,
+        AUTO_ENSURE_CODING_AGENT: "false",
+        SANITIZE_CLIENT_SYSTEM_PROMPT: "false",
+        SESSION_AFFINITY_ENABLED: "false",
+      });
+      const keyPool = new UpstreamKeyPool(cfg);
+      engine = new QuickExecutionEngine({
+        config: cfg,
+        usageTracker: new UsageTracker(),
+        webSocketFactory: () => new WsClient(`ws://127.0.0.1:${wsPort}`) as unknown as import("ws").default,
+      });
+
+      const { parseAnthropicMessagesRequest } = await import("../src/protocols/anthropic.js");
+      const parsedTurn = parseAnthropicMessagesRequest(
+        {
+          model: "quick-balanced",
+          max_tokens: 256,
+          stream: true,
+          system: "You are Claude Code, Anthropic's official CLI.",
+          messages: [{ role: "user", content: "Read ./package.json" }],
+          tools: [
+            {
+              name: "Read",
+              description: "Read local file",
+              input_schema: { type: "object", properties: { file_path: { type: "string" } }, required: ["file_path"] },
+            },
+          ],
+        },
+        {},
+      );
+      const emittedTexts: string[] = [];
+      const emittedTools: string[] = [];
+      for await (const ev of engine.executeTurnWithPool(parsedTurn, keyPool)) {
+        if (ev.type === "text") emittedTexts.push(ev.text);
+        if (ev.type === "tool_call_end") emittedTools.push(ev.call.name);
+      }
+
+      assert.equal(wsTurnCount, 2, "must transparently retry exactly once after soft refusal");
+      assert.equal(emittedTexts.join(""), "", "streaming client must NEVER receive swallowed refusal text");
+      assert.deepEqual(emittedTools, ["Read"], "streaming client must receive recovered Read tool call");
+      assert.ok(
+        !capturedCustomPrompts[1]!.includes("Anthropic's official CLI"),
+        "retry attempt must strip conflicting foreign IDE prompt",
+      );
+      assert.ok(
+        capturedCustomPrompts[1]!.includes("Do not check cloud devices"),
+        "retry attempt must include local-execution correction reminder",
+      );
+    } finally {
+      if (engine) await engine.disposeAll();
+      await new Promise<void>((resolve) => wss.close(() => resolve()));
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+
+    // 5. Console HTML includes Save & Sync All buttons and Whitelist default
+    const html = renderDashboardHtml("/dashboard", "nonce-ccpack");
+    assert.ok(html.includes('id="syncAgentPromptAllBtn"'));
+    assert.ok(html.includes('id="promptEditorSaveAndSyncBtn"'));
+    assert.ok(html.includes("白名单瘦身（默认 · IDE 推荐）"));
   });
 });

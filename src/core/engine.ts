@@ -1083,6 +1083,7 @@ export class QuickExecutionEngine {
         let lastAttemptUsedOob = false;
         let retriedContentFilterOobFallback = false;
         let retriedCloudHijack = false;
+        let retriedSoftRefusal = false;
         let lastExecMode: ExecutionModeTag | undefined;
         const wrappedMeta: typeof onExecMeta = (meta) => {
           lastExecMode = meta.execMode;
@@ -1306,6 +1307,64 @@ export class QuickExecutionEngine {
             }
           }
 
+          // Auto-recover from 0-tool local-device / identity soft refusals (e.g. Claude Code Desktop hitting
+          // "running in the cloud with no connected devices") before any text was flushed to the client.
+          // Retries ONCE cleanly on a fresh thread with conflicting IDE shell stripped + direct bridge nudge.
+          if (
+            gwErr.code === "soft_refusal_retry" &&
+            !retriedSoftRefusal &&
+            (!hasEmittedClientText || !turn.stream) &&
+            !turn.signal?.aborted
+          ) {
+            retriedSoftRefusal = true;
+            console.warn(
+              JSON.stringify({
+                event: "tool_soft_refusal_retry",
+                slotId: lease.slotId,
+                model: turn.requestedModel,
+                reason: gwErr.message.slice(0, 160),
+              }),
+            );
+            try {
+              if (!turn.stream && (hasEmittedClientText || hasEmittedThinking)) {
+                yield resetBufferedNonStreamState();
+              }
+              for await (const ev of this.executeTurnWithLease(
+                turn,
+                lease,
+                isIncognito,
+                wrappedMeta,
+                effectiveChatAgentId,
+                keyPool,
+                {
+                  attachmentCache,
+                  expectedWarmGeneration,
+                  forceColdReplay: true,
+                  isSoftRefusalRetry: true,
+                  forceStripSystemPrompt: true,
+                  suppressRoutedHeader: routedHeaderState.emitted,
+                  prependThinkingRetrySeparator: Boolean(turn.stream && hasEmittedThinking),
+                  onOobArchiveUsed: () => {
+                    lastAttemptUsedOob = true;
+                  },
+                },
+              )) {
+                if (ev.type !== "done" && ev.type !== "reset") {
+                  receivedUpstreamStreamDelta = true;
+                }
+                trackYieldedStreamEvent(ev);
+                yield ev;
+              }
+              lease.markSuccess();
+              this.scheduleStandbyWarmup(keyPool, lease.slotId, 300, { ignoreBackoff: true });
+              return;
+            } catch (softRefusalRetryErr) {
+              disarmFlushEarly();
+              err = softRefusalRetryErr;
+              gwErr = mapSdkError(softRefusalRetryErr);
+            }
+          }
+
           const preClass = classifyUpstreamError(gwErr);
           const canRetryWithoutClientText = !hasEmittedClientText || !turn.stream;
           // Fail-safe: warm_incremental failure (or deleted task-lane anchor `no longer exists`) before
@@ -1320,6 +1379,7 @@ export class QuickExecutionEngine {
             gwErr.code !== "content_filter" &&
             gwErr.code !== "content_filtered" &&
             gwErr.code !== "cloud_tool_hijack" &&
+            gwErr.code !== "soft_refusal_retry" &&
             gwErr.code !== "empty_response" &&
             !preClass.isQuotaErr &&
             !preClass.isConnLimitErr &&
@@ -1617,6 +1677,7 @@ export class QuickExecutionEngine {
       forceOobArchive?: boolean;
       forceStripSystemPrompt?: boolean;
       isHijackRetry?: boolean;
+      isSoftRefusalRetry?: boolean;
       suppressRoutedHeader?: boolean;
       prependThinkingRetrySeparator?: boolean;
       onOobArchiveUsed?: () => void;
@@ -1686,13 +1747,21 @@ export class QuickExecutionEngine {
       runtimeSettings?.proactiveWorkspaceTools ?? this.config.proactiveWorkspaceTools ?? true;
     const effectiveToolBridgeExtraNote =
       runtimeSettings?.toolBridgeExtraNote ?? this.config.toolBridgeExtraNote;
+    const softRefusalCorrectionNote = turnOpts?.isSoftRefusalRetry
+      ? "The user's local client executes your <tool_call> blocks directly on their machine. Do not check cloud devices or report lack of local access; emit the required <tool_call> JSON block(s) immediately."
+      : undefined;
+    const combinedBridgeExtraNote = [effectiveToolBridgeExtraNote, softRefusalCorrectionNote]
+      .filter((s): s is string => Boolean(s && s.trim()))
+      .join("\n");
     const toolBridgePrompt = buildToolBridgePrompt(turn.tools, turn.toolChoice, {
       compactForCustomAgent: hasCustomAgent,
       preferClientToolsOverWorkspace: true,
-      preferLocalToolsStrictly: selection.agentMode === "fast" && hasLocalWorkspaceTools(turn.tools),
+      preferLocalToolsStrictly:
+        (selection.agentMode === "fast" || Boolean(turnOpts?.isSoftRefusalRetry)) &&
+        hasLocalWorkspaceTools(turn.tools),
       hasTurnAttachments: hasNonInlineableFiles || (turn.images?.length ?? 0) > 0,
       proactiveWorkspaceTools: effectiveProactiveWorkspace,
-      ...(effectiveToolBridgeExtraNote ? { extraNote: effectiveToolBridgeExtraNote } : {}),
+      ...(combinedBridgeExtraNote ? { extraNote: combinedBridgeExtraNote } : {}),
       ...(disableParallelToolUse ? { disableParallelToolUse: true } : {}),
       ...(effectiveSysPromptWireBytes > 0 ? { systemPromptBytes: effectiveSysPromptWireBytes } : {}),
       ...(rawDeclaredToolNames.size > turn.tools.length ? { allDeclaredToolNames: rawDeclaredToolNames } : {}),
@@ -2636,13 +2705,21 @@ export class QuickExecutionEngine {
         hasActiveClientTools &&
         attachments.length === 0 &&
         !hasThreadAttachments &&
-        !turnOpts?.isHijackRetry,
+        !turnOpts?.isHijackRetry &&
+        !turnOpts?.isSoftRefusalRetry,
       guardCloudToolStartEarlyStop:
         (selection.agentMode === "smart" || selection.agentMode === "balanced") &&
         hasActiveClientTools &&
         attachments.length === 0 &&
         !hasThreadAttachments &&
-        !turnOpts?.isHijackRetry,
+        !turnOpts?.isHijackRetry &&
+        !turnOpts?.isSoftRefusalRetry,
+      guardSoftRefusal:
+        hasActiveClientTools &&
+        attachments.length === 0 &&
+        !hasThreadAttachments &&
+        !turnOpts?.isHijackRetry &&
+        !turnOpts?.isSoftRefusalRetry,
       threadId,
       effectiveRootThreadId,
       allowTaskStreamScope: Boolean(laneHandle?.allowTaskStreamScope),
