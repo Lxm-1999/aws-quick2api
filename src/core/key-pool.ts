@@ -449,6 +449,7 @@ export class UpstreamKeyPool {
       if (typeof persistedState.customAgentPromptBaseHash === "string") {
         this.customAgentPromptBaseHash = persistedState.customAgentPromptBaseHash.trim().slice(0, 16) || undefined;
       } else if (
+        typeof persistedState.customAgentPrompt === "string" &&
         this.customAgentPrompt &&
         this.customAgentPrompt !== DEFAULT_CODING_AGENT_INSTRUCTIONS.trim()
       ) {
@@ -461,6 +462,7 @@ export class UpstreamKeyPool {
       if (typeof persistedState.taskLaneAnchorPromptBaseHash === "string") {
         this.taskLaneAnchorPromptBaseHash = persistedState.taskLaneAnchorPromptBaseHash.trim().slice(0, 16) || undefined;
       } else if (
+        typeof persistedState.taskLaneAnchorPrompt === "string" &&
         this.taskLaneAnchorPrompt &&
         this.taskLaneAnchorPrompt !== TASK_LANE_ANCHOR_PROMPT.trim()
       ) {

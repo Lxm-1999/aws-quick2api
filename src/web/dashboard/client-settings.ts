@@ -456,7 +456,7 @@ export const DASHBOARD_CLIENT_SETTINGS_SCRIPT = `    function setRoutingAutoSave
         const failed = Number(res.failedCount || 0);
         const skipped = Number(res.unchanged || 0);
         const firstErr = Array.isArray(res.results)
-          ? (res.results.find((r) => r && !r.ok && r.error) || {}).error || ""
+          ? (res.results.find((r) => r && r.status === "error" && r.error) || {}).error || ""
           : "";
         notify(
           tr(

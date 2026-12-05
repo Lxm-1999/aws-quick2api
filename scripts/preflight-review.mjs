@@ -62,6 +62,7 @@ const SECRET_RULES = [
   { name: "Real JSESSIONID Cookie", re: /JSESSIONID=(?!DUMMY_JSESS\b)[A-Za-z0-9._~%+-]{20,}/ },
   { name: "Real OAuth Refresh/Access Token", re: /\b(?:aor|aoa)(?:_|AAAAA)[A-Za-z0-9._~%+/=-]{30,}/ },
   { name: "Real Serialized OAuth Bundle", re: /\boauth:eyJ[A-Za-z0-9+/=_-]{120,}/ },
+  { name: "Real Gateway Sub-Key", re: /\bsk-aq-[0-9a-f]{36}\b/ },
   { name: "Local macOS User Path", re: /\/Users\/[A-Za-z0-9._-]+\// },
   { name: "Local Linux User Path", re: /\/home\/(?!runner\b|node\b|ubuntu\b|user\b)[A-Za-z0-9._-]+\// },
   { name: "Real Proxy Credentials", re: /(?:https?|socks5h?):\/\/(?!(?:user:pass|alice:secret|\*\*\*))[^/\s:@]+:[^/\s@]+@[A-Za-z0-9.-]+:\d+/i },

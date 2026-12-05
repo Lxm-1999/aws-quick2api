@@ -757,11 +757,13 @@ function dropKnownIdeBoilerplateSections(sysText: string, requireFingerprints = 
     cleaned = scanPairedXmlBlocksLinear(cleaned, tagName);
   }
 
-  // Collapse Codex CLI `<skills_instructions>` 2.5KB tutorial into compact custom skills (or empty if no user skills)
-  cleaned = cleaned.replace(/<skills_instructions>([\s\S]*?)<\/skills_instructions>\s*/gi, (full) => {
-    const compact = extractCompactCustomSkillsFromRaw(full);
-    return compact ? `${compact}\n\n` : "";
-  });
+  // Collapse Codex CLI `<skills_instructions>` 2.5KB tutorial into compact custom skills (linear O(n))
+  if (cleaned.toLowerCase().includes("<skills_instructions>") && cleaned.toLowerCase().includes("</skills_instructions>")) {
+    cleaned = replacePairedXmlBlockLinear(cleaned, "skills_instructions", (inner) => {
+      const compact = extractCompactCustomSkillsFromRaw(`<skills_instructions>${inner}</skills_instructions>`);
+      return compact ? `${compact}\n\n` : "";
+    });
+  }
 
   // Detect Codex CLI official prompt once across the whole document so single-section Codex headings
   // (like `## Personality` / `## Responsiveness` / `## Ambition vs. precision` / intro `Your capabilities:`)

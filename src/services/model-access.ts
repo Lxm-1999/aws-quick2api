@@ -192,7 +192,8 @@ export class ModelAccessController {
     models?: readonly string[];
     allCatalogIds?: readonly string[];
   }): { disabledCount: number; disabledModels: string[] } {
-    const targets = (params.models ?? []).map((m) => normalizeBaseModelId(m)).filter(Boolean);
+    const laneOpts = this.getTaskLaneEnabled ? { taskLaneEnabled: this.getTaskLaneEnabled() } : undefined;
+    const targets = (params.models ?? []).map((m) => normalizeBaseModelId(m, laneOpts)).filter(Boolean);
 
     if (params.action === "enable_all") {
       this.disabledSet.clear();
@@ -215,7 +216,6 @@ export class ModelAccessController {
         }
       }
     } else if (params.action === "set_only_enabled") {
-      const laneOpts = this.getTaskLaneEnabled ? { taskLaneEnabled: this.getTaskLaneEnabled() } : undefined;
       const keepSet = new Set(targets);
       const universe = (params.allCatalogIds ?? []).map((m) => normalizeBaseModelId(m, laneOpts)).filter(Boolean);
       const universeSet = new Set(universe);

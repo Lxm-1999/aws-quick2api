@@ -537,9 +537,10 @@ export class ClientGatewayKeyManager {
       throw new GatewayError("A gateway key with this token already exists.", 400, "duplicate_token");
     }
 
+    const opts = this.laneOpts();
     const allowAllModels = params.allowAllModels !== false;
     const allowedSet = new Set(
-      (params.allowedModels ?? []).map((m) => normalizeBaseModelId(m)).filter(Boolean)
+      (params.allowedModels ?? []).map((m) => normalizeBaseModelId(m, opts)).filter(Boolean)
     );
     if (!allowAllModels && allowedSet.size === 0) {
       throw new GatewayError("Select at least one allowed model under custom allowlist mode.", 400, "empty_model_allowlist");
@@ -590,9 +591,10 @@ export class ClientGatewayKeyManager {
     const entry = this.keys.find((k) => k.id === id);
     if (!entry) throw new GatewayError(`Gateway key '${id}' not found.`, 404, "not_found");
 
+    const opts = this.laneOpts();
     const nextAllowAll = typeof patch.allowAllModels === "boolean" ? patch.allowAllModels : entry.allowAllModels;
     const nextAllowed = Array.isArray(patch.allowedModels)
-      ? new Set(patch.allowedModels.map((m) => normalizeBaseModelId(m)).filter(Boolean))
+      ? new Set(patch.allowedModels.map((m) => normalizeBaseModelId(m, opts)).filter(Boolean))
       : entry.allowedModels;
     if (!nextAllowAll && nextAllowed.size === 0) {
       throw new GatewayError("Select at least one allowed model under custom allowlist mode.", 400, "empty_model_allowlist");

@@ -1,3 +1,5 @@
+import { type FenceState, isInsideOpenFence, updateFenceStateForSegment } from "./tool-bridge/shared.js";
+
 /**
  * Declarative Client Profile Registry for third-party coding IDEs & CLI agents.
  *
@@ -249,10 +251,22 @@ export class ClientProfileRegistry {
    */
   isForeignCodingIdePrompt(raw: string): boolean {
     if (!raw || raw.length < 240) return false;
-    // Strip fenced code blocks first so docs/prompts showing XML examples never false-trigger IDE detection.
-    const prose = raw.includes("```") || raw.includes("~~~")
-      ? raw.replace(/^(?:`{3,}|~{3,})[^\n]*\n[\s\S]*?^(?:`{3,}|~{3,})[ \t]*$/gm, "")
-      : raw;
+    // Strip fenced code blocks linearly (O(n)) so unclosed fence floods never backtrack and
+    // docs/prompts showing XML examples inside fences never false-trigger IDE detection.
+    let prose = raw;
+    if (raw.includes("```") || raw.includes("~~~")) {
+      const lines = raw.split("\n");
+      const kept: string[] = [];
+      const fence: FenceState = { char: null, len: 0, linePrefix: "" };
+      for (const line of lines) {
+        const wasIn = isInsideOpenFence(fence);
+        updateFenceStateForSegment(fence, `${line}\n`);
+        if (!wasIn && !isInsideOpenFence(fence)) {
+          kept.push(line);
+        }
+      }
+      prose = kept.join("\n");
+    }
     if (prose.length < 240) return false;
     const personaRe = this.getPersonaRegex();
     if (personaRe && personaRe.test(prose)) return true;

@@ -2047,7 +2047,12 @@ describe("v0.1.30 Red-Team P0/P1 comprehensive hardening regressions", () => {
 
   it("v0.1.33 red-team P0/P1 hardening: fail-closed cleanup regex, pre-tool disclaimer without premature abort, Chinese persona + linear XML, Tier 8b core priority, hidden opus55 preservation, and BaseHash preservation", async () => {
     const { selectStoreSessionTaskIdsForManualClear } = await import("../src/aws-quick/scheduled-anchor.js");
-    const { sanitizeClientSystemPromptForQuick, extractCompactCustomSkillsFromRaw } = await import("../src/core/tool-bridge/prompt-sanitize.js");
+    const {
+      sanitizeClientSystemPromptForQuick,
+      extractCompactCustomSkillsFromRaw,
+      compactOverflowingSystemPromptForCustomSlot,
+    } = await import("../src/core/tool-bridge/prompt-sanitize.js");
+    const { defaultClientProfileRegistry } = await import("../src/core/client-profiles.js");
     const { buildToolBridgePrompt } = await import("../src/core/tool-bridge/schema-budget.js");
     const { ModelAccessController } = await import("../src/services/model-access.js");
 
@@ -2078,6 +2083,14 @@ describe("v0.1.30 Red-Team P0/P1 comprehensive hardening regressions", () => {
     const flood = "<skills>".repeat(8_000);
     extractCompactCustomSkillsFromRaw(flood);
     assert.ok(Date.now() - t0 < 50, "unclosed <skills> flood must finish in linear O(n) time (<50ms)");
+
+    const t1 = Date.now();
+    defaultClientProfileRegistry.isForeignCodingIdePrompt("```ts\n".repeat(8_000) + "hello");
+    assert.ok(Date.now() - t1 < 50, "unclosed fence flood in isForeignCodingIdePrompt must finish in O(n) time (<50ms)");
+
+    const t2 = Date.now();
+    compactOverflowingSystemPromptForCustomSlot("<skills_instructions>".repeat(8_000), 10_000);
+    assert.ok(Date.now() - t2 < 80, "unclosed <skills_instructions> flood in compactOverflowSystemPromptForQuick must finish in O(n) time (<80ms)");
 
     // 3. P1 #17: Tier 8b prioritizes local workspace tools ahead of >32 custom non-MCP tools & respects tight wireBudgetBytes
     const tools: Array<{ name: string; inputSchema: Record<string, unknown> }> = [];
