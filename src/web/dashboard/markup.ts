@@ -743,27 +743,34 @@ export const DASHBOARD_MARKUP = `
             </div>
           </div>
 
-          <div class="panel-box">
-            <div class="panel-hdr">
-              <div>
-                <h2>当前固定绑定的活跃对话</h2>
-                <p>查看哪些对话窗口正在固定复用哪个账号，清空后会重新自由分配</p>
+          <div class="panel-box adv-collapse-box" id="affinityCollapseBox">
+            <button type="button" class="adv-collapse-hdr" id="affinityToggleBtn" aria-expanded="false" aria-controls="affinityCollapseBody">
+              <span class="adv-collapse-left">
+                <svg class="adv-collapse-chev" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="9 6 15 12 9 18"/></svg>
+                <span class="adv-collapse-title">当前固定绑定的活跃对话</span>
+                <span class="adv-collapse-count" id="affinityCountBadge">0 条</span>
+              </span>
+              <span class="adv-collapse-summary" id="affinityCollapseSummary">点击展开查看或清空粘性绑定</span>
+            </button>
+            <div class="adv-collapse-body" id="affinityCollapseBody">
+              <div class="prompt-policy-foot" style="border-top:none;border-bottom:1px solid var(--border);">
+                <span class="prompt-policy-foot-text">查看哪些对话窗口正在固定复用哪个账号，清空后会重新自由分配</span>
+                <button type="button" class="btn-xs" id="clearAffinityBtn">清空绑定</button>
               </div>
-              <button id="clearAffinityBtn">清空绑定</button>
-            </div>
-            <div class="table-wrap">
-              <table>
-                <thead>
-                  <tr>
-                    <th>对话标识 (Conversation Key)</th>
-                    <th>绑定账号</th>
-                    <th>复用次数</th>
-                    <th>最近活跃</th>
-                    <th>剩余时间</th>
-                  </tr>
-                </thead>
-                <tbody id="affinityTableBody"></tbody>
-              </table>
+              <div class="table-wrap">
+                <table>
+                  <thead>
+                    <tr>
+                      <th>对话标识 (Conversation Key)</th>
+                      <th>绑定账号</th>
+                      <th>复用次数</th>
+                      <th>最近活跃</th>
+                      <th>剩余时间</th>
+                    </tr>
+                  </thead>
+                  <tbody id="affinityTableBody"></tbody>
+                </table>
+              </div>
             </div>
           </div>
         </div>
@@ -1041,6 +1048,19 @@ export const DASHBOARD_MARKUP = `
       </div>
       <div class="modal-body" style="gap:10px;">
         <p id="promptEditorDesc" style="font-size:12.5px;color:var(--fg-muted);line-height:1.5;margin:0;"></p>
+        <div class="prompt-update-banner" id="promptUpdateBanner" style="display:none;">
+          <div class="prompt-update-top">
+            <span class="prompt-update-msg" id="promptUpdateMsg">官方内置默认模板已在新版本优化，您的自定义版本已保留未覆盖。</span>
+            <div class="prompt-update-actions">
+              <button type="button" class="btn-xs" id="promptToggleDefaultDiffBtn">对比新版默认</button>
+              <button type="button" class="btn-xs btn-ghost" id="promptAckUpdateBtn">知道了（保留我的）</button>
+            </div>
+          </div>
+          <div class="prompt-default-diff" id="promptDefaultDiffBox" style="display:none;">
+            <div class="prompt-default-diff-lbl">当前版本官方内置默认模板（只读参考）</div>
+            <pre class="prompt-default-diff-pre mono" id="promptDefaultDiffPre"></pre>
+          </div>
+        </div>
         <textarea id="promptEditorTextarea" rows="6" class="mono" style="width:100%;resize:vertical;line-height:1.5;font-size:12px;"></textarea>
       </div>
       <div class="modal-foot" style="justify-content:space-between;">

@@ -49,7 +49,9 @@ export interface PersistedPoolState {
   taskLaneStateful?: boolean;
   autoEnsureCodingAgent: boolean;
   customAgentPrompt: string;
+  customAgentPromptBaseHash?: string;
   taskLaneAnchorPrompt?: string;
+  taskLaneAnchorPromptBaseHash?: string;
   taskLaneToolSpecEvery?: number;
   proactiveWorkspaceTools?: boolean;
   toolBridgeExtraNote?: string;
@@ -168,7 +170,13 @@ export function loadPoolStateFromDisk(stateFilePath: string): PersistedPoolState
       ...(typeof parsed.taskLaneStateful === "boolean" ? { taskLaneStateful: parsed.taskLaneStateful } : {}),
       autoEnsureCodingAgent: typeof parsed.autoEnsureCodingAgent === "boolean" ? parsed.autoEnsureCodingAgent : true,
       customAgentPrompt: typeof parsed.customAgentPrompt === "string" ? parsed.customAgentPrompt : "",
+      ...(typeof parsed.customAgentPromptBaseHash === "string" && parsed.customAgentPromptBaseHash.trim()
+        ? { customAgentPromptBaseHash: parsed.customAgentPromptBaseHash.trim().slice(0, 16) }
+        : {}),
       ...(typeof parsed.taskLaneAnchorPrompt === "string" ? { taskLaneAnchorPrompt: parsed.taskLaneAnchorPrompt } : {}),
+      ...(typeof parsed.taskLaneAnchorPromptBaseHash === "string" && parsed.taskLaneAnchorPromptBaseHash.trim()
+        ? { taskLaneAnchorPromptBaseHash: parsed.taskLaneAnchorPromptBaseHash.trim().slice(0, 16) }
+        : {}),
       ...(typeof parsed.taskLaneToolSpecEvery === "number" && Number.isFinite(parsed.taskLaneToolSpecEvery)
         ? { taskLaneToolSpecEvery: Math.max(0, Math.min(50, Math.trunc(parsed.taskLaneToolSpecEvery))) }
         : {}),

@@ -293,7 +293,9 @@ export async function tryHandleWebAdminRoute(
       settings: {
         ...keyPool.getSettings(),
         defaultCustomAgentPrompt: DEFAULT_CODING_AGENT_INSTRUCTIONS,
+        defaultCustomAgentPromptHash: crypto.createHash("sha256").update(DEFAULT_CODING_AGENT_INSTRUCTIONS.trim()).digest("hex").slice(0, 8),
         defaultTaskLaneAnchorPrompt: TASK_LANE_ANCHOR_PROMPT,
+        defaultTaskLaneAnchorPromptHash: crypto.createHash("sha256").update(TASK_LANE_ANCHOR_PROMPT.trim()).digest("hex").slice(0, 8),
       },
       runtime: engine.runtimeStats(),
       groups: keyPool.listGroupSummaries(clientKeys.countByAccountGroup()),
@@ -328,7 +330,9 @@ export async function tryHandleWebAdminRoute(
       settings: {
         ...keyPool.getSettings(),
         defaultCustomAgentPrompt: DEFAULT_CODING_AGENT_INSTRUCTIONS,
+        defaultCustomAgentPromptHash: crypto.createHash("sha256").update(DEFAULT_CODING_AGENT_INSTRUCTIONS.trim()).digest("hex").slice(0, 8),
         defaultTaskLaneAnchorPrompt: TASK_LANE_ANCHOR_PROMPT,
+        defaultTaskLaneAnchorPromptHash: crypto.createHash("sha256").update(TASK_LANE_ANCHOR_PROMPT.trim()).digest("hex").slice(0, 8),
       },
       runtime: engine.runtimeStats(),
       groups: keyPool.listGroupSummaries(clientKeys.countByAccountGroup()),
@@ -370,10 +374,41 @@ export async function tryHandleWebAdminRoute(
       patch.autoEnsureCodingAgent = body.autoEnsureCodingAgent;
     }
     if (typeof body.customAgentPrompt === "string") {
-      patch.customAgentPrompt = body.customAgentPrompt;
+      const clean = body.customAgentPrompt.trim().slice(0, 4000);
+      patch.customAgentPrompt = clean;
+      if (clean && clean !== DEFAULT_CODING_AGENT_INSTRUCTIONS.trim()) {
+        patch.customAgentPromptBaseHash =
+          typeof body.customAgentPromptBaseHash === "string" && body.customAgentPromptBaseHash.trim()
+            ? body.customAgentPromptBaseHash.trim().slice(0, 16)
+            : crypto.createHash("sha256").update(DEFAULT_CODING_AGENT_INSTRUCTIONS.trim()).digest("hex").slice(0, 8);
+      } else {
+        patch.customAgentPromptBaseHash = "";
+      }
     }
     if (typeof body.taskLaneAnchorPrompt === "string") {
-      patch.taskLaneAnchorPrompt = body.taskLaneAnchorPrompt;
+      const clean = body.taskLaneAnchorPrompt.trim().slice(0, 2000);
+      patch.taskLaneAnchorPrompt = clean;
+      if (clean && clean !== TASK_LANE_ANCHOR_PROMPT.trim()) {
+        patch.taskLaneAnchorPromptBaseHash =
+          typeof body.taskLaneAnchorPromptBaseHash === "string" && body.taskLaneAnchorPromptBaseHash.trim()
+            ? body.taskLaneAnchorPromptBaseHash.trim().slice(0, 16)
+            : crypto.createHash("sha256").update(TASK_LANE_ANCHOR_PROMPT.trim()).digest("hex").slice(0, 8);
+      } else {
+        patch.taskLaneAnchorPromptBaseHash = "";
+      }
+    }
+    if (body.acknowledgePromptUpdate === "agent") {
+      patch.customAgentPromptBaseHash = crypto
+        .createHash("sha256")
+        .update(DEFAULT_CODING_AGENT_INSTRUCTIONS.trim())
+        .digest("hex")
+        .slice(0, 8);
+    } else if (body.acknowledgePromptUpdate === "anchor") {
+      patch.taskLaneAnchorPromptBaseHash = crypto
+        .createHash("sha256")
+        .update(TASK_LANE_ANCHOR_PROMPT.trim())
+        .digest("hex")
+        .slice(0, 8);
     }
     if (typeof body.taskLaneToolSpecEvery === "number" && Number.isFinite(body.taskLaneToolSpecEvery)) {
       patch.taskLaneToolSpecEvery = Math.max(0, Math.min(50, Math.trunc(body.taskLaneToolSpecEvery)));
@@ -485,7 +520,9 @@ export async function tryHandleWebAdminRoute(
       settings: {
         ...keyPool.getSettings(),
         defaultCustomAgentPrompt: DEFAULT_CODING_AGENT_INSTRUCTIONS,
+        defaultCustomAgentPromptHash: crypto.createHash("sha256").update(DEFAULT_CODING_AGENT_INSTRUCTIONS.trim()).digest("hex").slice(0, 8),
         defaultTaskLaneAnchorPrompt: TASK_LANE_ANCHOR_PROMPT,
+        defaultTaskLaneAnchorPromptHash: crypto.createHash("sha256").update(TASK_LANE_ANCHOR_PROMPT.trim()).digest("hex").slice(0, 8),
       },
     });
     return true;

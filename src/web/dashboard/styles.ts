@@ -1025,6 +1025,32 @@ export const DASHBOARD_STYLES = `    :root[data-theme="dark"] {
       padding: 12px 18px; border-top: 1px solid var(--border); background: var(--subtle);
     }
     .prompt-policy-foot-text { font-size: 12px; color: var(--fg-muted); }
+    .prompt-update-banner {
+      display: flex; flex-direction: column; gap: 8px; padding: 10px 12px;
+      border-radius: 7px; border: 1px solid var(--warn-border, rgba(217,119,6,0.35));
+      background: var(--warn-bg, rgba(217,119,6,0.08));
+    }
+    .tag.warn {
+      color: #b45309; background: rgba(217,119,6,0.1); border-color: rgba(217,119,6,0.32);
+    }
+    [data-theme="dark"] .tag.warn {
+      color: #fbbf24; background: rgba(251,191,36,0.12); border-color: rgba(251,191,36,0.32);
+    }
+    .prompt-update-top {
+      display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;
+    }
+    .prompt-update-msg { font-size: 12px; color: var(--fg); line-height: 1.45; }
+    .prompt-update-actions { display: flex; align-items: center; gap: 6px; flex-shrink: 0; }
+    .prompt-default-diff {
+      display: flex; flex-direction: column; gap: 5px; padding-top: 8px;
+      border-top: 1px dashed var(--border);
+    }
+    .prompt-default-diff-lbl { font-size: 11.5px; font-weight: 600; color: var(--fg-muted); }
+    .prompt-default-diff-pre {
+      margin: 0; padding: 8px 10px; border-radius: 6px; background: var(--panel);
+      border: 1px solid var(--border); font-size: 11.5px; line-height: 1.5;
+      color: var(--fg); white-space: pre-wrap; word-break: break-word; max-height: 150px; overflow-y: auto;
+    }
     .prompt-insp-toolbar {
       display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;
     }

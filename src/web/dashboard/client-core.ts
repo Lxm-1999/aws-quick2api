@@ -1107,9 +1107,13 @@ export const DASHBOARD_CLIENT_CORE_SCRIPT = `    function applyTheme(t) {
       }
       if ($("cfgAutoEnsureCodingAgent")) $("cfgAutoEnsureCodingAgent").checked = settings.autoEnsureCodingAgent !== false;
       window.__defaultCustomAgentPrompt = settings.defaultCustomAgentPrompt || "";
+      window.__defaultCustomAgentPromptHash = settings.defaultCustomAgentPromptHash || "";
       window.__activeCustomAgentPrompt = settings.customAgentPrompt || "";
+      window.__customAgentPromptBaseHash = settings.customAgentPromptBaseHash || "";
       window.__defaultTaskLaneAnchorPrompt = settings.defaultTaskLaneAnchorPrompt || "";
+      window.__defaultTaskLaneAnchorPromptHash = settings.defaultTaskLaneAnchorPromptHash || "";
       window.__activeTaskLaneAnchorPrompt = settings.taskLaneAnchorPrompt || "";
+      window.__taskLaneAnchorPromptBaseHash = settings.taskLaneAnchorPromptBaseHash || "";
       window.__activeToolBridgeExtraNote = settings.toolBridgeExtraNote || "";
       if ($("cfgTaskLaneToolSpecEvery")) {
         const specVal = typeof settings.taskLaneToolSpecEvery === "number" ? String(settings.taskLaneToolSpecEvery) : "6";
@@ -1161,6 +1165,14 @@ export const DASHBOARD_CLIENT_CORE_SCRIPT = `    function applyTheme(t) {
         window.__syncPromptUiState();
       }
 
+      if ($("affinityCountBadge")) {
+        $("affinityCountBadge").textContent = tr(affinities.length + " 条", affinities.length + " active");
+      }
+      if ($("affinityCollapseSummary")) {
+        $("affinityCollapseSummary").textContent = affinities.length
+          ? tr("当前有 " + affinities.length + " 条活跃对话绑定 · 点击展开管理", affinities.length + " active sticky binding(s) · click to inspect")
+          : tr("暂无活跃绑定 · 点击展开查看", "No active bindings · click to inspect");
+      }
       $("affinityTableBody").innerHTML = affinities.length ? affinities.map((a) =>
         '<tr>' +
           '<td class="mono">' + esc(a.conversationKey) + '</td>' +

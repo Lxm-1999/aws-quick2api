@@ -186,7 +186,9 @@ export interface PoolRoutingSettings {
   taskLaneStateful: boolean;
   autoEnsureCodingAgent: boolean;
   customAgentPrompt?: string;
+  customAgentPromptBaseHash?: string;
   taskLaneAnchorPrompt?: string;
+  taskLaneAnchorPromptBaseHash?: string;
   taskLaneToolSpecEvery: number;
   proactiveWorkspaceTools: boolean;
   toolBridgeExtraNote?: string;
@@ -320,7 +322,9 @@ export class UpstreamKeyPool {
   private taskLaneStateful: boolean;
   private autoEnsureCodingAgent: boolean;
   private customAgentPrompt?: string;
+  private customAgentPromptBaseHash?: string;
   private taskLaneAnchorPrompt?: string;
+  private taskLaneAnchorPromptBaseHash?: string;
   private taskLaneToolSpecEvery: number;
   private proactiveWorkspaceTools: boolean;
   private toolBridgeExtraNote?: string;
@@ -424,8 +428,14 @@ export class UpstreamKeyPool {
       }
       this.autoEnsureCodingAgent = persistedState.autoEnsureCodingAgent;
       this.customAgentPrompt = persistedState.customAgentPrompt.trim() || undefined;
+      if (typeof persistedState.customAgentPromptBaseHash === "string") {
+        this.customAgentPromptBaseHash = persistedState.customAgentPromptBaseHash.trim().slice(0, 16) || undefined;
+      }
       if (typeof persistedState.taskLaneAnchorPrompt === "string") {
         this.taskLaneAnchorPrompt = persistedState.taskLaneAnchorPrompt.trim() || undefined;
+      }
+      if (typeof persistedState.taskLaneAnchorPromptBaseHash === "string") {
+        this.taskLaneAnchorPromptBaseHash = persistedState.taskLaneAnchorPromptBaseHash.trim().slice(0, 16) || undefined;
       }
       if (typeof persistedState.taskLaneToolSpecEvery === "number") {
         this.taskLaneToolSpecEvery = Math.max(0, Math.min(50, Math.trunc(persistedState.taskLaneToolSpecEvery)));
@@ -958,7 +968,9 @@ export class UpstreamKeyPool {
       taskLaneStateful: this.taskLaneStateful,
       autoEnsureCodingAgent: this.autoEnsureCodingAgent,
       customAgentPrompt: this.customAgentPrompt ?? "",
+      ...(this.customAgentPromptBaseHash ? { customAgentPromptBaseHash: this.customAgentPromptBaseHash } : {}),
       taskLaneAnchorPrompt: this.taskLaneAnchorPrompt ?? "",
+      ...(this.taskLaneAnchorPromptBaseHash ? { taskLaneAnchorPromptBaseHash: this.taskLaneAnchorPromptBaseHash } : {}),
       taskLaneToolSpecEvery: this.taskLaneToolSpecEvery,
       proactiveWorkspaceTools: this.proactiveWorkspaceTools,
       toolBridgeExtraNote: this.toolBridgeExtraNote ?? "",
@@ -987,7 +999,9 @@ export class UpstreamKeyPool {
       taskLaneStateful: this.taskLaneStateful,
       autoEnsureCodingAgent: this.autoEnsureCodingAgent,
       ...(this.customAgentPrompt ? { customAgentPrompt: this.customAgentPrompt } : {}),
+      ...(this.customAgentPromptBaseHash ? { customAgentPromptBaseHash: this.customAgentPromptBaseHash } : {}),
       ...(this.taskLaneAnchorPrompt ? { taskLaneAnchorPrompt: this.taskLaneAnchorPrompt } : {}),
+      ...(this.taskLaneAnchorPromptBaseHash ? { taskLaneAnchorPromptBaseHash: this.taskLaneAnchorPromptBaseHash } : {}),
       taskLaneToolSpecEvery: this.taskLaneToolSpecEvery,
       proactiveWorkspaceTools: this.proactiveWorkspaceTools,
       ...(this.toolBridgeExtraNote ? { toolBridgeExtraNote: this.toolBridgeExtraNote } : {}),
@@ -1023,9 +1037,17 @@ export class UpstreamKeyPool {
     }
     if (typeof patch.customAgentPrompt === "string") {
       this.customAgentPrompt = patch.customAgentPrompt.trim().slice(0, 4000) || undefined;
+      if (!this.customAgentPrompt) this.customAgentPromptBaseHash = undefined;
+    }
+    if (typeof patch.customAgentPromptBaseHash === "string") {
+      this.customAgentPromptBaseHash = patch.customAgentPromptBaseHash.trim().slice(0, 16) || undefined;
     }
     if (typeof patch.taskLaneAnchorPrompt === "string") {
       this.taskLaneAnchorPrompt = patch.taskLaneAnchorPrompt.trim().slice(0, 2000) || undefined;
+      if (!this.taskLaneAnchorPrompt) this.taskLaneAnchorPromptBaseHash = undefined;
+    }
+    if (typeof patch.taskLaneAnchorPromptBaseHash === "string") {
+      this.taskLaneAnchorPromptBaseHash = patch.taskLaneAnchorPromptBaseHash.trim().slice(0, 16) || undefined;
     }
     if (typeof patch.taskLaneToolSpecEvery === "number" && Number.isFinite(patch.taskLaneToolSpecEvery)) {
       this.taskLaneToolSpecEvery = Math.max(0, Math.min(50, Math.trunc(patch.taskLaneToolSpecEvery)));

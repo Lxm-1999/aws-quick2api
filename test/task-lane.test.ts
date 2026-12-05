@@ -1039,6 +1039,47 @@ describe("task lane thread derivation", () => {
       assert.equal(saved.settings.taskLaneToolSpecEvery, 4);
       assert.equal(saved.settings.proactiveWorkspaceTools, false);
       assert.equal(saved.settings.toolBridgeExtraNote, "Prefer short final replies.");
+      assert.equal(
+        saved.settings.taskLaneAnchorPromptBaseHash,
+        saved.settings.defaultTaskLaneAnchorPromptHash,
+        "saving a custom anchor prompt must record the current built-in default hash",
+      );
+
+      // 1b) Simulate older version BaseHash mismatch -> acknowledgePromptUpdate dismisses notice without touching custom text
+      const staleRes = await fetch(`${base}/v1/admin/settings`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({
+          customAgentPrompt: "My bespoke agent instruction.",
+          customAgentPromptBaseHash: "deadbeef",
+        }),
+      });
+      const staleJson = (await staleRes.json()) as { settings: Record<string, unknown> };
+      assert.equal(staleJson.settings.customAgentPromptBaseHash, "deadbeef");
+      assert.notEqual(staleJson.settings.customAgentPromptBaseHash, staleJson.settings.defaultCustomAgentPromptHash);
+
+      const ackRes = await fetch(`${base}/v1/admin/settings`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ acknowledgePromptUpdate: "agent" }),
+      });
+      const ackJson = (await ackRes.json()) as { settings: Record<string, unknown> };
+      assert.equal(ackJson.settings.customAgentPrompt, "My bespoke agent instruction.");
+      assert.equal(
+        ackJson.settings.customAgentPromptBaseHash,
+        ackJson.settings.defaultCustomAgentPromptHash,
+        "acknowledging update must align BaseHash with current default while keeping custom text",
+      );
+
+      // Clearing custom prompt clears its BaseHash cleanly
+      const clearRes = await fetch(`${base}/v1/admin/settings`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ customAgentPrompt: "" }),
+      });
+      const clearJson = (await clearRes.json()) as { settings: Record<string, unknown> };
+      assert.equal(clearJson.settings.customAgentPrompt, undefined);
+      assert.equal(clearJson.settings.customAgentPromptBaseHash, undefined);
 
       // 2) Inspect GET /v1/admin/prompts reflects live custom values & renders live tool bridge
       const inspRes = await fetch(`${base}/v1/admin/prompts`, { headers });

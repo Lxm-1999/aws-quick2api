@@ -229,7 +229,9 @@ export const DASHBOARD_CLIENT_SETTINGS_SCRIPT = `    function setRoutingAutoSave
         }
         if ($("cfgAutoEnsureCodingAgent")) $("cfgAutoEnsureCodingAgent").checked = true;
         window.__activeCustomAgentPrompt = "";
+        window.__customAgentPromptBaseHash = "";
         window.__activeTaskLaneAnchorPrompt = "";
+        window.__taskLaneAnchorPromptBaseHash = "";
         window.__activeToolBridgeExtraNote = "";
         if ($("cfgTaskLaneToolSpecEvery")) { $("cfgTaskLaneToolSpecEvery").value = "6"; syncSelectUi($("cfgTaskLaneToolSpecEvery")); }
         if ($("cfgProactiveWorkspaceTools")) $("cfgProactiveWorkspaceTools").checked = true;
@@ -257,6 +259,12 @@ export const DASHBOARD_CLIENT_SETTINGS_SCRIPT = `    function setRoutingAutoSave
         if (isOpen && $("cfgLbStrategy") && typeof syncSelectUi === "function") {
           syncSelectUi($("cfgLbStrategy"));
         }
+      };
+    }
+    if ($("affinityToggleBtn") && $("affinityCollapseBox")) {
+      $("affinityToggleBtn").onclick = () => {
+        const isOpen = $("affinityCollapseBox").classList.toggle("open");
+        $("affinityToggleBtn").setAttribute("aria-expanded", isOpen ? "true" : "false");
       };
     }
 
@@ -288,20 +296,51 @@ export const DASHBOARD_CLIENT_SETTINGS_SCRIPT = `    function setRoutingAutoSave
       }
     };
 
+    function hasPromptDefaultUpdate(mode) {
+      if (mode === "agent") {
+        const custom = (window.__activeCustomAgentPrompt || "").trim();
+        const defVal = (window.__defaultCustomAgentPrompt || "").trim();
+        const baseH = (window.__customAgentPromptBaseHash || "").trim();
+        const curH = (window.__defaultCustomAgentPromptHash || "").trim();
+        return Boolean(custom && custom !== defVal && baseH && curH && baseH !== curH);
+      }
+      if (mode === "anchor") {
+        const custom = (window.__activeTaskLaneAnchorPrompt || "").trim();
+        const defVal = (window.__defaultTaskLaneAnchorPrompt || "").trim();
+        const baseH = (window.__taskLaneAnchorPromptBaseHash || "").trim();
+        const curH = (window.__defaultTaskLaneAnchorPromptHash || "").trim();
+        return Boolean(custom && custom !== defVal && baseH && curH && baseH !== curH);
+      }
+      return false;
+    }
+
     window.__syncPromptUiState = () => {
       window.__syncSanitizeModeHint();
       if (typeof window.__syncPromptStrategySummary === "function") window.__syncPromptStrategySummary();
       if (typeof window.__syncResetRoutingBtn === "function") window.__syncResetRoutingBtn();
       const hasCustomAgent = !!(window.__activeCustomAgentPrompt && window.__activeCustomAgentPrompt.trim() && window.__activeCustomAgentPrompt.trim() !== (window.__defaultCustomAgentPrompt || "").trim());
+      const agentHasUpdate = hasPromptDefaultUpdate("agent");
       if ($("agentPromptStateBadge")) {
-        $("agentPromptStateBadge").textContent = hasCustomAgent ? tr("已自定义", "Custom") : tr("默认模板", "Default");
+        $("agentPromptStateBadge").className = agentHasUpdate ? "tag warn" : hasCustomAgent ? "tag ok" : "tag";
+        $("agentPromptStateBadge").textContent = agentHasUpdate
+          ? tr("已自定义 · 默认有更新", "Custom · New Default")
+          : hasCustomAgent
+            ? tr("已自定义", "Custom")
+            : tr("默认模板", "Default");
       }
       const hasCustomAnchor = !!(window.__activeTaskLaneAnchorPrompt && window.__activeTaskLaneAnchorPrompt.trim() && window.__activeTaskLaneAnchorPrompt.trim() !== (window.__defaultTaskLaneAnchorPrompt || "").trim());
+      const anchorHasUpdate = hasPromptDefaultUpdate("anchor");
       if ($("anchorPromptStateBadge")) {
-        $("anchorPromptStateBadge").textContent = hasCustomAnchor ? tr("已自定义", "Custom") : tr("默认模板", "Default");
+        $("anchorPromptStateBadge").className = anchorHasUpdate ? "tag warn" : hasCustomAnchor ? "tag ok" : "tag";
+        $("anchorPromptStateBadge").textContent = anchorHasUpdate
+          ? tr("已自定义 · 默认有更新", "Custom · New Default")
+          : hasCustomAnchor
+            ? tr("已自定义", "Custom")
+            : tr("默认模板", "Default");
       }
       const hasExtraNote = !!(window.__activeToolBridgeExtraNote && window.__activeToolBridgeExtraNote.trim());
       if ($("extraNoteStateBadge")) {
+        $("extraNoteStateBadge").className = hasExtraNote ? "tag ok" : "tag";
         $("extraNoteStateBadge").textContent = hasExtraNote ? tr("已设置", "Set") : tr("未设置", "Unset");
       }
     };
@@ -342,7 +381,52 @@ export const DASHBOARD_CLIENT_SETTINGS_SCRIPT = `    function setRoutingAutoSave
       if ($("promptEditorSaveAndSyncBtn")) {
         $("promptEditorSaveAndSyncBtn").style.display = activePromptEditorMode === "agent" ? "inline-flex" : "none";
       }
+      const showUpdateBanner = hasPromptDefaultUpdate(activePromptEditorMode);
+      if ($("promptUpdateBanner")) {
+        $("promptUpdateBanner").style.display = showUpdateBanner ? "flex" : "none";
+      }
+      if ($("promptDefaultDiffBox")) {
+        $("promptDefaultDiffBox").style.display = "none";
+      }
+      if ($("promptToggleDefaultDiffBtn")) {
+        $("promptToggleDefaultDiffBtn").textContent = tr("对比新版默认", "Compare New Default");
+      }
+      if ($("promptDefaultDiffPre")) {
+        $("promptDefaultDiffPre").textContent =
+          activePromptEditorMode === "anchor"
+            ? (window.__defaultTaskLaneAnchorPrompt || "")
+            : (window.__defaultCustomAgentPrompt || "");
+      }
       $("promptEditorModal").classList.add("open");
+    }
+    if ($("promptToggleDefaultDiffBtn") && $("promptDefaultDiffBox")) {
+      $("promptToggleDefaultDiffBtn").onclick = () => {
+        const isOpen = $("promptDefaultDiffBox").style.display !== "none";
+        $("promptDefaultDiffBox").style.display = isOpen ? "none" : "flex";
+        $("promptToggleDefaultDiffBtn").textContent = isOpen
+          ? tr("对比新版默认", "Compare New Default")
+          : tr("收起新版默认", "Hide New Default");
+      };
+    }
+    if ($("promptAckUpdateBtn")) {
+      $("promptAckUpdateBtn").onclick = async () => {
+        if (activePromptEditorMode !== "agent" && activePromptEditorMode !== "anchor") return;
+        try {
+          const res = await api("/v1/admin/settings", {
+            method: "POST",
+            body: JSON.stringify({ acknowledgePromptUpdate: activePromptEditorMode })
+          });
+          if (lastConsoleData && res && res.settings) lastConsoleData.settings = res.settings;
+          if (activePromptEditorMode === "agent") {
+            window.__customAgentPromptBaseHash = (res && res.settings && res.settings.customAgentPromptBaseHash) || window.__defaultCustomAgentPromptHash || "";
+          } else {
+            window.__taskLaneAnchorPromptBaseHash = (res && res.settings && res.settings.taskLaneAnchorPromptBaseHash) || window.__defaultTaskLaneAnchorPromptHash || "";
+          }
+          if ($("promptUpdateBanner")) $("promptUpdateBanner").style.display = "none";
+          window.__syncPromptUiState();
+          notify(tr("已保留您的自定义模板，本次版本默认更新不再提醒。", "Kept your custom template; update notice dismissed."));
+        } catch (e) { notify(e.message, true); }
+      };
     }
     function closePromptEditor() {
       $("promptEditorModal").classList.remove("open");
@@ -427,10 +511,12 @@ export const DASHBOARD_CLIENT_SETTINGS_SCRIPT = `    function setRoutingAutoSave
         if (lastConsoleData && res && res.settings) lastConsoleData.settings = res.settings;
         if (activePromptEditorMode === "anchor") {
           window.__activeTaskLaneAnchorPrompt = bodyPatch.taskLaneAnchorPrompt || "";
+          window.__taskLaneAnchorPromptBaseHash = (res && res.settings && res.settings.taskLaneAnchorPromptBaseHash) || "";
         } else if (activePromptEditorMode === "extra") {
           window.__activeToolBridgeExtraNote = bodyPatch.toolBridgeExtraNote || "";
         } else {
           window.__activeCustomAgentPrompt = bodyPatch.customAgentPrompt || "";
+          window.__customAgentPromptBaseHash = (res && res.settings && res.settings.customAgentPromptBaseHash) || "";
         }
         window.__syncPromptUiState();
         if (typeof window.__syncAdvRoutingSummary === "function") window.__syncAdvRoutingSummary();
@@ -467,8 +553,8 @@ export const DASHBOARD_CLIENT_SETTINGS_SCRIPT = `    function setRoutingAutoSave
         return;
       }
       listEl.innerHTML = filtered.map((it, idx) => {
-        const title = uiLang === "en" ? (it.titleEn || it.titleZh) : it.titleZh;
-        const desc = uiLang === "en" ? (it.descEn || it.descZh) : it.descZh;
+        const title = currentLang === "en" ? (it.titleEn || it.titleZh) : it.titleZh;
+        const desc = currentLang === "en" ? (it.descEn || it.descZh) : it.descZh;
         const catTag = it.category === "editable"
           ? (it.customized ? '<span class="tag ok">' + esc(tr("已自定义", "Custom")) + '</span>' : '<span class="tag">' + esc(tr("可热改 · 默认", "Editable · Default")) + '</span>')
           : '<span class="tag">' + esc(tr("协议内置只读", "Built-In Read-Only")) + '</span>';
