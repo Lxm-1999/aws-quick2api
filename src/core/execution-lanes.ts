@@ -8,6 +8,8 @@ import type { ParsedProtocolTurn } from "./types.js";
 export interface ExecutionLaneRuntimeConfig {
   taskLaneEnabled?: boolean;
   taskLaneStateful?: boolean;
+  taskLaneAnchorPrompt?: string;
+  taskLaneToolSpecEvery?: number;
 }
 
 export interface ExecutionLanePrepareInput {

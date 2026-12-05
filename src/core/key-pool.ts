@@ -186,6 +186,10 @@ export interface PoolRoutingSettings {
   taskLaneStateful: boolean;
   autoEnsureCodingAgent: boolean;
   customAgentPrompt?: string;
+  taskLaneAnchorPrompt?: string;
+  taskLaneToolSpecEvery: number;
+  proactiveWorkspaceTools: boolean;
+  toolBridgeExtraNote?: string;
   sanitizeClientSystemPrompt: SanitizeClientSystemPromptMode;
   showRoutedModelInThinking: RoutedModelThinkingMode;
   chatAgentId?: string;
@@ -316,6 +320,10 @@ export class UpstreamKeyPool {
   private taskLaneStateful: boolean;
   private autoEnsureCodingAgent: boolean;
   private customAgentPrompt?: string;
+  private taskLaneAnchorPrompt?: string;
+  private taskLaneToolSpecEvery: number;
+  private proactiveWorkspaceTools: boolean;
+  private toolBridgeExtraNote?: string;
   private sanitizeClientSystemPrompt: SanitizeClientSystemPromptMode;
   private showRoutedModelInThinking: RoutedModelThinkingMode;
   private chatAgentId?: string;
@@ -349,6 +357,10 @@ export class UpstreamKeyPool {
     | "taskLaneEnabled"
     | "taskLaneStateful"
     | "customAgentPrompt"
+    | "taskLaneAnchorPrompt"
+    | "taskLaneToolSpecEvery"
+    | "proactiveWorkspaceTools"
+    | "toolBridgeExtraNote"
     | "sanitizeClientSystemPrompt"
     | "showRoutedModelInThinking"
   >> & {
@@ -370,6 +382,13 @@ export class UpstreamKeyPool {
     this.taskLaneStateful = config.taskLaneStateful !== false;
     this.autoEnsureCodingAgent = config.autoEnsureCodingAgent !== false;
     this.customAgentPrompt = config.customAgentPrompt?.trim() || undefined;
+    this.taskLaneAnchorPrompt = config.taskLaneAnchorPrompt?.trim() || undefined;
+    this.taskLaneToolSpecEvery =
+      typeof config.taskLaneToolSpecEvery === "number" && Number.isFinite(config.taskLaneToolSpecEvery)
+        ? Math.max(0, Math.min(50, Math.trunc(config.taskLaneToolSpecEvery)))
+        : 6;
+    this.proactiveWorkspaceTools = config.proactiveWorkspaceTools !== false;
+    this.toolBridgeExtraNote = config.toolBridgeExtraNote?.trim().slice(0, 600) || undefined;
     this.sanitizeClientSystemPrompt = parseSanitizeClientSystemPromptMode(config.sanitizeClientSystemPrompt);
     this.showRoutedModelInThinking = parseRoutedModelThinkingMode(config.showRoutedModelInThinking);
     this.chatAgentId = (() => {
@@ -405,6 +424,18 @@ export class UpstreamKeyPool {
       }
       this.autoEnsureCodingAgent = persistedState.autoEnsureCodingAgent;
       this.customAgentPrompt = persistedState.customAgentPrompt.trim() || undefined;
+      if (typeof persistedState.taskLaneAnchorPrompt === "string") {
+        this.taskLaneAnchorPrompt = persistedState.taskLaneAnchorPrompt.trim() || undefined;
+      }
+      if (typeof persistedState.taskLaneToolSpecEvery === "number") {
+        this.taskLaneToolSpecEvery = Math.max(0, Math.min(50, Math.trunc(persistedState.taskLaneToolSpecEvery)));
+      }
+      if (typeof persistedState.proactiveWorkspaceTools === "boolean") {
+        this.proactiveWorkspaceTools = persistedState.proactiveWorkspaceTools;
+      }
+      if (typeof persistedState.toolBridgeExtraNote === "string") {
+        this.toolBridgeExtraNote = persistedState.toolBridgeExtraNote.trim().slice(0, 600) || undefined;
+      }
       this.sanitizeClientSystemPrompt = parseSanitizeClientSystemPromptMode(persistedState.sanitizeClientSystemPrompt);
       if (persistedState.showRoutedModelInThinking !== undefined) {
         this.showRoutedModelInThinking = parseRoutedModelThinkingMode(persistedState.showRoutedModelInThinking);
@@ -927,6 +958,10 @@ export class UpstreamKeyPool {
       taskLaneStateful: this.taskLaneStateful,
       autoEnsureCodingAgent: this.autoEnsureCodingAgent,
       customAgentPrompt: this.customAgentPrompt ?? "",
+      taskLaneAnchorPrompt: this.taskLaneAnchorPrompt ?? "",
+      taskLaneToolSpecEvery: this.taskLaneToolSpecEvery,
+      proactiveWorkspaceTools: this.proactiveWorkspaceTools,
+      toolBridgeExtraNote: this.toolBridgeExtraNote ?? "",
       sanitizeClientSystemPrompt: this.sanitizeClientSystemPrompt,
       showRoutedModelInThinking: this.showRoutedModelInThinking,
     };
@@ -952,6 +987,10 @@ export class UpstreamKeyPool {
       taskLaneStateful: this.taskLaneStateful,
       autoEnsureCodingAgent: this.autoEnsureCodingAgent,
       ...(this.customAgentPrompt ? { customAgentPrompt: this.customAgentPrompt } : {}),
+      ...(this.taskLaneAnchorPrompt ? { taskLaneAnchorPrompt: this.taskLaneAnchorPrompt } : {}),
+      taskLaneToolSpecEvery: this.taskLaneToolSpecEvery,
+      proactiveWorkspaceTools: this.proactiveWorkspaceTools,
+      ...(this.toolBridgeExtraNote ? { toolBridgeExtraNote: this.toolBridgeExtraNote } : {}),
       sanitizeClientSystemPrompt: this.sanitizeClientSystemPrompt,
       showRoutedModelInThinking: this.showRoutedModelInThinking,
       ...(this.chatAgentId ? { chatAgentId: this.chatAgentId } : {})
@@ -984,6 +1023,18 @@ export class UpstreamKeyPool {
     }
     if (typeof patch.customAgentPrompt === "string") {
       this.customAgentPrompt = patch.customAgentPrompt.trim().slice(0, 4000) || undefined;
+    }
+    if (typeof patch.taskLaneAnchorPrompt === "string") {
+      this.taskLaneAnchorPrompt = patch.taskLaneAnchorPrompt.trim().slice(0, 2000) || undefined;
+    }
+    if (typeof patch.taskLaneToolSpecEvery === "number" && Number.isFinite(patch.taskLaneToolSpecEvery)) {
+      this.taskLaneToolSpecEvery = Math.max(0, Math.min(50, Math.trunc(patch.taskLaneToolSpecEvery)));
+    }
+    if (typeof patch.proactiveWorkspaceTools === "boolean") {
+      this.proactiveWorkspaceTools = patch.proactiveWorkspaceTools;
+    }
+    if (typeof patch.toolBridgeExtraNote === "string") {
+      this.toolBridgeExtraNote = patch.toolBridgeExtraNote.trim().slice(0, 600) || undefined;
     }
     if (patch.sanitizeClientSystemPrompt !== undefined) {
       this.sanitizeClientSystemPrompt = parseSanitizeClientSystemPromptMode(patch.sanitizeClientSystemPrompt);

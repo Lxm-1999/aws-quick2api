@@ -17,10 +17,14 @@ import {
 } from "../aws-quick/oauth-client.js";
 import { parseQuickCredential, withSharedOutpostLock } from "../aws-quick/outpost-singleton.js";
 import {
+  clearAllScheduledAnchorCaches,
   listScheduledAgents,
   selectStoreSessionTaskIdsForManualClear,
   TASK_LANE_ANCHOR_DEFAULT_NAME,
+  TASK_LANE_ANCHOR_PROMPT,
 } from "../aws-quick/scheduled-anchor.js";
+import { buildToolBridgePrompt, buildWarmTaskToolIndexReminder } from "../core/tool-bridge.js";
+import { buildOutOfBandContextPrompt } from "../core/media-utils.js";
 import { listWebCloudSessions } from "../aws-quick/web-client.js";
 import type { SDKModel } from "../aws-quick/types.js";
 import {
@@ -289,6 +293,7 @@ export async function tryHandleWebAdminRoute(
       settings: {
         ...keyPool.getSettings(),
         defaultCustomAgentPrompt: DEFAULT_CODING_AGENT_INSTRUCTIONS,
+        defaultTaskLaneAnchorPrompt: TASK_LANE_ANCHOR_PROMPT,
       },
       runtime: engine.runtimeStats(),
       groups: keyPool.listGroupSummaries(clientKeys.countByAccountGroup()),
@@ -323,6 +328,7 @@ export async function tryHandleWebAdminRoute(
       settings: {
         ...keyPool.getSettings(),
         defaultCustomAgentPrompt: DEFAULT_CODING_AGENT_INSTRUCTIONS,
+        defaultTaskLaneAnchorPrompt: TASK_LANE_ANCHOR_PROMPT,
       },
       runtime: engine.runtimeStats(),
       groups: keyPool.listGroupSummaries(clientKeys.countByAccountGroup()),
@@ -365,6 +371,18 @@ export async function tryHandleWebAdminRoute(
     }
     if (typeof body.customAgentPrompt === "string") {
       patch.customAgentPrompt = body.customAgentPrompt;
+    }
+    if (typeof body.taskLaneAnchorPrompt === "string") {
+      patch.taskLaneAnchorPrompt = body.taskLaneAnchorPrompt;
+    }
+    if (typeof body.taskLaneToolSpecEvery === "number" && Number.isFinite(body.taskLaneToolSpecEvery)) {
+      patch.taskLaneToolSpecEvery = Math.max(0, Math.min(50, Math.trunc(body.taskLaneToolSpecEvery)));
+    }
+    if (typeof body.proactiveWorkspaceTools === "boolean") {
+      patch.proactiveWorkspaceTools = body.proactiveWorkspaceTools;
+    }
+    if (typeof body.toolBridgeExtraNote === "string") {
+      patch.toolBridgeExtraNote = body.toolBridgeExtraNote;
     }
     if (body.sanitizeClientSystemPrompt !== undefined) {
       if (typeof body.sanitizeClientSystemPrompt === "boolean") {
@@ -435,11 +453,19 @@ export async function tryHandleWebAdminRoute(
     config.autoEnsureCodingAgent = nextSettings.autoEnsureCodingAgent;
     config.chatAgentId = nextSettings.chatAgentId;
     config.customAgentPrompt = nextSettings.customAgentPrompt;
+    config.taskLaneAnchorPrompt = nextSettings.taskLaneAnchorPrompt;
+    config.taskLaneToolSpecEvery = nextSettings.taskLaneToolSpecEvery;
+    config.proactiveWorkspaceTools = nextSettings.proactiveWorkspaceTools;
+    config.toolBridgeExtraNote = nextSettings.toolBridgeExtraNote;
     config.sanitizeClientSystemPrompt = nextSettings.sanitizeClientSystemPrompt;
     config.showRoutedModelInThinking = nextSettings.showRoutedModelInThinking;
-    if (
+    if ((prevSettings.taskLaneAnchorPrompt || "") !== (nextSettings.taskLaneAnchorPrompt || "")) {
+      clearAllScheduledAnchorCaches();
+      engine.invalidateTaskLaneAll();
+    } else if (
       prevSettings.taskLaneEnabled !== nextSettings.taskLaneEnabled ||
-      prevSettings.taskLaneStateful !== nextSettings.taskLaneStateful
+      prevSettings.taskLaneStateful !== nextSettings.taskLaneStateful ||
+      prevSettings.taskLaneToolSpecEvery !== nextSettings.taskLaneToolSpecEvery
     ) {
       engine.invalidateTaskLaneAll();
     }
@@ -447,16 +473,178 @@ export async function tryHandleWebAdminRoute(
       engine.invalidateWarmSessionsAll();
     } else if (
       (prevSettings.chatAgentId || "") !== (nextSettings.chatAgentId || "") ||
-      prevSettings.sanitizeClientSystemPrompt !== nextSettings.sanitizeClientSystemPrompt
+      prevSettings.sanitizeClientSystemPrompt !== nextSettings.sanitizeClientSystemPrompt ||
+      prevSettings.proactiveWorkspaceTools !== nextSettings.proactiveWorkspaceTools ||
+      (prevSettings.toolBridgeExtraNote || "") !== (nextSettings.toolBridgeExtraNote || "")
     ) {
       engine.invalidateWarmSessionsAll({ keepStandby: true });
+      engine.invalidateTaskLaneAll();
     }
     sendJson(res, 200, {
       ok: true,
       settings: {
         ...keyPool.getSettings(),
         defaultCustomAgentPrompt: DEFAULT_CODING_AGENT_INSTRUCTIONS,
+        defaultTaskLaneAnchorPrompt: TASK_LANE_ANCHOR_PROMPT,
       },
+    });
+    return true;
+  }
+
+  // 5b. Read-only Built-in & Active Prompt Inspector (`GET /v1/admin/prompts`)
+  if (route === "/v1/admin/prompts" && req.method === "GET") {
+    const s = keyPool.getSettings();
+    const activeAgent = s.customAgentPrompt?.trim() || DEFAULT_CODING_AGENT_INSTRUCTIONS;
+    const activeAnchor = s.taskLaneAnchorPrompt?.trim() || TASK_LANE_ANCHOR_PROMPT;
+    const sampleWsTools = [
+      { name: "Bash", description: "Execute a shell command.", inputSchema: { type: "object", properties: { command: { type: "string" } }, required: ["command"] } },
+      { name: "Read", description: "Read a file.", inputSchema: { type: "object", properties: { file_path: { type: "string" } }, required: ["file_path"] } },
+    ];
+    const sampleBizTools = [
+      { name: "get_order_status", description: "Lookup an order.", inputSchema: { type: "object", properties: { order_id: { type: "string" } }, required: ["order_id"] } },
+    ];
+    const wsBridgePreview = buildToolBridgePrompt(sampleWsTools, "auto", {
+      preferLocalToolsStrictly: false,
+      proactiveWorkspaceTools: s.proactiveWorkspaceTools,
+      ...(s.toolBridgeExtraNote ? { extraNote: s.toolBridgeExtraNote } : {}),
+    });
+    const bizBridgePreview = buildToolBridgePrompt(sampleBizTools, "auto", {
+      preferLocalToolsStrictly: false,
+      proactiveWorkspaceTools: s.proactiveWorkspaceTools,
+      ...(s.toolBridgeExtraNote ? { extraNote: s.toolBridgeExtraNote } : {}),
+    });
+    const warmWsReminderPreview = buildWarmTaskToolIndexReminder(sampleWsTools);
+    const oobColdPreview = buildOutOfBandContextPrompt("x".repeat(65_000), "conversation_context_sample.txt", 0, false, undefined, true);
+    const jsonCoexistPreview = [
+      "## Structured JSON Output Requirement",
+      "Output a single valid JSON object directly as plain text without markdown code fences or surrounding commentary.",
+      "Tool coexistence rule: When you need to invoke a client tool first, output only the matching `<tool_call>` block(s); once you have all needed information and are giving the final reply to the user, output only the single valid JSON value above.",
+    ].join("\n");
+    const sanitizerSummary = [
+      `Active mode: ${s.sanitizeClientSystemPrompt}`,
+      "- Strips billing headers (`x-anthropic-billing-header`) & `[structured-output-enforce]`",
+      "- Neutralizes `<system-reminder>` / `<environment_details>` -> `[Context note]`",
+      "- Softens override imperatives (`MUST ALWAYS FOLLOW` -> `Follow these workspace instructions`)",
+      "- Strips 22 bilingual CLI/IDE persona & model-ID self-claims on active tool turns",
+      "- In `whitelist` mode: distills heavy IDE shells to cwd + CLAUDE.md/AGENTS.md/.cursor/rules + ToolSearch",
+    ].join("\n");
+
+    const mkItem = (item: {
+      id: string;
+      category: "editable" | "protocol";
+      titleZh: string;
+      titleEn: string;
+      descZh: string;
+      descEn: string;
+      envKey?: string;
+      customized?: boolean;
+      text: string;
+    }) => ({
+      ...item,
+      bytes: Buffer.byteLength(item.text, "utf8"),
+    });
+
+    const items = [
+      mkItem({
+        id: "cloud_agent",
+        category: "editable",
+        titleZh: "Cloud 默认智能体指令",
+        titleEn: "Cloud Default Agent Instructions",
+        descZh: "Cloud 通道自动创建/绑定 Coding Assistant 时写入 AWS 服务端的高信任指令。",
+        descEn: "High-trust instructions published to AWS Quick's Coding Assistant on the standard Cloud lane.",
+        envKey: "CUSTOM_AGENT_PROMPT",
+        customized: Boolean(s.customAgentPrompt?.trim() && s.customAgentPrompt.trim() !== DEFAULT_CODING_AGENT_INSTRUCTIONS),
+        text: activeAgent,
+      }),
+      mkItem({
+        id: "task_anchor",
+        category: "editable",
+        titleZh: "Opus 5.5 定时锚点指令",
+        titleEn: "Opus 5.5 Scheduled Anchor Prompt",
+        descZh: "Opus 5.5 task_stream 通道的高信任 prompt_override，修改后下次请求自动原地热升级。",
+        descEn: "High-trust prompt_override on the Opus 5.5 scheduled anchor; auto-upgrades in-place on next request.",
+        envKey: "TASK_LANE_ANCHOR_PROMPT",
+        customized: Boolean(s.taskLaneAnchorPrompt?.trim() && s.taskLaneAnchorPrompt.trim() !== TASK_LANE_ANCHOR_PROMPT),
+        text: activeAnchor,
+      }),
+      mkItem({
+        id: "tool_bridge_extra",
+        category: "editable",
+        titleZh: "工具桥接自定义追加偏好",
+        titleEn: "Tool Bridge Extra Preference Note",
+        descZh: "可选追加在工具桥接模板末尾的一句话偏好（最多 600 字），不破坏 `<tool_call>` 解析格式。",
+        descEn: "Optional preference line (up to 600 chars) appended safely after the core tool-bridge protocol.",
+        envKey: "TOOL_BRIDGE_EXTRA_NOTE",
+        customized: Boolean(s.toolBridgeExtraNote?.trim()),
+        text: s.toolBridgeExtraNote?.trim() || "(未设置 / Not set)",
+      }),
+      mkItem({
+        id: "tool_bridge_workspace",
+        category: "protocol",
+        titleZh: "工具桥接模板 · 编程/工作区工具（实时渲染）",
+        titleEn: "Tool Bridge · Workspace / IDE Tools (Live Render)",
+        descZh: "检测到 Bash/Read/Edit/Grep 等本地工作区工具时生成，已联动主动行动力开关与追加偏好。",
+        descEn: "Emitted for local workspace/code toolsets; reflects live proactive-lookup toggle and extra note.",
+        text: wsBridgePreview,
+      }),
+      mkItem({
+        id: "tool_bridge_external",
+        category: "protocol",
+        titleZh: "工具桥接模板 · 外部业务 API 工具（实时渲染）",
+        titleEn: "Tool Bridge · External Business API Tools (Live Render)",
+        descZh: "针对非编程 API 工具（订单/CRM/天气等）自动切换中性外部脚本措辞，不提及本地仓库。",
+        descEn: "Uses neutral external-script wording for non-coding API tools without mentioning local repositories.",
+        text: bizBridgePreview,
+      }),
+      mkItem({
+        id: "warm_task_reminder",
+        category: "protocol",
+        titleZh: "Opus 5.5 热续聊防漂移紧凑索引",
+        titleEn: "Opus 5.5 Warm-Turn Compact Tool Index",
+        descZh: `热续聊中间轮发送的紧凑工具索引（每 ${s.taskLaneToolSpecEvery || "关闭"} 轮或漂移时自动重发完整 Schema）。`,
+        descEn: `Compact tool-name index sent on intermediate warm turns (full schema refreshes every ${s.taskLaneToolSpecEvery || "off"} turns or on drift).`,
+        envKey: "TASK_LANE_TOOL_SPEC_EVERY",
+        text: warmWsReminderPreview,
+      }),
+      mkItem({
+        id: "oob_archive",
+        category: "protocol",
+        titleZh: "超大上下文 OOB 归档引导（带工具）",
+        titleEn: "Oversized Context OOB Archive Header (With Tools)",
+        descZh: "超限历史自动上传云端附件时的引导头；隐藏临时文件名防止模型误调本地 Read 工具。",
+        descEn: "Header used when oversized transcripts offload to cloud attachments; hides temp filename to prevent local Read misfires.",
+        text: oobColdPreview,
+      }),
+      mkItem({
+        id: "json_coexist",
+        category: "protocol",
+        titleZh: "JSON Schema 结构化输出 & 工具共存规则",
+        titleEn: "Structured JSON Output & Tool Coexistence Rule",
+        descZh: "同时传入 tools 与 response_format 时明确优先级：先调工具，最终回复再输出纯 JSON。",
+        descEn: "Disambiguates priority when tools and response_format are both active: emit tool calls first, raw JSON on final reply.",
+        text: jsonCoexistPreview,
+      }),
+      mkItem({
+        id: "sanitizer_rules",
+        category: "protocol",
+        titleZh: "系统提示词防风控清洗规则摘要",
+        titleEn: "System Prompt Anti-Block Sanitizer Summary",
+        descZh: "防 AWS BUILT_IN 审核与 CLI 身份冲突的清洗流水线摘要。",
+        descEn: "Summary of the anti-block and IDE-persona neutralization pipeline.",
+        envKey: "SANITIZE_CLIENT_SYSTEM_PROMPT",
+        text: sanitizerSummary,
+      }),
+    ];
+
+    sendJson(res, 200, {
+      ok: true,
+      totalCount: items.length,
+      settings: {
+        taskLaneToolSpecEvery: s.taskLaneToolSpecEvery,
+        proactiveWorkspaceTools: s.proactiveWorkspaceTools,
+        sanitizeClientSystemPrompt: s.sanitizeClientSystemPrompt,
+      },
+      items,
     });
     return true;
   }

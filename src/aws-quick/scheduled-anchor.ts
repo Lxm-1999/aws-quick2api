@@ -139,6 +139,7 @@ async function createAnchorAgent(
   cred: OAuthCredential,
   proxyUrl: string | undefined,
   name: string,
+  promptOverride: string,
 ): Promise<string | undefined> {
   const frames = await callRpc(cred, proxyUrl, {
     type: "create_agent",
@@ -148,7 +149,7 @@ async function createAnchorAgent(
       enabled: true,
       model: "smart",
       thinking_effort: "off",
-      prompt_override: TASK_LANE_ANCHOR_PROMPT,
+      prompt_override: promptOverride,
       use_memory: false,
       schedule: {
         type: "interval",
@@ -217,6 +218,10 @@ function anchorCacheKey(cred: OAuthCredential): string {
   return `${cred.wsHost}::${cred.clientId}`;
 }
 
+export function clearAllScheduledAnchorCaches(): void {
+  anchorCache.clear();
+}
+
 /**
  * Returns a usable scheduled anchor for this account, creating or repairing one if needed.
  * Cached per (wsHost, clientId); failures are evicted so the next call retries.
@@ -224,12 +229,17 @@ function anchorCacheKey(cred: OAuthCredential): string {
 export async function ensureScheduledAnchor(
   cred: OAuthCredential,
   proxyUrl?: string,
-  opts?: { name?: string; refresh?: boolean },
+  opts?: { name?: string; refresh?: boolean; promptOverride?: string },
 ): Promise<EnsuredScheduledAnchor> {
   const key = anchorCacheKey(cred);
   if (opts?.refresh) anchorCache.delete(key);
   const cached = anchorCache.get(key);
   if (cached) return cached;
+
+  const targetPrompt =
+    opts?.promptOverride?.trim() ||
+    process.env.TASK_LANE_ANCHOR_PROMPT?.trim() ||
+    TASK_LANE_ANCHOR_PROMPT;
 
   const pending = (async (): Promise<EnsuredScheduledAnchor> => {
     const wanted = opts?.name?.trim() || process.env.TASK_LANE_ANCHOR_NAME?.trim() || TASK_LANE_ANCHOR_DEFAULT_NAME;
@@ -241,13 +251,13 @@ export async function ensureScheduledAnchor(
     const chosen = byName ?? legacy;
 
     if (chosen) {
-      const promptMatches = (chosen.promptOverride || "").trim() === TASK_LANE_ANCHOR_PROMPT;
+      const promptMatches = (chosen.promptOverride || "").trim() === targetPrompt;
       const ok = chosen.visible === true && chosen.enabled === true && promptMatches;
       if (ok) return { agentId: chosen.id, name: chosen.name || wanted, created: false, repaired: false };
       const repaired = await updateAnchorAgent(cred, proxyUrl, chosen.id, {
         visible: true,
         enabled: true,
-        prompt_override: TASK_LANE_ANCHOR_PROMPT,
+        prompt_override: targetPrompt,
       });
       if (repaired) {
         return { agentId: chosen.id, name: chosen.name || wanted, created: false, repaired: true };
@@ -259,7 +269,7 @@ export async function ensureScheduledAnchor(
       throw new Error(`scheduled anchor ${chosen.id} exists but could not be made visible/enabled`);
     }
 
-    const createdId = await createAnchorAgent(cred, proxyUrl, wanted);
+    const createdId = await createAnchorAgent(cred, proxyUrl, wanted, targetPrompt);
     if (!createdId) throw new Error("create_agent returned no agent id for the scheduled anchor");
     return { agentId: createdId, name: wanted, created: true, repaired: false };
   })();

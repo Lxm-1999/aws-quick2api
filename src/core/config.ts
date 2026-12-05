@@ -229,6 +229,20 @@ export function loadConfigFromEnv(
     customAgentPrompt: env.CUSTOM_AGENT_PROMPT
       ? env.CUSTOM_AGENT_PROMPT.replace(/\\n/g, "\n").trim() || undefined
       : undefined,
+    taskLaneAnchorPrompt: env.TASK_LANE_ANCHOR_PROMPT
+      ? env.TASK_LANE_ANCHOR_PROMPT.replace(/\\n/g, "\n").trim() || undefined
+      : undefined,
+    taskLaneToolSpecEvery: (() => {
+      const raw = env.TASK_LANE_TOOL_SPEC_EVERY?.trim();
+      if (!raw) return 6;
+      const n = Number.parseInt(raw, 10);
+      if (!Number.isFinite(n)) return 6;
+      return n <= 0 ? 0 : Math.max(1, Math.min(50, n));
+    })(),
+    proactiveWorkspaceTools: parseBoolEnv(env.PROACTIVE_WORKSPACE_TOOLS, true),
+    toolBridgeExtraNote: env.TOOL_BRIDGE_EXTRA_NOTE
+      ? env.TOOL_BRIDGE_EXTRA_NOTE.replace(/\\n/g, "\n").trim().slice(0, 600) || undefined
+      : undefined,
     sanitizeClientSystemPrompt: parseSanitizeClientSystemPromptMode(env.SANITIZE_CLIENT_SYSTEM_PROMPT),
     showRoutedModelInThinking: parseRoutedModelThinkingMode(
       env.SHOW_ROUTED_MODEL_IN_THINKING !== undefined && env.SHOW_ROUTED_MODEL_IN_THINKING !== ""
@@ -344,6 +358,10 @@ export function buildUpdatedPoolEnvContent(
     taskLaneStateful?: boolean;
     autoEnsureCodingAgent?: boolean;
     customAgentPrompt?: string;
+    taskLaneAnchorPrompt?: string;
+    taskLaneToolSpecEvery?: number;
+    proactiveWorkspaceTools?: boolean;
+    toolBridgeExtraNote?: string;
     sanitizeClientSystemPrompt?: SanitizeClientSystemPromptMode;
     showRoutedModelInThinking?: RoutedModelThinkingMode;
   },
@@ -375,6 +393,18 @@ export function buildUpdatedPoolEnvContent(
       : {}),
     ...(typeof state.customAgentPrompt === "string"
       ? { CUSTOM_AGENT_PROMPT: stripEnvNewlines(state.customAgentPrompt.replace(/\r?\n/g, "\\n")) }
+      : {}),
+    ...(typeof state.taskLaneAnchorPrompt === "string"
+      ? { TASK_LANE_ANCHOR_PROMPT: stripEnvNewlines(state.taskLaneAnchorPrompt.replace(/\r?\n/g, "\\n")) }
+      : {}),
+    ...(typeof state.taskLaneToolSpecEvery === "number"
+      ? { TASK_LANE_TOOL_SPEC_EVERY: String(state.taskLaneToolSpecEvery) }
+      : {}),
+    ...(typeof state.proactiveWorkspaceTools === "boolean"
+      ? { PROACTIVE_WORKSPACE_TOOLS: String(state.proactiveWorkspaceTools) }
+      : {}),
+    ...(typeof state.toolBridgeExtraNote === "string"
+      ? { TOOL_BRIDGE_EXTRA_NOTE: stripEnvNewlines(state.toolBridgeExtraNote.replace(/\r?\n/g, "\\n")) }
       : {}),
     ...(typeof state.sanitizeClientSystemPrompt === "string"
       ? { SANITIZE_CLIENT_SYSTEM_PROMPT: state.sanitizeClientSystemPrompt }

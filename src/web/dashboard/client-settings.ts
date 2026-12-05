@@ -18,6 +18,11 @@ export const DASHBOARD_CLIENT_SETTINGS_SCRIPT = `    function setRoutingAutoSave
     function collectRoutingSettingsPayload() {
       const promptVal = (window.__activeCustomAgentPrompt || "").trim();
       const isBuiltInDefault = promptVal === (window.__defaultCustomAgentPrompt || "").trim();
+      const anchorVal = (window.__activeTaskLaneAnchorPrompt || "").trim();
+      const isAnchorDefault = anchorVal === (window.__defaultTaskLaneAnchorPrompt || "").trim();
+      const extraNoteVal = (window.__activeToolBridgeExtraNote || "").trim();
+      const rawSpecEvery = Number($("cfgTaskLaneToolSpecEvery") ? $("cfgTaskLaneToolSpecEvery").value : 6);
+      const specEvery = Number.isFinite(rawSpecEvery) ? Math.max(0, Math.min(50, Math.trunc(rawSpecEvery))) : 6;
       const rawTtl = Number($("cfgAffinityTtl") ? $("cfgAffinityTtl").value : 3600);
       const ttlSeconds = Number.isFinite(rawTtl) ? Math.max(60, Math.min(86400, Math.round(rawTtl))) : 3600;
       return {
@@ -30,6 +35,10 @@ export const DASHBOARD_CLIENT_SETTINGS_SCRIPT = `    function setRoutingAutoSave
         taskLaneStateful: $("cfgTaskLaneStateful") ? $("cfgTaskLaneStateful").checked : true,
         autoEnsureCodingAgent: $("cfgAutoEnsureCodingAgent") ? $("cfgAutoEnsureCodingAgent").checked : true,
         customAgentPrompt: isBuiltInDefault ? "" : promptVal,
+        taskLaneAnchorPrompt: isAnchorDefault ? "" : anchorVal,
+        taskLaneToolSpecEvery: specEvery,
+        proactiveWorkspaceTools: $("cfgProactiveWorkspaceTools") ? $("cfgProactiveWorkspaceTools").checked : true,
+        toolBridgeExtraNote: extraNoteVal,
         showRoutedModelInThinking: $("cfgShowRoutedModel") ? $("cfgShowRoutedModel").value : "true",
         sanitizeClientSystemPrompt: $("cfgSanitizeClientSystemPrompt") ? $("cfgSanitizeClientSystemPrompt").value : "false"
       };
@@ -122,32 +131,53 @@ export const DASHBOARD_CLIENT_SETTINGS_SCRIPT = `    function setRoutingAutoSave
     if ($("cfgAutoEnsureCodingAgent")) {
       $("cfgAutoEnsureCodingAgent").onchange = () => void saveRoutingSettingsNow(tr("自动编程助手策略已自动保存。", "Coding assistant policy saved."));
     }
+    if ($("cfgTaskLaneToolSpecEvery")) {
+      $("cfgTaskLaneToolSpecEvery").onchange = () => void saveRoutingSettingsNow(tr("长对话工具防漂移周期已自动保存。", "Long-thread tool refresh interval saved."));
+    }
+    if ($("cfgProactiveWorkspaceTools")) {
+      $("cfgProactiveWorkspaceTools").onchange = () => void saveRoutingSettingsNow(
+        $("cfgProactiveWorkspaceTools").checked
+          ? tr("已开启工作区工具主动行动力提示。", "Proactive workspace tool lookup enabled.")
+          : tr("已关闭工作区工具主动行动力提示。", "Proactive workspace tool lookup disabled.")
+      );
+    }
     if ($("cfgShowRoutedModel")) {
       $("cfgShowRoutedModel").onchange = () => void saveRoutingSettingsNow(tr("思考顶部模型标注策略已自动保存。", "Thinking header model display saved."));
     }
 
+    window.__syncPromptStrategySummary = () => {
+      const el = $("promptStrategySummary");
+      if (!el) return;
+      const agentOn = $("cfgAutoEnsureCodingAgent") ? $("cfgAutoEnsureCodingAgent").checked : true;
+      const hasCustomAgent = Boolean(window.__activeCustomAgentPrompt && window.__activeCustomAgentPrompt.trim() && window.__activeCustomAgentPrompt.trim() !== (window.__defaultCustomAgentPrompt || "").trim());
+      const agentTxt = !agentOn ? tr("助手关", "Agent Off") : hasCustomAgent ? tr("自定义助手", "Custom Agent") : tr("默认助手", "Default Agent");
+      const hasCustomAnchor = Boolean(window.__activeTaskLaneAnchorPrompt && window.__activeTaskLaneAnchorPrompt.trim() && window.__activeTaskLaneAnchorPrompt.trim() !== (window.__defaultTaskLaneAnchorPrompt || "").trim());
+      const anchorTxt = hasCustomAnchor ? tr("自定义锚点", "Custom Anchor") : tr("默认锚点", "Default Anchor");
+      const specEvery = $("cfgTaskLaneToolSpecEvery") ? (parseInt($("cfgTaskLaneToolSpecEvery").value, 10) || 0) : 6;
+      const specTxt = specEvery > 0 ? tr(specEvery + " 轮防漂移", "Refresh/" + specEvery + "t") : tr("定期重发关", "Periodic Off");
+      const proOn = $("cfgProactiveWorkspaceTools") ? $("cfgProactiveWorkspaceTools").checked : true;
+      const proTxt = proOn ? tr("主动查项目", "Proactive Lookup") : tr("主动提示关", "Proactive Off");
+      const hasExtra = Boolean(window.__activeToolBridgeExtraNote && window.__activeToolBridgeExtraNote.trim());
+      el.textContent = [agentTxt, anchorTxt, specTxt, proTxt].concat(hasExtra ? [tr("含追加备注", "+Extra Note")] : []).join(" · ");
+    };
+
     window.__syncAdvRoutingSummary = () => {
       const el = $("advRoutingSummary");
-      if (!el) return;
-      const lb = $("cfgLbStrategy") ? $("cfgLbStrategy").value : "quota-aware";
-      const lbTxt = lb === "least-busy"
-        ? tr("空闲优先", "Least Busy")
-        : lb === "round-robin"
-          ? tr("均匀轮询", "Round Robin")
-          : tr("按余量分配", "Quota-Aware");
-      const affOn = $("cfgAffinityEnabled") ? $("cfgAffinityEnabled").checked : true;
-      const ttl = $("cfgAffinityTtl") ? (parseInt($("cfgAffinityTtl").value, 10) || 3600) : 3600;
-      const affTxt = affOn ? tr("粘性 " + ttl + "s", "Sticky " + ttl + "s") : tr("粘性关", "Sticky Off");
-      const autoDis = $("cfgAutoDisable") ? $("cfgAutoDisable").checked : true;
-      const disTxt = autoDis ? tr("自动熔断", "Auto-Failover") : tr("熔断关", "Failover Off");
-      const agentOn = $("cfgAutoEnsureCodingAgent") ? $("cfgAutoEnsureCodingAgent").checked : true;
-      const hasCustom = Boolean(window.__activeCustomAgentPrompt && window.__activeCustomAgentPrompt.trim());
-      const agentTxt = !agentOn
-        ? tr("助手关", "Agent Off")
-        : hasCustom
-          ? tr("自定义助手", "Custom Agent")
-          : tr("默认助手", "Default Agent");
-      el.textContent = [lbTxt, affTxt, disTxt, agentTxt].join(" · ");
+      if (el) {
+        const lb = $("cfgLbStrategy") ? $("cfgLbStrategy").value : "quota-aware";
+        const lbTxt = lb === "least-busy"
+          ? tr("空闲优先", "Least Busy")
+          : lb === "round-robin"
+            ? tr("均匀轮询", "Round Robin")
+            : tr("按余量分配", "Quota-Aware");
+        const affOn = $("cfgAffinityEnabled") ? $("cfgAffinityEnabled").checked : true;
+        const ttl = $("cfgAffinityTtl") ? (parseInt($("cfgAffinityTtl").value, 10) || 3600) : 3600;
+        const affTxt = affOn ? tr("粘性 " + ttl + "s", "Sticky " + ttl + "s") : tr("粘性关", "Sticky Off");
+        const autoDis = $("cfgAutoDisable") ? $("cfgAutoDisable").checked : true;
+        const disTxt = autoDis ? tr("自动熔断", "Auto-Failover") : tr("熔断关", "Failover Off");
+        el.textContent = [lbTxt, affTxt, disTxt].join(" · ");
+      }
+      if (typeof window.__syncPromptStrategySummary === "function") window.__syncPromptStrategySummary();
       if (typeof window.__syncResetRoutingBtn === "function") window.__syncResetRoutingBtn();
     };
     window.__syncResetRoutingBtn = () => {
@@ -163,6 +193,10 @@ export const DASHBOARD_CLIENT_SETTINGS_SCRIPT = `    function setRoutingAutoSave
         cur.incognitoMode !== true ||
         cur.autoEnsureCodingAgent !== true ||
         Boolean(cur.customAgentPrompt && cur.customAgentPrompt.trim()) ||
+        Boolean(cur.taskLaneAnchorPrompt && cur.taskLaneAnchorPrompt.trim()) ||
+        Number(cur.taskLaneToolSpecEvery) !== 6 ||
+        cur.proactiveWorkspaceTools !== true ||
+        Boolean(cur.toolBridgeExtraNote && cur.toolBridgeExtraNote.trim()) ||
         (cur.showRoutedModelInThinking || "true") !== "true" ||
         (cur.sanitizeClientSystemPrompt || "false") !== "false" ||
         (hasTaskLane && (cur.taskLaneEnabled === true || cur.taskLaneStateful === false));
@@ -195,12 +229,25 @@ export const DASHBOARD_CLIENT_SETTINGS_SCRIPT = `    function setRoutingAutoSave
         }
         if ($("cfgAutoEnsureCodingAgent")) $("cfgAutoEnsureCodingAgent").checked = true;
         window.__activeCustomAgentPrompt = "";
+        window.__activeTaskLaneAnchorPrompt = "";
+        window.__activeToolBridgeExtraNote = "";
+        if ($("cfgTaskLaneToolSpecEvery")) { $("cfgTaskLaneToolSpecEvery").value = "6"; syncSelectUi($("cfgTaskLaneToolSpecEvery")); }
+        if ($("cfgProactiveWorkspaceTools")) $("cfgProactiveWorkspaceTools").checked = true;
         if ($("cfgShowRoutedModel")) { $("cfgShowRoutedModel").value = "true"; syncSelectUi($("cfgShowRoutedModel")); }
         if ($("cfgSanitizeClientSystemPrompt")) { $("cfgSanitizeClientSystemPrompt").value = "false"; syncSelectUi($("cfgSanitizeClientSystemPrompt")); }
         if (typeof window.__syncPromptUiState === "function") window.__syncPromptUiState();
         if (typeof window.__syncAdvRoutingSummary === "function") window.__syncAdvRoutingSummary();
         await saveRoutingSettingsNow(tr("已恢复本面板默认设置并自动保存。", "Routing & policy settings restored to defaults."));
         if (typeof loadModelsCatalog === "function") void loadModelsCatalog(false);
+      };
+    }
+    if ($("promptStrategyToggleBtn") && $("promptStrategyBox")) {
+      $("promptStrategyToggleBtn").onclick = () => {
+        const isOpen = $("promptStrategyBox").classList.toggle("open");
+        $("promptStrategyToggleBtn").setAttribute("aria-expanded", isOpen ? "true" : "false");
+        if (isOpen && $("cfgTaskLaneToolSpecEvery") && typeof syncSelectUi === "function") {
+          syncSelectUi($("cfgTaskLaneToolSpecEvery"));
+        }
       };
     }
     if ($("advRoutingToggleBtn") && $("advRoutingBox")) {
@@ -243,28 +290,63 @@ export const DASHBOARD_CLIENT_SETTINGS_SCRIPT = `    function setRoutingAutoSave
 
     window.__syncPromptUiState = () => {
       window.__syncSanitizeModeHint();
+      if (typeof window.__syncPromptStrategySummary === "function") window.__syncPromptStrategySummary();
       if (typeof window.__syncResetRoutingBtn === "function") window.__syncResetRoutingBtn();
       const hasCustomAgent = !!(window.__activeCustomAgentPrompt && window.__activeCustomAgentPrompt.trim() && window.__activeCustomAgentPrompt.trim() !== (window.__defaultCustomAgentPrompt || "").trim());
       if ($("agentPromptStateBadge")) {
         $("agentPromptStateBadge").textContent = hasCustomAgent ? tr("已自定义", "Custom") : tr("默认模板", "Default");
       }
+      const hasCustomAnchor = !!(window.__activeTaskLaneAnchorPrompt && window.__activeTaskLaneAnchorPrompt.trim() && window.__activeTaskLaneAnchorPrompt.trim() !== (window.__defaultTaskLaneAnchorPrompt || "").trim());
+      if ($("anchorPromptStateBadge")) {
+        $("anchorPromptStateBadge").textContent = hasCustomAnchor ? tr("已自定义", "Custom") : tr("默认模板", "Default");
+      }
+      const hasExtraNote = !!(window.__activeToolBridgeExtraNote && window.__activeToolBridgeExtraNote.trim());
+      if ($("extraNoteStateBadge")) {
+        $("extraNoteStateBadge").textContent = hasExtraNote ? tr("已设置", "Set") : tr("未设置", "Unset");
+      }
     };
 
-    function openPromptEditor() {
-      const defVal = window.__defaultCustomAgentPrompt || "";
-      const curVal = window.__activeCustomAgentPrompt || "";
-      $("promptEditorTitle").textContent = tr("编辑极简编程 Agent 默认模板", "Edit Coding Agent Default Prompt");
-      $("promptEditorDesc").textContent = tr(
-        "新建或自动创建自定义 Agent 时写入的默认指令（留空或恢复默认将使用内置模板）。",
-        "Default instruction written when creating a new Coding Agent (blank or reset uses built-in)."
-      );
-      $("promptEditorTextarea").value = curVal.trim() || defVal;
+    let activePromptEditorMode = "agent";
+    function openPromptEditor(mode) {
+      activePromptEditorMode = mode || "agent";
+      if (activePromptEditorMode === "anchor") {
+        const defVal = window.__defaultTaskLaneAnchorPrompt || "";
+        const curVal = window.__activeTaskLaneAnchorPrompt || "";
+        $("promptEditorTitle").textContent = tr("编辑 Opus 5.5 定时锚点指令", "Edit Opus 5.5 Anchor Prompt");
+        $("promptEditorDesc").textContent = tr(
+          "写入 Opus 5.5 定时锚点（q2a-opus-anchor）的高信任 prompt_override；建议保留 <tool_call> 授权与定时触发回 OK（留空或恢复默认将使用内置模板）。",
+          "High-trust prompt_override for the Opus 5.5 scheduled anchor; keep <tool_call> authorization and schedule OK reply (blank or reset uses built-in)."
+        );
+        $("promptEditorTextarea").placeholder = "";
+        $("promptEditorTextarea").value = curVal.trim() || defVal;
+      } else if (activePromptEditorMode === "extra") {
+        const curVal = window.__activeToolBridgeExtraNote || "";
+        $("promptEditorTitle").textContent = tr("编辑工具桥接自定义追加偏好", "Edit Tool Bridge Extra Note");
+        $("promptEditorDesc").textContent = tr(
+          "可选追加在工具桥接模板末尾的一句话偏好（最多 600 字，留空则不追加），绝不覆盖核心 <tool_call> 解析协议。",
+          "Optional preference line (up to 600 chars, blank disables) appended safely after the core <tool_call> protocol."
+        );
+        $("promptEditorTextarea").placeholder = tr("例如：回答最终总结时优先使用中文。", "Example: Prefer concise Chinese summaries in final answers.");
+        $("promptEditorTextarea").value = curVal;
+      } else {
+        const defVal = window.__defaultCustomAgentPrompt || "";
+        const curVal = window.__activeCustomAgentPrompt || "";
+        $("promptEditorTitle").textContent = tr("编辑 Cloud 默认智能体指令", "Edit Cloud Default Agent Prompt");
+        $("promptEditorDesc").textContent = tr(
+          "新建或批量同步 Cloud 默认助手时写入的指令（留空或恢复默认将使用内置模板）。",
+          "Default instruction written when creating or syncing Cloud default agents (blank or reset uses built-in)."
+        );
+        $("promptEditorTextarea").placeholder = "";
+        $("promptEditorTextarea").value = curVal.trim() || defVal;
+      }
       $("promptEditorModal").classList.add("open");
     }
     function closePromptEditor() {
       $("promptEditorModal").classList.remove("open");
     }
-    if ($("editAgentPromptBtn")) $("editAgentPromptBtn").onclick = () => openPromptEditor();
+    if ($("editAgentPromptBtn")) $("editAgentPromptBtn").onclick = () => openPromptEditor("agent");
+    if ($("editAnchorPromptBtn")) $("editAnchorPromptBtn").onclick = () => openPromptEditor("anchor");
+    if ($("editExtraNoteBtn")) $("editExtraNoteBtn").onclick = () => openPromptEditor("extra");
     if ($("promptEditorCloseBtn")) $("promptEditorCloseBtn").onclick = closePromptEditor;
     if ($("promptEditorCancelBtn")) $("promptEditorCancelBtn").onclick = closePromptEditor;
     if ($("promptEditorModal")) {
@@ -272,25 +354,134 @@ export const DASHBOARD_CLIENT_SETTINGS_SCRIPT = `    function setRoutingAutoSave
     }
     if ($("promptEditorResetBtn")) {
       $("promptEditorResetBtn").onclick = () => {
-        $("promptEditorTextarea").value = window.__defaultCustomAgentPrompt || "";
+        if (activePromptEditorMode === "anchor") {
+          $("promptEditorTextarea").value = window.__defaultTaskLaneAnchorPrompt || "";
+        } else if (activePromptEditorMode === "extra") {
+          $("promptEditorTextarea").value = "";
+        } else {
+          $("promptEditorTextarea").value = window.__defaultCustomAgentPrompt || "";
+        }
       };
     }
     if ($("promptEditorSaveBtn")) {
       $("promptEditorSaveBtn").onclick = async () => {
         const val = $("promptEditorTextarea").value.trim();
-        const defVal = (window.__defaultCustomAgentPrompt || "").trim();
-        const normalized = val === defVal ? "" : val;
+        let bodyPatch = {};
+        if (activePromptEditorMode === "anchor") {
+          const defVal = (window.__defaultTaskLaneAnchorPrompt || "").trim();
+          const normalized = val === defVal ? "" : val;
+          bodyPatch = { taskLaneAnchorPrompt: normalized };
+        } else if (activePromptEditorMode === "extra") {
+          bodyPatch = { toolBridgeExtraNote: val.slice(0, 600) };
+        } else {
+          const defVal = (window.__defaultCustomAgentPrompt || "").trim();
+          const normalized = val === defVal ? "" : val;
+          bodyPatch = { customAgentPrompt: normalized };
+        }
         try {
-          const res = await api("/v1/admin/settings", { method: "POST", body: JSON.stringify({ customAgentPrompt: normalized }) });
+          const res = await api("/v1/admin/settings", { method: "POST", body: JSON.stringify(bodyPatch) });
           if (lastConsoleData && res && res.settings) lastConsoleData.settings = res.settings;
-          window.__activeCustomAgentPrompt = normalized;
+          if (activePromptEditorMode === "anchor") {
+            window.__activeTaskLaneAnchorPrompt = bodyPatch.taskLaneAnchorPrompt || "";
+          } else if (activePromptEditorMode === "extra") {
+            window.__activeToolBridgeExtraNote = bodyPatch.toolBridgeExtraNote || "";
+          } else {
+            window.__activeCustomAgentPrompt = bodyPatch.customAgentPrompt || "";
+          }
           window.__syncPromptUiState();
           if (typeof window.__syncAdvRoutingSummary === "function") window.__syncAdvRoutingSummary();
           closePromptEditor();
           setRoutingAutoSaveState("saved", tr("已自动保存", "Auto-saved"));
-          notify(tr("提示词模板已保存并热生效。", "Prompt template saved and applied."));
+          notify(tr("提示词配置已保存并热生效。", "Prompt setting saved and hot-applied."));
         } catch (e) { notify(e.message, true); }
       };
+    }
+
+    let promptInspectorItemsCache = [];
+    let promptInspectorCat = "all";
+    function renderPromptInspectorList() {
+      const listEl = $("promptInspectorList");
+      const cntEl = $("promptInspectorCount");
+      if (!listEl) return;
+      const filtered = promptInspectorCat === "all"
+        ? promptInspectorItemsCache
+        : promptInspectorItemsCache.filter((it) => it.category === promptInspectorCat);
+      if (cntEl) {
+        cntEl.textContent = tr("共 " + filtered.length + " 组提示词", filtered.length + " prompt groups");
+      }
+      if (!filtered.length) {
+        listEl.innerHTML = '<div style="padding:18px;text-align:center;color:var(--fg-muted);font-size:12px;">' + esc(tr("暂无匹配的提示词条目", "No matching prompt entries")) + '</div>';
+        return;
+      }
+      listEl.innerHTML = filtered.map((it, idx) => {
+        const title = uiLang === "en" ? (it.titleEn || it.titleZh) : it.titleZh;
+        const desc = uiLang === "en" ? (it.descEn || it.descZh) : it.descZh;
+        const catTag = it.category === "editable"
+          ? (it.customized ? '<span class="tag ok">' + esc(tr("已自定义", "Custom")) + '</span>' : '<span class="tag">' + esc(tr("可热改 · 默认", "Editable · Default")) + '</span>')
+          : '<span class="tag">' + esc(tr("协议内置只读", "Built-In Read-Only")) + '</span>';
+        const envChip = it.envKey ? '<code class="env-chip">' + esc(it.envKey) + '</code>' : '';
+        return '<div class="prompt-insp-card">' +
+          '<div class="prompt-insp-hdr">' +
+            '<div>' +
+              '<div class="prompt-insp-title">' + esc(title) + envChip + '</div>' +
+              '<div class="prompt-insp-desc">' + esc(desc) + '</div>' +
+            '</div>' +
+            '<div class="prompt-insp-actions">' +
+              catTag +
+              '<span class="tag mono">' + esc(String(it.bytes || 0)) + ' B</span>' +
+              '<button type="button" class="btn-xs" data-pinsp-copy="' + idx + '">' + esc(tr("复制", "Copy")) + '</button>' +
+            '</div>' +
+          '</div>' +
+          '<pre class="prompt-insp-pre mono">' + esc(it.text || "") + '</pre>' +
+        '</div>';
+      }).join("");
+      listEl.querySelectorAll("[data-pinsp-copy]").forEach((btn) => {
+        btn.onclick = () => {
+          const i = Number(btn.getAttribute("data-pinsp-copy"));
+          const item = filtered[i];
+          if (item && item.text) copyText(item.text, tr("已复制提示词全文。", "Prompt text copied."));
+        };
+      });
+    }
+    async function openPromptInspector() {
+      const modal = $("promptInspectorModal");
+      const listEl = $("promptInspectorList");
+      if (!modal || !listEl) return;
+      promptInspectorCat = "all";
+      if ($("promptInspectorFilters")) {
+        $("promptInspectorFilters").querySelectorAll("[data-pinsp-cat]").forEach((b) => {
+          b.classList.toggle("btn-solid", b.getAttribute("data-pinsp-cat") === "all");
+        });
+      }
+      listEl.innerHTML = '<div style="padding:20px;text-align:center;color:var(--fg-muted);font-size:12px;">' + esc(tr("加载中...", "Loading...")) + '</div>';
+      modal.classList.add("open");
+      try {
+        const res = await api("/v1/admin/prompts");
+        promptInspectorItemsCache = Array.isArray(res && res.items) ? res.items : [];
+        renderPromptInspectorList();
+      } catch (e) {
+        listEl.innerHTML = '<div style="padding:18px;text-align:center;color:var(--danger);font-size:12px;">' + esc(e.message || tr("加载失败", "Failed to load")) + '</div>';
+      }
+    }
+    function closePromptInspector() {
+      if ($("promptInspectorModal")) $("promptInspectorModal").classList.remove("open");
+    }
+    if ($("openPromptInspectorBtn")) $("openPromptInspectorBtn").onclick = () => void openPromptInspector();
+    if ($("promptInspectorCloseBtn")) $("promptInspectorCloseBtn").onclick = closePromptInspector;
+    if ($("promptInspectorDoneBtn")) $("promptInspectorDoneBtn").onclick = closePromptInspector;
+    if ($("promptInspectorModal")) {
+      $("promptInspectorModal").onclick = (e) => { if (e.target === $("promptInspectorModal")) closePromptInspector(); };
+    }
+    if ($("promptInspectorFilters")) {
+      $("promptInspectorFilters").querySelectorAll("[data-pinsp-cat]").forEach((b) => {
+        b.onclick = () => {
+          promptInspectorCat = b.getAttribute("data-pinsp-cat") || "all";
+          $("promptInspectorFilters").querySelectorAll("[data-pinsp-cat]").forEach((x) => {
+            x.classList.toggle("btn-solid", x === b);
+          });
+          renderPromptInspectorList();
+        };
+      });
     }
 
     if ($("cfgSanitizeClientSystemPrompt")) {

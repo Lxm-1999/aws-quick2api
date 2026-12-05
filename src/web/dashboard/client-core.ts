@@ -1108,6 +1108,24 @@ export const DASHBOARD_CLIENT_CORE_SCRIPT = `    function applyTheme(t) {
       if ($("cfgAutoEnsureCodingAgent")) $("cfgAutoEnsureCodingAgent").checked = settings.autoEnsureCodingAgent !== false;
       window.__defaultCustomAgentPrompt = settings.defaultCustomAgentPrompt || "";
       window.__activeCustomAgentPrompt = settings.customAgentPrompt || "";
+      window.__defaultTaskLaneAnchorPrompt = settings.defaultTaskLaneAnchorPrompt || "";
+      window.__activeTaskLaneAnchorPrompt = settings.taskLaneAnchorPrompt || "";
+      window.__activeToolBridgeExtraNote = settings.toolBridgeExtraNote || "";
+      if ($("cfgTaskLaneToolSpecEvery")) {
+        const specVal = typeof settings.taskLaneToolSpecEvery === "number" ? String(settings.taskLaneToolSpecEvery) : "6";
+        const sel = $("cfgTaskLaneToolSpecEvery");
+        if (!Array.from(sel.options).some((o) => o.value === specVal)) {
+          const opt = document.createElement("option");
+          opt.value = specVal;
+          opt.textContent = specVal === "0" ? tr("关闭定期重发（仅漂移时补发）", "Periodic Off (Drift Only)") : tr("每 " + specVal + " 轮重发", "Every " + specVal + " Turns");
+          sel.appendChild(opt);
+        }
+        sel.value = specVal;
+        syncSelectUi(sel);
+      }
+      if ($("cfgProactiveWorkspaceTools")) {
+        $("cfgProactiveWorkspaceTools").checked = settings.proactiveWorkspaceTools !== false;
+      }
       if ($("cfgShowRoutedModel")) {
         $("cfgShowRoutedModel").value = settings.showRoutedModelInThinking || "true";
         syncSelectUi($("cfgShowRoutedModel"));

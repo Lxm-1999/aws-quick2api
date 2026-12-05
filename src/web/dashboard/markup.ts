@@ -626,14 +626,86 @@ export const DASHBOARD_MARKUP = `
             </div>
           </div>
 
+          <div class="panel-box adv-collapse-box" id="promptStrategyBox">
+            <button type="button" class="adv-collapse-hdr" id="promptStrategyToggleBtn" aria-expanded="false" aria-controls="promptStrategyBody">
+              <span class="adv-collapse-left">
+                <svg class="adv-collapse-chev" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="9 6 15 12 9 18"/></svg>
+                <span class="adv-collapse-title">提示词与工具策略</span>
+                <span class="adv-collapse-count">5 项</span>
+              </span>
+              <span class="adv-collapse-summary" id="promptStrategySummary">默认助手 · 默认锚点 · 6 轮防漂移 · 主动查项目</span>
+            </button>
+            <div class="adv-collapse-body" id="promptStrategyBody">
+              <div class="setting-row">
+                <div class="setting-info">
+                  <h3>Cloud 默认智能体指令 <code class="env-chip" title="对应 .env 配置项">CUSTOM_AGENT_PROMPT</code></h3>
+                  <p>首次使用新账号时自动创建并绑定轻量助手；编辑后可在「凭证与额度池」一键同步发布。</p>
+                </div>
+                <div style="display:flex;align-items:center;gap:8px;flex-shrink:0;">
+                  <span id="agentPromptStateBadge" class="tag">默认模板</span>
+                  <button type="button" class="btn-xs" id="editAgentPromptBtn">编辑模板</button>
+                  <label class="switch"><input type="checkbox" id="cfgAutoEnsureCodingAgent" checked aria-label="自动配置编程专用助手" /><span class="slider"></span></label>
+                </div>
+              </div>
+
+              <div class="setting-row">
+                <div class="setting-info">
+                  <h3>Opus 5.5 定时锚点指令 <code class="env-chip" title="对应 .env 配置项">TASK_LANE_ANCHOR_PROMPT</code></h3>
+                  <p>Opus 5.5 任务通道高信任锚点指令；修改保存后下次请求自动原地热升级。</p>
+                </div>
+                <div style="display:flex;align-items:center;gap:8px;flex-shrink:0;">
+                  <span id="anchorPromptStateBadge" class="tag">默认模板</span>
+                  <button type="button" class="btn-xs" id="editAnchorPromptBtn">编辑模板</button>
+                </div>
+              </div>
+
+              <div class="setting-row">
+                <div class="setting-info">
+                  <h3>Opus 5.5 长对话工具防漂移周期 <code class="env-chip" title="对应 .env 配置项">TASK_LANE_TOOL_SPEC_EVERY</code></h3>
+                  <p>热续聊每隔指定轮次（或检测到漂移/拒答时）自动重发完整工具表，防止超长会话失忆。</p>
+                </div>
+                <select id="cfgTaskLaneToolSpecEvery" style="width:276px;min-width:276px;flex-shrink:0;" aria-label="Opus 5.5 长对话工具防漂移周期">
+                  <option value="6">每 6 轮重发（默认 · 推荐）</option>
+                  <option value="4">每 4 轮重发（高频工具场景）</option>
+                  <option value="10">每 10 轮重发（更省输入）</option>
+                  <option value="0">关闭定期重发（仅漂移时补发）</option>
+                </select>
+              </div>
+
+              <div class="setting-row">
+                <div class="setting-info">
+                  <h3>工作区工具主动行动力提示 <code class="env-chip" title="对应 .env 配置项">PROACTIVE_WORKSPACE_TOOLS</code></h3>
+                  <p>仅对含 Bash/Read/Edit 等本地工作区工具的请求生效，引导优先查目录并直接用工具改文件。</p>
+                </div>
+                <label class="switch"><input type="checkbox" id="cfgProactiveWorkspaceTools" checked aria-label="工作区工具主动行动力提示" /><span class="slider"></span></label>
+              </div>
+
+              <div class="setting-row">
+                <div class="setting-info">
+                  <h3>工具桥接自定义追加偏好 <code class="env-chip" title="对应 .env 配置项">TOOL_BRIDGE_EXTRA_NOTE</code></h3>
+                  <p>可选在工具桥接模板末尾追加一句自定义偏好（最多 600 字），不破坏核心解析协议。</p>
+                </div>
+                <div style="display:flex;align-items:center;gap:8px;flex-shrink:0;">
+                  <span id="extraNoteStateBadge" class="tag">未设置</span>
+                  <button type="button" class="btn-xs" id="editExtraNoteBtn">编辑备注</button>
+                </div>
+              </div>
+
+              <div class="prompt-policy-foot">
+                <span class="prompt-policy-foot-text">底层协议模板受解析器与防风控约束保护，可随时只读查看实时生效全文与字节数。</span>
+                <button type="button" class="btn-xs" id="openPromptInspectorBtn">查看内置提示词全景</button>
+              </div>
+            </div>
+          </div>
+
           <div class="panel-box adv-collapse-box" id="advRoutingBox">
             <button type="button" class="adv-collapse-hdr" id="advRoutingToggleBtn" aria-expanded="false" aria-controls="advRoutingBody">
               <span class="adv-collapse-left">
                 <svg class="adv-collapse-chev" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="9 6 15 12 9 18"/></svg>
-                <span class="adv-collapse-title">高级调度与助手配置</span>
-                <span class="adv-collapse-count">4 项</span>
+                <span class="adv-collapse-title">高级调度配置</span>
+                <span class="adv-collapse-count">3 项</span>
               </span>
-              <span class="adv-collapse-summary" id="advRoutingSummary">按余量分配 · 粘性 3600s · 自动熔断 · 默认助手</span>
+              <span class="adv-collapse-summary" id="advRoutingSummary">按余量分配 · 粘性 3600s · 自动熔断</span>
             </button>
             <div class="adv-collapse-body" id="advRoutingBody">
               <div class="setting-row">
@@ -666,18 +738,6 @@ export const DASHBOARD_MARKUP = `
                   <p>遇到耗尽或登录过期的账号时无感切换并自动暂停，待额度重置后自动恢复。</p>
                 </div>
                 <label class="switch"><input type="checkbox" id="cfgAutoDisable" aria-label="自动熔断故障账号" /><span class="slider"></span></label>
-              </div>
-
-              <div class="setting-row">
-                <div class="setting-info">
-                  <h3>自动配置编程专用助手 <code class="env-chip" title="对应 .env 配置项">AUTO_ENSURE_CODING_AGENT</code></h3>
-                  <p>首次使用新账号时自动创建并绑定轻量编程助手，提升代码与工具稳定性。</p>
-                </div>
-                <div style="display:flex;align-items:center;gap:8px;flex-shrink:0;">
-                  <span id="agentPromptStateBadge" class="tag">默认模板</span>
-                  <button type="button" class="btn-xs" id="editAgentPromptBtn">编辑模板</button>
-                  <label class="switch"><input type="checkbox" id="cfgAutoEnsureCodingAgent" checked aria-label="自动配置编程专用助手" /><span class="slider"></span></label>
-                </div>
               </div>
             </div>
           </div>
@@ -940,6 +1000,33 @@ export const DASHBOARD_MARKUP = `
       <div class="modal-foot">
         <button type="button" id="syncAgentCancelBtn">取消</button>
         <button type="button" class="btn-solid" id="syncAgentConfirmBtn">开始同步并发布</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Read-Only Built-In Prompt Inspector Modal -->
+  <div class="modal-mask" id="promptInspectorModal" role="dialog" aria-modal="true" aria-labelledby="promptInspectorTitle" style="z-index:74;">
+    <div class="modal-card" style="max-width: 780px;">
+      <div class="panel-hdr" style="flex-shrink:0;">
+        <div>
+          <h2 id="promptInspectorTitle">内置提示词全景检查器（只读）</h2>
+          <p id="promptInspectorSubtitle">实时展示当前网关发往 AWS 上游的全部生效提示词与协议模板</p>
+        </div>
+        <button class="btn-xs btn-ghost" id="promptInspectorCloseBtn" type="button" aria-label="关闭">✕</button>
+      </div>
+      <div class="modal-body" style="gap:10px;">
+        <div class="prompt-insp-toolbar">
+          <div class="prompt-insp-pills" id="promptInspectorFilters">
+            <button type="button" class="btn-xs btn-solid" data-pinsp-cat="all">全部</button>
+            <button type="button" class="btn-xs" data-pinsp-cat="editable">可热改配置</button>
+            <button type="button" class="btn-xs" data-pinsp-cat="protocol">协议内置（只读）</button>
+          </div>
+          <span class="mono" id="promptInspectorCount" style="font-size:11.5px;color:var(--fg-muted);">—</span>
+        </div>
+        <div class="prompt-insp-list" id="promptInspectorList"></div>
+      </div>
+      <div class="modal-foot">
+        <button type="button" id="promptInspectorDoneBtn">关闭</button>
       </div>
     </div>
   </div>

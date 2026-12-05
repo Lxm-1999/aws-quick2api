@@ -199,6 +199,14 @@ export interface GatewayConfig {
   autoEnsureCodingAgent?: boolean;
   /** Optional default instructions template used when auto-creating custom agents (`CUSTOM_AGENT_PROMPT`). */
   customAgentPrompt?: string;
+  /** Optional Opus 5.5 scheduled-anchor `prompt_override` (`TASK_LANE_ANCHOR_PROMPT`; blank uses built-in default). */
+  taskLaneAnchorPrompt?: string;
+  /** Periodic full tool-schema refresh interval on stateful Opus 5.5 threads (`TASK_LANE_TOOL_SPEC_EVERY`, default 6, 0 disables). */
+  taskLaneToolSpecEvery?: number;
+  /** Proactive workspace project/file lookup nudge on workspace auto tool turns (`PROACTIVE_WORKSPACE_TOOLS`, default true). */
+  proactiveWorkspaceTools?: boolean;
+  /** Optional short extra preference note appended safely to `buildToolBridgePrompt` (`TOOL_BRIDGE_EXTRA_NOTE`, max 600 chars). */
+  toolBridgeExtraNote?: string;
   /** Optional client `systemPrompt` handling (`SANITIZE_CLIENT_SYSTEM_PROMPT`, default `"false"`): `"false"` = verbatim passthrough on plain chat + minimal conflicting CLI/IDE identity removal on tool turns, `"true"` = soften IDE anti-bypass wrappers & fold high-risk skill descriptions while preserving rules, `"whitelist"` = extract ONLY workspace env (`cwd`/platform) + user project rules (`CLAUDE.md`/`AGENTS.md`/`.cursor/rules`) + `ToolSearch` index from heavy coding IDE/CLI wrappers while keeping custom business API prompts intact, `"strip"` = drop client system prompt keeping only tool schemas & JSON constraints. */
   sanitizeClientSystemPrompt?: SanitizeClientSystemPromptMode;
   /** Emit routed model & thinking effort header in thinking/reasoning block (`SHOW_ROUTED_MODEL_IN_THINKING`, default `"true"`: `"true"` | `"always"` | `"false"`). */

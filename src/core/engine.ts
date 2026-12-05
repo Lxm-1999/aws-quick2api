@@ -1681,11 +1681,18 @@ export class QuickExecutionEngine {
         }
       }
     }
+    const runtimeSettings = keyPool?.getSettings();
+    const effectiveProactiveWorkspace =
+      runtimeSettings?.proactiveWorkspaceTools ?? this.config.proactiveWorkspaceTools ?? true;
+    const effectiveToolBridgeExtraNote =
+      runtimeSettings?.toolBridgeExtraNote ?? this.config.toolBridgeExtraNote;
     const toolBridgePrompt = buildToolBridgePrompt(turn.tools, turn.toolChoice, {
       compactForCustomAgent: hasCustomAgent,
       preferClientToolsOverWorkspace: true,
       preferLocalToolsStrictly: selection.agentMode === "fast" && hasLocalWorkspaceTools(turn.tools),
       hasTurnAttachments: hasNonInlineableFiles || (turn.images?.length ?? 0) > 0,
+      proactiveWorkspaceTools: effectiveProactiveWorkspace,
+      ...(effectiveToolBridgeExtraNote ? { extraNote: effectiveToolBridgeExtraNote } : {}),
       ...(disableParallelToolUse ? { disableParallelToolUse: true } : {}),
       ...(effectiveSysPromptWireBytes > 0 ? { systemPromptBytes: effectiveSysPromptWireBytes } : {}),
       ...(rawDeclaredToolNames.size > turn.tools.length ? { allDeclaredToolNames: rawDeclaredToolNames } : {}),
@@ -1828,10 +1835,14 @@ export class QuickExecutionEngine {
       ? {
           taskLaneEnabled: keyPool.getSettings().taskLaneEnabled,
           taskLaneStateful: keyPool.getSettings().taskLaneStateful,
+          taskLaneAnchorPrompt: keyPool.getSettings().taskLaneAnchorPrompt,
+          taskLaneToolSpecEvery: keyPool.getSettings().taskLaneToolSpecEvery,
         }
       : {
           taskLaneEnabled: this.config.taskLaneEnabled,
           taskLaneStateful: this.config.taskLaneStateful,
+          taskLaneAnchorPrompt: this.config.taskLaneAnchorPrompt,
+          taskLaneToolSpecEvery: this.config.taskLaneToolSpecEvery,
         };
     let effectiveOverridePromptText = turnOpts?.overridePromptText;
     const laneHandle = await this.laneRegistry.prepareTurn(selection.lane, {

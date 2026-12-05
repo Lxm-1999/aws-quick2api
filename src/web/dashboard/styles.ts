@@ -1020,6 +1020,33 @@ export const DASHBOARD_STYLES = `    :root[data-theme="dark"] {
       font-size: 11px; padding: 1px 4px; border-radius: 4px;
       background: var(--panel); border: 1px solid var(--border); color: var(--fg);
     }
+    .prompt-policy-foot {
+      display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap;
+      padding: 12px 18px; border-top: 1px solid var(--border); background: var(--subtle);
+    }
+    .prompt-policy-foot-text { font-size: 12px; color: var(--fg-muted); }
+    .prompt-insp-toolbar {
+      display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;
+    }
+    .prompt-insp-pills { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+    .prompt-insp-list {
+      display: flex; flex-direction: column; gap: 10px; overflow-y: auto; max-height: 62vh; padding-right: 2px;
+    }
+    .prompt-insp-card {
+      border: 1px solid var(--border); border-radius: 8px; background: var(--panel); overflow: hidden; flex-shrink: 0;
+    }
+    .prompt-insp-hdr {
+      display: flex; align-items: flex-start; justify-content: space-between; gap: 10px;
+      padding: 10px 12px; border-bottom: 1px solid var(--border); background: var(--subtle);
+    }
+    .prompt-insp-title { font-size: 12.5px; font-weight: 600; color: var(--fg); display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+    .prompt-insp-desc { font-size: 11.5px; color: var(--fg-muted); margin-top: 2px; line-height: 1.45; }
+    .prompt-insp-actions { display: flex; align-items: center; gap: 6px; flex-shrink: 0; }
+    .prompt-insp-pre {
+      margin: 0; padding: 10px 12px; font-size: 11.5px; line-height: 1.5;
+      white-space: pre-wrap; word-break: break-word; color: var(--fg); background: var(--panel);
+      max-height: 220px; overflow-y: auto;
+    }
     .setting-subrow {
       padding-left: 34px;
       background: var(--subtle);

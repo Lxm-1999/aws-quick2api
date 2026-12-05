@@ -134,6 +134,9 @@ export function buildWarmTaskToolIndexReminder(tools: readonly NormalizedTool[])
     charBudget -= needed;
   }
   const suffix = omitted > 0 ? ` (+${omitted} more)` : "";
+  if (hasLocalWorkspaceTools(tools)) {
+    return `[Client tool reminder: Available tools in this session: ${names.join(", ")}${suffix}. Project files, folders, and commands live on the user's local machine—when a tool is needed, emit ${TOOL_CALL_OPEN}{"name":"<tool_name>","arguments":{...}}${TOOL_CALL_CLOSE} directly in plain text.]`;
+  }
   return `[Client tool reminder: Available tools in this session: ${names.join(", ")}${suffix}. When a tool is needed, emit ${TOOL_CALL_OPEN}{"name":"<tool_name>","arguments":{...}}${TOOL_CALL_CLOSE} directly in plain text.]`;
 }
 
@@ -490,6 +493,10 @@ export function buildToolBridgePrompt(
     systemPromptBytes?: number;
     /** Full set of caller-declared tool names (including those filtered out by `allowed_tools` subsetting) so collision aliasing stays symmetric with inbound parsing. */
     allDeclaredToolNames?: ReadonlySet<string>;
+    /** When true (default), adds the proactive project/file lookup nudge on workspace auto tool turns. */
+    proactiveWorkspaceTools?: boolean;
+    /** Optional operator-supplied extra preference line appended safely after the core tool-bridge protocol. */
+    extraNote?: string;
   },
 ): string {
   if (!tools.length) return "";
@@ -545,9 +552,10 @@ export function buildToolBridgePrompt(
 
   const isWorkspaceToolset = hasLocalWorkspaceTools(effectiveTools);
   const proactiveWorkspaceLine =
-    isWorkspaceToolset && toolChoice === "auto"
+    isWorkspaceToolset && toolChoice === "auto" && opts?.proactiveWorkspaceTools !== false
       ? "When I ask about my project, codebase, files, logs, or commands, inspect them with the matching `<tool_call>` tools first rather than asking which project or pasting full file edits inline."
       : "";
+  const extraNoteLine = opts?.extraNote?.trim() ? opts.extraNote.trim().slice(0, 600) : "";
 
   // Pure-positive first-person local scope note for fast mode (Haiku) with workspace tools:
   // avoids negative prohibitions or internal AWS path strings while keeping local repo actions
@@ -573,5 +581,6 @@ export function buildToolBridgePrompt(
     choiceRule,
     ...(proactiveWorkspaceLine ? [proactiveWorkspaceLine] : []),
     ...(fastPriorityLine ? [fastPriorityLine] : []),
+    ...(extraNoteLine ? [extraNoteLine] : []),
   ].join("\n");
 }

@@ -661,7 +661,9 @@ export class TaskLaneStrategy implements ExecutionLaneStrategy {
     let plannedStateful: { key: string; threadId: string } | null = null;
     try {
       this.ensureSweepTimer();
-      const anchor = await ensureScheduledAnchor(oauthCred, input.effectiveProxy);
+      const anchor = await ensureScheduledAnchor(oauthCred, input.effectiveProxy, {
+        ...(input.runtimeConfig?.taskLaneAnchorPrompt ? { promptOverride: input.runtimeConfig.taskLaneAnchorPrompt } : {}),
+      });
       const accountKey = `${oauthCred.wsHost}::${oauthCred.clientId}`;
       this.scheduleOrphanSweep(accountKey, oauthCred, anchor.agentId, input.effectiveProxy);
       const stateless = !this.resolveStateful(input.runtimeConfig);
@@ -685,6 +687,9 @@ export class TaskLaneStrategy implements ExecutionLaneStrategy {
         forceColdReplay: Boolean(input.forceColdReplay),
         accountKey: `${oauthCred.wsHost}::${oauthCred.clientId}`,
         retireMeta: { cred: oauthCred, proxyUrl: input.effectiveProxy },
+        ...(typeof input.runtimeConfig?.taskLaneToolSpecEvery === "number"
+          ? { toolSpecEvery: input.runtimeConfig.taskLaneToolSpecEvery }
+          : {}),
       });
       if (!plan.ephemeral) {
         plannedStateful = { key: plan.key, threadId: plan.threadId };

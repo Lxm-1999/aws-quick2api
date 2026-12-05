@@ -979,4 +979,84 @@ describe("task lane thread derivation", () => {
     assert.equal(p7.needsToolSpecRefresh, true, "periodic refresh must fire when turnsSinceToolSpec >= toolSpecEvery");
     reg.releaseInflight(p7.key, p7.threadId);
   });
+
+  it("warm reminder includes local-machine scope for workspace tools only, and /v1/admin/prompts + /v1/admin/settings persist & render live overrides", async () => {
+    const wsTools = [
+      { name: "Bash", description: "Run shell", inputSchema: { type: "object", properties: { command: { type: "string" } } } },
+      { name: "Read", description: "Read file", inputSchema: { type: "object", properties: { file_path: { type: "string" } } } },
+    ];
+    const bizTools = [
+      { name: "get_order_status", description: "Lookup order", inputSchema: { type: "object", properties: { order_id: { type: "string" } } } },
+    ];
+
+    const warmWs = buildWarmTaskToolIndexReminder(wsTools);
+    assert.ok(warmWs.includes("Project files, folders, and commands live on the user's local machine"), "workspace warm reminder must anchor local-machine scope");
+    const warmBiz = buildWarmTaskToolIndexReminder(bizTools);
+    assert.ok(!warmBiz.includes("Project files, folders, and commands"), "business warm reminder must stay domain-neutral");
+
+    // Verify proactiveWorkspaceTools & extraNote flags in buildToolBridgePrompt
+    const noProactive = buildToolBridgePrompt(wsTools, "auto", { proactiveWorkspaceTools: false, extraNote: "Prefer concise Chinese." });
+    assert.ok(!noProactive.includes("inspect them with the matching `<tool_call>` tools first"));
+    assert.ok(noProactive.includes("Prefer concise Chinese."));
+
+    // End-to-end HTTP test for GET /v1/admin/prompts + POST /v1/admin/settings persistence
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "q2a-prompts-ui-"));
+    const adminPass = "PromptUiTestPass_2026!";
+    const gw = createGatewayServer({
+      config: loadConfigFromEnv({
+        HOST: "127.0.0.1",
+        PORT: "0",
+        DATA_DIR: tmpDir,
+        GATEWAY_TOKEN: "sk-prompt-ui-test-1234567890",
+        ADMIN_PASSWORD: adminPass,
+      }),
+    });
+    await new Promise<void>((r) => gw.server.listen(0, "127.0.0.1", r));
+    const port = (gw.server.address() as net.AddressInfo).port;
+    const base = `http://127.0.0.1:${port}`;
+    try {
+      const loginRes = await fetch(`${base}/v1/admin/login`, {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-console-csrf": "1" },
+        body: JSON.stringify({ password: adminPass }),
+      });
+      const { token } = (await loginRes.json()) as { token: string };
+      const headers = { "content-type": "application/json", authorization: `Bearer ${token}`, "x-console-csrf": "1" };
+
+      // 1) Update all 4 new prompt strategy settings
+      const saveRes = await fetch(`${base}/v1/admin/settings`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({
+          taskLaneAnchorPrompt: "Custom anchor prompt with <tool_call> support. Reply OK on schedule.",
+          taskLaneToolSpecEvery: 4,
+          proactiveWorkspaceTools: false,
+          toolBridgeExtraNote: "Prefer short final replies.",
+        }),
+      });
+      assert.equal(saveRes.status, 200);
+      const saved = (await saveRes.json()) as { settings: Record<string, unknown> };
+      assert.equal(saved.settings.taskLaneToolSpecEvery, 4);
+      assert.equal(saved.settings.proactiveWorkspaceTools, false);
+      assert.equal(saved.settings.toolBridgeExtraNote, "Prefer short final replies.");
+
+      // 2) Inspect GET /v1/admin/prompts reflects live custom values & renders live tool bridge
+      const inspRes = await fetch(`${base}/v1/admin/prompts`, { headers });
+      assert.equal(inspRes.status, 200);
+      const insp = (await inspRes.json()) as { ok: boolean; items: Array<{ id: string; customized?: boolean; text: string; bytes: number }> };
+      assert.equal(insp.ok, true);
+      assert.ok(insp.items.length >= 9);
+      const anchorItem = insp.items.find((i) => i.id === "task_anchor");
+      assert.equal(anchorItem?.customized, true);
+      assert.ok(anchorItem?.text.includes("Custom anchor prompt"));
+      const wsBridgeItem = insp.items.find((i) => i.id === "tool_bridge_workspace");
+      assert.ok(wsBridgeItem?.text.includes("Prefer short final replies."), "live inspector must reflect extraNote");
+      assert.ok(!wsBridgeItem?.text.includes("inspect them with the matching `<tool_call>` tools first"), "live inspector must reflect proactiveWorkspaceTools=false");
+      const warmItem = insp.items.find((i) => i.id === "warm_task_reminder");
+      assert.ok(warmItem?.text.includes("Project files, folders, and commands live on the user's local machine"));
+    } finally {
+      await gw.close();
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
 });

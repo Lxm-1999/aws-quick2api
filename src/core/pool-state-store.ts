@@ -49,6 +49,10 @@ export interface PersistedPoolState {
   taskLaneStateful?: boolean;
   autoEnsureCodingAgent: boolean;
   customAgentPrompt: string;
+  taskLaneAnchorPrompt?: string;
+  taskLaneToolSpecEvery?: number;
+  proactiveWorkspaceTools?: boolean;
+  toolBridgeExtraNote?: string;
   sanitizeClientSystemPrompt?: SanitizeClientSystemPromptMode;
   showRoutedModelInThinking?: RoutedModelThinkingMode;
 }
@@ -164,6 +168,12 @@ export function loadPoolStateFromDisk(stateFilePath: string): PersistedPoolState
       ...(typeof parsed.taskLaneStateful === "boolean" ? { taskLaneStateful: parsed.taskLaneStateful } : {}),
       autoEnsureCodingAgent: typeof parsed.autoEnsureCodingAgent === "boolean" ? parsed.autoEnsureCodingAgent : true,
       customAgentPrompt: typeof parsed.customAgentPrompt === "string" ? parsed.customAgentPrompt : "",
+      ...(typeof parsed.taskLaneAnchorPrompt === "string" ? { taskLaneAnchorPrompt: parsed.taskLaneAnchorPrompt } : {}),
+      ...(typeof parsed.taskLaneToolSpecEvery === "number" && Number.isFinite(parsed.taskLaneToolSpecEvery)
+        ? { taskLaneToolSpecEvery: Math.max(0, Math.min(50, Math.trunc(parsed.taskLaneToolSpecEvery))) }
+        : {}),
+      ...(typeof parsed.proactiveWorkspaceTools === "boolean" ? { proactiveWorkspaceTools: parsed.proactiveWorkspaceTools } : {}),
+      ...(typeof parsed.toolBridgeExtraNote === "string" ? { toolBridgeExtraNote: parsed.toolBridgeExtraNote } : {}),
       sanitizeClientSystemPrompt: parseSanitizeClientSystemPromptMode(parsed.sanitizeClientSystemPrompt),
       ...(parsed.showRoutedModelInThinking !== undefined
         ? { showRoutedModelInThinking: parseRoutedModelThinkingMode(parsed.showRoutedModelInThinking) }
