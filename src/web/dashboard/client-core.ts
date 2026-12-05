@@ -1101,7 +1101,8 @@ export const DASHBOARD_CLIENT_CORE_SCRIPT = `    function applyTheme(t) {
     };
     const buildCompactQuotaHtml = (s, isSyncing) => {
       if (isSyncing) {
-        return '<div style="display:inline-flex;align-items:center;gap:6px;font-size:11.5px;color:var(--fg-muted);"><span class="inline-spin"></span><span>' + esc(tr("正在同步额度...", "Syncing quota...")) + '</span></div>';
+        const isRecheck = typeof activeCredBatch === "object" && activeCredBatch && activeCredBatch.kind === "recheck";
+        return '<div style="display:inline-flex;align-items:center;gap:6px;font-size:11.5px;color:var(--fg-muted);"><span class="inline-spin"></span><span>' + esc(isRecheck ? tr("正在重测连通...", "Checking health...") : tr("正在同步额度...", "Syncing quota...")) + '</span></div>';
       }
       const q = s.quota || {};
       const hasQuota = Boolean(q.premiumApiPool && q.premiumApiPool.usedPercent != null);
@@ -1160,13 +1161,16 @@ export const DASHBOARD_CLIENT_CORE_SCRIPT = `    function applyTheme(t) {
         '</div>' +
         (s.lastSyncError ? '<div style="font-size:10.5px;color:var(--err);margin-top:3px;max-width:210px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="' + esc(s.lastSyncError) + '">' + esc(tr("最近同步失败: ", "Sync failed: ") + s.lastSyncError) + '</div>' : '');
     };
-    const buildQuotaCellWithRefreshHtml = (s, isSyncing) =>
-      '<div class="quota-cell-wrap"><div class="quota-cell-main">' + buildCompactQuotaHtml(s, isSyncing) + '</div>' +
-        '<button type="button" class="quota-refresh-btn' + (isSyncing ? ' is-spinning' : '') + '" data-click="syncOneQuota" data-arg="' + esc(s.slotId) + '"' + (isSyncing ? ' disabled' : '') + ' title="' + esc(tr("刷新该账号额度（额度恢复后将自动解除熔断）", "Refresh quota for this account only")) + '" aria-label="' + esc(tr("刷新该账号额度", "Refresh account quota")) + '">' +
-          '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg>' +
-        '</button></div>';
+    const buildQuotaCellWithRefreshHtml = (s, isSyncing, isQueued) =>
+      '<div class="quota-cell-wrap"><div class="quota-cell-main' + (isQueued && !isSyncing ? ' quota-queued-dim' : '') + '">' + buildCompactQuotaHtml(s, isSyncing) + '</div>' +
+        (isQueued && !isSyncing
+          ? '<span class="cred-queue-tag" title="' + esc(tr("排队等待下一批刷新", "Queued for next batch")) + '">' + esc(tr("排队", "Wait")) + '</span>'
+          : '<button type="button" class="quota-refresh-btn' + (isSyncing ? ' is-spinning' : '') + '" data-click="syncOneQuota" data-arg="' + esc(s.slotId) + '"' + (isSyncing ? ' disabled' : '') + ' title="' + esc(tr("刷新该账号额度（额度恢复后将自动解除熔断）", "Refresh quota for this account only")) + '" aria-label="' + esc(tr("刷新该账号额度", "Refresh account quota")) + '">' +
+              '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg>' +
+            '</button>') +
+      '</div>';
 
-    const buildCredRunCellHtml = (s, isClearing) => {
+    const buildCredRunCellHtml = (s, isClearing, isQueuedClear) => {
       const cat = classifySlotStatus(s);
       const recMs = s.autoRecoverAt ? Date.parse(s.autoRecoverAt) : NaN;
       const hasShortRecoverClock = Number.isFinite(recMs) && recMs > Date.now() && (recMs - Date.now()) <= 24 * 3600 * 1000;
@@ -1183,7 +1187,9 @@ export const DASHBOARD_CLIENT_CORE_SCRIPT = `    function applyTheme(t) {
         '<div class="mono" style="font-size:11px;color:var(--fg-faint);margin-top:4px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;" title="' + esc(dispatchTip) + '">' +
           (isClearing
             ? '<span style="display:inline-flex;align-items:center;gap:5px;"><span class="inline-spin"></span>' + esc(tr("清理会话中...", "Clearing...")) + '</span>'
-            : esc(dispatchLine)) +
+            : (isQueuedClear
+              ? '<span style="color:var(--fg-muted);">' + esc(tr("排队待清...", "Queued...")) + '</span>'
+              : esc(dispatchLine))) +
         '</div>' +
         (subReasonText ? '<div style="font-size:10.5px;color:var(--warn);margin-top:2px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">' + esc(subReasonText) + '</div>' : '') +
       '</td>';
@@ -1367,13 +1373,16 @@ export const DASHBOARD_CLIENT_CORE_SCRIPT = `    function applyTheme(t) {
       const sortedOvPool = onlinePool.slice(0, ovLimit);
       $("overviewAccountsBody").innerHTML = sortedOvPool.length ? (sortedOvPool.map((s) => {
         const isSyncing = busySyncIds.has(s.slotId);
+        const isQueued = !isSyncing && typeof queuedSyncIds !== "undefined" && queuedSyncIds.has(s.slotId);
         const isClearing = busyClearIds.has(s.slotId);
-        const rowCls = ['clickable-row', (isSyncing || isClearing) ? 'row-busy' : ''].filter(Boolean).join(' ');
-        return '<tr class="' + rowCls + '" data-click="jumpToAccountLogs" data-arg="' + esc(s.slotId) + '" title="' + esc(tr("点击筛选查看该账号的请求日志", "Click to filter request logs for this account")) + '">' +
+        const isQueuedClear = !isClearing && typeof queuedClearIds !== "undefined" && queuedClearIds.has(s.slotId);
+        const isJustDone = !isSyncing && !isClearing && typeof justSyncedIds !== "undefined" && justSyncedIds.has(s.slotId);
+        const rowCls = ['clickable-row', (isSyncing || isClearing) ? 'row-busy' : (isJustDone ? 'row-just-synced' : '')].filter(Boolean).join(' ');
+        return '<tr class="' + rowCls + '" data-slot-id="' + esc(s.slotId) + '" data-click="jumpToAccountLogs" data-arg="' + esc(s.slotId) + '" title="' + esc(tr("点击筛选查看该账号的请求日志", "Click to filter request logs for this account")) + '">' +
           '<td title="' + esc(tr("凭证指纹: ", "Key: ") + s.maskedKey) + '">' + buildAccountInfoHtml(s, true) + '</td>' +
           '<td>' + buildPlanAndAgentHtml(s) + '</td>' +
-          '<td>' + buildQuotaCellWithRefreshHtml(s, isSyncing) + '</td>' +
-          buildCredRunCellHtml(s, isClearing) +
+          '<td>' + buildQuotaCellWithRefreshHtml(s, isSyncing, isQueued) + '</td>' +
+          buildCredRunCellHtml(s, isClearing, isQueuedClear) +
         '</tr>';
       }).join("") + (onlinePool.length > ovLimit
         ? '<tr><td colspan="4" style="text-align:center;color:var(--fg-muted);font-size:11.5px;padding:10px;">' + esc(tr("仅展示前 " + ovLimit + " 个在线账号（共 " + onlinePool.length + " 个在线），点击右上角「管理凭证 →」查看全部", "Showing top " + ovLimit + " of " + onlinePool.length + " online accounts · click Manage Credentials for all")) + '</td></tr>'

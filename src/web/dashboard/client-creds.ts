@@ -21,13 +21,140 @@ export const DASHBOARD_CLIENT_CREDS_SCRIPT = `    const selectedCredIds = new Se
       }
     })();
 
+    const CRED_BATCH_SIZE = 5;
     const busySyncIds = new Set();
+    const queuedSyncIds = new Set();
     const busyClearIds = new Set();
+    const queuedClearIds = new Set();
+    const justSyncedIds = new Set();
+    const justSyncedTimers = new Map();
+    let activeCredBatch = null;
+
     function setCredPanelLoading() {
       const box = $("credPanelBox");
       if (!box) return;
-      box.classList.toggle("is-loading", busySyncIds.size > 0 || busyClearIds.size > 0);
+      box.classList.toggle("is-loading", busySyncIds.size > 0 || busyClearIds.size > 0 || queuedSyncIds.size > 0 || queuedClearIds.size > 0);
     }
+
+    function markSlotsJustDone(ids) {
+      if (!Array.isArray(ids)) return;
+      ids.forEach((id) => {
+        if (!id) return;
+        const prev = justSyncedTimers.get(id);
+        if (prev) clearTimeout(prev);
+        justSyncedIds.add(id);
+        const timer = setTimeout(() => {
+          justSyncedIds.delete(id);
+          justSyncedTimers.delete(id);
+          document.querySelectorAll("tr.row-just-synced").forEach((trEl) => {
+            if (trEl.dataset && trEl.dataset.slotId === id) {
+              trEl.classList.remove("row-just-synced");
+            }
+          });
+        }, 900);
+        justSyncedTimers.set(id, timer);
+      });
+    }
+
+    function sortTargetIdsByVisualOrder(ids) {
+      const unique = [...new Set((ids || []).filter(Boolean))];
+      if (unique.length <= 1) return unique;
+      const rank = new Map();
+      let idx = 0;
+      getFilteredCreds().forEach((s) => {
+        if (!rank.has(s.slotId)) rank.set(s.slotId, idx++);
+      });
+      (poolSlotsCache || []).forEach((s) => {
+        if (!rank.has(s.slotId)) rank.set(s.slotId, idx++);
+      });
+      return unique.sort((a, b) => (rank.has(a) ? rank.get(a) : 999999) - (rank.has(b) ? rank.get(b) : 999999));
+    }
+
+    function syncCredBatchHeaderUi() {
+      const syncBtns = Array.from(document.querySelectorAll("[data-sync-quota]"));
+      const caretBtn = $("credSyncMoreBtn");
+      const stopCredBtn = $("credCancelBatchBtn");
+      const stopOvBtn = $("ovCancelBatchBtn");
+      const credSplit = $("credSyncSplit");
+      const ovSplit = $("ovSyncSplit");
+      const recheckBtn = $("credBatchRecheckBtn");
+      const bulkRecheckBtn = $("credBulkRecheckBtn");
+      const clearBtn = $("credClearSessionsBtn");
+
+      if (activeCredBatch) {
+        if (typeof closeCredSyncMenu === "function") closeCredSyncMenu();
+        const d = activeCredBatch.done;
+        const t = activeCredBatch.total;
+        const progText = activeCredBatch.cancelled
+          ? tr("正在收尾...", "Stopping...")
+          : activeCredBatch.kind === "recheck"
+            ? tr("重测中 (" + d + "/" + t + ")...", "Checking (" + d + "/" + t + ")...")
+            : activeCredBatch.kind === "clear"
+              ? tr("清理中 (" + d + "/" + t + ")...", "Clearing (" + d + "/" + t + ")...")
+              : tr("同步中 (" + d + "/" + t + ")...", "Syncing (" + d + "/" + t + ")...");
+        syncBtns.forEach((b) => {
+          b.disabled = true;
+          b.textContent = progText;
+        });
+        if (credSplit) credSplit.classList.add("is-batching");
+        if (ovSplit) ovSplit.classList.add("is-batching");
+        if (caretBtn) caretBtn.style.display = "none";
+        [stopCredBtn, stopOvBtn].forEach((sb) => {
+          if (!sb) return;
+          sb.style.display = "inline-flex";
+          sb.disabled = Boolean(activeCredBatch.cancelled);
+          sb.textContent = activeCredBatch.cancelled ? tr("停止中", "Stopping") : tr("停止", "Stop");
+        });
+        if (recheckBtn) recheckBtn.disabled = true;
+        if (bulkRecheckBtn) {
+          bulkRecheckBtn.disabled = true;
+          bulkRecheckBtn.textContent = activeCredBatch.kind === "recheck"
+            ? tr("重测 (" + d + "/" + t + ")", "Recheck (" + d + "/" + t + ")")
+            : tr("重测", "Recheck");
+        }
+        if (clearBtn) clearBtn.disabled = true;
+        return;
+      }
+
+      if (credSplit) credSplit.classList.remove("is-batching");
+      if (ovSplit) ovSplit.classList.remove("is-batching");
+      if (caretBtn) {
+        caretBtn.style.display = "";
+        caretBtn.disabled = false;
+      }
+      [stopCredBtn, stopOvBtn].forEach((sb) => {
+        if (!sb) return;
+        sb.style.display = "none";
+        sb.disabled = false;
+        sb.textContent = tr("停止", "Stop");
+      });
+      syncBtns.forEach((b) => {
+        b.disabled = false;
+        if (b.id === "credSyncQuotaBtn") {
+          b.textContent = getCredSyncBtnText();
+        } else {
+          b.textContent = tr("同步最新额度", "Sync Quotas");
+        }
+      });
+      if (recheckBtn) recheckBtn.disabled = false;
+      if (bulkRecheckBtn) {
+        bulkRecheckBtn.disabled = false;
+        bulkRecheckBtn.textContent = tr("重测", "Recheck");
+      }
+      if (clearBtn) clearBtn.disabled = false;
+    }
+
+    window.cancelActiveCredBatch = () => {
+      if (!activeCredBatch || activeCredBatch.cancelled) return;
+      activeCredBatch.cancelled = true;
+      queuedSyncIds.clear();
+      queuedClearIds.clear();
+      syncCredBatchHeaderUi();
+      setCredPanelLoading();
+      renderCredTable();
+    };
+    if ($("credCancelBatchBtn")) $("credCancelBatchBtn").onclick = window.cancelActiveCredBatch;
+    if ($("ovCancelBatchBtn")) $("ovCancelBatchBtn").onclick = window.cancelActiveCredBatch;
     function fmtRelTime(ms) {
       if (!ms || !Number.isFinite(ms)) return "—";
       const sec = Math.max(0, Math.floor((Date.now() - ms) / 1000));
@@ -300,7 +427,9 @@ export const DASHBOARD_CLIENT_CREDS_SCRIPT = `    const selectedCredIds = new Se
           ? tr("筛选出 " + filtered.length + " / " + poolSlotsCache.length + " 个凭证", "Showing " + filtered.length + " / " + poolSlotsCache.length)
           : tr("共 " + poolSlotsCache.length + " 个凭证", poolSlotsCache.length + " credentials");
       }
-      if ($("credSyncQuotaBtn") && !$("credSyncQuotaBtn").disabled) {
+      if (activeCredBatch) {
+        syncCredBatchHeaderUi();
+      } else if ($("credSyncQuotaBtn") && !$("credSyncQuotaBtn").disabled) {
         $("credSyncQuotaBtn").textContent = getCredSyncBtnText(filtered.length);
       }
       if ($("credBatchRecheckBtn") && !$("credBatchRecheckBtn").disabled) {
@@ -335,9 +464,12 @@ export const DASHBOARD_CLIENT_CREDS_SCRIPT = `    const selectedCredIds = new Se
       $("credTableBody").innerHTML = filtered.length ? filtered.map((s) => {
         const checked = selectedCredIds.has(s.slotId) ? "checked" : "";
         const isSyncing = busySyncIds.has(s.slotId);
+        const isQueued = !isSyncing && queuedSyncIds.has(s.slotId);
         const isClearing = busyClearIds.has(s.slotId);
+        const isQueuedClear = !isClearing && queuedClearIds.has(s.slotId);
+        const isJustDone = !isSyncing && !isClearing && justSyncedIds.has(s.slotId);
         const cat = classifySlotStatus(s);
-        const rowCls = [!s.enabled ? 'row-disabled' : '', (isSyncing || isClearing) ? 'row-busy' : ''].filter(Boolean).join(' ');
+        const rowCls = [!s.enabled ? 'row-disabled' : '', (isSyncing || isClearing) ? 'row-busy' : (isJustDone ? 'row-just-synced' : '')].filter(Boolean).join(' ');
         const quickActionBtn = cat === "account_suspended"
           ? '<button class="btn-xs btn-danger" data-click="deleteKey" data-arg="' + esc(s.slotId) + '" title="' + esc(tr('该 AWS 账户已被风控冻结，无法恢复，点击直接移除', 'AWS account suspended / on hold — click to remove')) + '">' + esc(tr('删除冻结号', 'Delete')) + '</button>'
           : cat === "token_revoked"
@@ -345,13 +477,13 @@ export const DASHBOARD_CLIENT_CREDS_SCRIPT = `    const selectedCredIds = new Se
             : (s.cooldownRemainingMs > 0
               ? '<button class="btn-xs" data-click="clearKeyCd" data-arg="' + esc(s.slotId) + '">' + esc(tr('解封冷却', 'Unblock')) + '</button>'
               : '');
-        return '<tr class="' + rowCls + '">' +
+        return '<tr class="' + rowCls + '" data-slot-id="' + esc(s.slotId) + '">' +
           '<td><input type="checkbox" ' + checked + ' data-change="toggleCredSelect" data-arg="' + esc(s.slotId) + '" aria-label="' + esc(tr("选择账号 ", "Select ") + (s.label || s.slotId)) + '" /></td>' +
           '<td><label class="switch"><input type="checkbox" ' + (s.enabled ? 'checked' : '') + ' data-change="toggleKey" data-arg="' + esc(s.slotId) + '" aria-label="' + esc(tr("启停账号 ", "Toggle ") + (s.label || s.slotId)) + '" /><span class="slider"></span></label></td>' +
           '<td title="' + esc(tr("凭证指纹: ", "Key: ") + s.maskedKey) + '">' + buildAccountInfoHtml(s, true) + '</td>' +
           '<td>' + buildPlanAndAgentHtml(s) + '</td>' +
-          '<td>' + buildQuotaCellWithRefreshHtml(s, isSyncing) + '</td>' +
-          buildCredRunCellHtml(s, isClearing) +
+          '<td>' + buildQuotaCellWithRefreshHtml(s, isSyncing, isQueued) + '</td>' +
+          buildCredRunCellHtml(s, isClearing, isQueuedClear) +
           '<td class="ops-cell"><div class="ops-row">' +
             quickActionBtn +
             '<button class="btn-xs" data-click="jumpToAccountLogs" data-arg="' + esc(s.slotId) + '" title="' + esc(tr('查看该账号的实时请求日志', 'View request logs for this account')) + '">' + esc(tr('日志', 'Logs')) + '</button>' +
@@ -495,7 +627,11 @@ export const DASHBOARD_CLIENT_CREDS_SCRIPT = `    const selectedCredIds = new Se
         if (action === "delete") ids.forEach((id) => selectedCredIds.delete(id));
         const verb = action === "enable" ? tr("已批量启用 ", "Enabled ") : action === "disable" ? tr("已批量停用 ", "Disabled ") : tr("已批量移除 ", "Removed ");
         notify(verb + (r.affected ?? ids.length) + tr(" 条凭证。", " credential(s)."));
-        await loadConsoleData(action === "enable" ? "?force=1" : "");
+        if (action === "enable") {
+          await executeQuotaSync({ explicitIds: ids, skipConfirm: true, silentToast: true });
+        } else {
+          await loadConsoleData("");
+        }
       } catch (e) { notify(e.message, true); }
     }
     if ($("credBatchEnableBtn")) $("credBatchEnableBtn").onclick = () => void runCredBatch("enable");
@@ -991,44 +1127,98 @@ export const DASHBOARD_CLIENT_CREDS_SCRIPT = `    const selectedCredIds = new Se
     };
     if ($("credBatchRecheckBtn")) {
       $("credBatchRecheckBtn").onclick = async () => {
+        if (activeCredBatch) return;
         const filterActive = isCredFilterActive();
         const scopeSlots = filterActive ? getFilteredCreds() : poolSlotsCache;
         const abnormalIds = scopeSlots.filter((s) => !s.enabled || s.lastSyncError || s.cooldownRemainingMs > 0).map((s) => s.slotId);
-        const ids = selectedCredIds.size > 0
+        const rawIds = selectedCredIds.size > 0
           ? [...selectedCredIds]
           : (abnormalIds.length ? abnormalIds : scopeSlots.map((s) => s.slotId));
+        const ids = sortTargetIdsByVisualOrder(rawIds);
         if (!ids.length) {
           return notify(filterActive ? tr("当前筛选结果为空，没有可检测的凭证。", "No matching credentials to check.") : tr("当前没有可检测的凭证。", "No credentials to check."), true);
         }
         const ok = await uiConfirm({
           title: tr("重测并复活凭证 (" + ids.length + " 项)", "Recheck & Revive (" + ids.length + " accounts)"),
-          desc: tr("确认对这 " + ids.length + " 条凭证清除冷却、尝试重新激活并检测上游连通性吗？（仍返回 401/403 的账号会自动重新熔断停用）", "Clear cooldowns, re-activate, and probe upstream health for " + ids.length + " credential(s)? Accounts still returning 401/403 will be auto-disabled again."),
+          desc: tr("确认按 5 个一批依次对这 " + ids.length + " 条凭证清除冷却、尝试重新激活并检测上游连通性吗？（仍返回 401/403 的账号会自动重新熔断停用，中途可随时点停止）", "Progressively clear cooldowns, re-activate, and probe upstream health in batches of 5 for " + ids.length + " credential(s)? Accounts still returning 401/403 will be auto-disabled again."),
           okText: tr("开始重测", "Recheck Now")
         });
-        if (!ok) return;
-        const btn = $("credBatchRecheckBtn");
-        btn.disabled = true;
-        ids.forEach((id) => busySyncIds.add(id));
+        if (!ok || activeCredBatch) return;
+        activeCredBatch = { kind: "recheck", total: ids.length, done: 0, cancelled: false };
+        ids.forEach((id) => queuedSyncIds.add(id));
+        syncCredBatchHeaderUi();
         setCredPanelLoading();
         renderCredTable();
+        let totalOk = 0;
+        let totalFailed = 0;
+        let hardErr = "";
+        let wasCancelled = false;
+        let doneCount = 0;
         try {
-          const r = await api("/v1/admin/keys/batch", { method: "POST", body: JSON.stringify({ action: "recheck", slotIds: ids }) });
-          const okCount = r.okCount ?? 0;
-          const failedCount = r.failedCount ?? 0;
-          notify(
-            failedCount > 0
-              ? tr("批量检测完成：" + okCount + " 个正常，" + failedCount + " 个异常/停用。", "Checked: " + okCount + " healthy, " + failedCount + " failed.")
-              : tr("批量检测完成：" + okCount + " 个账号全部正常。", "Checked: " + okCount + " healthy."),
-            failedCount > 0 && okCount === 0
-          );
-          await loadConsoleData("");
-        } catch (e) {
-          notify(e.message, true);
+          for (let offset = 0; offset < ids.length; offset += CRED_BATCH_SIZE) {
+            if (!activeCredBatch || activeCredBatch.cancelled) break;
+            const chunk = ids.slice(offset, offset + CRED_BATCH_SIZE);
+            chunk.forEach((id) => {
+              queuedSyncIds.delete(id);
+              busySyncIds.add(id);
+            });
+            syncCredBatchHeaderUi();
+            setCredPanelLoading();
+            renderCredTable();
+            try {
+              const r = await api("/v1/admin/keys/batch", {
+                method: "POST",
+                body: JSON.stringify({ action: "recheck", slotIds: chunk })
+              });
+              totalOk += Number(r.okCount || 0);
+              totalFailed += Number(r.failedCount || 0);
+              if (Array.isArray(r.groups)) {
+                accountGroupsCache = r.groups;
+                syncGroupDropdowns();
+              }
+              if (Array.isArray(r.keyPool)) {
+                poolSlotsCache = r.keyPool;
+                updateAccountFilterDropdown(poolSlotsCache);
+              }
+              chunk.forEach((id) => busySyncIds.delete(id));
+              markSlotsJustDone(chunk);
+              if (activeCredBatch) activeCredBatch.done += chunk.length;
+              syncCredBatchHeaderUi();
+              setCredPanelLoading();
+              renderCredTable();
+            } catch (chunkErr) {
+              chunk.forEach((id) => busySyncIds.delete(id));
+              hardErr = chunkErr && chunkErr.message ? chunkErr.message : String(chunkErr);
+              break;
+            }
+          }
         } finally {
-          ids.forEach((id) => busySyncIds.delete(id));
+          wasCancelled = Boolean(activeCredBatch && activeCredBatch.cancelled);
+          doneCount = activeCredBatch ? activeCredBatch.done : 0;
+          busySyncIds.clear();
+          queuedSyncIds.clear();
+          activeCredBatch = null;
+          syncCredBatchHeaderUi();
           setCredPanelLoading();
-          btn.disabled = false;
           renderCredTable();
+        }
+        void loadConsoleData("");
+        if (hardErr) {
+          notify(hardErr, true);
+        } else if (wasCancelled) {
+          notify(
+            tr(
+              "已停止后续重测：已完成 " + doneCount + " / " + ids.length + " 个账号（正常 " + totalOk + " 个" + (totalFailed > 0 ? "，异常 " + totalFailed + " 个" : "") + "）。",
+              "Recheck stopped: " + doneCount + " / " + ids.length + " checked (" + totalOk + " healthy" + (totalFailed > 0 ? ", " + totalFailed + " failed" : "") + ")."
+            )
+          );
+        } else {
+          notify(
+            totalFailed > 0
+              ? tr("批量检测完成：" + totalOk + " 个正常，" + totalFailed + " 个异常/停用。", "Checked: " + totalOk + " healthy, " + totalFailed + " failed.")
+              : tr("批量检测完成：" + totalOk + " 个账号全部正常。", "Checked: " + totalOk + " healthy."),
+            totalFailed > 0 && totalOk === 0
+          );
         }
       };
     }

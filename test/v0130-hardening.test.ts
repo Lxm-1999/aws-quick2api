@@ -1980,7 +1980,7 @@ describe("v0.1.30 Red-Team P0/P1 comprehensive hardening regressions", () => {
 
     // 3. Shared client renderers and 4 console-wide consistency refinements are wired
     assert.ok(html.includes("function buildRequestLogRowHtml(row)"));
-    assert.ok(html.includes("const buildCredRunCellHtml = (s, isClearing) =>"));
+    assert.ok(html.includes("const buildCredRunCellHtml = (s, isClearing, isQueuedClear) =>"));
     assert.ok(html.includes('id="navCredCount"'));
     assert.ok(html.includes("<h2>实时请求日志</h2>"));
     assert.ok(html.includes('<th class="num-col">累计 Token / 最近调用</th>'));
@@ -2396,11 +2396,14 @@ describe("v0.1.30 Red-Team P0/P1 comprehensive hardening regressions", () => {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
 
-    // 8. P0-3, P1-5 & P2-5: Dashboard uses copyPlainText (zero copyText), re-renders Overview on cred sync, and opus-5-5 / -think alias resolves
+    // 8. P0-3, P1-5, P2-5 & Progressive 5-Batch UI: Dashboard uses copyPlainText, progressive CRED_BATCH_SIZE=5 + Stop button + row flash, and opus-5-5 alias resolves
     const html = renderDashboardHtml("/dashboard", "test-nonce");
     assert.ok(!/\bcopyText\s*\(/.test(html), "dashboard must not reference undefined copyText()");
     assert.ok(html.includes("copyPlainText(item.text)"), "Prompt Inspector must call copyPlainText");
-    assert.ok(html.includes('renderOverviewAccounts(poolSlotsCache)'), "renderCredTable must sync overviewAccountsBody spinner");
+    assert.ok(html.includes("renderOverviewAccounts(poolSlotsCache)"), "renderCredTable must sync overviewAccountsBody spinner");
+    assert.ok(html.includes("const CRED_BATCH_SIZE = 5;"), "dashboard must batch sync/recheck/clear 5 accounts at a time");
+    assert.ok(html.includes('id="credCancelBatchBtn"') && html.includes('id="ovCancelBatchBtn"'), "dashboard must render Stop batch buttons");
+    assert.ok(html.includes("row-just-synced") && html.includes("cred-queue-tag"), "dashboard must render queued and completion flash row states");
     assert.equal(resolveKnownModelId("opus-5-5", { taskLaneEnabled: true }), "quick-opus55");
     assert.equal(resolveKnownModelId("claude-opus-5-5-think", { taskLaneEnabled: true }), "quick-opus55");
   });

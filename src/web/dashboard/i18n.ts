@@ -63,6 +63,8 @@ export function renderDashboardI18nScript(serializedDashPath: string): string {
       "重测异常凭证": "Recheck Abnormal",
       "清理云端会话": "Clear Cloud Sessions",
       "清理冻结凭证": "Purge Suspended",
+      "停止": "Stop",
+      "停止后续未发出的批次（已完成批次的结果会保留）": "Stop remaining queued batches (completed results are kept)",
       "取消选择": "Clear Selection",
       "分配分组": "Assign Group",
       "设置代理": "Set Proxy",
@@ -698,6 +700,7 @@ export function renderDashboardI18nScript(serializedDashPath: string): string {
       if (lastConsoleData) renderAll(lastConsoleData);
       if (lastOverviewData) renderOverview(lastOverviewData);
       if (typeof renderCredStatusMs === "function") renderCredStatusMs();
+      if (typeof syncCredBatchHeaderUi === "function") syncCredBatchHeaderUi();
       if (logsCache.length) renderLogsTable();
       if (openTraceDetail) renderDrawerContent();
       if (modelsCatalogCache.length) renderModelsTable();

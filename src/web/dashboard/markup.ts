@@ -182,7 +182,10 @@ export const DASHBOARD_MARKUP = `
                 <p>点击任意账号行可直接跳转查看该账号的专属实时请求日志</p>
               </div>
               <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
-                <button data-sync-quota>同步最新额度</button>
+                <div class="sync-split" id="ovSyncSplit">
+                  <button type="button" id="ovSyncQuotaBtn" data-sync-quota>同步最新额度</button>
+                  <button type="button" class="sync-split-stop" id="ovCancelBatchBtn" style="display:none;" title="停止后续未发出的批次（已完成批次的结果会保留）">停止</button>
+                </div>
                 <button type="button" id="ovManageCredsBtn">管理凭证 →</button>
                 <button class="btn-solid" data-open-add-modal>+ 添加凭证</button>
               </div>
@@ -298,6 +301,7 @@ export const DASHBOARD_MARKUP = `
                   <button type="button" class="sync-split-caret" id="credSyncMoreBtn" aria-haspopup="true" aria-expanded="false" aria-label="更多额度同步范围" title="选择其他同步范围">
                     <svg class="act-dd-chev" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"/></svg>
                   </button>
+                  <button type="button" class="sync-split-stop" id="credCancelBatchBtn" style="display:none;" title="停止后续未发出的批次（已完成批次的结果会保留）">停止</button>
                   <div class="sync-split-menu" id="credSyncMenu" role="menu">
                     <button type="button" class="act-dd-item" id="credSyncEnabledOnlyBtn" role="menuitem">仅刷新已启用账号</button>
                     <button type="button" class="act-dd-item" id="credSyncAllIncludeDisabledBtn" role="menuitem">刷新全部账号（含停用）</button>

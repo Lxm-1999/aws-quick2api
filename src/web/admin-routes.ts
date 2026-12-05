@@ -1762,7 +1762,7 @@ export async function tryHandleWebAdminRoute(
       }>
     > = new Array(targets.length);
     let cursor = 0;
-    const workers = Array.from({ length: Math.min(4, targets.length) }, async () => {
+    const workers = Array.from({ length: Math.min(5, targets.length) }, async () => {
       while (cursor < targets.length) {
         const idx = cursor++;
         const target = targets[idx]!;

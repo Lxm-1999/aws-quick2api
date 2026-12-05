@@ -502,8 +502,23 @@ export const DASHBOARD_STYLES = `    :root[data-theme="dark"] {
     tbody tr.row-busy td {
       background: color-mix(in srgb, var(--subtle) 85%, var(--fg) 3%);
     }
+    @keyframes credRowDoneFlash {
+      0% { background-color: color-mix(in srgb, var(--ok) 14%, var(--panel)); }
+      100% { background-color: transparent; }
+    }
+    tbody tr.row-just-synced td {
+      animation: credRowDoneFlash 0.85s cubic-bezier(0.22, 1, 0.36, 1);
+    }
+    .quota-queued-dim { opacity: 0.68; transition: opacity 0.2s cubic-bezier(0.22, 1, 0.36, 1); }
+    .cred-queue-tag {
+      height: 20px; padding: 0 6px; border-radius: 4px; flex-shrink: 0;
+      display: inline-flex; align-items: center; justify-content: center;
+      font-size: 10.5px; font-weight: 500; white-space: nowrap;
+      color: var(--fg-muted); background: var(--subtle); border: 1px solid var(--border);
+    }
     @media (prefers-reduced-motion: reduce) {
-      .panel-box.is-loading::before, .inline-spin { animation: none; }
+      .panel-box.is-loading::before, .inline-spin, tbody tr.row-just-synced td { animation: none; }
+      .quota-queued-dim { transition: none; }
     }
     .panel-hdr {
       padding: 14px 18px;
@@ -909,10 +924,23 @@ export const DASHBOARD_STYLES = `    :root[data-theme="dark"] {
 
     /* Split Quota Sync Button */
     .sync-split { position: relative; display: inline-flex; align-items: stretch; }
-    .sync-split-main { border-top-right-radius: 0; border-bottom-right-radius: 0; }
+    .sync-split-main, .sync-split.is-batching > [data-sync-quota] { border-top-right-radius: 0; border-bottom-right-radius: 0; }
     .sync-split-caret {
       border-top-left-radius: 0; border-bottom-left-radius: 0; border-left: none;
       padding: 0 7px; min-width: 28px;
+    }
+    .sync-split-stop {
+      border-top-left-radius: 0; border-bottom-left-radius: 0; border-left: none;
+      padding: 0 10px; font-size: 12px; font-weight: 500; white-space: nowrap;
+      color: var(--err);
+      background: color-mix(in srgb, var(--err) 7%, var(--panel));
+      border-color: color-mix(in srgb, var(--err) 28%, var(--border));
+      transition: background-color 0.15s, border-color 0.15s, color 0.15s;
+    }
+    .sync-split-stop:hover:not(:disabled) {
+      color: var(--err);
+      background: color-mix(in srgb, var(--err) 14%, var(--panel));
+      border-color: color-mix(in srgb, var(--err) 46%, var(--border));
     }
     .sync-split.open .sync-split-caret { border-color: var(--fg-muted); background: var(--panel-hover); }
     .sync-split-menu {
