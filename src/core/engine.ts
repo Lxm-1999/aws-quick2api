@@ -134,6 +134,8 @@ export {
 
 const STANDBY_MAINTAIN_INTERVAL_MS = 60_000;
 const STANDBY_DIAL_FAILURE_BACKOFF_MS = [30_000, 120_000, 300_000, 900_000] as const;
+/** Cap on how many other accounts a `content_filter`ed request may try (bounds worst-case latency). */
+const CONTENT_FILTER_MAX_FAILOVERS = 2;
 
 export class QuickExecutionEngine {
   private readonly config: GatewayConfig;
@@ -1023,6 +1025,24 @@ export class QuickExecutionEngine {
     let remainingWaitBudgetMs = 18_000;
     let retriedSameSlotConnLimit = false;
     let retriedTransientSameSlot = false;
+    // `content_filter` recovery budget: AWS Quick's built-in check is probabilistic on cold + thinking turns
+    // (observed ~40%), so the same request is worth replaying instead of surfacing a hard 400.
+    const contentFilterRecoveryEnabled = process.env.CONTENT_FILTER_RECOVERY?.trim().toLowerCase() !== "false";
+    let contentFilterRetriesWithThinkingOff = 0;
+    let contentFilterFailoverCount = 0;
+    // Shared by account failover and the `content_filter` last-resort downgrade so both agree on whether
+    // another usable account really exists (disabled/cooling/excluded keys don't count).
+    // `alsoExclude` lets callers ask before the current lease has been added to `excluded`.
+    const hasUntriedEnabledAccount = (alsoExclude?: string): boolean =>
+      keyPool
+        .allManagedKeys()
+        .some(
+          (k) =>
+            k.enabled &&
+            (!requiredAccountGroup || k.group === requiredAccountGroup) &&
+            !excluded.has(k.rawKey) &&
+            k.rawKey !== alsoExclude,
+        );
     let yieldedOutput = false;
     let hasEmittedClientText = false;
     let hasEmittedThinking = false;
@@ -1083,8 +1103,14 @@ export class QuickExecutionEngine {
         let retriedContentFilterOobFallback = false;
         let retriedCloudHijack = false;
         let lastExecMode: ExecutionModeTag | undefined;
+        // Effective effort of the last attempt (reported by `executeTurnWithLease`), so the thinking-off
+        // last resort only fires when thinking was actually on for the blocked request.
+        let selectionThinkingOn = false;
         const wrappedMeta: typeof onExecMeta = (meta) => {
           lastExecMode = meta.execMode;
+          if (typeof meta.thinkingEffort === "string") {
+            selectionThinkingOn = meta.thinkingEffort !== "off" && meta.thinkingEffort !== "";
+          }
           onExecMeta?.({
             ...meta,
             ...(attempt > 0 ? { accountFailoverCount: attempt } : {}),
@@ -1186,7 +1212,7 @@ export class QuickExecutionEngine {
           const fullTranscriptJsonBytes = jsonStringUtf8Bytes(turn.fullTranscriptText || "");
           const credMode = parseQuickCredential(lease.apiKey).mode;
           if (
-            gwErr.code === "content_filter" &&
+            (gwErr.code === "content_filter" || gwErr.code === "content_filtered") &&
             (credMode === "oauth" || credMode === "web") &&
             !retriedContentFilterOobFallback &&
             !lastAttemptUsedOob &&
@@ -1239,6 +1265,101 @@ export class QuickExecutionEngine {
               disarmFlushEarly();
               err = oobRetryErr;
               gwErr = mapSdkError(oobRetryErr);
+            }
+          }
+
+          // AWS Quick's built-in content check blocks cold + thinking turns probabilistically (~40% observed)
+          // with no reason given; the identical request usually passes when replayed. Recover before any
+          // client text/tool call was emitted, never rewriting the caller's request. Quality is preserved
+          // for as long as possible, so thinking stays on while accounts remain:
+          //   1. same account, identical replay (the upstream notice itself says "Try asking again");
+          //   2. if that is blocked too, the next account repeats step 1 (via `canFailover` below);
+          //   3. only on the last available account, replay once with thinking disabled (~0% observed)
+          //      and say so in the thinking stream — the sole downgrade, and always the last resort.
+          // Warm-incremental turns are excluded: the upstream error closes the warm WS, so any replay
+          // degrades to a full cold replay (a larger, higher-block-rate request) — not a faithful resend.
+          for (let contentFilterStep = 0; contentFilterStep < 2; contentFilterStep += 1) {
+            const canRecoverContentFilter =
+              contentFilterRecoveryEnabled &&
+              (gwErr.code === "content_filter" || gwErr.code === "content_filtered") &&
+              lastExecMode !== "warm_incremental" &&
+              (!hasEmittedClientText || !turn.stream) &&
+              !turn.signal?.aborted;
+            if (!canRecoverContentFilter) break;
+            // The thinking-off downgrade is the last resort: only when no account is left to fail over to,
+            // and only if thinking was actually on (a plain replay at `off` would just be blocked again).
+            const thinkingOff = contentFilterStep === 1;
+            if (thinkingOff) {
+              if (!selectionThinkingOn || contentFilterRetriesWithThinkingOff > 0) break;
+              const canStillFailover =
+                contentFilterFailoverCount < CONTENT_FILTER_MAX_FAILOVERS &&
+                attempt + 1 < maxAttempts &&
+                hasUntriedEnabledAccount(lease.apiKey);
+              if (canStillFailover) break;
+              contentFilterRetriesWithThinkingOff += 1;
+            }
+            console.warn(
+              JSON.stringify({
+                event: "content_filter_retry",
+                slotId: lease.slotId,
+                step: thinkingOff ? "thinking_off" : "same_request",
+                execMode: lastExecMode || (isIncognito ? "incognito" : "cloud"),
+              }),
+            );
+            let replayed = false;
+            try {
+              if (!turn.stream && (hasEmittedClientText || hasEmittedThinking)) {
+                yield resetBufferedNonStreamState();
+              }
+              // Emitted after the non-stream reset so buffered (non-streaming) replies also carry the notice.
+              if (thinkingOff) {
+                yield {
+                  type: "thinking",
+                  text: "\n[The content check kept blocking this reply across accounts; retrying once with thinking off.]\n",
+                };
+              }
+              for await (const ev of this.executeTurnWithLease(
+                turn,
+                lease,
+                isIncognito,
+                wrappedMeta,
+                effectiveChatAgentId,
+                keyPool,
+                {
+                  attachmentCache,
+                  expectedWarmGeneration,
+                  suppressRoutedHeader: routedHeaderState.emitted,
+                  prependThinkingRetrySeparator: Boolean(turn.stream && hasEmittedThinking),
+                  onOobArchiveUsed: () => {
+                    lastAttemptUsedOob = true;
+                  },
+                  ...(thinkingOff ? { overrideThinkingEffort: "off" as const } : {}),
+                  // Keep large transcripts on the OOB path; an inline replay would not be byte-identical.
+                  ...(lastAttemptUsedOob ? { forceColdReplay: true, forceOobArchive: true } : {}),
+                },
+              )) {
+                if (ev.type !== "done" && ev.type !== "reset") {
+                  receivedUpstreamStreamDelta = true;
+                }
+                trackYieldedStreamEvent(ev);
+                yield ev;
+              }
+              replayed = true;
+            } catch (retryErr) {
+              disarmFlushEarly();
+              // Keep the original content_filter error so downstream failover still sees it.
+              console.warn(
+                JSON.stringify({
+                  event: "content_filter_retry_failed",
+                  slotId: lease.slotId,
+                  code: mapSdkError(retryErr).code,
+                }),
+              );
+            }
+            if (replayed) {
+              lease.markSuccess();
+              this.scheduleStandbyWarmup(keyPool, lease.slotId, 300, { ignoreBackoff: true });
+              return;
             }
           }
 
@@ -1492,6 +1613,14 @@ export class QuickExecutionEngine {
           }
 
           const isModelNotAvailable = finalErr.code === "model_not_available";
+          // A request still blocked after the same-slot replay moves to another account: the check is
+          // account-sensitive (same input passed on a different slot in 3/4 observed cases). This is also
+          // the only recovery for a blocked warm-incremental turn, whose replay is a cold one anyway.
+          // The failed account is excluded for this request only — it is healthy, so no `reportXxx`.
+          const isContentFilterFailover =
+            contentFilterRecoveryEnabled &&
+            (finalErr.code === "content_filter" || finalErr.code === "content_filtered") &&
+            contentFilterFailoverCount < CONTENT_FILTER_MAX_FAILOVERS;
           const canFailover =
             canRecoverBeforeText &&
             !turn.signal?.aborted &&
@@ -1502,20 +1631,14 @@ export class QuickExecutionEngine {
               isAuthErr ||
               isProxyOrConnErr ||
               isSessionLifecycleErr ||
-              isModelNotAvailable) &&
+              isModelNotAvailable ||
+              isContentFilterFailover) &&
             attempt + 1 < maxAttempts;
 
           if (canFailover) {
+            if (isContentFilterFailover) contentFilterFailoverCount += 1;
             excluded.add(lease.apiKey);
-            const hasUntriedEnabledKey = keyPool
-              .allManagedKeys()
-              .some(
-                (k) =>
-                  k.enabled &&
-                  (!requiredAccountGroup || k.group === requiredAccountGroup) &&
-                  !excluded.has(k.rawKey),
-              );
-            if (hasUntriedEnabledKey) {
+            if (hasUntriedEnabledAccount()) {
               if (yieldedOutput && !turn.stream) {
                 yield resetBufferedNonStreamState();
               }
@@ -1620,6 +1743,8 @@ export class QuickExecutionEngine {
       prependThinkingRetrySeparator?: boolean;
       onOobArchiveUsed?: () => void;
       overrideAgentMode?: "balanced";
+      /** Last-resort `content_filter` recovery: replay once with thinking disabled (observed ~0% filter rate at `off`). */
+      overrideThinkingEffort?: "off";
       warmFallbackToCold?: boolean;
       editBranch?: {
         ws?: WebSocket;
@@ -1637,10 +1762,13 @@ export class QuickExecutionEngine {
     const { selection: resolvedSelection } = await this.resolveModel(lease.apiKey, turn.requestedModel, turn.rawBody, {
       taskLaneEnabled: keyPool ? keyPool.getSettings().taskLaneEnabled : this.config.taskLaneEnabled,
     });
-    const selection =
+    let selection =
       turnOpts?.overrideAgentMode && resolvedSelection.agentMode === "fast"
         ? { ...resolvedSelection, agentMode: turnOpts.overrideAgentMode }
         : resolvedSelection;
+    if (turnOpts?.overrideThinkingEffort && selection.agentMode !== "fast" && selection.thinkingEffort !== "off") {
+      selection = { ...selection, thinkingEffort: turnOpts.overrideThinkingEffort };
+    }
 
     const hasCustomAgent = Boolean(normalizedChatAgentId);
     const rawTcForBridge =
