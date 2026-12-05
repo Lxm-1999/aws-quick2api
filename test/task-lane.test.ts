@@ -1131,12 +1131,25 @@ describe("task lane thread derivation", () => {
     // Background-event notices from earlier turns are history: the model already reacted to them, so a
     // cold replay drops them, while the one arriving on the current turn is kept.
     const events = splitSupersededSystemNotices([
-      { text: "[SYSTEM NOTIFICATION - NOT USER INPUT]\nagent A finished", index: 1, isPerTurn: false },
-      { text: "<task-notification>\n<task-id>b</task-id>\n</task-notification>", index: 2, isPerTurn: false },
-      { text: "[SYSTEM NOTIFICATION - NOT USER INPUT]\nagent C finished", index: 7, isPerTurn: true },
+      { text: "[SYSTEM NOTIFICATION - NOT USER INPUT]\nagent A finished", index: 1, isPerTurn: false, round: 0 },
+      { text: "<task-notification>\n<task-id>b</task-id>\n</task-notification>", index: 2, isPerTurn: false, round: 1 },
+      { text: "[SYSTEM NOTIFICATION - NOT USER INPUT]\nagent C finished", index: 7, isPerTurn: true, round: 5 },
     ]);
     assert.deepEqual(events.superseded.map((n) => n.index), [1, 2]);
     assert.deepEqual(events.kept.map((n) => n.index), [7]);
+
+    // Without a round (raw-text callers) nothing is dropped for its age, and a standing instruction
+    // from an earlier round is kept even next to a newer round of event notices.
+    const noRound = splitSupersededSystemNotices([
+      { text: "<task-notification>\n<task-id>x</task-id>\n</task-notification>", index: 1, isPerTurn: false },
+      { text: "[SYSTEM NOTIFICATION - NOT USER INPUT]\nagent D finished", index: 2, isPerTurn: false },
+    ]);
+    assert.equal(noRound.superseded.length, 0);
+    const standing = splitSupersededSystemNotices([
+      { text: "The user switched to a new plan: only answer questions.", index: 1, isPerTurn: false, round: 0 },
+      { text: "<task-notification>\n<task-id>y</task-id>\n</task-notification>", index: 5, isPerTurn: true, round: 4 },
+    ]);
+    assert.deepEqual(standing.kept.map((n) => n.index), [1, 5]);
   });
 
   it("keeps TASK_LANE_ANCHOR_PROMPT high-trust tool-bridge friendly and pins <caller_context> schemas in the final chunk across multi-chunk cold replays", async () => {
