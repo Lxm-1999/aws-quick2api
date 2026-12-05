@@ -122,7 +122,7 @@ export const DASHBOARD_STYLES = `    :root[data-theme="dark"] {
     .c-sel-opt.active { background: var(--subtle); font-weight: 500; }
     .c-sel-chk { width: 13px; height: 13px; flex-shrink: 0; color: var(--ok); opacity: 0; }
     .c-sel-opt.active .c-sel-chk { opacity: 1; }
-    input[type="checkbox"] { width: 15px; height: 15px; padding: 0; cursor: pointer; accent-color: var(--cta-bg); }
+    input[type="checkbox"] { width: 15px; height: 15px; margin: 0; padding: 0; vertical-align: middle; cursor: pointer; accent-color: var(--cta-bg); }
     input:focus-visible, select:focus-visible, textarea:focus-visible, button:focus-visible, .clickable-row:focus-visible {
       outline: 2px solid var(--fg-muted);
       outline-offset: 2px;
@@ -680,7 +680,6 @@ export const DASHBOARD_STYLES = `    :root[data-theme="dark"] {
     }
     .tok-sub-muted { font-size: 10.5px; color: var(--fg-faint); line-height: 1.35; white-space: nowrap; }
     table.cred-table, table.ov-cred-table { width: 100%; }
-    table.cred-table td, table.ov-cred-table td { padding: 10px 10px; }
     tr:last-child td { border-bottom: none; }
     tr.row-disabled td { background: color-mix(in srgb, var(--panel) 95%, var(--subtle) 5%); }
     tr.row-disabled .acct-title { opacity: 0.68; }
@@ -924,24 +923,40 @@ export const DASHBOARD_STYLES = `    :root[data-theme="dark"] {
 
     /* Split Quota Sync Button */
     .sync-split { position: relative; display: inline-flex; align-items: stretch; }
-    .sync-split-main, .sync-split.is-batching > [data-sync-quota], .sync-split.is-batching > #syncAgentPromptAllBtn { border-top-right-radius: 0; border-bottom-right-radius: 0; }
+    .sync-split-main { border-top-right-radius: 0; border-bottom-right-radius: 0; }
+    .sync-split.is-batching { gap: 6px; align-items: center; }
+    .sync-split.is-batching > .sync-split-main,
+    .sync-split.is-batching > [data-sync-quota] {
+      border-radius: 6px;
+      opacity: 0.86;
+      background: var(--subtle);
+      color: var(--fg-muted);
+      border-color: var(--border);
+    }
+    .sync-split.is-batching > #syncAgentPromptAllBtn {
+      border-radius: 4px;
+      opacity: 0.86;
+      background: var(--subtle);
+      color: var(--fg-muted);
+      border-color: var(--border);
+    }
     .sync-split-caret {
       border-top-left-radius: 0; border-bottom-left-radius: 0; border-left: none;
       padding: 0 7px; min-width: 28px;
     }
     .sync-split-stop {
-      border-top-left-radius: 0; border-bottom-left-radius: 0; border-left: none;
-      padding: 0 10px; font-size: 12px; font-weight: 500; white-space: nowrap;
+      border-radius: 6px;
+      border: 1px solid color-mix(in srgb, var(--err) 36%, var(--border));
+      padding: 0 11px; font-size: 12px; font-weight: 500; white-space: nowrap;
       color: var(--err);
-      background: color-mix(in srgb, var(--err) 7%, var(--panel));
-      border-color: color-mix(in srgb, var(--err) 28%, var(--border));
+      background: color-mix(in srgb, var(--err) 8%, var(--panel));
       transition: background-color 0.15s, border-color 0.15s, color 0.15s;
     }
-    .btn-xs.sync-split-stop { padding: 0 8px; font-size: 11.5px; }
+    .btn-xs.sync-split-stop { padding: 0 9px; font-size: 11.5px; border-radius: 4px; }
     .sync-split-stop:hover:not(:disabled) {
       color: var(--err);
-      background: color-mix(in srgb, var(--err) 14%, var(--panel));
-      border-color: color-mix(in srgb, var(--err) 46%, var(--border));
+      background: color-mix(in srgb, var(--err) 15%, var(--panel));
+      border-color: color-mix(in srgb, var(--err) 52%, var(--border));
     }
     .sync-split.open .sync-split-caret { border-color: var(--fg-muted); background: var(--panel-hover); }
     .sync-split-menu {

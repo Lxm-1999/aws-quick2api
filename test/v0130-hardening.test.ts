@@ -2410,6 +2410,13 @@ describe("v0.1.30 Red-Team P0/P1 comprehensive hardening regressions", () => {
       "dashboard must render Stop batch buttons across Overview, Credentials, and Routing agent sync",
     );
     assert.ok(html.includes("row-just-synced") && html.includes("cred-queue-tag"), "dashboard must render queued and completion flash row states");
+    assert.ok(
+      !/table\.cred-table\s+td\s*[,{]/.test(html) && !/table\.ov-cred-table\s+td\s*[,{]/.test(html),
+      "cred-table/ov-cred-table td must not override first-child/last-child 18px padding alignment",
+    );
+    const stopCssMatch = /\.sync-split-stop\s*\{([^}]*)\}/.exec(html);
+    assert.ok(stopCssMatch && !stopCssMatch[1].includes("border-left: none") && !stopCssMatch[1].includes("border-top-left-radius: 0"), "Stop button must retain full 4-sided border and corners so its left edge is never visually sliced");
+    assert.ok(html.includes(".sync-split.is-batching { gap: 6px; align-items: center; }"), "active batching split container must separate progress pill and Stop button cleanly");
     assert.equal(resolveKnownModelId("opus-5-5", { taskLaneEnabled: true }), "quick-opus55");
     assert.equal(resolveKnownModelId("claude-opus-5-5-think", { taskLaneEnabled: true }), "quick-opus55");
   });
