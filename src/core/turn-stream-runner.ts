@@ -1502,6 +1502,8 @@ export async function* runTurnStream(
     awaitingChunkAck = false;
     clearPostUsageTimer();
     advancingChunk = true;
+    // Next macrotask instead of a fixed 50ms: keeps the send async (advancingChunk guard intact)
+    // without adding latency per intermediate chunk.
     chunkAdvanceTimer = setTimeout(() => {
       chunkAdvanceTimer = null;
       if (ended || activeChunkIndex !== forChunkIdx) {
@@ -1511,7 +1513,7 @@ export async function* runTurnStream(
       activeChunkIndex += 1;
       advancingChunk = false;
       sendChunkMessage(activeChunkIndex);
-    }, 50);
+    }, 0);
   };
 
   const onWsMessage = (data: Buffer) => {
