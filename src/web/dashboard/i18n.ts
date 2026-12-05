@@ -167,6 +167,7 @@ export function renderDashboardI18nScript(serializedDashPath: string): string {
       "运行与调度": "Status & Dispatch",
       "最近请求": "Recent Requests",
       "仅元数据，默认展示最近 10 条（不保存任何对话内容）": "Metadata only · latest 10 requests (no conversation text stored)",
+      "仅元数据，默认展示最近 10 条（点击任意行查看复用诊断）": "Metadata only · latest 10 requests (click a row for trace diagnostics)",
       "全部 IP": "All IPs",
       "全部子密钥": "All Sub-Keys",
       "全部客户端": "All Clients",

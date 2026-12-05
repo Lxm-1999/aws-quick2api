@@ -345,29 +345,13 @@ export const DASHBOARD_CLIENT_CREDS_SCRIPT = `    const selectedCredIds = new Se
             : (s.cooldownRemainingMs > 0
               ? '<button class="btn-xs" data-click="clearKeyCd" data-arg="' + esc(s.slotId) + '">' + esc(tr('解封冷却', 'Unblock')) + '</button>'
               : '');
-        const recMs = s.autoRecoverAt ? Date.parse(s.autoRecoverAt) : NaN;
-        const hasShortRecoverClock = Number.isFinite(recMs) && recMs > Date.now() && (recMs - Date.now()) <= 24 * 3600 * 1000;
-        const subReasonText = (cat === "cooldown" && hasShortRecoverClock)
-          ? tr(fmtClockHm(recMs) + " 自动恢复", "Auto " + fmtClockHm(recMs))
-          : (cat !== "account_suspended" && cat !== "token_revoked" && cat !== "monthly_exhausted" && cat !== "manual_disabled" && cat !== "healthy" && s.autoDisabledReason)
-            ? formatShortDisableReason(s.autoDisabledReason, s.autoDisabledKind, s.autoRecoverAt, s.authFailureCategory)
-            : "";
-        const statusFullHint = s.autoDisabledReason || s.lastSyncError || "";
         return '<tr class="' + rowCls + '">' +
           '<td><input type="checkbox" ' + checked + ' data-change="toggleCredSelect" data-arg="' + esc(s.slotId) + '" aria-label="' + esc(tr("选择账号 ", "Select ") + (s.label || s.slotId)) + '" /></td>' +
           '<td><label class="switch"><input type="checkbox" ' + (s.enabled ? 'checked' : '') + ' data-change="toggleKey" data-arg="' + esc(s.slotId) + '" aria-label="' + esc(tr("启停账号 ", "Toggle ") + (s.label || s.slotId)) + '" /><span class="slider"></span></label></td>' +
           '<td title="' + esc(tr("凭证指纹: ", "Key: ") + s.maskedKey) + '">' + buildAccountInfoHtml(s, true) + '</td>' +
           '<td>' + buildPlanAndAgentHtml(s) + '</td>' +
           '<td>' + buildQuotaCellWithRefreshHtml(s, isSyncing) + '</td>' +
-          '<td class="run-cell" style="font-size:11.5px;min-width:168px;max-width:215px;"' + (statusFullHint ? ' title="' + esc(statusFullHint) + '"' : '') + '>' +
-            '<div>' + renderStatusDot(s) + '</div>' +
-            '<div class="mono" style="font-size:11px;color:var(--fg-faint);margin-top:4px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;" title="' + esc(tr('调度 ', 'Req ') + fmt(s.totalSelected) + ' · 429: ' + fmt(s.rateLimitHits) + ' · ' + tr('会话 ', 'Sess ') + (typeof s.cloudSessionCount === 'number' ? s.cloudSessionCount : '—')) + '">' +
-              (isClearing
-                ? '<span style="display:inline-flex;align-items:center;gap:5px;"><span class="inline-spin"></span>' + esc(tr('清理会话中...', 'Clearing...')) + '</span>'
-                : esc(tr('调度 ', 'Req ') + fmt(s.totalSelected) + ' · 429: ' + fmt(s.rateLimitHits) + ' · ' + tr('会话 ', 'Sess ') + (typeof s.cloudSessionCount === 'number' ? s.cloudSessionCount : '—'))) +
-            '</div>' +
-            (subReasonText ? '<div style="font-size:10.5px;color:var(--warn);margin-top:2px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">' + esc(subReasonText) + '</div>' : '') +
-          '</td>' +
+          buildCredRunCellHtml(s, isClearing) +
           '<td class="ops-cell"><div class="ops-row">' +
             quickActionBtn +
             '<button class="btn-xs" data-click="jumpToAccountLogs" data-arg="' + esc(s.slotId) + '" title="' + esc(tr('查看该账号的实时请求日志', 'View request logs for this account')) + '">' + esc(tr('日志', 'Logs')) + '</button>' +

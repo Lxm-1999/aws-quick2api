@@ -652,6 +652,148 @@ export const DASHBOARD_CLIENT_CORE_SCRIPT = `    function applyTheme(t) {
     }
 
 
+    function convDotIdx(conv) {
+      let h = 2166136261;
+      const s = String(conv || "");
+      for (let i = 0; i < s.length; i++) {
+        h ^= s.charCodeAt(i);
+        h = Math.imul(h, 16777619);
+      }
+      return (h >>> 0) % 8;
+    }
+
+    function fmtCtxWinShort(w) {
+      const n = Number(w || 0);
+      if (!n) return "";
+      if (n >= 1000000 && n % 1000000 === 0) return (n / 1000000) + "M";
+      if (n >= 1000000) return (n / 1000000).toFixed(1) + "M";
+      if (n >= 1000) return Math.round(n / 1000) + "K";
+      return String(n);
+    }
+
+    function buildRequestLogRowHtml(row) {
+      const d = new Date(row.ts);
+      const now = new Date();
+      const sameDay = !Number.isNaN(d.getTime()) && d.getFullYear() === now.getFullYear() && d.getMonth() === now.getMonth() && d.getDate() === now.getDate();
+      const p2 = (n) => String(n).padStart(2, "0");
+      const timeText = Number.isNaN(d.getTime())
+        ? "—"
+        : sameDay
+          ? d.toLocaleTimeString()
+          : (p2(d.getMonth() + 1) + "-" + p2(d.getDate()) + " " + p2(d.getHours()) + ":" + p2(d.getMinutes()) + ":" + p2(d.getSeconds()));
+
+      const stHtml = row.isRunning
+        ? '<span class="status-line" style="color:var(--warn);"><span class="dot dot-pulse"></span>' + esc(tr("生成中", "Running")) + '</span>'
+        : row.isError
+          ? (Number(row.httpStatus) === 499
+            ? '<span class="status-line" style="color:var(--fg-muted);" title="' + esc(tr("客户端主动断开连接（如测活探针首包断连或取消生成），非网关故障", "Client closed connection early (e.g. health probe or user cancelled), not a gateway error")) + '"><span class="dot dot-off"></span>499</span>'
+            : '<span class="status-line" style="color:var(--err);"><span class="dot dot-err"></span>' + esc(String(row.httpStatus || "ERR")) + '</span>')
+          : '<span class="status-line"><span class="dot dot-ok"></span>' + esc(String(row.httpStatus || 200)) + '</span>';
+
+      const routedShort = row.routedModel ? String(row.routedModel).replace(/^us\\.anthropic\\./, "") : "";
+      const routedLow = routedShort.toLowerCase();
+      const routedCls = routedLow.includes("opus")
+        ? "routed-opus"
+        : routedLow.includes("sonnet")
+          ? "routed-sonnet"
+          : routedLow.includes("haiku")
+            ? "routed-haiku"
+            : "routed-other";
+      const routedPillHtml = routedShort ? '<span class="routed-pill ' + routedCls + '">→ ' + esc(routedShort) + '</span>' : "";
+
+      const protoParts = [];
+      if (row.protocol) protoParts.push(esc(row.protocol));
+      protoParts.push(row.stream ? "SSE" : "JSON");
+      if (row.client && row.client !== "unknown") protoParts.push(esc(row.client));
+      else if (row.client === "unknown" && !row.protocol) protoParts.push("unknown");
+      if (row.clientKeyName && row.clientKeyName !== "-") protoParts.push(esc(row.clientKeyName));
+      if (row.clientIp && row.clientIp !== "-") protoParts.push(esc(row.clientIp));
+
+      const modeBadge = renderModePillHtml(row.execMode);
+      const acctMetaParts = [];
+      if (modeBadge) acctMetaParts.push(modeBadge);
+      if (row.usedProxy) acctMetaParts.push('<span>' + esc(tr("代理", "Proxy")) + '</span>');
+      if (row.accountGroup) acctMetaParts.push('<span>' + esc(tr("组:", "Grp:") + row.accountGroup) + '</span>');
+      if (row.accountFailoverCount > 0) acctMetaParts.push('<span style="color:var(--warn);">' + esc(tr("切号×", "Failover ×") + row.accountFailoverCount) + '</span>');
+
+      const ctxWin = Number(row.contextWindow || 0);
+      const ctxTot = Number(row.totalTokens || 0) || ((Number(row.inputTokens || 0)) + (Number(row.outputTokens || 0)) + (Number(row.cacheReadTokens || 0)) + (Number(row.cacheWriteTokens || 0)));
+      const ctxPct = typeof row.contextPercent === "number" && Number.isFinite(row.contextPercent) && row.contextPercent > 0
+        ? row.contextPercent
+        : (ctxWin > 0 && ctxTot > 0 ? Math.round((ctxTot / ctxWin) * 1000) / 10 : null);
+
+      const sigItems = [];
+      if (ctxPct != null && Number.isFinite(ctxPct) && (ctxWin > 0 || ctxTot > 0)) {
+        const displayPct = Math.min(100, Math.max(0, ctxPct));
+        const lvl = displayPct >= 80 ? " err" : displayPct >= 65 ? " warn" : "";
+        const ringCirc = 34.56;
+        const clampedPct = Math.min(100, Math.max(2, displayPct));
+        const ringOffset = (ringCirc * (1 - clampedPct / 100)).toFixed(2);
+        const ctxTitle = tr("上下文窗口占用 ", "Context Window ") + displayPct.toFixed(1) + "%" + (ctxWin > 0 ? (" / " + fmtCtxWinShort(ctxWin)) : "") + (ctxTot > 0 ? (" (" + fmt(ctxTot) + " tokens)") : "") + (displayPct >= 80 ? tr(" · 建议新开线程", " · Consider new thread") : "");
+        sigItems.push(
+          '<span class="ctx-meter mono' + lvl + '" title="' + esc(ctxTitle) + '">' +
+            '<svg class="ctx-ring" viewBox="0 0 16 16" aria-hidden="true">' +
+              '<circle class="ctx-ring-bg" cx="8" cy="8" r="5.5"/>' +
+              '<circle class="ctx-ring-fg" cx="8" cy="8" r="5.5" stroke-dasharray="34.56" stroke-dashoffset="' + ringOffset + '" transform="rotate(-90 8 8)"/>' +
+            '</svg>' +
+            '<span>' + displayPct.toFixed(1) + '%</span>' +
+          '</span>'
+        );
+      }
+      if (row.emittedToolCallsCount > 0) {
+        const callTip = tr("本轮实际调用 " + row.emittedToolCallsCount + " 次工具" + (row.toolCount > 0 ? ("（共挂载 " + row.toolCount + " 个）") : ""), "Invoked " + row.emittedToolCallsCount + " tool(s) this turn" + (row.toolCount > 0 ? (" (" + row.toolCount + " attached)") : ""));
+        sigItems.push('<span class="pill" title="' + esc(callTip) + '">' + esc(tr("调用 ×", "Calls ×")) + row.emittedToolCallsCount + '</span>');
+      }
+      if (row.hasThinking) sigItems.push('<span class="pill">' + esc(tr("思考", "Think") + (row.thinkingEffort && row.thinkingEffort !== "off" ? " " + row.thinkingEffort : "")) + '</span>');
+      if (row.warmFallbackToCold) sigItems.push('<span class="pill pill-warn">' + esc(tr("热转冷", "Warm→Cold")) + '</span>');
+      if (row.usedDefaultSystemAgent) sigItems.push('<span class="pill pill-warn">' + esc(tr("未绑Agent", "Default Agent")) + '</span>');
+
+      const ctxSubParts = [];
+      if (row.outputChars > 0) ctxSubParts.push(esc(tr("输出 ", "Out ") + fmt(row.outputChars) + tr(" 字", " ch")));
+      if (row.toolCount > 0 && !(row.emittedToolCallsCount > 0)) ctxSubParts.push(esc(row.toolCount + tr(" 工具", " tools")));
+      if (ctxSubParts.length === 0 && (row.hasTraceMeta || row.transcriptTotalChars > 0)) {
+        ctxSubParts.push(esc(tr("上下文 ", "Ctx ") + fmt(row.transcriptTotalChars || 0) + tr(" 字", " ch")));
+      }
+      const convRaw = row.conversationHash ? String(row.conversationHash).trim() : "";
+      if (convRaw) {
+        const convShort = convRaw.length > 8 ? convRaw.slice(0, 8) : convRaw;
+        const kwLow = String(row.activeConvKw || "").toLowerCase();
+        const isConvActive = Boolean(kwLow) && (kwLow === ("#" + convRaw.toLowerCase()) || kwLow === convRaw.toLowerCase());
+        const convTip = isConvActive
+          ? tr("当前已按此会话筛选 · 点击取消筛选", "Filtering by this session · click to clear")
+          : tr("会话指纹 #" + convRaw + " · 点击一键筛选同会话请求", "Session #" + convRaw + " · click to filter same-session requests");
+        ctxSubParts.unshift(
+          '<button type="button" class="conv-hash-chip mono' + (isConvActive ? ' active' : '') + '" data-click="filterLogByConv" data-arg="' + esc(convRaw) + '" title="' + esc(convTip) + '"><span class="conv-dot conv-dot-' + convDotIdx(convRaw) + '" aria-hidden="true"></span>#' + esc(convShort) + '</button>'
+        );
+      }
+
+      const ctxCellInner = (sigItems.length || ctxSubParts.length)
+        ? '<div class="cell-stack">' +
+            (sigItems.length ? '<div class="sig-row">' + sigItems.join("") + '</div>' : '') +
+            (ctxSubParts.length ? '<div class="cell-meta-line">' + ctxSubParts.join('<span class="meta-dot">·</span>') + '</div>' : '') +
+          '</div>'
+        : '<span class="tok-sub-muted">—</span>';
+
+      const acctTitle = row.accountLabel || "—";
+      const trAttrs = row.clickable && row.traceId
+        ? ' class="clickable-row" data-click="openTrace" data-arg="' + esc(row.traceId) + '"'
+        : '';
+
+      return '<tr' + trAttrs + '>' +
+        '<td class="mono" style="white-space:nowrap;color:var(--fg-muted);">' + esc(timeText) + '</td>' +
+        '<td>' + stHtml + '</td>' +
+        '<td' + (row.userAgent ? ' title="' + esc(row.userAgent) + '"' : '') + '><div class="cell-stack"><div class="mono" style="font-weight:500;">' + esc(row.requestedModel) + routedPillHtml + '</div>' +
+          '<div style="font-size:11px;color:var(--fg-faint);">' + protoParts.join(" · ") + '</div></div></td>' +
+        '<td><div class="cell-stack">' +
+          '<div class="acct-cell-name" title="' + esc(acctTitle) + '">' + esc(acctTitle) + '</div>' +
+          (acctMetaParts.length ? '<div class="cell-meta-line">' + acctMetaParts.join('<span class="meta-dot">·</span>') + '</div>' : '') +
+        '</div></td>' +
+        '<td style="max-width:260px;white-space:normal;">' + ctxCellInner + '</td>' +
+        renderLatencyCellHtml(row.ttftMs, row.durationMs) +
+        renderTokenCellHtml(row.inputTokens, row.cacheReadTokens, row.cacheWriteTokens, row.outputTokens) +
+      '</tr>';
+    }
+
     let ovRecentCache = [];
     function fillOvFilter(id, label, values) {
       const sel = $(id), cur = sel.value;
@@ -666,41 +808,67 @@ export const DASHBOARD_CLIENT_CORE_SCRIPT = `    function applyTheme(t) {
       const shown = matched.slice(0, 10);
       if ($("ovRecentSub")) {
         $("ovRecentSub").textContent = matched.length > 10
-          ? tr("仅元数据，当前展示前 10 条（共 " + matched.length + " 条）", "Metadata only · showing latest 10 of " + matched.length)
-          : tr("仅元数据，默认展示最近 10 条（不保存任何对话内容）", "Metadata only · latest 10 requests (no conversation text stored)");
+          ? tr("仅元数据，当前展示前 10 条（共 " + matched.length + " 条，点击行查看复用诊断）", "Metadata only · showing latest 10 of " + matched.length + " (click a row for trace diagnostics)")
+          : tr("仅元数据，默认展示最近 10 条（点击任意行查看复用诊断）", "Metadata only · latest 10 requests (click a row for trace diagnostics)");
       }
       $("ovRecentBody").innerHTML = ovRecent(shown, ovRecentCache.length > 0);
     };
 
     function ovRecent(rows, hasAny) {
-      if (!rows.length) return '<tr><td colspan="8" style="text-align:center;color:var(--fg-muted);padding:24px;">' + (hasAny ? tr("当前筛选条件下无请求", "No matching requests") : tr("暂无请求记录", "No request records yet")) + '</td></tr>';
+      if (!rows.length) return '<tr><td colspan="7" style="text-align:center;color:var(--fg-muted);padding:24px;">' + (hasAny ? tr("当前筛选条件下无请求", "No matching requests") : tr("暂无请求记录", "No request records yet")) + '</td></tr>';
       return rows.map((r) => {
-        const d = new Date(r.at), p = (n) => String(n).padStart(2, "0");
-        const when = p(d.getMonth() + 1) + "-" + p(d.getDate()) + " " + p(d.getHours()) + ":" + p(d.getMinutes()) + ":" + p(d.getSeconds());
-        const st = r.ok
-          ? '<span class="status-line"><span class="dot dot-ok"></span>' + r.status + '</span>'
-          : Number(r.status) === 499
-            ? '<span class="status-line" style="color:var(--fg-muted);" title="' + esc(tr("客户端主动断开连接（如测活探针首包断连或取消生成），非网关故障", "Client closed connection early (e.g. health probe or user cancelled), not a gateway error")) + '"><span class="dot dot-off"></span>499</span>'
-            : '<span class="status-line" style="color:var(--err);"><span class="dot dot-err"></span>' + r.status + '</span>';
-        const routedBadgeHtml = (rm) => {
-          if (!rm) return "";
-          const clean = String(rm).replace(/^us\\.anthropic\\./, "");
-          const low = clean.toLowerCase();
-          const cls = low.includes("opus") ? "routed-opus" : low.includes("sonnet") ? "routed-sonnet" : low.includes("haiku") ? "routed-haiku" : "routed-other";
-          return '<span class="routed-pill ' + cls + '">→ ' + esc(clean) + '</span>';
-        };
-        const routedHtml = routedBadgeHtml(r.routedModel);
-        const protoSub = (r.protocol ? esc(r.protocol) : '') + (r.stream ? ' · SSE' : ' · JSON');
-        const modeBadge = renderModePillHtml(r.execMode);
-        const acctMeta = [modeBadge, r.usedProxy ? '<span>' + esc(tr("代理", "Proxy")) + '</span>' : ''].filter(Boolean).join('<span class="meta-dot">·</span>');
-        return '<tr><td class="mono" style="white-space:nowrap;">' + when + '</td>' +
-          '<td>' + st + '</td>' +
-          '<td><div class="mono" style="font-weight:500;">' + esc(r.model) + routedHtml + '</div><div style="font-size:11px;color:var(--fg-muted);">' + protoSub + '</div></td>' +
-          '<td><div class="cell-stack"><div class="acct-cell-name" title="' + esc(r.account || "—") + '">' + esc(r.account || "—") + '</div>' + (acctMeta ? '<div class="cell-meta-line">' + acctMeta + '</div>' : '') + '</div></td>' +
-          '<td>' + esc(r.key) + '</td>' +
-          '<td title="' + esc(r.ua || "") + '"><div>' + esc(r.client || "unknown") + '</div><div class="mono" style="font-size:11px;color:var(--fg-muted);">' + esc(r.ip) + '</div></td>' +
-          renderLatencyCellHtml(r.ttftMs, r.durationMs) +
-          renderTokenCellHtml(r.inputTokens, r.cacheReadTokens, r.cacheWriteTokens, r.outputTokens) + '</tr>';
+        const cw = Number(r.cacheWriteTokens || 0);
+        const dispInp = Math.max(0, Number(r.inputTokens || 0) - cw);
+        const hasTraceMeta = Boolean(
+          r.traceId ||
+          r.conversationHash ||
+          r.contextPercent != null ||
+          r.contextWindow ||
+          r.outputChars > 0 ||
+          r.toolCount > 0 ||
+          r.emittedToolCallsCount > 0 ||
+          r.hasThinking
+        );
+        return buildRequestLogRowHtml({
+          traceId: r.traceId || null,
+          clickable: Boolean(r.traceId && r.traceAvailable !== false),
+          ts: r.at,
+          isRunning: false,
+          isError: !r.ok,
+          httpStatus: r.status,
+          requestedModel: r.model,
+          routedModel: r.routedModel,
+          protocol: r.protocol,
+          stream: Boolean(r.stream),
+          client: r.client,
+          clientKeyName: r.key,
+          clientIp: r.ip,
+          userAgent: r.ua,
+          accountLabel: r.account || "—",
+          execMode: r.execMode,
+          usedProxy: Boolean(r.usedProxy),
+          accountGroup: r.accountGroup,
+          accountFailoverCount: Number(r.accountFailoverCount || 0),
+          contextWindow: Number(r.contextWindow || 0),
+          contextPercent: typeof r.contextPercent === "number" ? r.contextPercent : null,
+          emittedToolCallsCount: Number(r.emittedToolCallsCount || 0),
+          toolCount: Number(r.toolCount || 0),
+          hasThinking: Boolean(r.hasThinking),
+          thinkingEffort: r.thinkingEffort,
+          warmFallbackToCold: Boolean(r.warmFallbackToCold),
+          usedDefaultSystemAgent: Boolean(r.usedDefaultSystemAgent),
+          outputChars: Number(r.outputChars || 0),
+          transcriptTotalChars: Number(r.transcriptTotalChars || 0),
+          conversationHash: r.conversationHash || "",
+          hasTraceMeta,
+          ttftMs: r.ttftMs,
+          durationMs: r.durationMs,
+          inputTokens: dispInp,
+          cacheReadTokens: Number(r.cacheReadTokens || 0),
+          cacheWriteTokens: cw,
+          outputTokens: Number(r.outputTokens || 0),
+          totalTokens: Number(r.inputTokens || 0) + Number(r.cacheReadTokens || 0) + Number(r.outputTokens || 0)
+        });
       }).join("");
     }
 
@@ -995,6 +1163,29 @@ export const DASHBOARD_CLIENT_CORE_SCRIPT = `    function applyTheme(t) {
           '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg>' +
         '</button></div>';
 
+    const buildCredRunCellHtml = (s, isClearing) => {
+      const cat = classifySlotStatus(s);
+      const recMs = s.autoRecoverAt ? Date.parse(s.autoRecoverAt) : NaN;
+      const hasShortRecoverClock = Number.isFinite(recMs) && recMs > Date.now() && (recMs - Date.now()) <= 24 * 3600 * 1000;
+      const subReasonText = (cat === "cooldown" && hasShortRecoverClock)
+        ? tr(fmtClockHm(recMs) + " 自动恢复", "Auto " + fmtClockHm(recMs))
+        : (cat !== "account_suspended" && cat !== "token_revoked" && cat !== "monthly_exhausted" && cat !== "manual_disabled" && cat !== "healthy" && s.autoDisabledReason)
+          ? formatShortDisableReason(s.autoDisabledReason, s.autoDisabledKind, s.autoRecoverAt, s.authFailureCategory)
+          : "";
+      const statusFullHint = s.autoDisabledReason || s.lastSyncError || "";
+      const dispatchLine = tr("调度 ", "Req ") + fmt(s.totalSelected) + " · 429: " + fmt(s.rateLimitHits) + " · " + tr("会话 ", "Sess ") + (typeof s.cloudSessionCount === "number" ? s.cloudSessionCount : "—");
+      const dispatchTip = dispatchLine + " · " + tr("粘性 ", "Sticky ") + fmt(s.stickySessions) + tr(" · 命中 ", " · Hits ") + fmt(s.affinityHits);
+      return '<td class="run-cell" style="font-size:11.5px;min-width:168px;max-width:215px;"' + (statusFullHint ? ' title="' + esc(statusFullHint) + '"' : '') + '>' +
+        '<div>' + renderStatusDot(s) + '</div>' +
+        '<div class="mono" style="font-size:11px;color:var(--fg-faint);margin-top:4px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;" title="' + esc(dispatchTip) + '">' +
+          (isClearing
+            ? '<span style="display:inline-flex;align-items:center;gap:5px;"><span class="inline-spin"></span>' + esc(tr("清理会话中...", "Clearing...")) + '</span>'
+            : esc(dispatchLine)) +
+        '</div>' +
+        (subReasonText ? '<div style="font-size:10.5px;color:var(--warn);margin-top:2px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">' + esc(subReasonText) + '</div>' : '') +
+      '</td>';
+    };
+
     function syncGroupDropdowns(preserveCkGroup) {
       const activeNames = (accountGroupsCache || [])
         .filter((g) => typeof g === "string" || g.defined !== false)
@@ -1070,23 +1261,17 @@ export const DASHBOARD_CLIENT_CORE_SCRIPT = `    function applyTheme(t) {
       const sortedOvPool = onlinePool.slice(0, ovLimit);
       $("overviewAccountsBody").innerHTML = sortedOvPool.length ? (sortedOvPool.map((s) => {
         const isSyncing = busySyncIds.has(s.slotId);
-        const rowCls = ['clickable-row', isSyncing ? 'row-busy' : ''].filter(Boolean).join(' ');
+        const isClearing = busyClearIds.has(s.slotId);
+        const rowCls = ['clickable-row', (isSyncing || isClearing) ? 'row-busy' : ''].filter(Boolean).join(' ');
         return '<tr class="' + rowCls + '" data-click="jumpToAccountLogs" data-arg="' + esc(s.slotId) + '" title="' + esc(tr("点击筛选查看该账号的请求日志", "Click to filter request logs for this account")) + '">' +
-          '<td style="min-width:130px;">' +
-            '<div>' + renderStatusDot(s) + '</div>' +
-            (s.autoDisabledReason ? '<div style="font-size:10.5px;color:' + (s.autoDisabledKind === 'quota' ? 'var(--warn)' : 'var(--err)') + ';margin-top:3px;max-width:165px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;" title="' + esc(s.autoDisabledReason) + '">' + esc(formatShortDisableReason(s.autoDisabledReason, s.autoDisabledKind, s.autoRecoverAt, s.authFailureCategory)) + '</div>' : '') +
-          '</td>' +
-          '<td title="' + esc(tr("凭证指纹: ", "Key: ") + s.maskedKey) + '">' + buildAccountInfoHtml(s, false) + '</td>' +
+          '<td title="' + esc(tr("凭证指纹: ", "Key: ") + s.maskedKey) + '">' + buildAccountInfoHtml(s, true) + '</td>' +
           '<td>' + buildPlanAndAgentHtml(s) + '</td>' +
           '<td>' + buildQuotaCellWithRefreshHtml(s, isSyncing) + '</td>' +
-          '<td class="mono" style="font-size:11.5px;">' +
-            '<div>' + esc(tr('调度 ', 'Req ') + fmt(s.totalSelected) + ' · 429: ' + fmt(s.rateLimitHits) + ' · ' + tr('会话 ', 'Sess ') + (typeof s.cloudSessionCount === 'number' ? s.cloudSessionCount : '—')) + '</div>' +
-            '<div style="color:var(--fg-muted);font-size:11px;margin-top:2px;">' + esc(tr('粘性 ', 'Sticky ') + fmt(s.stickySessions) + tr(' · 命中 ', ' · Hits ') + fmt(s.affinityHits)) + '</div>' +
-          '</td>' +
+          buildCredRunCellHtml(s, isClearing) +
         '</tr>';
       }).join("") + (onlinePool.length > ovLimit
-        ? '<tr><td colspan="5" style="text-align:center;color:var(--fg-muted);font-size:11.5px;padding:10px;">' + esc(tr("仅展示前 " + ovLimit + " 个在线账号（共 " + onlinePool.length + " 个在线），点击右上角「管理凭证 →」查看全部", "Showing top " + ovLimit + " of " + onlinePool.length + " online accounts · click Manage Credentials for all")) + '</td></tr>'
-        : '')) : '<tr><td colspan="5" style="text-align:center;color:var(--fg-muted);padding:24px;">' + esc(pool.length ? tr("当前无在线凭证（可在「凭证与额度池」中查看或恢复）", "No online credentials (check Credentials)") : tr("暂无凭证", "No credentials")) + '</td></tr>';
+        ? '<tr><td colspan="4" style="text-align:center;color:var(--fg-muted);font-size:11.5px;padding:10px;">' + esc(tr("仅展示前 " + ovLimit + " 个在线账号（共 " + onlinePool.length + " 个在线），点击右上角「管理凭证 →」查看全部", "Showing top " + ovLimit + " of " + onlinePool.length + " online accounts · click Manage Credentials for all")) + '</td></tr>'
+        : '')) : '<tr><td colspan="4" style="text-align:center;color:var(--fg-muted);padding:24px;">' + esc(pool.length ? tr("当前无在线凭证（可在「凭证与额度池」中查看或恢复）", "No online credentials (check Credentials)") : tr("暂无凭证", "No credentials")) + '</td></tr>';
 
       renderCredTable();
 

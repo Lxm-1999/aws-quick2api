@@ -633,9 +633,10 @@ export function createGatewayServer(options: GatewayServerOptions): GatewayServe
   /** Records one metadata-only ledger row per finished request (success or failure); never message content. */
   async function* tapStreamWithLedger(
     events: AsyncGenerator<GatewayStreamEvent, void, unknown>,
-    info: { model: string; key: string; ip: string; ua: string; protocol: string; stream: boolean; meta: { account: string; execMode: string; usedProxy: boolean; startedAt: number } }
+    info: { traceId?: string | null; model: string; key: string; ip: string; ua: string; protocol: string; stream: boolean; meta: { account: string; execMode: string; usedProxy: boolean; startedAt: number } }
   ): AsyncGenerator<GatewayStreamEvent, void, unknown> {
     let usage = { inputTokens: 0, cacheReadTokens: 0, outputTokens: 0 };
+    let cacheWriteTokens = 0;
     let routedModel: string | undefined;
     let ttftMs: number | undefined;
     let status = 200;
@@ -644,8 +645,12 @@ export function createGatewayServer(options: GatewayServerOptions): GatewayServe
     const finish = () => {
       if (logged) return;
       logged = true;
+      const trace = info.traceId ? traceLogger.getDetail(info.traceId) : null;
+      const tm = trace?.metrics;
+      const convHash = trace?.fingerprint?.conversation;
       usageLedger.record({
         at: Date.now(),
+        ...(info.traceId ? { traceId: info.traceId } : {}),
         model: info.model,
         ...(routedModel ? { routedModel } : {}),
         key: info.key,
@@ -653,15 +658,33 @@ export function createGatewayServer(options: GatewayServerOptions): GatewayServe
         ua: info.ua,
         client: classifyClient(info.ua),
         account: info.meta.account,
+        ...(trace?.accountGroup ? { accountGroup: trace.accountGroup } : {}),
+        ...(trace?.accountFailoverCount && trace.accountFailoverCount > 0
+          ? { accountFailoverCount: trace.accountFailoverCount }
+          : {}),
         ...(info.meta.execMode ? { execMode: info.meta.execMode } : {}),
         ...(info.meta.usedProxy ? { usedProxy: true } : {}),
+        ...(trace?.warmFallbackToCold ? { warmFallbackToCold: true } : {}),
+        ...(trace?.usedDefaultSystemAgent ? { usedDefaultSystemAgent: true } : {}),
+        ...(convHash ? { conversationHash: convHash } : {}),
+        ...(tm?.contextWindow ? { contextWindow: tm.contextWindow } : {}),
+        ...(typeof tm?.contextPercent === "number" && Number.isFinite(tm.contextPercent) && tm.contextPercent > 0
+          ? { contextPercent: tm.contextPercent }
+          : {}),
+        ...(trace && trace.toolCount > 0 ? { toolCount: trace.toolCount } : {}),
+        ...(trace && trace.emittedToolCallsCount > 0 ? { emittedToolCallsCount: trace.emittedToolCallsCount } : {}),
+        ...(trace?.hasThinking ? { hasThinking: true } : {}),
+        ...(trace?.thinkingEffort && trace.thinkingEffort !== "off" ? { thinkingEffort: trace.thinkingEffort } : {}),
+        ...(trace && trace.outputChars > 0 ? { outputChars: trace.outputChars } : {}),
+        ...(trace && trace.transcriptTotalChars > 0 ? { transcriptTotalChars: trace.transcriptTotalChars } : {}),
         ok: status < 400,
         status,
         durationMs: Date.now() - info.meta.startedAt,
         ...(ttftMs !== undefined ? { ttftMs } : {}),
         protocol: info.protocol,
         stream: info.stream,
-        ...usage
+        ...usage,
+        ...(cacheWriteTokens > 0 ? { cacheWriteTokens } : {}),
       });
     };
     try {
@@ -676,10 +699,11 @@ export function createGatewayServer(options: GatewayServerOptions): GatewayServe
         }
         if (ev.type === "usage") {
           if (ev.metrics.resolvedModel) routedModel = ev.metrics.resolvedModel;
+          cacheWriteTokens = ev.metrics.cacheWriteTokens || 0;
           usage = {
             // Include cacheWriteTokens in uncached inputTokens so prompt cache hit rate
             // reflects cacheRead / (input + cacheWrite + cacheRead) instead of inflating to 100%.
-            inputTokens: (ev.metrics.inputTokens || 0) + (ev.metrics.cacheWriteTokens || 0),
+            inputTokens: (ev.metrics.inputTokens || 0) + cacheWriteTokens,
             cacheReadTokens: ev.metrics.cacheReadTokens || 0,
             outputTokens: ev.metrics.outputTokens || 0
           };
@@ -1165,6 +1189,7 @@ export function createGatewayServer(options: GatewayServerOptions): GatewayServe
           const events = tapStreamWithLedger(
             tapStreamWithTrace(rawEvents, traceId, clientKeyId),
             {
+              traceId,
               model: turn.requestedModel,
               key: clientAuth.keyName || "master",
               ip: recordedIp,

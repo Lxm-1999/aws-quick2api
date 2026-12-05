@@ -187,14 +187,13 @@ export const DASHBOARD_MARKUP = `
               </div>
             </div>
             <div class="table-wrap">
-              <table class="ov-cred-table">
+              <table class="cred-table ov-cred-table">
                 <thead>
                   <tr>
-                    <th style="width:115px;">状态</th>
                     <th>账号信息</th>
-                    <th style="width:210px;">套餐与智能体</th>
-                    <th style="width:265px;">额度余量</th>
-                    <th style="width:210px;">运行与调度</th>
+                    <th style="width:215px;min-width:170px;">套餐与智能体</th>
+                    <th style="width:265px;min-width:215px;">额度余量</th>
+                    <th style="width:195px;min-width:170px;">运行状态</th>
                   </tr>
                 </thead>
                 <tbody id="overviewAccountsBody"></tbody>
@@ -204,7 +203,7 @@ export const DASHBOARD_MARKUP = `
 
           <div class="panel-box">
             <div class="panel-hdr">
-              <div><h2>最近请求</h2><p id="ovRecentSub">仅元数据，默认展示最近 10 条（不保存任何对话内容）</p></div>
+              <div><h2>最近请求</h2><p id="ovRecentSub">仅元数据，默认展示最近 10 条（点击任意行查看复用诊断）</p></div>
               <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
                 <select id="ovFilterIp" data-change="renderOvRecent"><option value="">全部 IP</option></select>
                 <select id="ovFilterKey" data-change="renderOvRecent"><option value="">全部子密钥</option></select>
@@ -213,15 +212,14 @@ export const DASHBOARD_MARKUP = `
               </div>
             </div>
             <div class="table-wrap">
-              <table>
+              <table class="logs-table">
                 <thead>
                   <tr>
                     <th>时间</th>
                     <th>状态</th>
-                    <th>模型 / 实际路由</th>
+                    <th>模型 / 协议</th>
                     <th>执行账号</th>
-                    <th>子密钥</th>
-                    <th>客户端 / IP</th>
+                    <th>上下文与特征</th>
                     <th class="num-col">耗时</th>
                     <th class="num-col">Token 用量</th>
                   </tr>

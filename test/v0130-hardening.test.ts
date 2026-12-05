@@ -1953,4 +1953,89 @@ describe("v0.1.30 Red-Team P0/P1 comprehensive hardening regressions", () => {
     assert.ok(html.includes('id="promptEditorSaveAndSyncBtn"'));
     assert.ok(html.includes("白名单瘦身（默认 · IDE 推荐）"));
   });
+
+  it("Overview credentials & recent-request tables align 1:1 with Credentials Pool and Live Request Logs and persist enriched metadata-only ledger fields", async () => {
+    const { UsageLedger } = await import("../src/services/usage-ledger.js");
+    const { renderDashboardHtml } = await import("../src/web/dashboard-ui.js");
+    const html = renderDashboardHtml("/dashboard", "nonce-align");
+
+    // 1. Overview credentials table uses shared .cred-table class and exact 4-column order matching Credentials Pool
+    assert.ok(html.includes('<table class="cred-table ov-cred-table">'));
+    const ovCredStart = html.indexOf('<table class="cred-table ov-cred-table">');
+    const ovCredEnd = html.indexOf('<tbody id="overviewAccountsBody"></tbody>', ovCredStart);
+    assert.ok(ovCredStart > 0 && ovCredEnd > ovCredStart);
+    const ovCredThead = html.slice(ovCredStart, ovCredEnd);
+    assert.ok(!ovCredThead.includes("运行与调度"), "Overview cred table should use unified '运行状态' header instead of legacy '运行与调度'");
+    const colOrderCred = ["账号信息", "套餐与智能体", "额度余量", "运行状态"].map((h) => ovCredThead.indexOf(h));
+    assert.ok(colOrderCred.every((i) => i >= 0) && colOrderCred[0]! < colOrderCred[1]! && colOrderCred[1]! < colOrderCred[2]! && colOrderCred[2]! < colOrderCred[3]!);
+
+    // 2. Overview recent requests table uses shared .logs-table class and exact 7-column order matching Live Request Logs
+    const ovRecentStart = html.indexOf('<tbody id="ovRecentBody"></tbody>') - 600;
+    const ovRecentSlice = html.slice(Math.max(0, ovRecentStart), html.indexOf('<tbody id="ovRecentBody"></tbody>'));
+    assert.ok(ovRecentSlice.includes('<table class="logs-table">'));
+    assert.ok(!ovRecentSlice.includes("模型 / 实际路由"), "Overview recent table should use unified '模型 / 协议' header");
+    assert.ok(!ovRecentSlice.includes("客户端 / IP"), "Overview recent table should fold client/IP into '模型 / 协议' subline like Live Logs");
+    const colOrderLogs = ["时间", "状态", "模型 / 协议", "执行账号", "上下文与特征", "耗时", "Token 用量"].map((h) => ovRecentSlice.indexOf(h));
+    assert.ok(colOrderLogs.every((i) => i >= 0) && colOrderLogs.every((v, idx) => idx === 0 || colOrderLogs[idx - 1]! < v));
+
+    // 3. Shared client renderers are defined and wired
+    assert.ok(html.includes("function buildRequestLogRowHtml(row)"));
+    assert.ok(html.includes("const buildCredRunCellHtml = (s, isClearing) =>"));
+
+    // 4. UsageLedger persists enriched metadata-only fields across flush + reload while remaining backward compatible
+    const tmpDir = mkdtempSync(path.join(os.tmpdir(), "aq-ledger-meta-"));
+    try {
+      const ledgerFile = path.join(tmpDir, "usage-ledger.json");
+      const l1 = new UsageLedger(ledgerFile, true);
+      l1.record({
+        at: Date.now(),
+        traceId: "req_abc1234567",
+        model: "quick-balanced-think",
+        routedModel: "us.anthropic.claude-sonnet-5-5",
+        key: "ywxc",
+        ip: "127.0.0.1",
+        account: "acct@example.com",
+        accountGroup: "prod",
+        ok: true,
+        status: 200,
+        durationMs: 4210,
+        ttftMs: 880,
+        execMode: "warm_incremental",
+        usedProxy: true,
+        protocol: "anthropic-messages",
+        stream: true,
+        client: "Claude Code",
+        conversationHash: "2992d373",
+        contextWindow: 1_000_000,
+        contextPercent: 17.3,
+        toolCount: 367,
+        emittedToolCallsCount: 4,
+        hasThinking: true,
+        thinkingEffort: "high",
+        outputChars: 94,
+        inputTokens: 172_000,
+        cacheReadTokens: 170_000,
+        cacheWriteTokens: 1_200,
+        outputTokens: 709,
+      });
+      l1.flush();
+
+      const l2 = new UsageLedger(ledgerFile, true);
+      const ov = l2.overview("today");
+      assert.equal(ov.recent.length, 1);
+      const r = ov.recent[0]!;
+      assert.equal(r.traceId, "req_abc1234567");
+      assert.equal(r.routedModel, "claude-sonnet-5-5");
+      assert.equal(r.conversationHash, "2992d373");
+      assert.equal(r.contextPercent, 17.3);
+      assert.equal(r.emittedToolCallsCount, 4);
+      assert.equal(r.toolCount, 367);
+      assert.equal(r.hasThinking, true);
+      assert.equal(r.thinkingEffort, "high");
+      assert.equal(r.cacheWriteTokens, 1_200);
+      assert.equal(r.accountGroup, "prod");
+    } finally {
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
 });

@@ -27,26 +27,43 @@ interface Bucket extends LedgerCounters {
 
 export interface LedgerRecord {
   at: number;
+  /** Optional in-memory/persisted request trace ID so Overview recent rows can open the diagnostics drawer. */
+  traceId?: string;
   model: string;
   /** Actual underlying upstream model returned by AWS Quick dynamic routing (e.g. claude-opus-5-5). */
   routedModel?: string;
   key: string;
   ip: string;
   account: string;
+  accountGroup?: string;
+  accountFailoverCount?: number;
   ok: boolean;
   status: number;
   durationMs: number;
   ttftMs?: number;
   execMode?: string;
   usedProxy?: boolean;
+  warmFallbackToCold?: boolean;
+  usedDefaultSystemAgent?: boolean;
   protocol: string;
   stream: boolean;
   /** Sanitized User-Agent (capped); metadata only. */
   ua?: string;
   /** Coarse client label derived from the User-Agent (Kilo / Claude Code / ...). */
   client?: string;
+  /** Short 8-char one-way conversation fingerprint; never raw text. */
+  conversationHash?: string;
+  contextWindow?: number;
+  contextPercent?: number;
+  toolCount?: number;
+  emittedToolCallsCount?: number;
+  hasThinking?: boolean;
+  thinkingEffort?: string;
+  outputChars?: number;
+  transcriptTotalChars?: number;
   inputTokens: number;
   cacheReadTokens: number;
+  cacheWriteTokens?: number;
   outputTokens: number;
 }
 

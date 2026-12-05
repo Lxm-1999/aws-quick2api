@@ -272,9 +272,16 @@ export async function tryHandleWebAdminRoute(
     const r = new URL(req.url || "/", "http://localhost").searchParams.get("range");
     const range: LedgerRange = r === "7d" || r === "30d" ? r : "today";
     const persistenceError = keyPool.getPersistenceError();
+    const overview = ctx.usageLedger.overview(range);
+    const enrichedRecent = overview.recent.map((rec) =>
+      rec.traceId
+        ? { ...rec, traceAvailable: Boolean(ctx.traceLogger.getDetail(rec.traceId)) }
+        : rec,
+    );
     sendJson(res, 200, {
       object: "gateway.overview",
-      ...ctx.usageLedger.overview(range),
+      ...overview,
+      recent: enrichedRecent,
       runtime: engine.runtimeStats(),
       ipRecorded: config.recordClientIp !== false,
       ...(persistenceError ? { storageWarning: persistenceError } : {}),
