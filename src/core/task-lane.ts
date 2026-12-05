@@ -212,13 +212,16 @@ export class TaskLaneRegistry {
     scope: string | undefined,
     conversationKey: string | undefined,
     systemPromptHash?: string,
-    hasClientTools = false,
+    toolSignature?: string,
   ): string {
-    // Tool-less side requests (completion checks, titles, summaries) arrive at the same conversation
-    // position as the main turn and share its prefix hash. Without this component they would append
-    // their question to the main thread and overwrite its expected state, forcing the real turn onto
-    // a cold replay. Which tools are declared still only gates the full prompt re-send.
-    return `${anchorAgentId}|${scope || "-"}|${conversationKey || "anon"}|${systemPromptHash || "-"}|${hasClientTools ? "t" : "p"}`;
+    // Requests for one conversation can declare different tool lists: the main turn's tools, a
+    // sub-agent's wider set, or none at all for completion checks, titles and summaries. They all
+    // arrive at the same conversation position with the same history, but the prefix hash chain is
+    // seeded by the tool signature, so their hashes never match a thread recorded under another
+    // signature. Sharing one key they would keep rotating each other onto a cold replay — measured
+    // on a 500-message session, where a single side request re-sent ~750K chars. Each tool list
+    // therefore keeps a thread of its own, keyed by the signature itself.
+    return `${anchorAgentId}|${scope || "-"}|${conversationKey || "anon"}|${systemPromptHash || "-"}|${toolSignature || "-"}`;
   }
 
   private acquireInflight(key: string, threadId: string, trackKey: boolean): void {
@@ -278,7 +281,7 @@ export class TaskLaneRegistry {
       params.scope,
       params.conversationKey,
       params.systemPromptHash,
-      Boolean(params.toolSignature),
+      params.toolSignature,
     );
     const priorTurns = Number.isFinite(params.priorAssistantTurns) ? Math.max(0, Math.trunc(params.priorAssistantTurns)) : 0;
     const now = params.now ?? Date.now();

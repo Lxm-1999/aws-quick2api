@@ -357,6 +357,61 @@ interface AnthropicTurnLine extends HashableDialogItem {
   formattedLine: string;
 }
 
+/**
+ * Families of `role: "system"` runtime notices that restate a volatile fact on every turn, so only
+ * the newest one still describes the present. A notice belongs to a family when its first line
+ * matches; the rest of the notice is that turn's value of the fact (the budget, the new directory,
+ * the to-do list as it stood then) and is what makes older copies stale.
+ */
+const VOLATILE_SYSTEM_NOTICE_FAMILIES: ReadonlyArray<readonly [string, RegExp]> = [
+  ["token_budget", /^\s*<total_tokens>\s*[\d,.\s]*[kKmM]?\s*tokens?\s+left\s*<\/total_tokens>\s*(?:\n|$)/],
+  ["environment_update", /^\s*# Environment update\b/],
+  ["todo_reminder", /^\s*The TodoWrite tool hasn't been used recently\b/],
+];
+
+/**
+ * Splits the `role: "system"` notices a client sent in the middle of a conversation into the ones a
+ * cold replay should keep and the ones an earlier-turn notice has superseded.
+ *
+ * Clients such as ZCode append a notice on every turn. Over a long session the earlier ones pile up
+ * (measured on a 180-turn coding session: 45KB of them against 8KB of actual instructions), and they
+ * contradict each other — a hundred stale token budgets, eighteen working directories of which one is
+ * current. The model is asked to treat the system prompt as authoritative, so it must not carry a
+ * hundred versions of the same fact.
+ *
+ * A notice is superseded only when it is provably stale, i.e. a later message in the same request
+ * carries the same information: an identical copy of its text, or a newer notice of a known volatile
+ * family. Anything else — including trailing notices of the current turn — is kept as before.
+ */
+export function splitSupersededSystemNotices<T extends { text: string; index: number; isPerTurn: boolean }>(
+  notices: readonly T[],
+): { kept: T[]; superseded: T[] } {
+  // For every notice, the index of the newest later message that says the same thing: either the
+  // last verbatim copy of its text, or the last notice of its volatile family.
+  const lastOfText = new Map<string, number>();
+  const lastOfFamily = new Map<string, number>();
+  for (const n of notices) {
+    lastOfText.set(n.text.trim(), n.index);
+    const family = VOLATILE_SYSTEM_NOTICE_FAMILIES.find(([, re]) => re.test(n.text));
+    if (family) lastOfFamily.set(family[0], n.index);
+  }
+  const kept: T[] = [];
+  const superseded: T[] = [];
+  for (const n of notices) {
+    const family = VOLATILE_SYSTEM_NOTICE_FAMILIES.find(([, re]) => re.test(n.text));
+    const replacedBy =
+      family && (lastOfFamily.get(family[0]) ?? n.index) > n.index
+        ? "a newer notice of the same kind"
+        : (lastOfText.get(n.text.trim()) ?? n.index) > n.index
+          ? "a later identical copy"
+          : undefined;
+    // A notice of the current turn is current by definition, whatever earlier turns repeated.
+    if (replacedBy && !n.isPerTurn) superseded.push(n);
+    else kept.push(n);
+  }
+  return { kept, superseded };
+}
+
 export function parseAnthropicMessagesRequest(
   body: unknown,
   headers: Record<string, string | string[] | undefined> = {},
@@ -383,12 +438,13 @@ export function parseAnthropicMessagesRequest(
 
   const requestedModel = requireModelField(body);
   const rawSystemPrompt = flattenAnthropicSystem(body.system);
-  const midConversationSystemParts: string[] = [];
   // `role: "system"` messages before the first user/assistant message carry the client's instructions;
   // later ones are per-turn runtime notices (see `ParsedProtocolTurn.systemPromptStable`).
   const leadingSystemParts: string[] = [];
   // Notices that arrived with this turn: the `role: "system"` messages after the last user/assistant one.
   const perTurnSystemParts: string[] = [];
+  // `role: "system"` notices sent after the conversation started; split into current and superseded below.
+  const midSystemNotices: Array<{ text: string; index: number; isPerTurn: boolean }> = [];
   let seenNonSystemMessage = false;
   const { customTools: tools, nativeSdkTools } = parseAnthropicTools(body.tools);
   const takenToolLowerNames = new Set(tools.map((t) => t.name.trim().toLowerCase()));
@@ -436,9 +492,14 @@ export function parseAnthropicMessagesRequest(
       }
       if (parts.length > 0) {
         const joined = parts.join("\n\n");
-        midConversationSystemParts.push(joined);
-        if (!seenNonSystemMessage) leadingSystemParts.push(joined);
-        if (msgIndex > lastNonSystemIndex) perTurnSystemParts.push(joined);
+        if (!seenNonSystemMessage) {
+          leadingSystemParts.push(joined);
+        } else {
+          // Only notices sent after the conversation started can have been superseded by a later one.
+          const isPerTurn = msgIndex > lastNonSystemIndex;
+          midSystemNotices.push({ text: joined, index: msgIndex, isPerTurn });
+          if (isPerTurn) perTurnSystemParts.push(joined);
+        }
       }
       return;
     }
@@ -572,7 +633,10 @@ export function parseAnthropicMessagesRequest(
     }
   });
 
-  const combinedSystemParts = [rawSystemPrompt, ...midConversationSystemParts].filter((s): s is string => Boolean(s));
+  const splitNotices = splitSupersededSystemNotices(midSystemNotices);
+  const combinedSystemParts = [rawSystemPrompt, ...leadingSystemParts, ...splitNotices.kept.map((n) => n.text)].filter(
+    (s): s is string => Boolean(s),
+  );
   const systemPrompt = combinedSystemParts.length > 0 ? combinedSystemParts.join("\n\n") : undefined;
   const stableSystemParts = [rawSystemPrompt, ...leadingSystemParts].filter((s): s is string => Boolean(s));
   const systemPromptStable = stableSystemParts.length > 0 ? stableSystemParts.join("\n\n") : undefined;

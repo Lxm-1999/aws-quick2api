@@ -890,11 +890,45 @@ describe("task lane thread derivation", () => {
     reg.releaseInflight(main1.key, main1.threadId);
   });
 
+  it("keeps a sub-agent with a different tool list on a thread of its own, both staying incremental", () => {
+    // A sub-agent request arrives at the main turn's conversation position with the same history but
+    // a wider tool list. The prefix hash chain is seeded by the tool signature, so sharing the main
+    // thread's key would rotate each side onto a cold replay every time the other one ran.
+    const reg = new TaskLaneRegistry();
+    const stable = hashSystemPromptForTaskLane("You are a coding agent.");
+    const mainSig = "Bash,Read";
+    const subSig = "Agent,Bash,Edit,Read,Write";
+    const base = { anchorAgentId: ANCHOR, conversationKey: "hdr_zcode", scope: "master", systemPromptHash: stable, incognito: false };
+
+    const main0 = reg.plan({ ...base, priorAssistantTurns: 0, toolSignature: mainSig });
+    reg.markCompleted(main0.key, main0.threadId, 0, ["after_main_0"], main0.generation, mainSig, undefined, undefined);
+    reg.releaseInflight(main0.key, main0.threadId);
+
+    const sub0 = reg.plan({ ...base, priorAssistantTurns: 1, priorPrefixHash: "after_main_0", toolSignature: subSig });
+    assert.notEqual(sub0.key, main0.key, "a different tool list must not map onto the main thread's key");
+    assert.notEqual(sub0.threadId, main0.threadId);
+    assert.equal(sub0.incremental, false);
+    reg.markCompleted(sub0.key, sub0.threadId, 1, ["after_sub_0"], sub0.generation, subSig, undefined, undefined);
+    reg.releaseInflight(sub0.key, sub0.threadId);
+
+    const main1 = reg.plan({ ...base, priorAssistantTurns: 1, priorPrefixHash: "after_main_0", toolSignature: mainSig });
+    assert.equal(main1.incremental, true, "the main turn must still hit its thread after the sub-agent ran");
+    assert.equal(main1.threadId, main0.threadId);
+    reg.releaseInflight(main1.key, main1.threadId);
+
+    const sub1 = reg.plan({ ...base, priorAssistantTurns: 2, priorPrefixHash: "after_sub_0", toolSignature: subSig });
+    assert.equal(sub1.incremental, true, "the sub-agent's own follow-up must stay incremental on its thread");
+    assert.equal(sub1.threadId, sub0.threadId);
+    assert.equal(sub1.toolSignatureUnchanged, true);
+    reg.releaseInflight(sub1.key, sub1.threadId);
+  });
+
   it("splits a system prompt into the client's instructions and the notices of the current turn", async () => {
     const { parseAnthropicMessagesRequest } = await import("../src/protocols/anthropic.js");
     const { parseChatCompletionsRequest } = await import("../src/protocols/openai.js");
     const bodySystem = [{ type: "text", text: "You are a coding agent." }];
     const environment = "# Environment\n - Primary working directory: /repo";
+    // A notice of a kind the parser does not recognise as volatile: it is kept whatever its age.
     const staleNotice = "<total_token>14880699 tokens left";
     const freshNotice = "# Environment update\n - Primary working directory: /repo/sub (was /repo)";
     const messages = [
@@ -909,7 +943,8 @@ describe("task lane thread derivation", () => {
     ];
 
     const turn = parseAnthropicMessagesRequest({ model: "quick-opus55", max_tokens: 100, system: bodySystem, messages }, {}, undefined);
-    // The whole prompt is unchanged in behaviour: every `role: "system"` message still merges in.
+    // An unrecognised notice merges in as before; the environment update it is followed by is the
+    // newest of its family and is kept too (see the dedicated superseded-notices test below).
     assert.equal(turn.systemPrompt, ["You are a coding agent.", environment, staleNotice, freshNotice].join("\n\n"));
     // Stable = the top-level system field plus the leading system messages.
     assert.equal(turn.systemPromptStable, ["You are a coding agent.", environment].join("\n\n"));
@@ -975,6 +1010,123 @@ describe("task lane thread derivation", () => {
       customPrompt: wholePrompt, incremental: true, toolSignatureUnchanged: true, hasActiveClientTools: false, tools: [], perTurnSystemNotice: notice,
     });
     assert.equal(noTools.customPrompt, null);
+  });
+
+  it("drops the superseded runtime notices from a cold replay and keeps the current ones", async () => {
+    // ZCode appends a `role: "system"` notice on nearly every turn. Over a long session they pile up
+    // and contradict each other: every earlier token budget and every earlier working directory is
+    // still there. A cold replay must state each of those facts once, as of now.
+    const { parseAnthropicMessagesRequest, splitSupersededSystemNotices } = await import("../src/protocols/anthropic.js");
+    const budget = (n: number) => `<total_tokens>${n} tokens left</total_tokens>`;
+    const envUpdate = (dir: string, was: string) => `# Environment update\n - Primary working directory: ${dir} (was ${was})`;
+    const todoReminder = "The TodoWrite tool hasn't been used recently. If you're working on tasks that would benefit from tracking progress, consider using the TodoWrite tool to track progress.";
+    const u = (content: string) => ({ role: "user", content });
+    const a = (content: string) => ({ role: "assistant", content });
+    const s = (content: string) => ({ role: "system", content });
+    const planChanged = "The user switched to a new plan: only answer questions, do not modify files.";
+    const messages = [
+      u("start"),
+      s(budget(14_900_000)),
+      a("working"),
+      s(envUpdate("/repo/sub", "/repo")),
+      u("continue"),
+      s(budget(14_800_000)),
+      s(todoReminder),
+      a("done with step 1"),
+      s(planChanged),
+      u("next"),
+      s(envUpdate("/repo/sub/deep", "/repo/sub")),
+      s(budget(14_700_000)),
+      a("done"),
+      // The current turn's notices sit after the last user/assistant message.
+      u("final question"),
+      s(budget(14_600_000)),
+      s(todoReminder),
+    ];
+
+    const turn = parseAnthropicMessagesRequest({ model: "quick-opus55", max_tokens: 100, messages }, {}, undefined);
+    const parts = (turn.systemPrompt ?? "").split("\n\n");
+    assert.deepEqual(parts, [
+      planChanged,
+      envUpdate("/repo/sub/deep", "/repo/sub"),
+      budget(14_600_000),
+      // The earlier copy of the reminder is a verbatim repeat; only this turn's copy is kept.
+      todoReminder,
+    ], "one statement per volatile fact, plus the notices that are not volatile at all, in their original order");
+    // The instruction to change plan is not a volatile fact: it stays in force until further notice.
+    assert.ok(parts.includes(planChanged));
+    // Exactly one token budget and one working directory survive.
+    assert.equal(parts.filter((p) => p.startsWith("<total_tokens>")).length, 1);
+    assert.equal(parts.filter((p) => p.startsWith("# Environment update")).length, 1);
+    // The current turn's own notices are reported untouched.
+    assert.equal(turn.systemPromptPerTurn, [budget(14_600_000), todoReminder].join("\n\n"));
+
+    // ZCode appends the token budget to the end of some notices instead of sending it on its own,
+    // and the to-do reminder carries that turn's to-do list after its fixed first line. Both are
+    // matched by what the notice is, not by its full text, so the older ones are still superseded.
+    const withSnapshots = parseAnthropicMessagesRequest(
+      {
+        model: "quick-opus55",
+        max_tokens: 100,
+        messages: [
+          u("start"),
+          s(`# Environment update\n - Primary working directory: /repo/a (was /repo)\n\n<total_tokens>14000000 tokens left</total_tokens>`),
+          s(`${todoReminder}\n\nHere are the existing contents of your todo list:\n\n1. [in_progress] first task`),
+          a("step"),
+          s(`${todoReminder}\n\nHere are the existing contents of your todo list:\n\n1. [completed] first task\n2. [in_progress] second task`),
+          u("go on"),
+          s(`# Environment update\n - Primary working directory: /repo/b (was /repo/a)\n\n<total_tokens>13900000 tokens left`),
+        ],
+      },
+      {},
+      undefined,
+    );
+    const snapshotParts = (withSnapshots.systemPrompt ?? "").split("\n\n");
+    assert.equal(snapshotParts.filter((p) => p.startsWith("The TodoWrite tool")).length, 1, "only the newest to-do snapshot");
+    assert.ok(snapshotParts.some((p) => p.includes("2. [in_progress] second task")), "and it is the newest one");
+    assert.ok(!snapshotParts.some((p) => p.includes("/repo/a (was /repo)")), "the older working directory is gone");
+    assert.equal(withSnapshots.systemPromptPerTurn, `# Environment update\n - Primary working directory: /repo/b (was /repo/a)\n\n<total_tokens>13900000 tokens left`);
+
+    // The leading `# Environment` block is the client's stable instructions, never a superseded notice.
+    const withLeading = parseAnthropicMessagesRequest(
+      {
+        model: "quick-opus55",
+        max_tokens: 100,
+        messages: [s("# Environment\n - Primary working directory: /repo"), ...messages.slice(0, 4)],
+      },
+      {},
+      undefined,
+    );
+    assert.equal(withLeading.systemPromptStable, "# Environment\n - Primary working directory: /repo");
+    assert.ok((withLeading.systemPrompt ?? "").startsWith("# Environment\n - Primary working directory: /repo\n\n"));
+
+    // The pure helper: an unrecognised notice is never superseded, and the newest of a family wins
+    // even when the newest one belongs to the current turn.
+    const { kept, superseded } = splitSupersededSystemNotices([
+      { text: budget(3), index: 1, isPerTurn: false },
+      { text: "anything else at all", index: 2, isPerTurn: false },
+      { text: envUpdate("/b", "/a"), index: 3, isPerTurn: false },
+      { text: budget(2), index: 5, isPerTurn: true },
+      { text: envUpdate("/c", "/b"), index: 6, isPerTurn: true },
+    ]);
+    assert.deepEqual(superseded.map((n) => n.index), [1, 3]);
+    assert.deepEqual(kept.map((n) => n.index), [2, 5, 6]);
+
+    // Identical text repeated in earlier turns: only the last copy is kept.
+    const repeated = splitSupersededSystemNotices([
+      { text: "same reminder", index: 1, isPerTurn: false },
+      { text: "same reminder", index: 4, isPerTurn: false },
+      { text: "same reminder", index: 9, isPerTurn: false },
+    ]);
+    assert.deepEqual(repeated.superseded.map((n) => n.index), [1, 4]);
+    assert.deepEqual(repeated.kept.map((n) => n.index), [9]);
+
+    // Nothing is dropped when every notice is distinct and none belongs to a volatile family.
+    const allDistinct = splitSupersededSystemNotices([
+      { text: "notice A", index: 1, isPerTurn: false },
+      { text: "notice B", index: 2, isPerTurn: false },
+    ]);
+    assert.equal(allDistinct.superseded.length, 0);
   });
 
   it("keeps TASK_LANE_ANCHOR_PROMPT high-trust tool-bridge friendly and pins <caller_context> schemas in the final chunk across multi-chunk cold replays", async () => {
