@@ -720,8 +720,6 @@ export class TaskLaneStrategy implements ExecutionLaneStrategy {
         }
       }
 
-      const hadToolResults = input.turn.trailingToolResults.length > 0;
-
       let released = false;
       let completed = false;
       return {
@@ -737,12 +735,13 @@ export class TaskLaneStrategy implements ExecutionLaneStrategy {
           if (!plan.ephemeral) {
             const emittedCount = meta?.emittedToolCallsCount ?? 0;
             const respText = meta?.responseText || "";
+            // Only mark drifted on genuine tool-protocol breakdown (talking about `<tool_call>`
+            // without emitting one, or emitting a soft refusal). A normal final text answer after
+            // `[TOOL_RESULT]` is expected task completion, NOT drift.
             const drifted =
               input.hasActiveClientTools &&
               emittedCount === 0 &&
-              (hadToolResults ||
-                /<tool_call>|client_tool_call/i.test(respText) ||
-                isLikelySoftRefusal(respText));
+              (/<tool_call>|client_tool_call/i.test(respText) || isLikelySoftRefusal(respText));
             this.registry.markCompleted(
               plan.key,
               plan.threadId,
