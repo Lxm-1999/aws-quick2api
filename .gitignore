@@ -16,6 +16,8 @@ request-traces.json
 request-traces.json.*
 pool-state.json
 pool-state.json.*
+pool-state.*.json
+*.backup-*
 model-access.json
 model-access.json.*
 admin-password.json
