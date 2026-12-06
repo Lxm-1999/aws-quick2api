@@ -20,6 +20,7 @@ const MAX_DIFF_CHARS = 180_000;
 
 const WANT_AI = process.argv.includes("--ai");
 const SCAN_ONLY = process.argv.includes("--scan-only");
+const WANT_UI = process.argv.includes("--with-ui") || process.argv.includes("--ui");
 
 function execGit(args, cwd) {
   return execFileSync("git", args, { cwd, encoding: "utf8", maxBuffer: 20 * 1024 * 1024 });
@@ -258,6 +259,14 @@ function runDeterministicPreflight(repoRoot) {
   if (tc.status !== 0) process.exit(tc.status ?? 1);
   const tst = spawnSync("npm", ["test"], { cwd: repoRoot, stdio: "inherit" });
   if (tst.status !== 0) process.exit(tst.status ?? 1);
+  if (WANT_UI) {
+    console.log("[preflight] Running multi-viewport headless UI console gate (qa:ui)...");
+    const uiGate = spawnSync(process.execPath, [path.join(repoRoot, "scripts", "qa-ui-console.mjs")], {
+      cwd: repoRoot,
+      stdio: "inherit",
+    });
+    if (uiGate.status !== 0) process.exit(uiGate.status ?? 1);
+  }
   console.log("[preflight] Deterministic checks PASSED.");
 }
 
