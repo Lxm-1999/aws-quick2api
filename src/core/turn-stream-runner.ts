@@ -301,6 +301,7 @@ export async function* runTurnStream(
   };
 
   const sendStopGenerationAndGracefulCleanup = (nonPrimaryGraceMs: number, isPrimaryShared: boolean) => {
+    if (deferredGraceClose) return;
     const assistantMsgId = proto.getAssistantMessageId();
     deferredGraceClose = true;
     ws.off("message", onWsMessage);
@@ -602,10 +603,12 @@ export async function* runTurnStream(
     ended = true;
     // Stop upstream generation to save quota while preserving Primary Shared WS for unrelated warm sessions,
     // and intentionally skip parking this truncated thread so Turn 2 never diverges from server history.
-    if (ws.readyState === WebSocket.OPEN) {
-      sendStopGenerationAndGracefulCleanup(250, warmPool.isPrimarySharedWs(slotId, ws));
-    } else {
-      safeCloseWs();
+    if (!deferredGraceClose) {
+      if (ws.readyState === WebSocket.OPEN) {
+        sendStopGenerationAndGracefulCleanup(250, warmPool.isPrimarySharedWs(slotId, ws));
+      } else {
+        safeCloseWs();
+      }
     }
     push({ type: "done", stopReason: "stop_sequence", stopSequence: matched });
   };
@@ -957,6 +960,7 @@ export async function* runTurnStream(
         flushPendingRoutedThinking();
       }
     }
+    const hadHijackGuardBeforeFlush = hijackGuardActive;
     let stopReason: "stop" | "tool_calls" = "stop";
     let emittedToolCalls: Array<{ id: string; name: string }> = [];
     const finalOrdered = toolFilter ? toolFilter.flushIncremental().ordered : [];
@@ -1014,7 +1018,7 @@ export async function* runTurnStream(
       !salvagedNativeToolCall &&
       !hasEmittedToolCall &&
       activeNativeToolWasSalvageCandidate &&
-      (hijackGuardActive || (guardCloudToolStartEarlyStop && !hasEmittedText))
+      (hadHijackGuardBeforeFlush || Boolean(guardFastCloudToolHijack) || (guardCloudToolStartEarlyStop && !hasEmittedText))
     ) {
       abortForCloudToolHijack(
         `AWS Quick ${selection.agentMode} mode invoked native tool '${activeNativeToolName || "unknown"}' without emitting arguments or client <tool_call>.`,
@@ -1847,6 +1851,14 @@ export async function* runTurnStream(
           if (candName && toolFilter.canSalvageNativeTool(candName)) {
             const salvagedEvents = toolFilter.salvageNativeToolCall(candName, rawArgs, candId);
             if (salvagedEvents && salvagedEvents.length > 0) {
+              // Flush any plain pending text fragment BEFORE emitting the salvaged tool call so
+              // `stop_sequence` matching occurs cleanly before tool emission and never double-stops later.
+              const pendingLeadText = toolFilter.flushPendingText();
+              if (pendingLeadText) {
+                const cleanLead = uiTagSanitizer.feed(pendingLeadText);
+                if (cleanLead && emitGuardedText(cleanLead)) return;
+                if (ended) return;
+              }
               salvagedNativeToolCall = true;
               activeNativeToolWasSalvageCandidate = false;
               consecutiveEmptyContinuations = 0;

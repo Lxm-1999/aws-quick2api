@@ -1124,7 +1124,9 @@ export function createGatewayServer(options: GatewayServerOptions): GatewayServe
             );
             if (fallbackToBase) {
               const { thinking: _omittedAdaptiveThinking, ...restBody } = turn.rawBody;
-              turn.rawBody = restBody;
+              // Lock thinking explicitly disabled so `engine.ts` (`explicitThinkingEffort=true`) cannot
+              // re-upgrade a disabled `-think` model to `"low"` when `SMART_TOOLS_DEFAULT_LOW_EFFORT=true`.
+              turn.rawBody = { ...restBody, thinking: { type: "disabled" } };
             }
             clientKeys.tryReserveRequest(clientKeyId);
           } catch (err) {

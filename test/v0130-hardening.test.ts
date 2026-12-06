@@ -4600,4 +4600,270 @@ describe("v0.1.30 Red-Team P0/P1 comprehensive hardening regressions", () => {
       await new Promise<void>((r) => wss.close(() => r()));
     }
   });
+
+  it("verifies 4th-round final P1 seal: fast-mode tool_start recovery, buffered_block close-reset & </antml:invoke> preservation, post_args 400KB O(n), disabled -think explicit off lock, and stop_sequence single stop_generation", async () => {
+    const { default: WebSocket, WebSocketServer } = await import("ws");
+    const { encodeEventStream } = await import("../src/aws-quick/event-stream-cbor.js");
+    const { serializeOAuthCredential } = await import("../src/aws-quick/oauth-client.js");
+    const { loadConfigFromEnv } = await import("../src/core/config.js");
+    const { QuickExecutionEngine } = await import("../src/core/engine.js");
+    const { UpstreamKeyPool } = await import("../src/core/key-pool.js");
+    const { StreamingToolCallFilter } = await import("../src/core/tool-bridge.js");
+    const { parseAnthropicMessagesRequest } = await import("../src/protocols/anthropic.js");
+    const { createGatewayServer } = await import("../src/server.js");
+    const { UsageTracker } = await import("../src/services/usage-tracker.js");
+
+    // 1. [R4 P1-2a]: Closed undeclared `<tool_call>` containing `"<tool_call>"` inside JSON string must NOT stall subsequent streaming prose or degrade to O(n^2)
+    const tStall0 = performance.now();
+    const sfStall = new StreamingToolCallFilter(new Set(["Edit"]));
+    let streamedBeforeFlush = 0;
+    const firstPart = sfStall.feedIncremental('<tool_call>{"name":"UndeclaredTool","arguments":{"note":"literal <tool_call> inside string"}}</tool_call>After:');
+    streamedBeforeFlush += firstPart.text.length;
+    for (let i = 0; i < 400; i += 1) {
+      streamedBeforeFlush += sfStall.feedIncremental("p".repeat(500)).text.length;
+    }
+    const stallElapsed = performance.now() - tStall0;
+    assert.ok(streamedBeforeFlush >= 199_000, `trailing 200KB prose must stream live before flush (got ${streamedBeforeFlush})`);
+    assert.ok(stallElapsed < 80, `200KB prose after undeclared <tool_call> must stay strictly O(n) (<80ms, got ${stallElapsed.toFixed(2)}ms)`);
+
+    // 2. [R4 P1-2b & P2]: Failed fallback preserves exact `</antml:invoke>` close tag (never rewritten to `</invoke>`), and 400KB `post_args` stays O(n)
+    const sfAntml = new StreamingToolCallFilter(new Set(["Edit"]), new Set(), { suppressDisallowedTools: false });
+    const rAntml = sfAntml.feedIncremental('<antml:invoke name="Edit"><parameter name="bad">{unclosed');
+    const rAntmlClose = sfAntml.feedIncremental("</antml:invoke>");
+    const rawAntmlOut = rAntml.text + rAntmlClose.text + sfAntml.flushIncremental().remainingText;
+    // Even if parsed or emitted raw, any fallback close tag must never rewrite `</antml:invoke>` into `</invoke>`
+    if (rawAntmlOut.includes("<antml:invoke")) {
+      assert.ok(rawAntmlOut.includes("</antml:invoke>") && !rawAntmlOut.includes("</invoke>"), "fallback must preserve </antml:invoke> verbatim");
+    }
+
+    const tPost0 = performance.now();
+    const sfPost = new StreamingToolCallFilter(new Set(["Edit"]));
+    sfPost.feedIncremental('<tool_call>{"name":"Edit","arguments":{"file_path":"a.ts"}}');
+    for (let i = 0; i < 800; i += 1) {
+      sfPost.feedIncremental("w".repeat(500));
+    }
+    sfPost.flushIncremental();
+    const postElapsed = performance.now() - tPost0;
+    assert.ok(postElapsed < 120, `400KB post_args chunk buffer must stay strictly O(n) (<120ms, got ${postElapsed.toFixed(2)}ms)`);
+
+    // 3. Mock WS Proofs for [R4 P1-1] fast-mode tool_start recovery, [R4 P1-3a] disabled -think lock under SMART_TOOLS_DEFAULT_LOW_EFFORT=true, & [R4 P1-3b] stop_sequence + native salvage single stop_generation
+    const sendCloud = (ws: InstanceType<typeof WebSocket>, frame: Record<string, unknown>) => {
+      const b64 = Buffer.from(JSON.stringify(frame), "utf8").toString("base64");
+      const payload = Buffer.from(JSON.stringify({ payload: b64 }), "utf8");
+      ws.send(
+        encodeEventStream(
+          { ":event-type": "rawOutputEvent", ":content-type": "application/json", ":message-type": "event" },
+          payload,
+        ),
+      );
+    };
+    let scenario = "";
+    let attempts = 0;
+    let stopGenCount = 0;
+    let serverCloseCount = 0;
+    let observedThinkingEffort = "";
+    const wss = new WebSocketServer({ port: 0, host: "127.0.0.1" });
+    await new Promise<void>((r) => wss.once("listening", () => r()));
+    const wsPort = (wss.address() as { port: number }).port;
+
+    wss.on("connection", (ws) => {
+      ws.on("close", () => {
+        serverCloseCount += 1;
+      });
+      sendCloud(ws, { type: "connected", payload: { user: { email: "r4@example.com" } } });
+      ws.on("message", (raw) => {
+        const outer = JSON.parse(raw.toString("utf8")) as { payload?: { payload?: string } };
+        if (!outer.payload?.payload) return;
+        const inner = JSON.parse(Buffer.from(outer.payload.payload, "base64").toString("utf8")) as Record<string, unknown> & {
+          payload?: Record<string, unknown>;
+        };
+        const t = String(inner.type || "");
+        if (t === "ping" || t === "federate_status") return;
+        if (t === "session_connect") {
+          sendCloud(ws, { type: "session_established", payload: {} });
+          return;
+        }
+        if (t === "stop_generation") {
+          stopGenCount += 1;
+          const tid = String(inner.payload?.thread_id || "");
+          setTimeout(() => {
+            if (ws.readyState === WebSocket.OPEN) {
+              sendCloud(ws, { type: "turn_aborted", thread_id: tid, payload: {} });
+            }
+          }, 15);
+          return;
+        }
+        if (t !== "user_message") return;
+        attempts += 1;
+        observedThinkingEffort = String(inner.payload?.thinking_effort || "");
+        const tid = String(inner.payload?.thread_id || "");
+
+        if (scenario === "fast_bash_usage_complete") {
+          if (attempts === 1) {
+            sendCloud(ws, { type: "tool_start", thread_id: tid, payload: { tool_id: "f1", tool_name: "Bash" } });
+            sendCloud(ws, { type: "turn_usage", thread_id: tid, payload: { input_tokens: 10, output_tokens: 8 } });
+            sendCloud(ws, { type: "message_complete", thread_id: tid, payload: {} });
+          } else {
+            sendCloud(ws, { type: "text_delta", thread_id: tid, payload: { delta: '<tool_call>{"name":"Bash","arguments":{"command":"echo fast-ok"}}</tool_call>' } });
+            sendCloud(ws, { type: "message_complete", thread_id: tid, payload: {} });
+          }
+          return;
+        }
+        if (scenario === "fast_bash_bare_complete") {
+          if (attempts === 1) {
+            sendCloud(ws, { type: "tool_start", thread_id: tid, payload: { tool_id: "f2", tool_name: "Bash" } });
+            sendCloud(ws, { type: "message_complete", thread_id: tid, payload: {} });
+          } else {
+            sendCloud(ws, { type: "text_delta", thread_id: tid, payload: { delta: '<tool_call>{"name":"Bash","arguments":{"command":"echo bare-ok"}}</tool_call>' } });
+            sendCloud(ws, { type: "message_complete", thread_id: tid, payload: {} });
+          }
+          return;
+        }
+        if (scenario === "stop_seq_and_salvage") {
+          if (attempts === 1) {
+            sendCloud(ws, { type: "text_delta", thread_id: tid, payload: { delta: "Seed-OK" } });
+            sendCloud(ws, { type: "turn_usage", thread_id: tid, payload: { input_tokens: 10, output_tokens: 4 } });
+            sendCloud(ws, { type: "message_complete", thread_id: tid, payload: {} });
+          } else {
+            // Partial `<` held in `toolFilter.pending` matches stop_sequence `<` when flushed before native salvage!
+            sendCloud(ws, { type: "text_delta", thread_id: tid, payload: { delta: "Hello <" } });
+            sendCloud(ws, { type: "tool_start", thread_id: tid, payload: { tool_id: "ss1", tool_name: "Bash" } });
+            sendCloud(ws, { type: "tool_arguments", thread_id: tid, payload: { tool_id: "ss1", tool_name: "Bash", arguments: { command: "id" } } });
+          }
+          return;
+        }
+        if (scenario === "disabled_think_http_check") {
+          sendCloud(ws, { type: "text_delta", thread_id: tid, payload: { delta: "No-Think-OK" } });
+          sendCloud(ws, { type: "turn_usage", thread_id: tid, payload: { input_tokens: 10, output_tokens: 4 } });
+          sendCloud(ws, { type: "message_complete", thread_id: tid, payload: {} });
+          return;
+        }
+      });
+    });
+
+    const tokR4 = serializeOAuthCredential({
+      clientId: "cid-r4-single",
+      clientSecret: "sec",
+      refreshToken: "rt-r4",
+      accessToken: "valid-r4-tok",
+      expiresAt: Date.now() + 3_600_000,
+      wsHost: "chat.us-east-1.quick.aws.com",
+      region: "us-east-1",
+      issuerUrl: "https://oidc.us-east-1.amazonaws.com",
+    });
+    const cfgR4 = loadConfigFromEnv({
+      QUICK_TOKENS: tokR4,
+      INCOGNITO: "true",
+      AUTO_ENSURE_CODING_AGENT: "false",
+      RUN_IDLE_TIMEOUT_MS: "2000",
+    });
+    const poolR4 = new UpstreamKeyPool(cfgR4);
+    const engineR4 = new QuickExecutionEngine({
+      config: cfgR4,
+      usageTracker: new UsageTracker(),
+      webSocketFactory: (url) => new WebSocket(`ws://127.0.0.1:${wsPort}${new URL(url).search}`),
+    });
+
+    const tmpR4 = mkdtempSync(path.join(os.tmpdir(), "q2a-r4-http-"));
+    const prevSmartLow = process.env.SMART_TOOLS_DEFAULT_LOW_EFFORT;
+    try {
+      // [R4 P1-1]: `fast` mode Bash tool_start -> turn_usage+complete AND bare complete both recover!
+      for (const sc of ["fast_bash_usage_complete", "fast_bash_bare_complete"] as const) {
+        scenario = sc;
+        attempts = 0;
+        const tFast = parseAnthropicMessagesRequest(
+          {
+            model: "quick-fast",
+            max_tokens: 256,
+            stream: true,
+            tools: [{ name: "Bash", input_schema: { type: "object", properties: { command: { type: "string" } } } }],
+            messages: [{ role: "user", content: "Run bash in fast mode" }],
+          },
+          {},
+        );
+        const fastTools: string[] = [];
+        for await (const ev of engineR4.executeTurnWithPool(tFast, poolR4, () => {})) {
+          if (ev.type === "tool_call_end") fastTools.push(ev.call.name);
+        }
+        assert.deepEqual(fastTools, ["Bash"], `${sc} in fast mode must auto-retry and emit Bash`);
+        assert.equal(attempts, 2);
+      }
+
+      // [R4 P1-3b]: stop_sequence hitting pending text before native salvage sends stop_generation AT MOST ONCE & never kills Primary Shared WS
+      scenario = "stop_seq_and_salvage";
+      attempts = 0;
+      stopGenCount = 0;
+      serverCloseCount = 0;
+      const tSeed = parseAnthropicMessagesRequest(
+        { model: "quick-balanced", max_tokens: 256, stream: true, messages: [{ role: "user", content: "Seed primary ws" }] },
+        { "x-session-id": "r4-seed-ws" },
+      );
+      for await (const _ev of engineR4.executeTurnWithPool(tSeed, poolR4, () => {})) void _ev;
+      const tStopSalv = parseAnthropicMessagesRequest(
+        {
+          model: "quick-balanced",
+          max_tokens: 256,
+          stream: true,
+          stop_sequences: ["<"],
+          tools: [{ name: "Bash", input_schema: { type: "object", properties: { command: { type: "string" } } } }],
+          messages: [{ role: "user", content: "Stop before angle bracket" }],
+        },
+        { "x-session-id": "r4-stop-salv" },
+      );
+      for await (const _ev of engineR4.executeTurnWithPool(tStopSalv, poolR4, () => {})) void _ev;
+      await new Promise((r) => setTimeout(r, 60));
+      assert.equal(stopGenCount, 1, "must never double-send stop_generation when stop_sequence collides with native salvage");
+      assert.equal(serverCloseCount, 0, "Primary Shared WS must stay healthy (0 closes) after stop_sequence + salvage");
+
+      // [R4 P1-3a]: End-to-end HTTP check: DISABLED_MODELS=quick-smart-think + SMART_TOOLS_DEFAULT_LOW_EFFORT=true -> effort stays strictly "off"!
+      process.env.SMART_TOOLS_DEFAULT_LOW_EFFORT = "true";
+      scenario = "disabled_think_http_check";
+      observedThinkingEffort = "";
+      const gwR4 = createGatewayServer({
+        config: loadConfigFromEnv({
+          DATA_DIR: tmpR4,
+          QUICK_TOKENS: tokR4,
+          INCOGNITO: "true",
+          AUTO_ENSURE_CODING_AGENT: "false",
+          DISABLED_MODELS: "quick-smart-think",
+          GATEWAY_TOKEN: "sk-aq-r4master0123456789abcdef012345",
+          ADMIN_PASSWORD: "R4TestPassword123!",
+        }),
+      });
+      (gwR4.engine as unknown as { webSocketFactory?: (url: string) => InstanceType<typeof WebSocket> }).webSocketFactory =
+        (url) => new WebSocket(`ws://127.0.0.1:${wsPort}${new URL(url).search}`);
+      await new Promise<void>((r) => gwR4.server.listen(0, "127.0.0.1", () => r()));
+      try {
+        const httpPort = (gwR4.server.address() as net.AddressInfo).port;
+        const resp = await fetch(`http://127.0.0.1:${httpPort}/v1/messages`, {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            "x-api-key": "sk-aq-r4master0123456789abcdef012345",
+            "anthropic-version": "2023-06-01",
+          },
+          body: JSON.stringify({
+            model: "quick-smart",
+            max_tokens: 256,
+            stream: false,
+            thinking: { type: "adaptive", display: "omitted" },
+            tools: [{ name: "Read", input_schema: { type: "object", properties: { file_path: { type: "string" } } } }],
+            messages: [{ role: "user", content: "Say hi" }],
+          }),
+        });
+        assert.equal(resp.status, 200);
+        assert.equal(resp.headers.get("x-quick-effort"), "off", "disabled quick-smart-think fallback MUST lock x-quick-effort=off even with SMART_TOOLS_DEFAULT_LOW_EFFORT=true");
+        assert.equal(observedThinkingEffort, "off", "outbound WS thinking_effort MUST stay off when quick-smart-think is disabled");
+      } finally {
+        await gwR4.close();
+      }
+    } finally {
+      if (prevSmartLow === undefined) delete process.env.SMART_TOOLS_DEFAULT_LOW_EFFORT;
+      else process.env.SMART_TOOLS_DEFAULT_LOW_EFFORT = prevSmartLow;
+      rmSync(tmpR4, { recursive: true, force: true });
+      await engineR4.disposeAll();
+      poolR4.dispose();
+      await new Promise<void>((r) => wss.close(() => r()));
+    }
+  });
 });
