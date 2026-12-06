@@ -459,6 +459,9 @@ export const DASHBOARD_CLIENT_SETTINGS_SCRIPT = `    function setRoutingAutoSave
     }
     if ($("promptEditorCloseBtn")) $("promptEditorCloseBtn").onclick = closePromptEditor;
     if ($("promptEditorCancelBtn")) $("promptEditorCancelBtn").onclick = closePromptEditor;
+    if ($("syncAgentPromptAllBtn")) {
+      $("syncAgentPromptAllBtn").onclick = () => void syncAllExistingCloudAgentsFromPromptRow(false);
+    }
     if ($("promptEditorModal")) {
       $("promptEditorModal").onclick = (e) => { if (e.target === $("promptEditorModal")) closePromptEditor(); };
     }

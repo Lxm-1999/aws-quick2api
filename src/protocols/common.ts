@@ -17,6 +17,69 @@ export interface CollectedTurnResult {
   metrics: TurnTokenMetrics;
 }
 
+/**
+ * Deduplicates superseded volatile mid-conversation `role: "system"` / `"developer"` status notices
+ * (such as `<total_tokens>`, `# Environment update`, `<environment_details>`, and `TodoWrite` nudges)
+ * across 50-180+ turn coding sessions while preserving ALL `<task-notification>` subagent outputs,
+ * `compaction` summaries, and standing instructions verbatim.
+ */
+export function dedupeSupersededMidSystemNotices(parts: readonly string[]): string[] {
+  if (parts.length <= 1) return [...parts];
+  const classifyVolatileFamily = (raw: string): string | null => {
+    const trimmed = raw.trim();
+    if (!trimmed) return null;
+    // Never touch subagent / background task notifications or compaction summaries!
+    if (/<task[-_]notification\b|\[system\s+notification\b|\[compacted\s+context\b/i.test(trimmed)) {
+      return null;
+    }
+    if (
+      trimmed.length <= 800 &&
+      /(?:<total_tokens>|<budget:token_budget\b|\btokens?\s+(?:used|left|remaining)\b|\btoken[s_\s-]*budget\b)/i.test(
+        trimmed,
+      ) &&
+      !/\b(?:must|never|always|rule|forbidden)\b/i.test(trimmed)
+    ) {
+      return "volatile:token_budget";
+    }
+    if (
+      trimmed.length <= 2_400 &&
+      /^(?:#+\s*environment\s+update\b|<(?:environment_details|environment_context|workspace_context|ide_context)\b[\s\S]*<\/(?:environment_details|environment_context|workspace_context|ide_context)>$)/i.test(
+        trimmed,
+      )
+    ) {
+      return "volatile:environment_update";
+    }
+    if (
+      trimmed.length <= 800 &&
+      /\b(?:todowrite|todo_write|todo\s+list)\b/i.test(trimmed) &&
+      /\b(?:haven't\s+used|remember\s+to\s+use|update\s+your\s+todo|current\s+todos?|reminder)\b/i.test(trimmed)
+    ) {
+      return "volatile:todo_reminder";
+    }
+    if (
+      trimmed.length <= 600 &&
+      /^(?:<system[-_]reminder>|\[system[-_\s]*reminder\])/i.test(trimmed)
+    ) {
+      return `shape:${trimmed.replace(/\d+/g, "#")}`;
+    }
+    return null;
+  };
+
+  const seenFamilies = new Set<string>();
+  const keptReversed: string[] = [];
+  for (let i = parts.length - 1; i >= 0; i -= 1) {
+    const p = parts[i]!;
+    const fam = classifyVolatileFamily(p);
+    if (fam) {
+      if (seenFamilies.has(fam)) continue;
+      seenFamilies.add(fam);
+    }
+    keptReversed.push(p);
+  }
+  keptReversed.reverse();
+  return keptReversed;
+}
+
 function upgradeRoutedHeaderExact(thinking: string, actualModel: string): string {
   const exactTag = `routed=${actualModel}`;
   if (/^\[AWS Quick\] [^\n]*routed≈[^\s·\n]+/.test(thinking)) {

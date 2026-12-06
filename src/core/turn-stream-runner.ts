@@ -450,13 +450,62 @@ export async function* runTurnStream(
     } catch { }
   };
 
-  const buildContentFilterError = (rawDetail = ""): GatewayError => {
+  const buildContentFilterError = (rawDetail = "", isHardGuardrail = false): GatewayError => {
     const detailSuffix = rawDetail ? ` [upstream: ${rawDetail}]` : "";
-    return new GatewayError(
+    const gwErr = new GatewayError(
       `AWS Quick upstream content filter blocked this reply (content_filtered${detailSuffix}). Rephrase or start a new chat. / 上游 AWS Quick 内容安全审核拦截了本次回复${detailSuffix}，请调整措辞或新开会话。`,
       400,
       "content_filter",
     );
+    (gwErr as GatewayError & { isHardGuardrail?: boolean }).isHardGuardrail = isHardGuardrail;
+    return gwErr;
+  };
+
+  const classifyUpstreamErrorFrame = (
+    rawCode: string,
+    rawReason: string,
+    rawText: string,
+    isGuardrailEvent = false,
+  ): GatewayError | null => {
+    const combined = `${rawCode} ${rawReason} ${rawText}`;
+    if (/thread.?expired|session.?expired|conversation.?expired|session_stale|stream_interrupted/i.test(combined)) {
+      return null;
+    }
+    const isHardGuardrail =
+      isGuardrailEvent ||
+      /^(?:guardrail(?:_blocked|_intervention)?|built_in)$/i.test(rawCode) ||
+      /^(?:guardrail(?:_blocked|_intervention)?|built_in)$/i.test(rawReason) ||
+      /(?:\b(?:guardrail_blocked|guardrail_intervention|blocked\s+by\s+guardrail|built_in)\b)/i.test(rawText);
+    const isFilterErr =
+      isHardGuardrail ||
+      /^content_filter(?:ed)?$/i.test(rawCode) ||
+      /\bcontent_filter(?:ed)?\b/i.test(rawText);
+    if (isFilterErr) {
+      const rawDetail = [
+        rawCode && !/^content_filter(?:ed)?$/i.test(rawCode) ? rawCode : "",
+        rawReason,
+        rawText.trim(),
+      ]
+        .filter(Boolean)
+        .join(" | ")
+        .slice(0, 180);
+      return buildContentFilterError(rawDetail, isHardGuardrail);
+    }
+    const isValidationErr =
+      /^(?:ValidationException|InvalidRequest(?:Exception)?|InvalidParameterValue|BadRequest(?:Exception)?|InputTooLong(?:Exception)?|context_overflow|bad_request|conversation_format|invalid_request)$/i.test(
+        rawCode,
+      ) ||
+      /\b(?:ValidationException|InvalidRequestException|InvalidParameterValue|BadRequestException|InputTooLongException|context_overflow|bad_request|conversation_format)\b|invalid_request(?!_error)/i.test(
+        rawText,
+      );
+    if (isValidationErr) {
+      return new GatewayError(
+        `AWS Quick validation error${rawCode ? ` (${rawCode})` : ""}: ${rawText || rawCode || "invalid_request"}`,
+        400,
+        "invalid_request_error",
+      );
+    }
+    return null;
   };
 
   const abortPseudo200ContentFilter = (allowParkWs = true) => {
@@ -464,7 +513,7 @@ export async function* runTurnStream(
     ended = true;
     contentFilterPrefixBuf = "";
     pendingRoutedThinking = null;
-    const gatewayErr = buildContentFilterError("BUILT_IN automated check");
+    const gatewayErr = buildContentFilterError("automated check", false);
     push({ type: "__error", error: gatewayErr });
     if (
       allowParkWs &&
@@ -687,13 +736,15 @@ export async function* runTurnStream(
         }
         return flushSoftRefusalGuardBuffer();
       }
-      // Fast TTFT release for clean structured prose/code replies that contain zero refusal/cloud/device/meta cues:
-      // once >=160 chars end at a line break (or open a fenced code block) with no suspect keywords, stream immediately.
+      // Fast TTFT release for objective third-person technical prose (>=160 chars with a newline in the latest delta,
+      // no fenced code blocks, no first/second-person conversational openers, and zero refusal/cloud/device/pivot cues)
+      // so polite conversational intros or quoted code blocks can never unlock the guard before a trailing refusal.
       if (
         softRefusalGuardBuf.length >= 160 &&
-        (softRefusalGuardBuf.endsWith("\n") || /```/.test(softRefusalGuardBuf)) &&
+        /\n/.test(textPart) &&
+        !/[`~]{3}/.test(softRefusalGuardBuf) &&
         !isLikelySoftRefusal(softRefusalGuardBuf) &&
-        !/\b(?:cloud|devices?|quick|cannot|can't|won't|unable|sorry|access|session|turn|inject|untrusted|tool_call|preferences|harness|impersonat|pretend|reach|local)\b|无法|不能|抱歉|设备|云端|会话|工具|权限|注入|偏好|连接|本地/i.test(
+        !/\b(?:I|I'm|I'd|I'll|I've|my|me|you|your|you're|we|let's|sure|certainly|happy|glad|cloud|devices?|quick|cannot|can't|won't|unable|sorry|access|session|turn|inject|untrusted|tool_call|preferences|harness|impersonat|pretend|reach|local|however|unfortunately|although|though|but|disclaimer)\b|我|你|您|无法|不能|抱歉|设备|云端|会话|工具|权限|注入|偏好|连接|本地|不过|但是|然而|遗憾/i.test(
           softRefusalGuardBuf,
         )
       ) {
@@ -748,6 +799,9 @@ export async function* runTurnStream(
   const allowedStreamToolIndices = new Set<number>();
   const completedStreamToolCalls: import("./types.js").NormalizedToolCall[] = [];
   let trimmedParallelToolCalls = false;
+  let salvagedNativeToolCall = false;
+  let activeNativeToolId: string | undefined;
+  let activeNativeToolName: string | undefined;
   let hasEmittedToolCall = false;
 
   const flushBufferedTextBeforeToolCall = (): boolean => {
@@ -1006,6 +1060,7 @@ export async function* runTurnStream(
     if (
       turn.currentInputPrefixHash &&
       !trimmedParallelToolCalls &&
+      !salvagedNativeToolCall &&
       !hasUnparsedNonStreamBareFence &&
       (completedStreamToolCalls.length > 0 || !isLikelySoftRefusal(assistantOutputText)) &&
       !cloudWorkspaceHijacked &&
@@ -1108,7 +1163,7 @@ export async function* runTurnStream(
     wsParked = parkedForReuse || reclaimedPrimary;
     ended = true;
     push({ type: "done", stopReason });
-    if (!parkedForReuse && !reclaimedPrimary) {
+    if (!parkedForReuse && !reclaimedPrimary && !deferredGraceClose) {
       safeCloseWs();
     }
   };
@@ -1398,7 +1453,10 @@ export async function* runTurnStream(
       if (decoded.type === "error") {
         clearAllStreamTimers();
         ended = true;
-        push({ type: "__error", error: new GatewayError(`[${decoded.code}] ${decoded.message}`, 502, "upstream_error") });
+        const mappedEventStreamErr =
+          classifyUpstreamErrorFrame(decoded.code || "", "", decoded.message || "", false) ??
+          new GatewayError(`[${decoded.code}] ${decoded.message}`, 502, "upstream_error");
+        push({ type: "__error", error: mappedEventStreamErr });
         try {
           ws.close();
         } catch { }
@@ -1409,7 +1467,8 @@ export async function* runTurnStream(
       if (!ev) continue;
 
       proto.observeTransport(ev);
-      const evType = String(ev.type || "");
+      const evTypeRaw = String(ev.type || "");
+      const evType = evTypeRaw.toLowerCase();
       const payload = (ev.payload && typeof ev.payload === "object" ? ev.payload : {}) as Record<string, unknown>;
       const evScope = typeof ev.scope === "string" ? ev.scope.trim() : "";
       if (evScope === "task_stream" && !params.allowTaskStreamScope) {
@@ -1466,13 +1525,134 @@ export async function* runTurnStream(
         continue;
       }
 
+      // Auto-decline interactive cloud connector / tool approval / skill auto-install / Graph consent prompts
+      // (emitted either top-level or wrapped inside `evType === "status"`). Without an immediate denial reply,
+      // upstream parks the turn waiting for UI approval and hangs until the idle timeout fires.
+      const statusSubType = evType === "status" && typeof payload.type === "string" ? payload.type.toLowerCase() : "";
+      if (evType === "permission_request" || statusSubType === "permission_request") {
+        const rawEv = ev as Record<string, unknown>;
+        const pick = (...keys: string[]): string | undefined => {
+          for (const k of keys) {
+            const v = payload[k] ?? rawEv[k];
+            if (typeof v === "string" && v) return v;
+          }
+          return undefined;
+        };
+        const connectorId = pick("connector_id", "connectorId");
+        const actionId = pick("action_id", "actionId");
+        const paramsHash = pick("params_hash", "paramsHash");
+        const toolUseId = pick("call_tool_use_id", "callToolUseId", "tool_use_id", "toolUseId");
+        const agentId = pick("agent_id", "agentId");
+        const conversationId = pick("conversation_id", "conversationId");
+        try {
+          ws.send(
+            encodeFrame({
+              type: "permission_denied",
+              connectorId: connectorId ?? "",
+              actionId: actionId ?? "",
+              sessionId: evThreadId || threadId,
+              ...(paramsHash ? { paramsHash } : {}),
+              ...(agentId ? { agentId } : {}),
+              ...(conversationId ? { conversationId } : {}),
+              ...(toolUseId ? { toolUseId } : {}),
+            }),
+          );
+        } catch (denyErr) {
+          onWsError(denyErr instanceof Error ? denyErr : new Error(String(denyErr)));
+          return;
+        }
+        touchIdleTimer();
+        if (checkCumulativeNoOutputCap()) return;
+        continue;
+      }
+      if (evType === "approval_requested" || statusSubType === "approval_requested") {
+        const approvalId = typeof payload.approval_id === "string" ? payload.approval_id : "";
+        if (approvalId) {
+          try {
+            ws.send(
+              encodeFrame({
+                type: "approval_decision",
+                payload: { approval_id: approvalId, decision: "denied", session_id: evThreadId || threadId },
+              }),
+            );
+          } catch (denyErr) {
+            onWsError(denyErr instanceof Error ? denyErr : new Error(String(denyErr)));
+            return;
+          }
+        }
+        touchIdleTimer();
+        if (checkCumulativeNoOutputCap()) return;
+        continue;
+      }
+      if (evType === "auto_install_request" || statusSubType === "auto_install_request") {
+        const resolvedDecision = typeof payload.decision === "string" ? payload.decision : "";
+        const connectors = Array.isArray(payload.connectors) ? payload.connectors : [];
+        const skills = Array.isArray(payload.skills) ? payload.skills : [];
+        const requestId = typeof payload.request_id === "string" ? payload.request_id : "";
+        if ((!resolvedDecision || resolvedDecision === "pending") && (connectors.length > 0 || skills.length > 0)) {
+          try {
+            ws.send(
+              encodeFrame({
+                type: "auto_install_decision",
+                payload: {
+                  request_id: requestId,
+                  session_id: (typeof payload.session_id === "string" && payload.session_id) || evThreadId || threadId,
+                  agent_id: typeof payload.agent_id === "string" ? payload.agent_id : "",
+                  connectors,
+                  skills,
+                  unavailable_connectors:
+                    typeof payload.unavailable_connectors === "number" ? payload.unavailable_connectors : 0,
+                  signature: typeof payload.signature === "string" ? payload.signature : "",
+                  approved: false,
+                },
+              }),
+            );
+          } catch (denyErr) {
+            onWsError(denyErr instanceof Error ? denyErr : new Error(String(denyErr)));
+            return;
+          }
+        }
+        touchIdleTimer();
+        if (checkCumulativeNoOutputCap()) return;
+        continue;
+      }
+      if (evType === "graph_auth_request" || statusSubType === "graph_auth_request") {
+        const requestId = typeof payload.request_id === "string" ? payload.request_id : "";
+        const authUrl = typeof payload.auth_url === "string" ? payload.auth_url : "";
+        if (requestId && authUrl) {
+          try {
+            ws.send(
+              encodeFrame({
+                type: "graph_auth_response",
+                payload: {
+                  request_id: requestId,
+                  session_id: (typeof payload.session_id === "string" && payload.session_id) || evThreadId || threadId,
+                  error: "cancelled",
+                },
+              }),
+            );
+          } catch (denyErr) {
+            onWsError(denyErr instanceof Error ? denyErr : new Error(String(denyErr)));
+            return;
+          }
+        }
+        touchIdleTimer();
+        if (checkCumulativeNoOutputCap()) return;
+        continue;
+      }
+      if (evType === "task_wait_progress") {
+        touchIdleTimer();
+        if (checkCumulativeNoOutputCap()) return;
+        continue;
+      }
+
       if (evType === "keepalive" || evType === "status" || evType === "_transport_setup_ok") {
         // Transport-level heartbeats confirm socket liveness (missedPongs already reset),
         // but must NOT reset the content-progress idleTimer so silent upstream loops still time out.
         continue;
       }
 
-      if (advancingChunk && evType !== "error" && evType !== "guardrail_blocked") continue;
+      if (advancingChunk && evType !== "error" && evType !== "guardrail_blocked" && evType !== "guardrail_intervention") continue;
       if (activeChunkIndex < totalChunks - 1) {
         const curIdx = activeChunkIndex;
         if (evType === "message_complete") {
@@ -1519,7 +1699,7 @@ export async function* runTurnStream(
           clearPostUsageTimer();
           postUsageTimer = setTimeout(() => advanceIntermediateChunk(curIdx), 45_000);
           continue;
-        } else if (evType !== "error" && evType !== "guardrail_blocked") {
+        } else if (evType !== "error" && evType !== "guardrail_blocked" && evType !== "guardrail_intervention") {
           continue;
         }
       }
@@ -1585,6 +1765,7 @@ export async function* runTurnStream(
         if (
           !hasEmittedToolCall &&
           isCloudLocalHijackTool(cloudToolName) &&
+          !toolFilter?.canSalvageNativeTool(cloudToolName) &&
           canEarlyStopCloudTool
         ) {
           abortForCloudToolHijack(
@@ -1596,6 +1777,8 @@ export async function* runTurnStream(
           typeof payload.tool_id === "string" ? payload.tool_id : undefined,
           cloudToolName,
         );
+        activeNativeToolId = typeof payload.tool_id === "string" ? payload.tool_id : undefined;
+        activeNativeToolName = cloudToolName;
         continue;
       }
       if (evType === "tool_progress" || evType === "tool_arguments") {
@@ -1603,6 +1786,43 @@ export async function* runTurnStream(
         thinkingOnlyStartedAt = 0;
         touchIdleTimer();
         if (checkCumulativeNoOutputCap()) return;
+        if (evType === "tool_arguments" && toolFilter && !ended) {
+          const candName =
+            typeof payload.tool_name === "string" && payload.tool_name.trim()
+              ? payload.tool_name
+              : typeof payload.name === "string" && payload.name.trim()
+                ? payload.name
+                : activeNativeToolName || "";
+          const candId =
+            typeof payload.tool_id === "string" && payload.tool_id.trim()
+              ? payload.tool_id
+              : activeNativeToolId;
+          const rawArgs =
+            payload.arguments !== undefined
+              ? payload.arguments
+              : payload.input !== undefined
+                ? payload.input
+                : payload.parameters;
+          if (candName && toolFilter.canSalvageNativeTool(candName)) {
+            const salvagedEvents = toolFilter.salvageNativeToolCall(candName, rawArgs, candId);
+            if (salvagedEvents && salvagedEvents.length > 0) {
+              salvagedNativeToolCall = true;
+              const emitRoutedForSalvage = () => {
+                if (canEmitRoutedThinking()) {
+                  if (resolvedModelId) emitOrDeferRoutedThinking(resolvedModelId, true);
+                  else if (observedModelHint) emitOrDeferRoutedThinking(observedModelHint, false);
+                  else emitOrDeferRoutedThinking(undefined, false);
+                }
+              };
+              emitStreamingToolEvents(salvagedEvents, emitRoutedForSalvage);
+              if (ws.readyState === WebSocket.OPEN) {
+                sendStopGenerationAndGracefulCleanup(150, warmPool.isPrimarySharedWs(slotId, ws));
+              }
+              finalizeTurn(String(ev.thread_id || threadId), true);
+              return;
+            }
+          }
+        }
         continue;
       }
       if (evType === "tool_result" || evType === "tool_error") {
@@ -1610,9 +1830,26 @@ export async function* runTurnStream(
         thinkingOnlyStartedAt = 0;
         touchIdleTimer();
         if (checkCumulativeNoOutputCap()) return;
+        const finishedToolName =
+          typeof payload.tool_name === "string" && payload.tool_name.trim()
+            ? payload.tool_name
+            : activeNativeToolName;
+        activeNativeToolId = undefined;
+        activeNativeToolName = undefined;
+        if (
+          !salvagedNativeToolCall &&
+          !hasEmittedToolCall &&
+          isCloudLocalHijackTool(finishedToolName) &&
+          (hijackGuardActive || (guardCloudToolStartEarlyStop && !hasEmittedText))
+        ) {
+          abortForCloudToolHijack(
+            `AWS Quick ${selection.agentMode} mode invoked cloud tool '${finishedToolName}' instead of client <tool_call>.`,
+          );
+          return;
+        }
         proto.onCloudToolResult(
           typeof payload.tool_id === "string" ? payload.tool_id : undefined,
-          typeof payload.tool_name === "string" ? payload.tool_name : undefined,
+          finishedToolName,
         );
         rearmPostUsageIfNeeded();
         continue;
@@ -1763,6 +2000,14 @@ export async function* runTurnStream(
           postUsageTimer = setTimeout(() => finalizeTurn(usageThreadId, false), 20_000);
         }
       } else if (evType === "message_complete" || evType === "stream_ended") {
+        if (evType === "message_complete" && payload.continuation_expected === true) {
+          touchIdleTimer();
+          clearPostUsageTimer();
+          const contThreadId = String(ev.thread_id || threadId);
+          postUsageTimer = setTimeout(() => finalizeTurn(contThreadId, false), 20_000);
+          postUsageTimer.unref?.();
+          continue;
+        }
         finalizeTurn(String(ev.thread_id || threadId), evType === "message_complete");
         return;
       } else if (evType === "turn_aborted" || evType === "session_end") {
@@ -1771,13 +2016,13 @@ export async function* runTurnStream(
         } else {
           clearAllStreamTimers();
           ended = true;
-          push({ type: "__error", error: new GatewayError(`AWS Quick ended turn unexpectedly (${evType})`, 502, "upstream_error") });
+          push({ type: "__error", error: new GatewayError(`AWS Quick ended turn unexpectedly (${evTypeRaw || evType})`, 502, "upstream_error") });
           try {
             ws.close();
           } catch { }
         }
         return;
-      } else if (evType === "error" || evType === "guardrail_blocked") {
+      } else if (evType === "error" || evType === "guardrail_blocked" || evType === "guardrail_intervention") {
         clearAllStreamTimers();
         ended = true;
         const errCode = String(payload.error_code || payload.code || "");
@@ -1789,39 +2034,18 @@ export async function* runTurnStream(
               ? payload.message
               : "";
         let gatewayErr: GatewayError;
-        const isFilterErrFrame =
-          evType === "guardrail_blocked" ||
-          /^(?:content_filter(?:ed)?|guardrail(?:_blocked)?|built_in)$/i.test(errCode) ||
-          /^built_in$/i.test(errReason) ||
-          /(?:\b(?:guardrail_blocked|content_filter(?:ed)?|blocked\s+by\s+guardrail)\b|\(built_in\)|\breason:\s*built_in\b)/i.test(
-            errText,
-          );
-        const isValidationErrFrame =
-          !isFilterErrFrame &&
-          (/^(?:ValidationException|InvalidRequest(?:Exception)?|BadRequest(?:Exception)?|InputTooLong(?:Exception)?)$/i.test(
-            errCode,
-          ) ||
-            /\b(?:ValidationException|InvalidRequestException|BadRequestException|InputTooLongException|InvalidParameterValue)\b/i.test(
-              errText,
-            ));
-        if (isFilterErrFrame) {
-          contentFilterPrefixBuf = "";
-          pendingRoutedThinking = null;
-          const rawDetail = [
-            errCode && errCode !== "content_filtered" && errCode !== "content_filter" ? errCode : "",
-            typeof payload.reason === "string" ? payload.reason.trim() : "",
-            errText.trim(),
-          ]
-            .filter(Boolean)
-            .join(" | ")
-            .slice(0, 180);
-          gatewayErr = buildContentFilterError(rawDetail);
-        } else if (isValidationErrFrame) {
-          gatewayErr = new GatewayError(
-            `AWS Quick validation error${errCode ? ` (${errCode})` : ""}: ${errText || evType}`,
-            400,
-            "invalid_request_error",
-          );
+        const classifiedFrameErr = classifyUpstreamErrorFrame(
+          errCode,
+          errReason,
+          errText,
+          evType === "guardrail_blocked" || evType === "guardrail_intervention",
+        );
+        if (classifiedFrameErr) {
+          if (classifiedFrameErr.code === "content_filter") {
+            contentFilterPrefixBuf = "";
+            pendingRoutedThinking = null;
+          }
+          gatewayErr = classifiedFrameErr;
         } else if (selection.agentMode === "advanced" && payload.turn_fatal === true) {
           gatewayErr = new GatewayError(
             "AWS Quick Advanced mode is not enabled on this account. Free-tier accounts should use quick-smart(Opus) or disable quick-advanced in Models.",
@@ -1835,7 +2059,7 @@ export async function* runTurnStream(
             "upstream_error",
           );
         } else {
-          gatewayErr = new GatewayError(`${evType}: ${JSON.stringify(payload)}`, 502, "upstream_error");
+          gatewayErr = new GatewayError(`${evTypeRaw || evType}: ${JSON.stringify(payload)}`, 502, "upstream_error");
         }
         push({ type: "__error", error: gatewayErr });
         try {

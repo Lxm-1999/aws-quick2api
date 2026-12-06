@@ -461,7 +461,11 @@ export function computeDialogPrefixHashes(params: {
     return {};
   }
 
-  let runningHash = computeConversationHash([`TOOLS:${toolNamesSignature}`]);
+  // Seed with tool-presence bit (`TOOLS:1` vs `TOOLS:0`) rather than the full tool name list so dynamic
+  // mid-session MCP/skill activations (`ToolSearch` adding tools) keep `WarmSessionPool` prefix hashes intact
+  // (the final warm frame carries the updated `custom_prompt` schemas), while tool-less side checks (`tools: []`)
+  // remain strictly isolated from tool-bearing main threads.
+  let runningHash = computeConversationHash([toolNamesSignature ? "TOOLS:1" : "TOOLS:0"]);
   let priorPrefixHash: string | undefined;
   let incrementalUserText: string | undefined;
   let incrementalImages: NormalizedImage[] | undefined;

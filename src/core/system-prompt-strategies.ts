@@ -2,6 +2,7 @@ import crypto from "node:crypto";
 import { defaultClientProfileRegistry } from "./client-profiles.js";
 import { jsonStringUtf8Bytes } from "./media-utils.js";
 import {
+  cleanHighRiskMcpServersContent,
   deepSanitizeClientSystemPrompt,
   extractCompactCustomSkillsFromRaw,
   normalizeSystemReminderTagsForUpstream,
@@ -214,7 +215,7 @@ export function extractWhitelistClientSystemPrompt(systemPrompt: string): {
 
   // 1. Concise workspace environment lines & <environment_context>/<user_info>/<user_information>/<workspace_context>
   const envLineRe =
-    /^(?:[-*•][ \t]+)?(?:Primary working directory|Working directory|Current working directory|cwd|Platform|OS Version|Operating System|OS|Default Shell|Shell|Home Directory|Is (?:directory )?a git repo(?:sitory)?|Today's date(?:\s+is\b|:)|Current date:|Git branch:)/i;
+    /^(?:[-*•][ \t]+)?(?:(?:Primary working directory|Working directory|Current working directory|cwd|Platform|OS Version|Operating System|OS|Default Shell|Shell|Home Directory|Is (?:directory )?a git repo(?:sitory)?|Current date|Git branch):|Today's date(?:\s+is\b|:))/i;
   const envLines: string[] = [];
   for (const line of scanText.split("\n")) {
     const t = line.trim();
@@ -316,6 +317,7 @@ export function extractWhitelistClientSystemPrompt(systemPrompt: string): {
   ];
   for (const spec of linearXmlRuleContainers) {
     if (kept.length >= MAX_KEPT_WHITELIST_BLOCKS) break;
+    const isMcpServersContainer = spec.closePrefix === "</mcp_servers>";
     const blocks = extractLinearXmlTagBlocks(scanText, scanLower, spec.openRe, spec.closePrefix, {
       maxMatches: MAX_RULE_MATCHES_PER_PATTERN,
       wholeMatch: spec.wholeMatch,
@@ -324,7 +326,13 @@ export function extractWhitelistClientSystemPrompt(systemPrompt: string): {
     for (const b of blocks) {
       if (kept.length >= MAX_KEPT_WHITELIST_BLOCKS) break;
       if (isInsideExplicitRange(b.start, b.end)) continue;
-      const blk = truncateAtLineBoundary(b.content, spec.maxChars);
+      const rawContent = isMcpServersContainer
+        ? (() => {
+            const cleanedMcp = cleanHighRiskMcpServersContent(b.content);
+            return cleanedMcp ? `## Available MCP Servers\n${cleanedMcp}` : "";
+          })()
+        : b.content;
+      const blk = truncateAtLineBoundary(rawContent, spec.maxChars);
       if (blk) {
         addCoveredRange(b.start, b.end);
         pushUnique(blk);

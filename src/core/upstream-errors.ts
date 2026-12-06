@@ -22,9 +22,9 @@ export function classifyUpstreamError(finalErr: GatewayError): {
   const isConnLimitErr =
     /too.?many.?active.?connections|maximum.?allowed|connection.?limit|limitexceededexception/i.test(lower);
   const isPayloadOrContextSizeErr =
-    /message.?size|payload.?size|frame.?limit|context.?limit|too.?large|too.?long|max.?length/i.test(lower);
+    /message.?size|payload.?size|frame.?limit|context.?limit|too.?large|too.?long|max.?length|context_overflow|conversation_format/i.test(lower);
   const isSessionLifecycleErr =
-    /thread.?expired|session.?expired|conversation.?expired/i.test(lower);
+    /thread.?expired|session.?expired|conversation.?expired|session_stale|stream_interrupted/i.test(lower);
   // Check proxy/transport errors BEFORE auth so `Proxy CONNECT failed (407 Proxy Authentication Required)`
   // and `SOCKS5 username/password authentication failed` never permanently disable a healthy AWS account.
   // Never match `Unexpected server response: 401/403/429` here so WS 401 triggers OAuth refresh & WS 429 triggers rate-limit backoff.
@@ -37,7 +37,8 @@ export function classifyUpstreamError(finalErr: GatewayError): {
   const isExplicitThrottleOrAuthText =
     /throttl|rate.?limit|too many requests|quota.?exceeded|usage.?limit|expired.?token|invalid_grant|unauthorized/i.test(lower);
   const isDeterministicFilterOrValidationText =
-    /(?:\b(?:guardrail_blocked|content_filter(?:ed)?|validationexception|invalidrequestexception|badrequestexception|inputtoolongexception|blocked\s+by\s+guardrail)\b|\(built_in\)|\breason:\s*built_in\b)/i.test(
+    !isSessionLifecycleErr &&
+    /(?:\b(?:guardrail_blocked|guardrail_intervention|content_filter(?:ed)?|validationexception|invalidrequest(?:exception)?|invalidparametervalue|badrequest(?:exception)?|bad_request|inputtoolong(?:exception)?|blocked\s+by\s+guardrail|built_in)\b|invalid_request(?!_error))/i.test(
       lower,
     );
   const isClientOrFilterErr =
@@ -262,7 +263,7 @@ export function stripCodeAndQuotesForRefusalCheck(text: string): string {
     // short span (e.g. `` `<user_preferences>` ``) can never cross-pair with the opening backtick
     // of a later code span (e.g. `` `<tool_call>{...}</tool_call>` ``) and swallow the prose between.
     .replace(/`([^`\n]+)`/g, (full, inner: string) =>
-      inner.length >= 24 || /[\s;={}()]/.test(inner) ? " " : full,
+      inner.length >= 24 || /[\s;={}()]|:\/\//.test(inner) ? " " : full,
     );
   // Only strip an unclosed trailing inline backtick on the final line when backtick count is odd
   // (never match the closing backtick of an already-paired short token like `` `<user_preferences>` ``).

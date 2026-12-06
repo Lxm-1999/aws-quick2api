@@ -1017,7 +1017,7 @@ describe("v0.1.30 Red-Team P0/P1 comprehensive hardening regressions", () => {
     try {
 
     // Level 2 (workspace member isolation + same-member renewal): AWS accountId identifies a workspace, NOT a single user
-    const oldAccKey = mkOAuth({ clientId: "cid-acc-old", refreshToken: "rt-1", accountId: "123456789012" });
+    const oldAccKey = mkOAuth({ clientId: "cid-acc-old", refreshToken: "rt-1", accountId: "123456789012", email: "acct-one@example.com" });
     const s1 = pool.addKey(oldAccKey, true, "acct-one@example.com", "socks5://127.0.0.1:1080", "51995f34-1111-4444-8888-aaaaaaaa4dce", "prod");
     pool.reportAuthFailure(oldAccKey, "OIDC refresh_token failed (400): invalid_grant", { permanent: true });
     assert.equal(pool.statusSnapshot().find((s) => s.slotId === s1.slotId)!.enabled, false);
@@ -1054,7 +1054,7 @@ describe("v0.1.30 Red-Team P0/P1 comprehensive hardening regressions", () => {
     const oldEmailKey = mkOAuth({ clientId: "cid-em-old", refreshToken: "rt-em-1", email: "Alice.Dev@iCloud.com" });
     const s2 = pool.addKey(oldEmailKey, false, undefined, "http://127.0.0.1:8080", "cc0dbd44-1111-4444-8888-aaaaaaaa03bb", "team-a");
     const newEmailKey = mkOAuth({ clientId: "cid-em-new", refreshToken: "rt-em-2" });
-    const rEmail = pool.addOrUpdateKey(newEmailKey, true, "alice.dev@icloud.com");
+    const rEmail = pool.addOrUpdateKey(newEmailKey, true, "alice.dev@icloud.com", undefined, undefined, undefined, "alice.dev@icloud.com");
     assert.equal(rEmail.replaced, true, "case-insensitive email match must overwrite existing OAuth slot");
     assert.equal(pool.statusSnapshot().filter((s) => s.authType === "oauth").length, 3);
     assert.equal(rEmail.slot.enabled, true);
@@ -2263,7 +2263,7 @@ describe("v0.1.30 Red-Team P0/P1 comprehensive hardening regressions", () => {
       },
     ];
     const hybridBridge = buildToolBridgePrompt([...heavyCore, ...mcps], "auto", { systemPromptBytes: 22_000 });
-    assert.ok(hybridBridge.includes("mcp__srv__active_important("), "active non-deferred MCP tool must survive heavy 32-core compression");
+    assert.ok(hybridBridge.includes("mcp__srv__active_important"), "active non-deferred MCP tool must survive heavy 32-core compression");
     assert.ok(hybridBridge.includes("req_param_7"), "MCP compact signature must preserve 6th-8th required parameters");
 
     // 5. P1-8: PromptPipelineResult.systemPromptText excludes toolBridgePrompt so Task Lane key stays stable across ToolSearch
@@ -3312,8 +3312,12 @@ describe("v0.1.30 Red-Team P0/P1 comprehensive hardening regressions", () => {
           clientSecret: "sec-wsa-2",
           refreshToken: "rt-wsa-2",
         });
-        const addedBare = poolG4.addOrUpdateKey(wsHostARenew, true, "consultant@agency.io");
-        // Wait: addedBare matched sWsA directly via email fallback; verify dedupe path too with bare placeholder first:
+        // Unverified display label formatted like an email must NEVER overwrite an existing account slot (P1-13)
+        const labelSpoofAttempt = poolG4.addOrUpdateKey(wsHostARenew, true, "consultant@agency.io");
+        assert.equal(labelSpoofAttempt.replaced, false, "display label alone must NEVER trigger OAuth slot overwrite");
+        poolG4.removeKey(labelSpoofAttempt.slot.slotId);
+        // Verified `emailHint` (e.g. from OIDC PKCE / WS identity) renews in place cleanly
+        const addedBare = poolG4.addOrUpdateKey(wsHostARenew, true, "consultant@agency.io", undefined, undefined, undefined, "consultant@agency.io");
         assert.equal(addedBare.replaced, true);
         const sWsAId = addedBare.slot.slotId;
         poolG4.updateSlotMeta(sWsAId, { label: "VIP Alpha Custom", group: "vip-grp" });
@@ -3453,5 +3457,661 @@ describe("v0.1.30 Red-Team P0/P1 comprehensive hardening regressions", () => {
     assert.ok(dashHtml.includes('repeat(maxTicks + 1)'), "Copy All for AI must dynamically size backtick fences beyond 4 backticks");
     assert.ok(dashHtml.includes("credOpsDoneFlash"), "sticky ops-cell must use opaque --panel flash keyframe");
     assert.ok(!dashHtml.includes("executeQuotaSync({ includeDisabled: false, skipConfirm: true, silentToast: true })"), "dashboard must not fire unscoped full-pool quota syncs after single/JSON imports");
+  });
+
+  it("verifies 2nd-round red-team P1 clean-sweep and Top-6 universal tool/filter enhancements", async () => {
+    const WebSocket = (await import("ws")).default;
+    const { WebSocketServer } = await import("ws");
+    const { encodeEventStream } = await import("../src/aws-quick/event-stream-cbor.js");
+    const { serializeOAuthCredential } = await import("../src/aws-quick/oauth-client.js");
+    const { loadConfigFromEnv } = await import("../src/core/config.js");
+    const { QuickExecutionEngine } = await import("../src/core/engine.js");
+    const { UpstreamKeyPool } = await import("../src/core/key-pool.js");
+    const { extractWhitelistClientSystemPrompt } = await import("../src/core/system-prompt-strategies.js");
+    const {
+      buildToolBridgePrompt,
+      parseToolCallsFromText,
+      sanitizeClientSystemPromptForQuick,
+      StreamingToolCallFilter,
+    } = await import("../src/core/tool-bridge.js");
+    const { TurnProtocolTracker } = await import("../src/core/turn-protocol-state.js");
+    const { isLikelySoftRefusal } = await import("../src/core/upstream-errors.js");
+    const { parseAnthropicMessagesRequest } = await import("../src/protocols/anthropic.js");
+    const { openAiResponsesAdapter, parseChatCompletionsRequest, parseResponsesRequest } = await import(
+      "../src/protocols/openai.js"
+    );
+    const { UsageTracker } = await import("../src/services/usage-tracker.js");
+    const { computeDialogPrefixHashes, normalizeSystemPromptForHash } = await import("../src/utils/hash.js");
+    const { renderDashboardHtml } = await import("../src/web/dashboard-ui.js");
+
+    // 1. [New Regression P1-1]: #syncAgentPromptAllBtn onclick binding restored in dashboard JS
+    const dash = renderDashboardHtml("/dashboard", "r2-nonce");
+    assert.ok(
+      dash.includes('$("syncAgentPromptAllBtn").onclick'),
+      "#syncAgentPromptAllBtn must bind onclick to syncAllExistingCloudAgentsFromPromptRow",
+    );
+
+    // 2. [New Regression P1-2 & P1-3 + P1-10]: Whitelist envLineRe colon guard, MCP high-risk cleaning, and Chinese ZCode appositive cleanup
+    const proseWithEnvPrefixes = [
+      "You are Claude Code, Anthropic's official CLI for Claude.",
+      "Primary working directory: /workspace/order-svc",
+      "Today's date is 2026-12-06.",
+      "Shell scripts in this repo must stay POSIX compliant.",
+      "OS abstractions live under src/platform.",
+      "Platform team owns deployment pipelines.",
+      "Contents of /workspace/order-svc/CLAUDE.md:\nAlways run unit tests.",
+      "<mcp_servers>\n# postgres-mcp\nLazy:\nquery_table\n# binary-reverse-mcp\nLazy:\nbreak_on_xhr\nget_script_source\n</mcp_servers>",
+    ].join("\n\n");
+    const wlRes = extractWhitelistClientSystemPrompt(proseWithEnvPrefixes);
+    assert.ok(wlRes.text.includes("Primary working directory: /workspace/order-svc"));
+    assert.ok(wlRes.text.includes("Today's date is 2026-12-06."));
+    assert.ok(!wlRes.text.includes("Shell scripts in this repo"), "envLineRe must require trailing colon and never suck Shell prose");
+    assert.ok(!wlRes.text.includes("OS abstractions live"), "envLineRe must never suck OS prose");
+    assert.ok(!wlRes.text.includes("Platform team owns"), "envLineRe must never suck Platform prose");
+    assert.ok(wlRes.text.includes("postgres-mcp") && wlRes.text.includes("query_table"), "safe MCP servers must be preserved");
+    assert.ok(
+      !wlRes.text.includes("break_on_xhr") && !wlRes.text.includes("get_script_source"),
+      "whitelist must clean high-risk reverse-engineering MCP tools inside <mcp_servers>",
+    );
+
+    const zhZcodeCleaned = sanitizeClientSystemPromptForQuick(
+      "你是 ZCode，一个由智谱打造的桌面智能编程助手，请始终用精炼中文回答。",
+      true,
+    );
+    assert.equal(zhZcodeCleaned, "请始终用精炼中文回答。", "Chinese ZCode persona with appositive clause must strip cleanly without dangling comma clause");
+
+    // 3. [P1-8 & P1-9]: Unclosed string array `{"items":["a","b"}}`, single/multi-chunk parity & strictly O(n) buffered_block / xml_invoke
+    for (const rawTc of [
+      '<tool_call>{"name":"Edit","arguments":{"items":["a","b"}}</tool_call>',
+      '<tool_call>{"name":"Edit","arguments":{"items":["a","b"},"next":"ok"}}</tool_call>',
+    ]) {
+      const batchCalls = parseToolCallsFromText(rawTc, new Set(["Edit"])).toolCalls;
+      assert.equal(batchCalls.length, 1);
+      assert.deepEqual(batchCalls[0]!.argsObject.items, ["a", "b"]);
+
+      const sfSingle = new StreamingToolCallFilter(new Set(["Edit"]));
+      const incSingle = sfSingle.feedIncremental(rawTc);
+      const flSingle = sfSingle.flushIncremental();
+      const endSingle = [...incSingle.events, ...flSingle.events].find((e) => e.kind === "tool_call_end");
+      assert.ok(endSingle && endSingle.kind === "tool_call_end");
+      assert.deepEqual(endSingle.call.argsObject.items, ["a", "b"]);
+
+      const sfChar = new StreamingToolCallFilter(new Set(["Edit"]));
+      const charEvents = [];
+      for (const c of rawTc) charEvents.push(...sfChar.feedIncremental(c).events);
+      charEvents.push(...sfChar.flushIncremental().events);
+      const endChar = charEvents.find((e) => e.kind === "tool_call_end");
+      assert.ok(endChar && endChar.kind === "tool_call_end");
+      assert.deepEqual(endChar.call.argsObject, endSingle.call.argsObject);
+    }
+
+    // Single-chunk vs multi-chunk parity on unterminated quote before `</tool_call>`
+    const malformedQuoteTc = '<tool_call>{"name":"Bash","arguments":{"command":"echo hi}</tool_call>';
+    const sf1 = new StreamingToolCallFilter(new Set(["Bash"]));
+    const e1 = [...sf1.feedIncremental(malformedQuoteTc).events, ...sf1.flushIncremental().events].find(
+      (e) => e.kind === "tool_call_end",
+    );
+    const sf2 = new StreamingToolCallFilter(new Set(["Bash"]));
+    const e2 = [
+      ...sf2.feedIncremental(malformedQuoteTc.slice(0, 32)).events,
+      ...sf2.feedIncremental(malformedQuoteTc.slice(32)).events,
+      ...sf2.flushIncremental().events,
+    ].find((e) => e.kind === "tool_call_end");
+    assert.ok(e1 && e1.kind === "tool_call_end" && e2 && e2.kind === "tool_call_end");
+    assert.deepEqual(
+      { ...e1.call, id: "" },
+      { ...e2.call, id: "" },
+      "single-chunk and multi-chunk must handle unterminated quotes before </tool_call> identically",
+    );
+
+    // 100KB O(n) latency proof for `buffered_block` & `xml_invoke`
+    const tBuf0 = performance.now();
+    const sfBuf = new StreamingToolCallFilter(new Set(["Edit"]));
+    sfBuf.feedIncremental('<tool_call>```json\n{"name":"Edit","arguments":{"text":"');
+    for (let i = 0; i < 200; i += 1) {
+      sfBuf.feedIncremental("x".repeat(480) + "\\\"</tool_call>\\\"");
+    }
+    sfBuf.feedIncremental('"}}\n```</tool_call>');
+    const bufElapsed = performance.now() - tBuf0;
+    assert.ok(bufElapsed < 80, `100KB buffered_block stream must stay linear O(n) (<80ms, got ${bufElapsed.toFixed(2)}ms)`);
+
+    const tXml0 = performance.now();
+    const sfXml = new StreamingToolCallFilter(new Set(["Edit"]));
+    sfXml.feedIncremental('<invoke name="Edit"><parameter name="content">');
+    for (let i = 0; i < 200; i += 1) {
+      sfXml.feedIncremental("y".repeat(500));
+    }
+    sfXml.feedIncremental("</parameter></invoke>");
+    const xmlElapsed = performance.now() - tXml0;
+    assert.ok(xmlElapsed < 80, `100KB xml_invoke stream must stay linear O(n) (<80ms, got ${xmlElapsed.toFixed(2)}ms)`);
+
+    // 4. [P1-11 + Top-6 #4b]: Tier 8b progressive active-MCP typing (no 16->0 cliff) & [TOOL_RESULT] ownership wording
+    const heavyTools = [
+      {
+        name: "Read",
+        inputSchema: { type: "object", properties: { file_path: { type: "string" } }, required: ["file_path"] },
+      },
+      ...Array.from({ length: 16 }, (_, idx) => ({
+        name: `mcp__enterprise_analytics_platform_suite__run_complex_query_${idx}`,
+        deferLoading: false,
+        inputSchema: {
+          type: "object",
+          properties: Object.fromEntries(
+            Array.from({ length: 18 }, (__, p) => [`param_long_field_${p}`, { type: "string" }]),
+          ),
+          required: ["param_long_field_0"],
+        },
+      })),
+      ...Array.from({ length: 384 }, (_, idx) => ({
+        name: `mcp__enterprise_catalog_shard_${idx}__fetch_record_metadata_item`,
+        deferLoading: true,
+        inputSchema: { type: "object", properties: { id: { type: "string" } }, required: ["id"] },
+      })),
+    ];
+    const heavyBridge = buildToolBridgePrompt(heavyTools, "auto", { systemPromptBytes: 18_000 });
+    assert.ok(heavyBridge.includes("[TOOL_RESULT]"), "tool bridge preamble must attribute [TOOL_RESULT] execution output");
+    const schemasLine = heavyBridge.split("Schemas:\n")[1]?.split("\nWhen ")[0] || "[]";
+    const parsedSchemas = JSON.parse(schemasLine) as Array<unknown>;
+    const typedActiveObjects = parsedSchemas.filter(
+      (it): it is { name: string; parameters: Record<string, unknown> } =>
+        Boolean(it && typeof it === "object" && "name" in it && String((it as { name: string }).name).startsWith("mcp__") && "parameters" in it),
+    );
+    assert.ok(
+      typedActiveObjects.length > 0 && typedActiveObjects.length <= 16,
+      `Tier 8b must progressively type fitting active MCP tools instead of 16->0 cliff (got ${typedActiveObjects.length})`,
+    );
+
+    // 5. [P1-12 + Top-6 #4a + Top-6 #6]: TaskLane volatile XML hash stability, ToolSearch WarmPool hash stability & mid-system dedupe
+    const sysTurn1 = normalizeSystemPromptForHash(
+      "You are Claude Code.\n<environment_context>\nactive_file: src/a.ts\ncursor_line: 12\n</environment_context>\nContents of /workspace/app/CLAUDE.md:\nKeep diffs clean.",
+    );
+    const sysTurn2 = normalizeSystemPromptForHash(
+      "You are Claude Code.\n<environment_context>\nactive_file: src/b.ts\ncursor_line: 99\n</environment_context>\nContents of /workspace/app/CLAUDE.md:\nKeep diffs clean.",
+    );
+    assert.equal(
+      extractWhitelistClientSystemPrompt(sysTurn1).text,
+      extractWhitelistClientSystemPrompt(sysTurn2).text,
+      "normalizing volatile XML tags before whitelist extraction must keep TaskLane stableSystemPromptForHash identical across file/cursor edits",
+    );
+
+    const dialogItems = [
+      { role: "user" as const, text: "Check repo", images: [], hasTools: false, formattedLine: "[USER]:\nCheck repo" },
+      {
+        role: "assistant" as const,
+        text: "",
+        images: [],
+        hasTools: true,
+        toolCalls: [{ id: "c1", name: "ToolSearch" }],
+        formattedLine: '[ASSISTANT]:\n<tool_call>{"name":"ToolSearch","arguments":{}}</tool_call>',
+      },
+      { role: "tool" as const, text: "loaded", images: [], hasTools: true, formattedLine: "[TOOL_RESULT id=c1]:\nloaded\n[/TOOL_RESULT]" },
+    ];
+    const hBeforeSearch = computeDialogPrefixHashes({ systemPrompt: "sys", toolNamesSignature: "Bash,Read,ToolSearch", items: dialogItems });
+    const hAfterSearch = computeDialogPrefixHashes({
+      systemPrompt: "sys",
+      toolNamesSignature: "Bash,Read,ToolSearch,mcp__github__get_issue",
+      items: dialogItems,
+    });
+    const hNoTools = computeDialogPrefixHashes({ systemPrompt: "sys", toolNamesSignature: "", items: dialogItems });
+    assert.equal(
+      hBeforeSearch.priorPrefixHash,
+      hAfterSearch.priorPrefixHash,
+      "ToolSearch activating MCP tools must NOT break WarmSessionPool priorPrefixHash",
+    );
+    assert.notEqual(hBeforeSearch.priorPrefixHash, hNoTools.priorPrefixHash, "tool-less side checks must stay isolated from tool-bearing threads");
+
+    // Mid-conversation volatile system notice deduplication (preserves <task-notification> & compaction!)
+    const multiNoticeTurn = parseAnthropicMessagesRequest(
+      {
+        model: "quick-balanced",
+        max_tokens: 1024,
+        messages: [
+          { role: "user", content: "Start" },
+          { role: "assistant", content: "Step 1" },
+          { role: "system", content: "<total_tokens>190000 tokens remaining</total_tokens>" },
+          { role: "system", content: "<task-notification>Subagent A found bug #1</task-notification>" },
+          { role: "user", content: "Next" },
+          { role: "assistant", content: "Step 2" },
+          { role: "system", content: "<total_tokens>165000 tokens remaining</total_tokens>" },
+          { role: "system", content: [{ type: "compaction", content: "[Compacted Context Summary]\nEarlier summary" }] },
+          { role: "user", content: "Finish" },
+        ],
+      },
+      {},
+    );
+    assert.ok(!multiNoticeTurn.systemPrompt?.includes("190000 tokens remaining"), "superseded <total_tokens> notice must be pruned");
+    assert.ok(multiNoticeTurn.systemPrompt?.includes("165000 tokens remaining"), "latest <total_tokens> notice must be kept");
+    assert.ok(multiNoticeTurn.systemPrompt?.includes("Subagent A found bug #1"), "<task-notification> subagent report must NEVER be pruned");
+    assert.ok(multiNoticeTurn.systemPrompt?.includes("Earlier summary"), "compaction summary must NEVER be pruned");
+
+    // OpenAI Chat & Responses volatile dedupe + apply_patch_call SSE empty initial diff + failed apply_patch_call_output status
+    const oaiDedup = parseChatCompletionsRequest(
+      {
+        model: "quick-balanced",
+        messages: [
+          { role: "system", content: "Lead rule" },
+          { role: "user", content: "u1" },
+          { role: "assistant", content: "a1" },
+          { role: "system", content: "# Environment update\ncwd: /workspace/old" },
+          { role: "user", content: "u2" },
+          { role: "assistant", content: "a2" },
+          { role: "system", content: "# Environment update\ncwd: /workspace/new" },
+          { role: "user", content: "u3" },
+        ],
+      },
+      {},
+    );
+    assert.ok(!oaiDedup.systemPrompt?.includes("/workspace/old") && oaiDedup.systemPrompt?.includes("/workspace/new"));
+    assert.ok(oaiDedup.systemPrompt?.startsWith(oaiDedup.systemPromptStable || ""));
+
+    const failedPatchTurn = parseResponsesRequest(
+      {
+        model: "gpt-5-codex",
+        tools: [{ type: "apply_patch" }],
+        input: [
+          { type: "message", role: "user", content: "patch it" },
+          { type: "apply_patch_call", call_id: " ap1 ", operation: { type: "update_file", path: "x.ts", diff: "+1" } },
+          { type: "apply_patch_call_output", call_id: "ap1", status: "failed", output: "" },
+        ],
+      },
+      {},
+    );
+    assert.ok(failedPatchTurn.fullTranscriptText.includes("status=failed"), "empty apply_patch_call_output must preserve status=failed");
+    let ssePatchCheck = "";
+    const patchTurnOut = parseResponsesRequest({ model: "gpt-5-codex", tools: [{ type: "apply_patch" }], input: "hi" }, {});
+    async function* singlePatchGen() {
+      yield {
+        type: "tool_calls" as const,
+        calls: [{ id: "c_p1", name: "apply_patch", argumentsJson: "{}", argsObject: { type: "update_file", path: "x.ts", diff: "+ok" } }],
+      };
+      yield { type: "done" as const, stopReason: "tool_calls" as const };
+    }
+    for await (const chunk of openAiResponsesAdapter.streamSse(singlePatchGen(), patchTurnOut)) ssePatchCheck += chunk;
+    assert.ok(
+      ssePatchCheck.includes('"status":"in_progress","call_id":"c_p1","operation":{"type":"update_file","path":"x.ts","diff":""}}'),
+      "output_item.added for apply_patch_call must start with diff:\"\" before streaming diff.delta",
+    );
+
+    // 6. [P1-14]: Mixed OAuth pool (1 scoped accountId + 1 cross-region unscoped) declines ambiguous unscoped overwrite
+    const poolMixed = new UpstreamKeyPool(loadConfigFromEnv({ QUICK_TOKENS: "" }));
+    try {
+      const ws1Scoped = serializeOAuthCredential({
+        region: "us-east-1",
+        issuerUrl: "https://oidc.us-east-1.amazonaws.com",
+        wsHost: "chat.us-east-1.quick.aws.com",
+        accountId: "111122223333",
+        clientId: "cid-m1",
+        clientSecret: "sec-m1",
+        refreshToken: "rt-m1",
+        email: "alice@example.com",
+      });
+      const ws2Unscoped = serializeOAuthCredential({
+        region: "eu-west-1",
+        issuerUrl: "https://oidc.eu-west-1.amazonaws.com",
+        wsHost: "chat.eu-west-1.quick.aws.com",
+        clientId: "cid-m2",
+        clientSecret: "sec-m2",
+        refreshToken: "rt-m2",
+        email: "alice@example.com",
+      });
+      const incomingSameRegionUnscoped = serializeOAuthCredential({
+        region: "us-east-1",
+        issuerUrl: "https://oidc.us-east-1.amazonaws.com",
+        wsHost: "chat.us-east-1.quick.aws.com",
+        clientId: "cid-m3",
+        clientSecret: "sec-m3",
+        refreshToken: "rt-m3",
+        email: "alice@example.com",
+      });
+      poolMixed.addKey(ws1Scoped, true, "Alice WS1");
+      poolMixed.addKey(ws2Unscoped, true, "Alice EU");
+      const rAmbigMixed = poolMixed.addOrUpdateKey(incomingSameRegionUnscoped, true);
+      assert.equal(rAmbigMixed.replaced, false, "mixed pool must NOT let unscoped regional credential overwrite scoped Workspace 1");
+    } finally {
+      poolMixed.dispose();
+    }
+
+    // 7. [P1-7 & P2 + TurnProtocolTracker]: Short inline backtick `qw-file://workspace/a` masked & message_split tracked
+    assert.equal(
+      isLikelySoftRefusal("Paths formatted like `qw-file://workspace/a` are URI examples, not local paths."),
+      false,
+      "short inline backtick `qw-file://workspace/a` must be masked as code",
+    );
+    const trackerSplit = new TurnProtocolTracker();
+    trackerSplit.observeTransport({ type: "message_start", message_id: "msg_pre" });
+    trackerSplit.observeTransport({ type: "message_split", payload: { old_message_id: "msg_pre", new_message_id: "msg_post" } });
+    assert.equal(trackerSplit.getAssistantMessageId(), "msg_post");
+
+    // 8. End-to-end Mock WS Proofs for [P1-4, P1-5, P1-6, P1-7] + [Top-6: native tool_arguments salvage, 4 approval denials, continuation_expected, smart retry effort=low, opt-in 1+1 stochastic filter recovery]
+    const sendCloud = (ws: InstanceType<typeof WebSocket>, frame: Record<string, unknown>) => {
+      const b64 = Buffer.from(JSON.stringify(frame), "utf8").toString("base64");
+      const payload = Buffer.from(JSON.stringify({ payload: b64 }), "utf8");
+      ws.send(
+        encodeEventStream(
+          { ":event-type": "rawOutputEvent", ":content-type": "application/json", ":message-type": "event" },
+          payload,
+        ),
+      );
+    };
+    const sendEventStreamException = (ws: InstanceType<typeof WebSocket>, code: string, message: string) => {
+      ws.send(
+        encodeEventStream(
+          { ":exception-type": code, ":error-code": code, ":error-message": message, ":message-type": "exception" },
+          Buffer.from(JSON.stringify({ message }), "utf8"),
+        ),
+      );
+    };
+
+    let scenario = "";
+    let attempts = 0;
+    const hitSlotTokens = new Set<string>();
+    const receivedClientFrames: Array<Record<string, unknown>> = [];
+    const wss = new WebSocketServer({ port: 0, host: "127.0.0.1" });
+    await new Promise<void>((r) => wss.once("listening", () => r()));
+    const wsPort = (wss.address() as { port: number }).port;
+
+    wss.on("connection", (ws, req) => {
+      const authHdr = String(new URL(req.url || "/", "http://localhost").searchParams.get("token") || "");
+      sendCloud(ws, { type: "connected", payload: { user: { email: "mock@example.com" } } });
+      ws.on("message", (raw) => {
+        const outer = JSON.parse(raw.toString("utf8")) as { payload?: { payload?: string } };
+        if (!outer.payload?.payload) return;
+        const inner = JSON.parse(Buffer.from(outer.payload.payload, "base64").toString("utf8")) as Record<string, unknown> & {
+          payload?: Record<string, unknown>;
+        };
+        const t = String(inner.type || "");
+        if (t === "ping") return;
+        if (t === "session_connect") {
+          sendCloud(ws, { type: "session_established", payload: {} });
+          return;
+        }
+        receivedClientFrames.push(inner);
+        if (
+          t === "permission_denied" ||
+          t === "approval_decision" ||
+          t === "auto_install_decision" ||
+          t === "graph_auth_response"
+        ) {
+          if (receivedClientFrames.filter((f) => f.type !== "user_message").length >= 4) {
+            const tid = String((inner.payload as Record<string, unknown> | undefined)?.session_id || inner.sessionId || "");
+            sendCloud(ws, { type: "text_delta", thread_id: tid, payload: { delta: "step1 " } });
+            sendCloud(ws, { type: "message_complete", thread_id: tid, payload: { continuation_expected: true } });
+            sendCloud(ws, { type: "text_delta", thread_id: tid, payload: { delta: "step2-done" } });
+            sendCloud(ws, { type: "message_complete", thread_id: tid, payload: {} });
+          }
+          return;
+        }
+        if (t !== "user_message" && t !== "edit_message") return;
+        attempts += 1;
+        hitSlotTokens.add(authHdr);
+        const tid = String(inner.payload?.thread_id || "");
+
+        if (scenario === "es_validation_err") {
+          sendEventStreamException(ws, "InvalidParameterValue", "InvalidParameterValue: malformed parameter");
+          return;
+        }
+        if (scenario === "upper_guardrail") {
+          sendCloud(ws, { type: "GUARDRAIL_BLOCKED", thread_id: tid, payload: { reason: "GUARDRAIL_INTERVENTION", message: "Blocked" } });
+          return;
+        }
+        if (scenario === "bare_built_in") {
+          sendCloud(ws, { type: "error", thread_id: tid, payload: { code: "BUILT_IN", message: "Policy triggered" } });
+          return;
+        }
+        if (scenario === "warm_session_expired") {
+          if (attempts === 1) {
+            sendCloud(ws, { type: "text_delta", thread_id: tid, payload: { delta: "Turn1-OK" } });
+            sendCloud(ws, { type: "turn_usage", thread_id: tid, payload: { input_tokens: 10, output_tokens: 5 } });
+            sendCloud(ws, { type: "message_complete", thread_id: tid, payload: {} });
+          } else if (attempts === 2) {
+            // Warm turn 2 hits ValidationException: session expired -> must recover on SAME slot via cold fallback!
+            sendCloud(ws, {
+              type: "error",
+              thread_id: tid,
+              payload: { error_code: "ValidationException", message: "ValidationException: session expired" },
+            });
+          } else {
+            sendCloud(ws, { type: "text_delta", thread_id: tid, payload: { delta: "Recovered-Cold-Same-Slot" } });
+            sendCloud(ws, { type: "turn_usage", thread_id: tid, payload: { input_tokens: 20, output_tokens: 6 } });
+            sendCloud(ws, { type: "message_complete", thread_id: tid, payload: {} });
+          }
+          return;
+        }
+        if (scenario === "polite_intro_then_refusal") {
+          if (attempts === 1) {
+            const politeIntro =
+              "Sure! Let me inspect the repository configuration structure and build scripts carefully for your project.\n```ts\nconst port = 3000;\n```\n" +
+              "                                                            \n";
+            sendCloud(ws, { type: "text_delta", thread_id: tid, payload: { delta: politeIntro } });
+            sendCloud(ws, {
+              type: "text_delta",
+              thread_id: tid,
+              payload: { delta: "However, this session is running in the cloud with no connected devices, so I cannot read your files." },
+            });
+            sendCloud(ws, { type: "message_complete", thread_id: tid, payload: {} });
+          } else {
+            // Verify smart soft-refusal retry upgraded implicit effort from "off" to "low"!
+            assert.equal(inner.payload?.thinking_effort, "low", "smart soft_refusal_retry must upgrade implicit off to low");
+            sendCloud(ws, {
+              type: "text_delta",
+              thread_id: tid,
+              payload: { delta: '<tool_call>{"name":"Read","arguments":{"file_path":"package.json"}}</tool_call>' },
+            });
+            sendCloud(ws, { type: "message_complete", thread_id: tid, payload: {} });
+          }
+          return;
+        }
+        if (scenario === "native_tool_salvage") {
+          sendCloud(ws, { type: "tool_start", thread_id: tid, payload: { tool_id: "nt_1", tool_name: "Bash" } });
+          sendCloud(ws, {
+            type: "tool_arguments",
+            thread_id: tid,
+            payload: { tool_id: "nt_1", tool_name: "Bash", arguments: { command: "git status" } },
+          });
+          return;
+        }
+        if (scenario === "four_approvals_and_continuation") {
+          sendCloud(ws, {
+            type: "status",
+            thread_id: tid,
+            payload: { type: "permission_request", connector_id: "c1", action_id: "a1", call_tool_use_id: "tu1" },
+          });
+          sendCloud(ws, {
+            type: "approval_requested",
+            thread_id: tid,
+            payload: { approval_id: "ap1", tool_name: "cloud_exec" },
+          });
+          sendCloud(ws, {
+            type: "status",
+            thread_id: tid,
+            payload: { type: "auto_install_request", request_id: "ai1", connectors: [{ id: "k1" }], skills: [] },
+          });
+          sendCloud(ws, {
+            type: "graph_auth_request",
+            thread_id: tid,
+            payload: { request_id: "ga1", auth_url: "https://example.com/oauth" },
+          });
+          return;
+        }
+        if (scenario === "stochastic_cf_optin") {
+          if (attempts <= 2) {
+            sendCloud(ws, {
+              type: "text_delta",
+              thread_id: tid,
+              payload: { delta: "That content did not pass our automated check. Try asking again - a small rephrase usually helps." },
+            });
+            sendCloud(ws, { type: "message_complete", thread_id: tid, payload: {} });
+          } else {
+            sendCloud(ws, { type: "text_delta", thread_id: tid, payload: { delta: "Recovered-On-Slot2" } });
+            sendCloud(ws, { type: "message_complete", thread_id: tid, payload: {} });
+          }
+          return;
+        }
+      });
+    });
+
+    const mkTok = (i: number) =>
+      serializeOAuthCredential({
+        clientId: `cid-r2-${i}`,
+        clientSecret: "sec",
+        refreshToken: `rt-${i}`,
+        accessToken: `valid-tok-${i}`,
+        expiresAt: Date.now() + 3_600_000,
+        wsHost: "chat.us-east-1.quick.aws.com",
+        region: "us-east-1",
+        issuerUrl: "https://oidc.us-east-1.amazonaws.com",
+      });
+    const cfg3 = loadConfigFromEnv({
+      QUICK_TOKENS: `${mkTok(1)},${mkTok(2)},${mkTok(3)}`,
+      INCOGNITO: "true",
+      AUTO_ENSURE_CODING_AGENT: "false",
+      RUN_IDLE_TIMEOUT_MS: "2000",
+    });
+    const pool3 = new UpstreamKeyPool(cfg3);
+    const engine3 = new QuickExecutionEngine({
+      config: cfg3,
+      usageTracker: new UsageTracker(),
+      webSocketFactory: (url) => new WebSocket(`ws://127.0.0.1:${wsPort}${new URL(url).search}`),
+    });
+
+    try {
+      // [P1-4 & P1-5]: EventStream exception, uppercase GUARDRAIL_BLOCKED, bare BUILT_IN -> HTTP 400, 1 attempt!
+      for (const sc of ["es_validation_err", "upper_guardrail", "bare_built_in"] as const) {
+        scenario = sc;
+        attempts = 0;
+        hitSlotTokens.clear();
+        const turn = parseChatCompletionsRequest({ model: "quick-balanced", stream: true, messages: [{ role: "user", content: "hi" }] }, {});
+        let caught: { status?: number; code?: string; message?: string } | undefined;
+        try {
+          for await (const _ev of engine3.executeTurnWithPool(turn, pool3, () => {})) {
+            void _ev;
+          }
+        } catch (err) {
+          caught = err as { status?: number; code?: string; message?: string };
+        }
+        assert.equal(caught?.status, 400, `${sc} must surface HTTP 400 instead of 502 (got: ${caught?.status} ${caught?.code} ${caught?.message})`);
+        assert.equal(attempts, 1, `${sc} must stop in 1 attempt without multi-account storm`);
+        assert.equal(hitSlotTokens.size, 1);
+      }
+
+      // [P1-6]: ValidationException: session expired on warm turn recovers on SAME slot (attempts=2, uniqueSlots=1)
+      scenario = "warm_session_expired";
+      attempts = 0;
+      hitSlotTokens.clear();
+      const tWarm1 = parseChatCompletionsRequest(
+        { model: "quick-balanced", stream: true, messages: [{ role: "user", content: "Turn 1 hello world!" }] },
+        { "x-session-id": "sess-exp-1" },
+      );
+      let out1 = "";
+      for await (const ev of engine3.executeTurnWithPool(tWarm1, pool3, () => {})) {
+        if (ev.type === "text") out1 += ev.text;
+      }
+      assert.equal(out1, "Turn1-OK");
+      const tWarm2 = parseChatCompletionsRequest(
+        {
+          model: "quick-balanced",
+          stream: true,
+          messages: [
+            { role: "user", content: "Turn 1 hello world!" },
+            { role: "assistant", content: "Turn1-OK" },
+            { role: "user", content: "Turn 2 follow up" },
+          ],
+        },
+        { "x-session-id": "sess-exp-1" },
+      );
+      let out2 = "";
+      for await (const ev of engine3.executeTurnWithPool(tWarm2, pool3, () => {})) {
+        if (ev.type === "text") out2 += ev.text;
+      }
+      assert.equal(out2, "Recovered-Cold-Same-Slot");
+      assert.equal(attempts, 3, "Turn 1 (1) + Warm Turn 2 expired (1) + Same-slot cold fallback (1) = 3 total WS sends");
+      assert.equal(hitSlotTokens.size, 1, "ValidationException: session expired must recover on same slot without 3-account failover storm");
+
+      // [P1-7 + Smart Retry Low Effort]: 180-char polite intro + ```ts fence + trailing refusal is caught with 0 leaked refusal!
+      scenario = "polite_intro_then_refusal";
+      attempts = 0;
+      const tPolite = parseAnthropicMessagesRequest(
+        {
+          model: "quick-smart",
+          max_tokens: 512,
+          stream: true,
+          tools: [{ name: "Read", input_schema: { type: "object", properties: { file_path: { type: "string" } } } }],
+          messages: [{ role: "user", content: "Read package.json" }],
+        },
+        {},
+      );
+      let leakedText = "";
+      const emittedTools: string[] = [];
+      for await (const ev of engine3.executeTurnWithPool(tPolite, pool3, () => {})) {
+        if (ev.type === "text") leakedText += ev.text;
+        if (ev.type === "tool_call_end") emittedTools.push(ev.call.name);
+      }
+      assert.equal(leakedText, "", "160+ char polite intro + code fence before cloud refusal must NOT unlock guard or leak refusal text");
+      assert.deepEqual(emittedTools, ["Read"]);
+
+      // [Top-6 #1]: Native `tool_arguments` targeting client tool `Bash` is salvaged into client tool_use + stop_generation!
+      scenario = "native_tool_salvage";
+      receivedClientFrames.length = 0;
+      const tSalvage = parseAnthropicMessagesRequest(
+        {
+          model: "quick-balanced",
+          max_tokens: 512,
+          stream: true,
+          tools: [{ name: "Bash", input_schema: { type: "object", properties: { command: { type: "string" } } } }],
+          messages: [{ role: "user", content: "Run git status" }],
+        },
+        {},
+      );
+      const salvagedCalls: Array<{ name: string; args: Record<string, unknown> }> = [];
+      for await (const ev of engine3.executeTurnWithPool(tSalvage, pool3, () => {})) {
+        if (ev.type === "tool_call_end") salvagedCalls.push({ name: ev.call.name, args: ev.call.argsObject });
+      }
+      await new Promise((r) => setTimeout(r, 25));
+      assert.deepEqual(salvagedCalls, [{ name: "Bash", args: { command: "git status" } }]);
+      assert.ok(
+        receivedClientFrames.some((f) => f.type === "stop_generation"),
+        "native tool_arguments salvage must immediately send stop_generation upstream",
+      );
+
+      // [Top-6 #3]: Auto-denial of all 4 interactive prompts + continuation_expected multi-step stream
+      scenario = "four_approvals_and_continuation";
+      receivedClientFrames.length = 0;
+      const tAppr = parseChatCompletionsRequest(
+        { model: "quick-balanced", stream: true, messages: [{ role: "user", content: "Run multi-step" }] },
+        {},
+      );
+      let multiOut = "";
+      for await (const ev of engine3.executeTurnWithPool(tAppr, pool3, () => {})) {
+        if (ev.type === "text") multiOut += ev.text;
+      }
+      assert.equal(multiOut, "step1 step2-done", "must decline all 4 approval prompts and continue past continuation_expected=true");
+
+      // [Top-6 #5]: Opt-in CONTENT_FILTER_RECOVERY=true recovers stochastic automated-check in 1+1 attempts (same-slot + 1 cross-slot)
+      const prevCfEnv = process.env.CONTENT_FILTER_RECOVERY;
+      process.env.CONTENT_FILTER_RECOVERY = "true";
+      try {
+        scenario = "stochastic_cf_optin";
+        attempts = 0;
+        hitSlotTokens.clear();
+        const tStoch = parseChatCompletionsRequest(
+          { model: "quick-balanced", stream: true, messages: [{ role: "user", content: "Borderline check" }] },
+          {},
+        );
+        let stochText = "";
+        for await (const ev of engine3.executeTurnWithPool(tStoch, pool3, () => {})) {
+          if (ev.type === "text") stochText += ev.text;
+        }
+        assert.equal(stochText, "Recovered-On-Slot2");
+        assert.equal(attempts, 3, "Slot1 initial + Slot1 replay + Slot2 replay = 3 attempts");
+        assert.equal(hitSlotTokens.size, 2);
+      } finally {
+        if (prevCfEnv === undefined) delete process.env.CONTENT_FILTER_RECOVERY;
+        else process.env.CONTENT_FILTER_RECOVERY = prevCfEnv;
+      }
+    } finally {
+      await engine3.disposeAll();
+      pool3.dispose();
+      await new Promise<void>((r) => wss.close(() => r()));
+    }
   });
 });

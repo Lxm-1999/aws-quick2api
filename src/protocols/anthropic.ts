@@ -19,7 +19,7 @@ import { deriveConversationAffinityKey } from "../core/session-affinity.js";
 import { parseStopSequences } from "../core/stop-sequence-matcher.js";
 import { formatHistoryToolCall } from "../core/tool-bridge.js";
 import { resolveKnownModelId, resolveModelSelection } from "../services/model-catalog.js";
-import { buildStructuredOutputBridgePrompt, officialErrorType, requireModelField, collectTurnEvents, toolRecoverySetsForTurn, estimateImageTokens, isRecord, parseDataUrlOrRemoteImage, type ProtocolAdapter } from "./common.js";
+import { buildStructuredOutputBridgePrompt, dedupeSupersededMidSystemNotices, officialErrorType, requireModelField, collectTurnEvents, toolRecoverySetsForTurn, estimateImageTokens, isRecord, parseDataUrlOrRemoteImage, type ProtocolAdapter } from "./common.js";
 
 function flattenAnthropicSystem(system: unknown): string | undefined {
   if (typeof system === "string") return system.trim() || undefined;
@@ -582,10 +582,15 @@ export function parseAnthropicMessagesRequest(
     }
   });
 
-  const combinedSystemParts = [rawSystemPrompt, ...midConversationSystemParts].filter((s): s is string => Boolean(s));
+  const rawCombinedSystemParts = [rawSystemPrompt, ...midConversationSystemParts].filter((s): s is string => Boolean(s));
+  const combinedSystemParts = [
+    ...leadingSystemParts,
+    ...dedupeSupersededMidSystemNotices(rawCombinedSystemParts.slice(leadingSystemParts.length)),
+  ];
   const systemPrompt = combinedSystemParts.length > 0 ? combinedSystemParts.join("\n\n") : undefined;
   const systemPromptStable = leadingSystemParts.join("\n\n");
-  const systemPromptPerTurn = perTurnSystemParts.length > 0 ? perTurnSystemParts.join("\n\n") : undefined;
+  const dedupedPerTurnSystemParts = dedupeSupersededMidSystemNotices(perTurnSystemParts);
+  const systemPromptPerTurn = dedupedPerTurnSystemParts.length > 0 ? dedupedPerTurnSystemParts.join("\n\n") : undefined;
 
   const lastItem = items[items.length - 1];
   const hasAssistantPrefill = Boolean(

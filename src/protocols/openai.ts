@@ -19,7 +19,7 @@ import { deriveConversationAffinityKey } from "../core/session-affinity.js";
 import { isTextOrCodeFilename } from "../core/media-utils.js";
 import { parseStopSequences } from "../core/stop-sequence-matcher.js";
 import { formatHistoryToolCall } from "../core/tool-bridge.js";
-import { buildStructuredOutputBridgePrompt, officialErrorType, requireModelField, collectTurnEvents, toolRecoverySetsForTurn, estimateImageTokens, isRecord, parseDataUrlOrRemoteImage, type ProtocolAdapter } from "./common.js";
+import { buildStructuredOutputBridgePrompt, dedupeSupersededMidSystemNotices, officialErrorType, requireModelField, collectTurnEvents, toolRecoverySetsForTurn, estimateImageTokens, isRecord, parseDataUrlOrRemoteImage, type ProtocolAdapter } from "./common.js";
 
 function inferFileMimeFromName(filename: string): string {
   const lower = filename.trim().toLowerCase();
@@ -559,9 +559,14 @@ export function parseChatCompletionsRequest(
     ? (items[0].text || (items[0].images.length ? "[Image]" : allFiles.length ? `[File: ${allFiles.map((f) => f.filename).join(", ")}]` : ""))
     : items.map((it) => it.formattedLine).join("\n\n");
 
-  const systemJoined = systemParts.join("\n\n");
+  const dedupedChatSystemParts = [
+    ...leadingSystemParts,
+    ...dedupeSupersededMidSystemNotices(systemParts.slice(leadingSystemParts.length)),
+  ];
+  const systemJoined = dedupedChatSystemParts.join("\n\n");
   const systemPromptStable = leadingSystemParts.join("\n\n");
-  const systemPromptPerTurn = perTurnSystemParts.length > 0 ? perTurnSystemParts.join("\n\n") : undefined;
+  const dedupedChatPerTurnParts = dedupeSupersededMidSystemNotices(perTurnSystemParts);
+  const systemPromptPerTurn = dedupedChatPerTurnParts.length > 0 ? dedupedChatPerTurnParts.join("\n\n") : undefined;
   const toolSig = buildToolNamesSignature(toolChoice === "none" ? [] : tools);
   const prefixHashes = computeDialogPrefixHashes({
     systemPrompt: systemJoined,
@@ -703,7 +708,12 @@ export function parseResponsesRequest(
         let outStr = "";
         let outImages: NormalizedImage[] = [];
         let outFiles: NormalizedFile[] = [];
-        if (typeof item.output === "string") {
+        if (itemType === "apply_patch_call_output" && typeof item.status === "string") {
+          const rawPatchOut = typeof item.output === "string" ? item.output : (item.output ? JSON.stringify(item.output) : "");
+          outStr = rawPatchOut
+            ? (item.status !== "completed" ? `[status=${item.status}]\n${rawPatchOut}` : rawPatchOut)
+            : `status=${item.status}`;
+        } else if (typeof item.output === "string") {
           outStr = item.output;
         } else if (Array.isArray(item.output)) {
           // Codex CLI GA `shell_call_output` entries have `{ stdout, stderr, outcome }`
@@ -728,8 +738,6 @@ export function parseResponsesRequest(
             allImages.push(...outImages);
             allFiles.push(...outFiles);
           }
-        } else if (itemType === "apply_patch_call_output" && typeof item.status === "string") {
-          outStr = item.output ? JSON.stringify(item.output) : `status=${item.status}`;
         } else {
           outStr = JSON.stringify(item.output ?? "");
         }
@@ -896,9 +904,14 @@ export function parseResponsesRequest(
     transcriptLines.push(lastSys);
   }
 
-  const systemJoined = systemParts.join("\n\n");
+  const dedupedRespSystemParts = [
+    ...leadingSystemParts,
+    ...dedupeSupersededMidSystemNotices(systemParts.slice(leadingSystemParts.length)),
+  ];
+  const systemJoined = dedupedRespSystemParts.join("\n\n");
   const systemPromptStable = leadingSystemParts.join("\n\n");
-  const systemPromptPerTurn = perTurnSystemParts.length > 0 ? perTurnSystemParts.join("\n\n") : undefined;
+  const dedupedRespPerTurnParts = dedupeSupersededMidSystemNotices(perTurnSystemParts);
+  const systemPromptPerTurn = dedupedRespPerTurnParts.length > 0 ? dedupedRespPerTurnParts.join("\n\n") : undefined;
   const fullTranscriptText =
     items.length === 1 && items[0].role === "user"
       ? (items[0].text || (items[0].images.length ? "[Image]" : allFiles.length ? `[File: ${allFiles.map((f) => f.filename).join(", ")}]` : ""))
@@ -1355,7 +1368,8 @@ export const openAiResponsesAdapter: ProtocolAdapter = {
                       : tc.argumentsJson,
               };
         const item = { id, type: "apply_patch_call", status: "completed", call_id: tc.id, operation: op };
-        yield sse("response.output_item.added", { output_index: index, item: { ...item, status: "in_progress" } });
+        const addedOp = typeof op.diff === "string" ? { ...op, diff: "" } : op;
+        yield sse("response.output_item.added", { output_index: index, item: { ...item, status: "in_progress", operation: addedOp } });
         if (typeof op.diff === "string" && op.diff) {
           yield sse("response.apply_patch_call_operation_diff.delta", { item_id: id, output_index: index, delta: op.diff });
           yield sse("response.apply_patch_call_operation_diff.done", { item_id: id, output_index: index, diff: op.diff });

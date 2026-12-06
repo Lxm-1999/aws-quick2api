@@ -32,7 +32,7 @@ import {
 } from "../aws-quick/ws-transport.js";
 import { listLiveModels, resolveModelSelection } from "../services/model-catalog.js";
 import type { ExecutionModeTag, UsageTracker } from "../services/usage-tracker.js";
-import { redactSecrets } from "../utils/hash.js";
+import { normalizeSystemPromptForHash, redactSecrets } from "../utils/hash.js";
 import { resolveEffectiveProxyUrl } from "../utils/proxy-agent.js";
 import type { UpstreamKeyPool } from "./key-pool.js";
 import {
@@ -1045,6 +1045,10 @@ export class QuickExecutionEngine {
     let remainingWaitBudgetMs = 18_000;
     let retriedSameSlotConnLimit = false;
     let retriedTransientSameSlot = false;
+    const stochasticFilterRecoveryEnabled =
+      process.env.CONTENT_FILTER_RECOVERY?.trim().toLowerCase() === "true";
+    let retriedSameSlotStochasticFilter = false;
+    let stochasticFilterFailoverCount = 0;
     let yieldedOutput = false;
     let hasEmittedClientText = false;
     let hasEmittedThinking = false;
@@ -1210,7 +1214,7 @@ export class QuickExecutionEngine {
           const fullTranscriptJsonBytes = jsonStringUtf8Bytes(turn.fullTranscriptText || "");
           const credMode = parseQuickCredential(lease.apiKey).mode;
           if (
-            gwErr.code === "content_filter" &&
+            (gwErr.code === "content_filter" || gwErr.code === "content_filtered") &&
             (credMode === "oauth" || credMode === "web") &&
             !retriedContentFilterOobFallback &&
             !lastAttemptUsedOob &&
@@ -1263,6 +1267,57 @@ export class QuickExecutionEngine {
               disarmFlushEarly();
               err = oobRetryErr;
               gwErr = mapSdkError(oobRetryErr);
+            }
+          }
+
+          const isStochasticContentFilterErr =
+            (gwErr.code === "content_filter" || gwErr.code === "content_filtered") &&
+            !(gwErr as GatewayError & { isHardGuardrail?: boolean }).isHardGuardrail &&
+            !/\b(?:guardrail|built_in)\b/i.test(gwErr.message);
+          if (
+            stochasticFilterRecoveryEnabled &&
+            isStochasticContentFilterErr &&
+            !retriedSameSlotStochasticFilter &&
+            lastExecMode !== "warm_incremental" &&
+            (!hasEmittedClientText || !turn.stream) &&
+            !turn.signal?.aborted
+          ) {
+            retriedSameSlotStochasticFilter = true;
+            try {
+              if (!turn.stream && (hasEmittedClientText || hasEmittedThinking)) {
+                yield resetBufferedNonStreamState();
+              }
+              for await (const ev of this.executeTurnWithLease(
+                turn,
+                lease,
+                isIncognito,
+                wrappedMeta,
+                effectiveChatAgentId,
+                keyPool,
+                {
+                  attachmentCache,
+                  expectedWarmGeneration,
+                  suppressRoutedHeader: routedHeaderState.emitted,
+                  prependThinkingRetrySeparator: Boolean(turn.stream && hasEmittedThinking),
+                  onOobArchiveUsed: () => {
+                    lastAttemptUsedOob = true;
+                  },
+                  ...(lastAttemptUsedOob ? { forceColdReplay: true, forceOobArchive: true } : {}),
+                },
+              )) {
+                if (ev.type !== "done" && ev.type !== "reset") {
+                  receivedUpstreamStreamDelta = true;
+                }
+                trackYieldedStreamEvent(ev);
+                yield ev;
+              }
+              lease.markSuccess();
+              this.scheduleStandbyWarmup(keyPool, lease.slotId, 300, { ignoreBackoff: true });
+              return;
+            } catch (sameSlotCfErr) {
+              disarmFlushEarly();
+              err = sameSlotCfErr;
+              gwErr = mapSdkError(sameSlotCfErr);
             }
           }
 
@@ -1364,6 +1419,7 @@ export class QuickExecutionEngine {
                   forceColdReplay: true,
                   isSoftRefusalRetry: true,
                   forceStripSystemPrompt: true,
+                  overrideThinkingEffort: "low",
                   suppressRoutedHeader: routedHeaderState.emitted,
                   prependThinkingRetrySeparator: Boolean(turn.stream && hasEmittedThinking),
                   onOobArchiveUsed: () => {
@@ -1461,9 +1517,34 @@ export class QuickExecutionEngine {
           } = classifyUpstreamError(finalErr);
           const canRecoverBeforeText = !hasEmittedClientText || !turn.stream;
 
-          // Oversized payloads/contexts are client-side 400s: fail fast without burning the account pool.
+          // Oversized payloads/contexts and deterministic upstream validation/guardrail errors are client-side 400s:
+          // fail fast without burning the account pool or leaking HTTP 502.
           if (isPayloadOrContextSizeErr && !hasEmittedClientText) {
             throw new GatewayError(finalErr.message, 400, "invalid_request_error");
+          }
+          const finalIsStochasticFilter =
+            (finalErr.code === "content_filter" || finalErr.code === "content_filtered") &&
+            !(finalErr as GatewayError & { isHardGuardrail?: boolean }).isHardGuardrail &&
+            !/\b(?:guardrail|built_in)\b/i.test(msg);
+          const canFailoverStochasticFilter =
+            stochasticFilterRecoveryEnabled &&
+            finalIsStochasticFilter &&
+            lastExecMode !== "warm_incremental" &&
+            stochasticFilterFailoverCount < 1;
+          if (
+            !canFailoverStochasticFilter &&
+            preClass.isClientOrFilterErr &&
+            finalErr.status >= 500 &&
+            !hasEmittedClientText
+          ) {
+            const isFilterMsg = /\b(?:guardrail_blocked|guardrail_intervention|content_filter(?:ed)?|blocked\s+by\s+guardrail|built_in)\b/i.test(
+              msg,
+            );
+            throw new GatewayError(
+              finalErr.message,
+              400,
+              isFilterMsg ? "content_filter" : "invalid_request_error",
+            );
           }
 
           // Targeted 1-shot OAuth force-refresh ONLY for non-403 auth errors (e.g. reused/standby WS
@@ -1587,10 +1668,12 @@ export class QuickExecutionEngine {
               isAuthErr ||
               isProxyOrConnErr ||
               isSessionLifecycleErr ||
-              isModelNotAvailable) &&
+              isModelNotAvailable ||
+              canFailoverStochasticFilter) &&
             attempt + 1 < maxAttempts;
 
           if (canFailover) {
+            if (canFailoverStochasticFilter) stochasticFilterFailoverCount += 1;
             excluded.add(lease.apiKey);
             const hasUntriedEnabledKey = keyPool
               .allManagedKeys()
@@ -1707,6 +1790,7 @@ export class QuickExecutionEngine {
       prependThinkingRetrySeparator?: boolean;
       onOobArchiveUsed?: () => void;
       overrideAgentMode?: "balanced";
+      overrideThinkingEffort?: "low";
       warmFallbackToCold?: boolean;
       editBranch?: {
         ws?: WebSocket;
@@ -1724,10 +1808,18 @@ export class QuickExecutionEngine {
     const { selection: resolvedSelection } = await this.resolveModel(lease.apiKey, turn.requestedModel, turn.rawBody, {
       taskLaneEnabled: keyPool ? keyPool.getSettings().taskLaneEnabled : this.config.taskLaneEnabled,
     });
-    const selection =
+    let selection =
       turnOpts?.overrideAgentMode && resolvedSelection.agentMode === "fast"
         ? { ...resolvedSelection, agentMode: turnOpts.overrideAgentMode }
         : resolvedSelection;
+    if (
+      turnOpts?.overrideThinkingEffort &&
+      selection.agentMode === "smart" &&
+      !resolvedSelection.explicitThinkingEffort &&
+      (!selection.thinkingEffort || selection.thinkingEffort === "off")
+    ) {
+      selection = { ...selection, thinkingEffort: turnOpts.overrideThinkingEffort };
+    }
 
     const hasCustomAgent = Boolean(normalizedChatAgentId);
     const rawTcForBridge =
@@ -1968,10 +2060,15 @@ export class QuickExecutionEngine {
           taskLaneToolSpecEvery: this.config.taskLaneToolSpecEvery,
         };
     let effectiveOverridePromptText = turnOpts?.overridePromptText;
+    // Strip volatile IDE XML envelopes (`<environment_context>`, `<user_info>`, `<workspace_context>`, `<user_information>`)
+    // BEFORE `whitelist` unwraps their outer tags into `## Workspace Environment`, so cursor/file updates never cause false TaskLane drift.
+    const rawStableSysForHash = normalizeSystemPromptForHash(
+      turn.systemPromptStable !== undefined ? turn.systemPromptStable : (turn.systemPrompt || ""),
+    );
     const stableSystemPromptForHash =
       selection.lane === "task"
         ? defaultPromptPipeline.run({
-            rawSystemPrompt: turn.systemPromptStable !== undefined ? turn.systemPromptStable : turn.systemPrompt,
+            rawSystemPrompt: rawStableSysForHash,
             structuredOutputPrompt: turn.structuredOutputPrompt,
             toolBridgePrompt: "",
             sanitizeMode,

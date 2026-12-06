@@ -123,6 +123,11 @@ export class StreamingToolCallFilter {
   private mode: "text" | "header" | "stream_args" | "post_args" | "buffered_block" | "xml_invoke" = "text";
   private blockBuf = "";
   private bufferedBlockScanned = false;
+  private bufferedScanPos = 0;
+  private bufferedInString = false;
+  private bufferedEscaped = false;
+  private bufferedFoundCloseIdx = -1;
+  private bufferedFoundOpenOutsideStr = false;
   private nextToolIndex = 0;
   private activeCall: ActiveStreamingCall | null = null;
   private justParsedXmlInvoke = false;
@@ -173,6 +178,69 @@ export class StreamingToolCallFilter {
 
   private isToolAllowed(name: string): boolean {
     return this.resolveAllowedToolName(name) !== null;
+  }
+
+  private resetBufferedBlockScan(): void {
+    this.bufferedBlockScanned = false;
+    this.bufferedScanPos = 0;
+    this.bufferedInString = false;
+    this.bufferedEscaped = false;
+    this.bufferedFoundCloseIdx = -1;
+    this.bufferedFoundOpenOutsideStr = false;
+  }
+
+  /**
+   * Returns true when `rawName` matches an explicitly declared client tool and is NOT one of
+   * AWS Quick's built-in cloud/outpost sandbox tools (`folder_list`, `file_read`, `run_python`, etc.).
+   */
+  canSalvageNativeTool(rawName: string | undefined): boolean {
+    const trimmed = (rawName || "").trim();
+    if (!trimmed || !this.allowedToolNames || this.allowedToolNames.size === 0) return false;
+    if (
+      /^(?:folder_list|list_outposts|ripgrep|file_matches|file_read|file_write|file_edit|file_search|workspace_search|workspace_read|workspace_write|run_python|run_javascript|coding_agent)$/i.test(
+        trimmed,
+      )
+    ) {
+      return false;
+    }
+    return this.isToolAllowed(trimmed);
+  }
+
+  /**
+   * Converts an upstream native `tool_arguments` event targeting a client-declared tool
+   * into normalized streaming tool events (`tool_call_start`, `tool_call_delta`, `tool_call_end`).
+   * Returns `null` if `rawName` is not an allowed client tool or `rawArguments` is malformed.
+   */
+  salvageNativeToolCall(
+    rawName: string,
+    rawArguments: unknown,
+    rawId?: string,
+  ): StreamingToolCallEvent[] | null {
+    const trimmedName = rawName.trim();
+    if (!this.canSalvageNativeTool(trimmedName)) return null;
+    let argsObj: Record<string, unknown> | null = null;
+    if (rawArguments === undefined || rawArguments === null || rawArguments === "") {
+      argsObj = {};
+    } else if (typeof rawArguments === "object" && !Array.isArray(rawArguments)) {
+      argsObj = rawArguments as Record<string, unknown>;
+    } else if (typeof rawArguments === "string") {
+      argsObj = tryParseJsonObject(rawArguments);
+    }
+    if (!argsObj) return null;
+    const tc = buildNormalizedToolCall(
+      {
+        ...(rawId && rawId.trim() ? { id: rawId.trim() } : {}),
+        name: trimmedName,
+        arguments: argsObj,
+      },
+      this.allowedToolNames,
+      this.customToolNames,
+      this.allDeclaredToolNames,
+    );
+    if (!tc) return null;
+    const out: StreamingToolCallEvent[] = [];
+    this.emitBufferedToolCall(tc, out);
+    return out;
   }
 
   private shouldSuppressDisallowedParsedBlock(parsed: Record<string, unknown> | null): boolean {
@@ -410,11 +478,16 @@ export class StreamingToolCallFilter {
         input = "";
 
         // O(1) tail pre-check prevents O(N^2) full-buffer rescans before `</tool_call>` arrives.
+        // When `STREAM_HEADER_RE` already matches, disable unclosed-string fallback so single-chunk
+        // and multi-chunk `stream_args` handle unterminated quotes before `</tool_call>` identically.
         const tailMayClose = this.blockBuf
           .slice(Math.max(0, prevLen - (TOOL_CALL_CLOSE.length - 1)))
           .toLowerCase()
           .includes(closeLower);
-        const closeIdx = tailMayClose ? findToolCallCloseOutsideJsonStrings(this.blockBuf, 0) : -1;
+        const allowFallbackClose = !STREAM_HEADER_RE.test(this.blockBuf);
+        const closeIdx = tailMayClose
+          ? findToolCallCloseOutsideJsonStrings(this.blockBuf, 0, allowFallbackClose)
+          : -1;
         if (closeIdx !== -1) {
           const rawBlock = this.blockBuf.slice(0, closeIdx).trim();
           const parsed = tryParseJsonObject(rawBlock);
@@ -449,7 +522,7 @@ export class StreamingToolCallFilter {
         if (!trimmedStart) break;
         if (trimmedStart.startsWith("```")) {
           this.mode = "buffered_block";
-          this.bufferedBlockScanned = false;
+          this.resetBufferedBlockScan();
           continue;
         }
 
@@ -490,7 +563,7 @@ export class StreamingToolCallFilter {
           }
           // Disallowed tool name or non-object arguments (e.g. custom raw patch string): buffer safely.
           this.mode = "buffered_block";
-          this.bufferedBlockScanned = false;
+          this.resetBufferedBlockScan();
           continue;
         }
 
@@ -501,7 +574,7 @@ export class StreamingToolCallFilter {
           (this.blockBuf.toLowerCase().includes(openLower) && findBalancedJsonObjectEnd(this.blockBuf, 0) !== -1)
         ) {
           this.mode = "buffered_block";
-          this.bufferedBlockScanned = false;
+          this.resetBufferedBlockScan();
           continue;
         }
         break;
@@ -652,12 +725,18 @@ export class StreamingToolCallFilter {
             }
             deltaOut += ch;
           } else if (ch === "}") {
-            call.argsDepth -= 1;
+            const hadTopArray = call.bracketStack.length > 0 && call.bracketStack[call.bracketStack.length - 1] === "[";
             while (call.bracketStack.length > 0 && call.bracketStack[call.bracketStack.length - 1] === "[") {
               call.bracketStack.pop();
               call.expectingKeyStack.pop();
               deltaOut += "]";
             }
+            const restTrimmed = hadTopArray && call.argsDepth === 1 ? queue.slice(i).trimStart() : "";
+            if (hadTopArray && call.argsDepth === 1 && restTrimmed.startsWith(",")) {
+              // `}` was a typo for `]` before a sibling key inside root `arguments` (`{"items":["a","b"},"next":"ok"}`)
+              continue;
+            }
+            call.argsDepth -= 1;
             if (call.bracketStack.length > 0 && call.bracketStack[call.bracketStack.length - 1] === "{") {
               call.bracketStack.pop();
               call.expectingKeyStack.pop();
@@ -756,17 +835,18 @@ export class StreamingToolCallFilter {
       }
 
       if (this.mode === "xml_invoke") {
+        const prevXmlLen = this.blockBuf.length;
         this.blockBuf += input;
         input = "";
 
         // Optional `<function_calls>` wrapper: wait until `<invoke>` arrives, or bail out to plain text on unexpected prose.
         let bodyWork = this.blockBuf;
-        const fcWrap = XML_FUNC_CALLS_OPEN_TAG_RE.exec(bodyWork);
+        const fcWrap = XML_FUNC_CALLS_OPEN_TAG_RE.exec(bodyWork.slice(0, 64));
         if (fcWrap) {
           const afterWrap = bodyWork.slice(fcWrap[0].length);
           const trimmedAfter = afterWrap.trimStart();
           if (!trimmedAfter) break;
-          const lowerAfter = trimmedAfter.toLowerCase();
+          const lowerAfter = trimmedAfter.slice(0, 32).toLowerCase();
           if (
             !lowerAfter.startsWith("<invoke") &&
             !lowerAfter.startsWith("<antml:invoke") &&
@@ -791,12 +871,13 @@ export class StreamingToolCallFilter {
         }
 
         const bodyOffset = this.blockBuf.length - bodyWork.length;
-        const openMatch = XML_INVOKE_OPEN_RE.exec(bodyWork);
+        const headerSlice = bodyWork.length > 512 ? bodyWork.slice(0, 512) : bodyWork;
+        const openMatch = XML_INVOKE_OPEN_RE.exec(headerSlice);
         if (!openMatch) {
           // If the opening tag closed (`>`), ran into another `<` tag, or grew unreasonably long without matching
           // `name="..."`, emit ONLY the rejected opening prefix and re-scan the remainder in text mode.
-          const gtIdx = bodyWork.indexOf(">");
-          const nextLtIdx = bodyWork.indexOf("<", 1);
+          const gtIdx = headerSlice.indexOf(">");
+          const nextLtIdx = headerSlice.indexOf("<", 1);
           if (nextLtIdx !== -1 && (gtIdx === -1 || nextLtIdx < gtIdx)) {
             const rejectEnd = bodyOffset + nextLtIdx;
             const rejectedTag = this.blockBuf.slice(0, rejectEnd);
@@ -840,12 +921,14 @@ export class StreamingToolCallFilter {
             this.suppressDisallowedTools &&
             Boolean(this.allDeclaredToolNames?.has(invokeName));
           if (isKnownDisallowedTool) {
-            // Wait for `</invoke>` and silently suppress declared-but-disallowed tool call.
+            // Wait for `</invoke>` using bounded tail scan (strictly O(n) across streaming chunks).
             const bodyStartDisallowed = openMatch.index + openMatch[0].length;
-            const closeDisallowed = XML_INVOKE_CLOSE_RE.exec(bodyWork.slice(bodyStartDisallowed));
+            const absBodyStartDisallowed = bodyOffset + bodyStartDisallowed;
+            const tailStartDisallowed = Math.max(absBodyStartDisallowed, prevXmlLen - 24);
+            const closeDisallowed = XML_INVOKE_CLOSE_RE.exec(this.blockBuf.slice(tailStartDisallowed));
             if (!closeDisallowed) break;
-            const afterDisallowed = bodyWork.slice(
-              bodyStartDisallowed + closeDisallowed.index + closeDisallowed[0].length,
+            const afterDisallowed = this.blockBuf.slice(
+              tailStartDisallowed + closeDisallowed.index + closeDisallowed[0].length,
             );
             this.justParsedXmlInvoke = true;
             this.blockBuf = "";
@@ -871,14 +954,17 @@ export class StreamingToolCallFilter {
         }
 
         const bodyStart = openMatch.index + openMatch[0].length;
-        const closeMatch = XML_INVOKE_CLOSE_RE.exec(bodyWork.slice(bodyStart));
+        const absBodyStart = bodyOffset + bodyStart;
+        const tailScanStart = Math.max(absBodyStart, prevXmlLen - 24);
+        const closeMatch = XML_INVOKE_CLOSE_RE.exec(this.blockBuf.slice(tailScanStart));
         if (!closeMatch) {
           break;
         }
 
-        const innerBody = bodyWork.slice(bodyStart, bodyStart + closeMatch.index);
+        const absCloseIdx = tailScanStart + closeMatch.index;
+        const innerBody = this.blockBuf.slice(absBodyStart, absCloseIdx);
         const tc = parseXmlInvokeBlock(invokeName, innerBody, this.allowedToolNames, this.customToolNames, false, this.allDeclaredToolNames);
-        const afterInvoke = bodyWork.slice(bodyStart + closeMatch.index + closeMatch[0].length);
+        const afterInvoke = this.blockBuf.slice(absCloseIdx + closeMatch[0].length);
         if (tc) {
           this.emitBufferedToolCall(tc, events, ordered);
           this.justParsedXmlInvoke = true;
@@ -898,14 +984,53 @@ export class StreamingToolCallFilter {
       }
 
       if (this.mode === "buffered_block") {
-        const prevLen = this.blockBuf.length;
         this.blockBuf += input;
         input = "";
-        const needFullScan = !this.bufferedBlockScanned;
         this.bufferedBlockScanned = true;
-        const closeScanStart = needFullScan ? 0 : Math.max(0, prevLen - (TOOL_CALL_CLOSE.length - 1));
-        const tailMayClose = this.blockBuf.slice(closeScanStart).toLowerCase().includes(closeLower);
-        const closeIdx = tailMayClose ? findToolCallCloseOutsideJsonStrings(this.blockBuf, 0) : -1;
+        // Strictly O(n) incremental scanner across `this.blockBuf`: advances `bufferedScanPos` only up to
+        // `len - maxTagLen + 1` (leaving partial `<...` tail bytes for the next chunk) so 100KB+ streams
+        // with `</tool_call>` or `<tool_call>` embedded inside JSON string literals never trigger O(n^2) rescans.
+        const maxHoldTagLen = Math.max(TOOL_CALL_OPEN.length, TOOL_CALL_CLOSE.length);
+        const safeScanLimit = Math.max(0, this.blockBuf.length - (maxHoldTagLen - 1));
+        while (this.bufferedScanPos < this.blockBuf.length && this.bufferedFoundCloseIdx === -1) {
+          const ch = this.blockBuf[this.bufferedScanPos]!;
+          if (this.bufferedInString) {
+            if (this.bufferedEscaped) {
+              this.bufferedEscaped = false;
+            } else if (ch === "\\") {
+              this.bufferedEscaped = true;
+            } else if (ch === "\"") {
+              this.bufferedInString = false;
+            }
+            this.bufferedScanPos += 1;
+            continue;
+          }
+          if (ch === "<") {
+            const remLower = this.blockBuf
+              .slice(this.bufferedScanPos, this.bufferedScanPos + maxHoldTagLen)
+              .toLowerCase();
+            if (remLower.startsWith(closeLower)) {
+              if (!this.bufferedFoundOpenOutsideStr) {
+                this.bufferedFoundCloseIdx = this.bufferedScanPos;
+              }
+              this.bufferedScanPos += 1;
+              break;
+            }
+            if (remLower.startsWith(openLower)) {
+              this.bufferedFoundOpenOutsideStr = true;
+              this.bufferedScanPos += 1;
+              break;
+            }
+            if (this.bufferedScanPos >= safeScanLimit) {
+              // Incomplete `<...` prefix at chunk tail: wait for next chunk without losing string state!
+              break;
+            }
+          } else if (ch === "\"") {
+            this.bufferedInString = true;
+          }
+          this.bufferedScanPos += 1;
+        }
+        const closeIdx = this.bufferedFoundCloseIdx;
         if (closeIdx !== -1) {
           const rawBlock = this.blockBuf.slice(0, closeIdx).trim();
           const parsed = tryParseJsonObject(rawBlock);
@@ -926,18 +1051,15 @@ export class StreamingToolCallFilter {
               if (rawText.length > 0) this.lastEmittedChar = rawText[rawText.length - 1]!;
             }
             this.blockBuf = "";
+            this.resetBufferedBlockScan();
             this.fence.linePrefix = "";
             this.mode = "text";
             input = after;
             continue;
           }
         }
-        // Recover cleanly when a model omitted `</tool_call>` before starting a second `<tool_call>`
-        // instead of buffering/deadlocking until EOF. Only scan from index 0 when `<tool_call>` actually
-        // arrived in the newly appended window (strictly O(n) across chunk streams).
-        const openScanStart = needFullScan ? 0 : Math.max(0, prevLen - (TOOL_CALL_OPEN.length - 1));
-        const mayHaveNestedOpen = this.blockBuf.slice(openScanStart).toLowerCase().includes(openLower);
-        if (mayHaveNestedOpen) {
+        // Recover cleanly when a model omitted `</tool_call>` before starting a second `<tool_call>` outside strings.
+        if (this.bufferedFoundOpenOutsideStr) {
           const balancedEnd = findBalancedJsonObjectEnd(this.blockBuf, 0);
           if (balancedEnd !== -1 && this.blockBuf.slice(balancedEnd).toLowerCase().includes(openLower)) {
             const balancedSlice = this.blockBuf.slice(0, balancedEnd).trim();
@@ -961,11 +1083,14 @@ export class StreamingToolCallFilter {
               if (rawText.length > 0) this.lastEmittedChar = rawText[rawText.length - 1]!;
             }
             this.blockBuf = "";
+            this.resetBufferedBlockScan();
             this.fence.linePrefix = "";
             this.mode = "text";
             input = after;
             continue;
           }
+          // Only re-attempt balanced recovery when a new `<tool_call>` arrives outside strings.
+          this.bufferedFoundOpenOutsideStr = false;
         }
         break;
       }

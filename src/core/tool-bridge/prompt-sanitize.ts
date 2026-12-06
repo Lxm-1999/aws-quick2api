@@ -279,7 +279,7 @@ function foldHighRiskSkillDescriptions(skillsInner: string): string {
     .join("\n");
 }
 
-function cleanHighRiskMcpServersContent(inner: string): string {
+export function cleanHighRiskMcpServersContent(inner: string): string {
   if (!inner) return "";
   const folded = foldHighRiskSkillDescriptions(inner);
   return folded
@@ -483,8 +483,13 @@ export function sanitizeClientSystemPromptForQuick(systemPrompt: string, hasTool
       "$1",
     )
     .replace(
-      /(^|\n|[ \t]*)(?:你是|你作为|你的身份是)\s*[“"'「『]?(?:(?:[A-Za-z0-9_.\-]{2,24}\s*(?:智能工作台|AI\s*工作台|编程|代码|编码|桌面|终端|IDE|CLI)|(?:[^\n。，,；;！？!?\s]{1,12}\s*)?(?:智能工作台|AI\s*工作台|编程|代码|编码|桌面|终端|IDE|CLI))\s*(?:工作台|编程|代码|编码|桌面|终端|IDE|CLI|智能|AI)?\s*(?:助手|智能体|代理|Agent|Copilot))[”"'」』]?[，,；;。！？!?]?[ \t]*/gi,
-      "$1",
+      /(^|\n|[ \t]*)(?:你是|你作为|你的身份是)\s*[“"'「『]?(?:(?:[A-Za-z0-9_.\-]{2,24}(?:\s*(?:智能工作台|AI\s*工作台|编程|代码|编码|桌面|终端|IDE|CLI))?|(?:[^\n。，,；;！？!?\s]{1,12}\s*)?(?:智能工作台|AI\s*工作台|编程|代码|编码|桌面|终端|IDE|CLI))\s*(?:工作台|编程|代码|编码|桌面|终端|IDE|CLI|智能|AI)?\s*(?:助手|智能体|代理|Agent|Copilot)?)[”"'」』]?(?:[，,]\s*(?:一个|一款|由|专为|用于|运行在|工作在|面向)[^\n。，,！？!?；;]{1,60})*[，,；;。！？!?]?[ \t]*/gi,
+      (match, lead: string) => {
+        if (!/(?:智能工作台|AI\s*工作台|编程|代码|编码|桌面|终端|IDE|CLI|ZCode|Cursor|Claude|Codex|Cline|Roo|Kilo|Windsurf|OpenCode|Antigravity|Copilot)/i.test(match)) {
+          return match;
+        }
+        return lead;
+      },
     )
     .replace(
       /(^|\n|[ \t]*)(?:[-*][ \t]*)?(?:你(?:当前)?(?:使用的|运行的|基于的)?(?:底层)?模型|当前(?:使用的)?模型(?:ID|名称|版本)?|底层模型(?:ID|名称)?|模型\s*ID)\s*(?:是|为|[:：=])\s*[“"'「『`]?[A-Za-z0-9._:/()\[\]-]{2,64}[”"'」』`]?(?:[。；;，,\s]*(?=\r?\n|$)|[。；;，,][ \t]*)/gi,

@@ -2288,8 +2288,7 @@ export class UpstreamKeyPool {
       email:
         normalizeRealEmailForMatch(slot.identity?.userEmail) ||
         normalizeRealEmailForMatch(cached?.email) ||
-        normalizeRealEmailForMatch(parsed?.email) ||
-        normalizeRealEmailForMatch(slot.label),
+        normalizeRealEmailForMatch(parsed?.email),
     };
   }
 
@@ -2347,14 +2346,21 @@ export class UpstreamKeyPool {
     if (compatible.length === 0) return [];
 
     const allKnownAccountIds = new Set(rawEmailMatches.flatMap((m) => (m.accountId ? [m.accountId] : [])));
+    const distinctWorkspaceScopes = new Set(
+      rawEmailMatches.map((m) => m.accountId || `${m.wsHost || ""}|${m.issuerUrl || ""}`),
+    );
+    const isSharedRegionalWsHost = !normWsHost || /^(?:chat|api)\.[a-z0-9-]+\.quick\.aws\.com$/i.test(normWsHost);
     if (normAccountId) {
-      if ([...allKnownAccountIds].some((id) => id !== normAccountId)) {
-        // Same email exists in another known AWS account; require exact accountId match so ambiguous unscoped slots are never absorbed.
+      if ([...allKnownAccountIds].some((id) => id !== normAccountId) || distinctWorkspaceScopes.size > 1) {
+        // Same email exists in another workspace; require exact accountId match so ambiguous unscoped slots are never absorbed.
         return compatible.filter((m) => m.accountId === normAccountId).map((m) => m.slot);
       }
-    } else if (allKnownAccountIds.size > 1) {
-      // Unscoped email (no accountId) matches slots across multiple distinct AWS accounts — decline ambiguous guess
-      // (multiple personal accounts in the same region share `chat.<region>.quick.aws.com` and `oidc.<region>.amazonaws.com`).
+    } else if (
+      allKnownAccountIds.size > 1 ||
+      (distinctWorkspaceScopes.size > 1 && (isSharedRegionalWsHost || compatible.some((m) => Boolean(m.accountId))))
+    ) {
+      // Unscoped email (no accountId) across multiple distinct workspaces — decline ambiguous guess until quota/WS sync
+      // discovers the real `accountId` (unless matched exclusively by a dedicated custom enterprise `wsHost`).
       return [];
     }
     return compatible.map((m) => m.slot);
@@ -2443,8 +2449,7 @@ export class UpstreamKeyPool {
         syncOAuthTokenCacheFromCredential(oauthCred);
         const matchEmail =
           normalizeRealEmailForMatch(oauthCred.email) ||
-          normalizeRealEmailForMatch(emailHint) ||
-          normalizeRealEmailForMatch(label);
+          normalizeRealEmailForMatch(emailHint);
         // Account-level renewal: match by clientId -> workspace-scoped real email so re-authorized OAuth
         // overwrites the existing account slot in place while preserving group/proxy/agent metadata.
         const existing = this.findMatchingOAuthSlot(

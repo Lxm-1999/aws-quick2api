@@ -703,6 +703,12 @@ try {
   await sleep(60);
   await evalJs(`document.getElementById("uiConfirmOkBtn").click()`);
   await sleep(100);
+  const suiteBatchingActive = await evalJs(
+    `Boolean(document.getElementById("routingAgentSyncSplit")?.classList.contains("is-batching"))`
+  );
+  if (!suiteBatchingActive) {
+    recordIssue("1440-zh-light-prompt-suite-syncing", "#syncAgentPromptAllBtn failed to enter .is-batching state");
+  }
   await auditCurrentView("1440-zh-light-prompt-suite-syncing");
   await evalJs(`document.getElementById("promptInspectorCloseBtn").click()`);
   await sleep(80);
