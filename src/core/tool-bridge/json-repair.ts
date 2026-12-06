@@ -179,7 +179,7 @@ export function classifyJsonStringQuoteLookahead(
           const netBracesAhead = countNetUnquotedClosingBraces(braceSlice);
           if (netBracesAhead >= maxExpectedBraces) {
             isBracketTypoBeforeComma = true;
-          } else if (!ctx.isEndOfStream && closeIdxInLookahead < 0) {
+          } else if (!ctx.isEndOfStream && closeIdxInLookahead < 0 && lookahead.length < STREAM_JSON_KEY_HOLD_CAP) {
             return "need_more";
           }
         }

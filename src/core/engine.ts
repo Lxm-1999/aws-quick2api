@@ -1047,6 +1047,7 @@ export class QuickExecutionEngine {
     let retriedTransientSameSlot = false;
     const stochasticFilterRecoveryEnabled =
       process.env.CONTENT_FILTER_RECOVERY?.trim().toLowerCase() === "true";
+    let retriedContentFilterOobFallback = false;
     let retriedSameSlotStochasticFilter = false;
     let stochasticFilterFailoverCount = 0;
     let yieldedOutput = false;
@@ -1107,7 +1108,6 @@ export class QuickExecutionEngine {
           normalizeChatAgentShortId(lease.chatAgentId || poolSettings.chatAgentId || "") || undefined;
         let receivedUpstreamStreamDelta = false;
         let lastAttemptUsedOob = false;
-        let retriedContentFilterOobFallback = false;
         let retriedCloudHijack = false;
         let lastExecMode: ExecutionModeTag | undefined;
         const wrappedMeta: typeof onExecMeta = (meta) => {
@@ -1211,10 +1211,13 @@ export class QuickExecutionEngine {
           // Zero-mutation S3 OOB archive fallback when a long (>=24KB) inline cold/chunked turn hits
           // `content_filter` — moves the verbatim transcript into a single `conversation_history.txt`
           // frame without rewriting or altering a single character.
+          // Deterministic DLP policy rejections on attachments are excluded from OOB retry and failover.
+          let isDlpPolicyRejection = /\bdlp\s+policy\b/i.test(gwErr.message);
           const fullTranscriptJsonBytes = jsonStringUtf8Bytes(turn.fullTranscriptText || "");
           const credMode = parseQuickCredential(lease.apiKey).mode;
           if (
             (gwErr.code === "content_filter" || gwErr.code === "content_filtered") &&
+            !isDlpPolicyRejection &&
             (credMode === "oauth" || credMode === "web") &&
             !retriedContentFilterOobFallback &&
             !lastAttemptUsedOob &&
@@ -1267,12 +1270,14 @@ export class QuickExecutionEngine {
               disarmFlushEarly();
               err = oobRetryErr;
               gwErr = mapSdkError(oobRetryErr);
+              isDlpPolicyRejection = /\bdlp\s+policy\b/i.test(gwErr.message);
             }
           }
 
           const isStochasticContentFilterErr =
             (gwErr.code === "content_filter" || gwErr.code === "content_filtered") &&
             !(gwErr as GatewayError & { isHardGuardrail?: boolean }).isHardGuardrail &&
+            !isDlpPolicyRejection &&
             !/\b(?:guardrail|built_in)\b/i.test(gwErr.message);
           if (
             stochasticFilterRecoveryEnabled &&
@@ -1526,7 +1531,8 @@ export class QuickExecutionEngine {
           const finalIsStochasticFilter =
             (finalErr.code === "content_filter" || finalErr.code === "content_filtered") &&
             !(finalErr as GatewayError & { isHardGuardrail?: boolean }).isHardGuardrail &&
-            !/\b(?:guardrail|built_in)\b/i.test(msg);
+            !/\b(?:guardrail|built_in)\b/i.test(msg) &&
+            !/\bdlp\s+policy\b/i.test(msg);
           const canFailoverStochasticFilter =
             stochasticFilterRecoveryEnabled &&
             finalIsStochasticFilter &&
@@ -1538,7 +1544,7 @@ export class QuickExecutionEngine {
             finalErr.status >= 500 &&
             !hasEmittedClientText
           ) {
-            const isFilterMsg = /\b(?:guardrail_blocked|guardrail_intervention|content_filter(?:ed)?|blocked\s+by\s+guardrail|built_in)\b/i.test(
+            const isFilterMsg = /\b(?:guardrail_blocked|guardrail_intervention|content_filter(?:ed)?|blocked\s+by\s+guardrail|built_in|dlp\s+policy)\b/i.test(
               msg,
             );
             throw new GatewayError(
@@ -1580,6 +1586,7 @@ export class QuickExecutionEngine {
                 finalErr = mapSdkError(refreshErr);
                 msg = finalErr.message || "";
                 ({
+                  isClientOrFilterErr,
                   isConnLimitErr,
                   isPayloadOrContextSizeErr,
                   isSessionLifecycleErr,
@@ -1588,17 +1595,32 @@ export class QuickExecutionEngine {
                   isAuthErr,
                   isProxyOrConnErr,
                 } = classifyUpstreamError(finalErr));
+                if (isPayloadOrContextSizeErr && !hasEmittedClientText) {
+                  throw new GatewayError(finalErr.message, 400, "invalid_request_error");
+                }
+                if (isClientOrFilterErr && finalErr.status >= 500 && !hasEmittedClientText) {
+                  const isFilterMsg = /\b(?:guardrail_blocked|guardrail_intervention|content_filter(?:ed)?|blocked\s+by\s+guardrail|built_in|dlp\s+policy)\b/i.test(
+                    msg,
+                  );
+                  throw new GatewayError(
+                    finalErr.message,
+                    400,
+                    isFilterMsg ? "content_filter" : "invalid_request_error",
+                  );
+                }
               }
             }
           }
 
-          const evictedParked = isConnLimitErr
-            ? this.warmPool.evictParkedWsForSlot(lease.slotId, Number.POSITIVE_INFINITY)
-            : 0;
+          const evictedParked =
+            !isClientOrFilterErr && isConnLimitErr
+              ? this.warmPool.evictParkedWsForSlot(lease.slotId, Number.POSITIVE_INFINITY)
+              : 0;
 
           // Retry once on the same slot after evicting idle/standby WS (or waiting ~450ms for AWS's
           // backend to finish reaping a recently closed WS even when no local parked WS existed).
           if (
+            !isClientOrFilterErr &&
             isConnLimitErr &&
             !retriedSameSlotConnLimit &&
             canRecoverBeforeText &&
@@ -1637,25 +1659,27 @@ export class QuickExecutionEngine {
             finalErr.status !== 504 &&
             (isProxyOrConnErr || isSessionLifecycleErr);
 
-          if (isQuotaErr) {
-            keyPool.reportQuotaExhausted(lease.apiKey, turn.requestedModel, msg);
-          } else if (isConnLimitErr) {
-            keyPool.reportConnLimit(lease.apiKey);
-          } else if (isRateLimitErr) {
-            const retryAfterMatch = /retry[-_\s]?after[\s:=]+(\d+(?:\.\d+)?)/i.exec(msg);
-            const retryAfterMs = retryAfterMatch ? Number(retryAfterMatch[1]) * 1_000 : undefined;
-            keyPool.reportRateLimit(lease.apiKey, retryAfterMs);
-          } else if (isProxyOrConnErr) {
-            if (!willRetrySingleSlotTransient) {
-              keyPool.reportTransientError(lease.apiKey);
+          if (!isClientOrFilterErr) {
+            if (isQuotaErr) {
+              keyPool.reportQuotaExhausted(lease.apiKey, turn.requestedModel, msg);
+            } else if (isConnLimitErr) {
+              keyPool.reportConnLimit(lease.apiKey);
+            } else if (isRateLimitErr) {
+              const retryAfterMatch = /retry[-_\s]?after[\s:=]+(\d+(?:\.\d+)?)/i.exec(msg);
+              const retryAfterMs = retryAfterMatch ? Number(retryAfterMatch[1]) * 1_000 : undefined;
+              keyPool.reportRateLimit(lease.apiKey, retryAfterMs);
+            } else if (isProxyOrConnErr) {
+              if (!willRetrySingleSlotTransient) {
+                keyPool.reportTransientError(lease.apiKey);
+              }
+              // Evict ONLY this failed conversation's sticky binding (leaving all other healthy
+              // conversations on this account untouched) so retries never stay stuck on a busy/broken slot.
+              if (turn.conversationKey) {
+                keyPool.affinityTable.evictConversation(turn.conversationKey);
+              }
+            } else if (isAuthErr) {
+              keyPool.reportAuthFailure(lease.apiKey, msg, { softCooldownFirst: true });
             }
-            // Evict ONLY this failed conversation's sticky binding (leaving all other healthy
-            // conversations on this account untouched) so retries never stay stuck on a busy/broken slot.
-            if (turn.conversationKey) {
-              keyPool.affinityTable.evictConversation(turn.conversationKey);
-            }
-          } else if (isAuthErr) {
-            keyPool.reportAuthFailure(lease.apiKey, msg, { softCooldownFirst: true });
           }
 
           const isModelNotAvailable = finalErr.code === "model_not_available";
@@ -1663,12 +1687,13 @@ export class QuickExecutionEngine {
             canRecoverBeforeText &&
             !turn.signal?.aborted &&
             finalErr.status !== 504 &&
-            (isQuotaErr ||
-              isConnLimitErr ||
-              isRateLimitErr ||
-              isAuthErr ||
-              isProxyOrConnErr ||
-              isSessionLifecycleErr ||
+            ((!isClientOrFilterErr &&
+              (isQuotaErr ||
+                isConnLimitErr ||
+                isRateLimitErr ||
+                isAuthErr ||
+                isProxyOrConnErr ||
+                isSessionLifecycleErr)) ||
               isModelNotAvailable ||
               canFailoverStochasticFilter) &&
             attempt + 1 < maxAttempts;
@@ -2123,7 +2148,35 @@ export class QuickExecutionEngine {
       customPrompt = laneHandle.customPrompt;
       effectiveOverridePromptText = laneHandle.overridePromptText;
     }
+    const registeredInflightCloudIds = new Set<string>();
+    const syncInflightCloudThreads = () => {
+      if (laneHandle?.allowTaskStreamScope) return;
+      const desired = new Set([threadId, effectiveRootThreadId].filter(Boolean));
+      for (const oldTid of [...registeredInflightCloudIds]) {
+        if (!desired.has(oldTid)) {
+          registeredInflightCloudIds.delete(oldTid);
+          const next = (this.inflightCloudThreads.get(oldTid) ?? 1) - 1;
+          if (next <= 0) this.inflightCloudThreads.delete(oldTid);
+          else this.inflightCloudThreads.set(oldTid, next);
+        }
+      }
+      for (const tid of desired) {
+        if (!registeredInflightCloudIds.has(tid)) {
+          registeredInflightCloudIds.add(tid);
+          this.inflightCloudThreads.set(tid, (this.inflightCloudThreads.get(tid) ?? 0) + 1);
+        }
+      }
+    };
+    const releaseInflightCloudThreads = () => {
+      for (const tid of registeredInflightCloudIds) {
+        const next = (this.inflightCloudThreads.get(tid) ?? 1) - 1;
+        if (next <= 0) this.inflightCloudThreads.delete(tid);
+        else this.inflightCloudThreads.set(tid, next);
+      }
+      registeredInflightCloudIds.clear();
+    };
     try {
+    syncInflightCloudThreads();
     const reqAttCache = turnOpts?.attachmentCache;
 
     const ensureHeadroomBeforeDial = async () => {
@@ -2417,6 +2470,7 @@ export class QuickExecutionEngine {
           hasThreadAttachments = false;
           threadId = crypto.randomUUID();
           effectiveRootThreadId = threadId;
+          syncInflightCloudThreads();
           const coldBuilt = await buildPromptAndAttachmentsForTurn({
             turn,
             slotId: lease.slotId,
@@ -2541,6 +2595,7 @@ export class QuickExecutionEngine {
         hasThreadAttachments = false;
         threadId = crypto.randomUUID();
         effectiveRootThreadId = threadId;
+        syncInflightCloudThreads();
         execMode = isIncognito ? "incognito" : "cloud";
         onExecMeta?.({ ...buildBaseExecMeta(), flushEarlyReady: false });
         const coldBuilt = await buildPromptAndAttachmentsForTurn({
@@ -2595,6 +2650,7 @@ export class QuickExecutionEngine {
           hasThreadAttachments = false;
           threadId = crypto.randomUUID();
           effectiveRootThreadId = threadId;
+          syncInflightCloudThreads();
           execMode = "incognito";
           onExecMeta?.({ ...buildBaseExecMeta(), flushEarlyReady: false });
           const coldBuilt = await buildPromptAndAttachmentsForTurn({
@@ -2942,26 +2998,12 @@ export class QuickExecutionEngine {
       usageTracker: this.usageTracker,
       warmPool: this.warmPool,
     };
-    const trackedCloudIds: string[] = [];
-    if (!laneHandle?.allowTaskStreamScope) {
-      for (const tid of new Set([threadId, effectiveRootThreadId].filter(Boolean))) {
-        this.inflightCloudThreads.set(tid, (this.inflightCloudThreads.get(tid) ?? 0) + 1);
-        trackedCloudIds.push(tid);
-      }
-    }
-    try {
-      yield* runTurnStream(streamParams);
-    } finally {
-      for (const tid of trackedCloudIds) {
-        const next = (this.inflightCloudThreads.get(tid) ?? 1) - 1;
-        if (next <= 0) this.inflightCloudThreads.delete(tid);
-        else this.inflightCloudThreads.set(tid, next);
-      }
-    }
+    yield* runTurnStream(streamParams);
     } catch (laneTurnErr) {
       laneHandle?.onTurnError?.(laneTurnErr);
       throw laneTurnErr;
     } finally {
+      releaseInflightCloudThreads();
       laneHandle?.onTurnFinally?.();
     }
   }

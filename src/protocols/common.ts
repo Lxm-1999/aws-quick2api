@@ -55,35 +55,42 @@ export function dedupeSupersededMidSystemNotices(parts: readonly string[]): stri
     );
   };
 
-  const isPureEnvironmentUpdateNotice = (trimmed: string): boolean => {
-    if (trimmed.length > 2_400 || STANDING_DIRECTIVE_RE.test(trimmed)) return false;
-    if (
-      /^<(environment_details|environment_context|workspace_context|ide_context)\b[^>]*>[\s\S]*<\/\1>$/i.test(
-        trimmed,
-      )
-    ) {
-      return true;
+  const classifyPureEnvironmentNotice = (trimmed: string): string | null => {
+    if (trimmed.length > 2_400 || STANDING_DIRECTIVE_RE.test(trimmed)) return null;
+    const xmlEnvMatch = /^<(environment_details|environment_context|workspace_context|ide_context)\b[^>]*>[\s\S]*<\/\1>$/i.exec(
+      trimmed,
+    );
+    if (xmlEnvMatch) {
+      return `volatile:${xmlEnvMatch[1]!.toLowerCase()}`;
     }
-    if (!/^#+\s*environment\s+update\b/i.test(trimmed)) return false;
+    if (!/^#+\s*environment\s+update\b/i.test(trimmed)) return null;
     const lines = trimmed
       .split(/\r?\n/)
       .map((l) => l.trim())
       .filter(Boolean);
-    if (lines.length === 0) return false;
+    if (lines.length === 0) return null;
     // Reject mixed blocks containing additional markdown headings or arbitrary prose paragraphs.
     for (let li = 1; li < lines.length; li += 1) {
       const line = lines[li]!;
-      if (/^#+\s+/.test(line)) return false;
+      if (/^#+\s+/.test(line)) return null;
       if (
         !ENV_META_LINE_RE.test(line) &&
         !/^[-*]\s+\S+/.test(line) &&
         !/^Today's date is\b/i.test(line)
       ) {
-        return false;
+        return null;
       }
     }
-    return true;
+    return "volatile:env_update";
   };
+
+  const normalizeVolatileReminderTokens = (text: string): string =>
+    text
+      .replace(/\b\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d{1,6})?)?(?:Z|[+-]\d{2}:?\d{2})?\b/gi, "<TS>")
+      .replace(/\b\d{4}-\d{2}-\d{2}\b/g, "<DATE>")
+      .replace(/(?<![:\w./-])(?:[01]?\d|2[0-3]):[0-5]\d(?::[0-5]\d(?:\.\d{1,6})?)?(?:\s*(?:AM|PM|UTC|GMT))?\b/gi, "<TIME>")
+      .replace(/\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/gi, "<UUID>")
+      .replace(/\b\d{10}(?:\d{3})?\b/g, "<EPOCH>");
 
   const isPureTodoReminderNotice = (trimmed: string): boolean => {
     if (trimmed.length > 600 || STANDING_DIRECTIVE_RE.test(trimmed)) return false;
@@ -112,8 +119,9 @@ export function dedupeSupersededMidSystemNotices(parts: readonly string[]): stri
     if (isPureTokenBudgetNotice(trimmed)) {
       return "volatile:token_budget";
     }
-    if (isPureEnvironmentUpdateNotice(trimmed)) {
-      return "volatile:environment_update";
+    const envFamily = classifyPureEnvironmentNotice(trimmed);
+    if (envFamily) {
+      return envFamily;
     }
     if (isPureTodoReminderNotice(trimmed)) {
       return "volatile:todo_reminder";
@@ -123,7 +131,7 @@ export function dedupeSupersededMidSystemNotices(parts: readonly string[]): stri
       !STANDING_DIRECTIVE_RE.test(trimmed) &&
       /^<system[-_]reminder>[\s\S]*<\/system[-_]reminder>$/i.test(trimmed)
     ) {
-      return `shape:${trimmed.replace(/\d+/g, "#")}`;
+      return `shape:${normalizeVolatileReminderTokens(trimmed)}`;
     }
     return null;
   };

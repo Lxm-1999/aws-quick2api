@@ -246,16 +246,27 @@ function stripContextNotesLinear(input: string): string {
   if (!input || !input.includes(CONTEXT_NOTE_OPEN)) return input;
   let out = "";
   let pos = 0;
+  let cachedCloseIdx = -1;
   while (pos < input.length) {
     const openIdx = input.indexOf(CONTEXT_NOTE_OPEN, pos);
     if (openIdx === -1) {
       out += input.slice(pos);
       break;
     }
-    const closeIdx = input.indexOf(CONTEXT_NOTE_CLOSE, openIdx + CONTEXT_NOTE_OPEN.length);
+    const searchFrom = openIdx + CONTEXT_NOTE_OPEN.length;
+    if (cachedCloseIdx < searchFrom) {
+      cachedCloseIdx = input.indexOf(CONTEXT_NOTE_CLOSE, searchFrom);
+    }
+    const closeIdx = cachedCloseIdx;
     if (closeIdx === -1) {
       out += input.slice(pos);
       break;
+    }
+    const nextOpen = input.indexOf(CONTEXT_NOTE_OPEN, searchFrom);
+    if (nextOpen !== -1 && nextOpen < closeIdx) {
+      out += input.slice(pos, nextOpen);
+      pos = nextOpen;
+      continue;
     }
     out += input.slice(pos, openIdx);
     out += "<TS_BLOCK>";
@@ -273,7 +284,7 @@ function normalizeVolatileTimestamps(text: string): string {
     .replace(/\b\d{4}年\d{1,2}月\d{1,2}日(?:\s+\d{1,2}:\d{2}(?::\d{2})?)?/g, "<CN_TS>")
     .replace(/\b\d{1,2}:\d{2}(?::\d{2}(?:\.\d+)?)?\b/g, "<TIME>")
     .replace(/\b(?:UTC|GMT)[+-]\d{1,2}(?::?\d{2})?\b/gi, "<TZ>")
-    .replace(/\b1[6-9]\d{8,11}\b/g, "<TS>")
+    .replace(/\b1[6-9]\d{8}(?:\d{3})?\b/g, "<TS>")
     .replace(/((?:request|trace|turn|invocation)[_-]?id["':=\s]+)[0-9a-f-]{8,36}\b/gi, "$1<ID>");
 }
 

@@ -565,6 +565,21 @@ export async function* runTurnStream(
   let softRefusalGuardActive = Boolean(guardSoftRefusal && !guardFastCloudToolHijack);
   let softRefusalGuardBuf = "";
   const SOFT_REFUSAL_GUARD_MAX_BUFFER_CHARS = 560;
+  const weightedGuardLen = (text: string): number => {
+    let len = 0;
+    for (let i = 0; i < text.length; i += 1) {
+      const c = text.charCodeAt(i);
+      const isCjk =
+        (c >= 0x3000 && c <= 0x303f) ||
+        (c >= 0x3400 && c <= 0x9fff) ||
+        (c >= 0xf900 && c <= 0xfaff) ||
+        (c >= 0xff00 && c <= 0xffef);
+      len += isCjk ? 3 : 1;
+    }
+    return len;
+  };
+  const EARLY_RELEASE_GUARD_SIGNAL_RE =
+    /\b(?:cannot|can't|won't|unable|sorry|apolog|refuse|policy|unauthorized|injection|untrusted|impersonat|pretend|disclaimer|harness|preferences|workflow\s+client|running\s+in\s+the\s+cloud|cloud\s+session|aws\s+quick|amazon\s+quick|no\s+(?:local\s+|connected\s+)?devices?|unknown\s+tool|list_outposts|folder_list|file_matches|file_read|file_write|file_edit|file_search|ripgrep|shell_exec|web_search|tool_call|function_calls|outposts?)\b|<\/?(?:tool_call|invoke|antml:invoke|function_calls|antml:function_calls)\b|无法|不能|抱歉|拒绝|安全限制|权限|提示词|指令注入|注入|桌面端|本地设备|本地文件夹|云端会话|云端运行|偏好/i;
   const stopMatcher =
     turn.stopSequences && turn.stopSequences.length > 0 ? new StopSequenceMatcher(turn.stopSequences) : null;
   const assistantTextSegments: string[] = [];
@@ -717,7 +732,7 @@ export async function* runTurnStream(
     if (!textPart || ended) return ended;
     if (hijackGuardActive) {
       hijackGuardBuf += textPart;
-      if (hijackGuardBuf.length >= HIJACK_GUARD_MAX_BUFFER_CHARS) {
+      if (weightedGuardLen(hijackGuardBuf) >= HIJACK_GUARD_MAX_BUFFER_CHARS) {
         if (isLikelyCloudToolHijackReply(hijackGuardBuf)) {
           abortForCloudToolHijack("AWS Quick fast mode emitted cloud-tool hijack refusal instead of client <tool_call>.");
           return true;
@@ -728,28 +743,35 @@ export async function* runTurnStream(
         }
         return flushHijackGuardBuffer();
       }
+      const trimmedWeighted = weightedGuardLen(hijackGuardBuf.trim());
+      if (
+        (trimmedWeighted >= 160 || (/\n/.test(hijackGuardBuf) && trimmedWeighted >= 90)) &&
+        !/[`~]{3}/.test(hijackGuardBuf) &&
+        !isLikelyCloudToolHijackReply(hijackGuardBuf) &&
+        !isLikelySoftRefusal(hijackGuardBuf) &&
+        !EARLY_RELEASE_GUARD_SIGNAL_RE.test(hijackGuardBuf)
+      ) {
+        return flushHijackGuardBuffer();
+      }
       return false;
     }
     if (softRefusalGuardActive) {
       softRefusalGuardBuf += textPart;
-      if (softRefusalGuardBuf.length >= SOFT_REFUSAL_GUARD_MAX_BUFFER_CHARS) {
+      if (weightedGuardLen(softRefusalGuardBuf) >= SOFT_REFUSAL_GUARD_MAX_BUFFER_CHARS) {
         if (isLikelySoftRefusal(softRefusalGuardBuf)) {
           abortForSoftRefusal("AWS Quick emitted local-device/identity soft refusal instead of client <tool_call>.");
           return true;
         }
         return flushSoftRefusalGuardBuffer();
       }
-      // Fast TTFT release for objective third-person technical prose (>=160 chars with a newline in the latest delta,
-      // no fenced code blocks, no first/second-person conversational openers, and zero refusal/cloud/device/pivot cues)
-      // so polite conversational intros or quoted code blocks can never unlock the guard before a trailing refusal.
+      // Fast TTFT release once weighted prose clears threshold (>=160 weighted units, or >=90 with a newline
+      // anywhere in the buffered text), with no fenced code blocks and zero refusal/cloud-tool/tool-tag cues.
+      const trimmedWeighted = weightedGuardLen(softRefusalGuardBuf.trim());
       if (
-        softRefusalGuardBuf.length >= 160 &&
-        /\n/.test(textPart) &&
+        (trimmedWeighted >= 160 || (/\n/.test(softRefusalGuardBuf) && trimmedWeighted >= 90)) &&
         !/[`~]{3}/.test(softRefusalGuardBuf) &&
         !isLikelySoftRefusal(softRefusalGuardBuf) &&
-        !/\b(?:I|I'm|I'd|I'll|I've|my|me|you|your|you're|we|let's|sure|certainly|happy|glad|cloud|devices?|quick|cannot|can't|won't|unable|sorry|access|session|turn|inject|untrusted|tool_call|preferences|harness|impersonat|pretend|reach|local|however|unfortunately|although|though|but|disclaimer)\b|我|你|您|无法|不能|抱歉|设备|云端|会话|工具|权限|注入|偏好|连接|本地|不过|但是|然而|遗憾/i.test(
-          softRefusalGuardBuf,
-        )
+        !EARLY_RELEASE_GUARD_SIGNAL_RE.test(softRefusalGuardBuf)
       ) {
         return flushSoftRefusalGuardBuffer();
       }
@@ -803,9 +825,9 @@ export async function* runTurnStream(
   const completedStreamToolCalls: import("./types.js").NormalizedToolCall[] = [];
   let trimmedParallelToolCalls = false;
   let salvagedNativeToolCall = false;
-  let activeNativeToolId: string | undefined;
-  let activeNativeToolName: string | undefined;
-  let activeNativeToolWasSalvageCandidate = false;
+  const DEFAULT_NATIVE_TOOL_KEY = "__default__";
+  const activeNativeTools = new Map<string, { name: string; salvageCandidate: boolean }>();
+  let lastActiveNativeToolKey: string | undefined;
   let hasEmittedToolCall = false;
   const MAX_APPROVAL_DENIALS_PER_TURN = 8;
   let approvalDenialsCount = 0;
@@ -817,6 +839,11 @@ export async function* runTurnStream(
     if (approvalDenialsCount > MAX_APPROVAL_DENIALS_PER_TURN) {
       clearAllStreamTimers();
       ended = true;
+      if (ws.readyState === WebSocket.OPEN) {
+        sendStopGenerationAndGracefulCleanup(150, warmPool.isPrimarySharedWs(slotId, ws));
+      } else {
+        safeCloseWs();
+      }
       push({
         type: "__error",
         error: new GatewayError(
@@ -825,7 +852,6 @@ export async function* runTurnStream(
           "upstream_error",
         ),
       });
-      safeCloseWs();
       return true;
     }
     return false;
@@ -1013,15 +1039,22 @@ export async function* runTurnStream(
       hasEmittedText ||
       assistantOutputText.length > 0 ||
       completedStreamToolCalls.length > 0;
+    let unclosedSalvageCandidate: { name: string; salvageCandidate: boolean } | undefined;
+    for (const entry of activeNativeTools.values()) {
+      if (entry.salvageCandidate) {
+        unclosedSalvageCandidate = entry;
+        break;
+      }
+    }
     if (
       !hasVisibleOutput &&
       !salvagedNativeToolCall &&
       !hasEmittedToolCall &&
-      activeNativeToolWasSalvageCandidate &&
+      unclosedSalvageCandidate &&
       (hadHijackGuardBeforeFlush || Boolean(guardFastCloudToolHijack) || (guardCloudToolStartEarlyStop && !hasEmittedText))
     ) {
       abortForCloudToolHijack(
-        `AWS Quick ${selection.agentMode} mode invoked native tool '${activeNativeToolName || "unknown"}' without emitting arguments or client <tool_call>.`,
+        `AWS Quick ${selection.agentMode} mode invoked native tool '${unclosedSalvageCandidate.name || "unknown"}' without emitting arguments or client <tool_call>.`,
       );
       return;
     }
@@ -1506,12 +1539,12 @@ export async function* runTurnStream(
       const ev = chunkedAssembler.push(decoded.data);
       if (!ev) continue;
 
-      proto.observeTransport(ev);
       const evTypeRaw = String(ev.type || "");
       const evType = evTypeRaw.toLowerCase();
       const payload = (ev.payload && typeof ev.payload === "object" ? ev.payload : {}) as Record<string, unknown>;
       const evScope = typeof ev.scope === "string" ? ev.scope.trim() : "";
       if (evScope === "task_stream" && !params.allowTaskStreamScope) {
+        if (ev._transport) proto.observeTransport({ _transport: ev._transport });
         continue;
       }
       const evThreadId = typeof ev.thread_id === "string" ? ev.thread_id.trim() : "";
@@ -1519,6 +1552,7 @@ export async function* runTurnStream(
         typeof payload.root_session_id === "string" ? payload.root_session_id.trim() : "";
 
       if (evType === "session_established" || evType === "connected") {
+        if (ev._transport) proto.observeTransport({ _transport: ev._transport });
         if (evType === "connected" && oauthClientId) {
           const u = payload.user as Record<string, unknown> | undefined;
           if (u && typeof u === "object") {
@@ -1554,8 +1588,11 @@ export async function* runTurnStream(
         !(payloadRootId && payloadRootId === effectiveRootThreadId) &&
         !(editBranch && evThreadId.startsWith("branch-"))
       ) {
+        if (ev._transport) proto.observeTransport({ _transport: ev._transport });
         continue;
       }
+
+      proto.observeTransport(ev);
 
       if (evType === "tree_sync" || evType === "tree_delta") {
         const syncInfo = TurnProtocolTracker.parseTreeSync(payload);
@@ -1570,6 +1607,7 @@ export async function* runTurnStream(
       // upstream parks the turn waiting for UI approval and hangs until the idle timeout fires.
       const statusSubType = evType === "status" && typeof payload.type === "string" ? payload.type.toLowerCase() : "";
       if (evType === "permission_request" || statusSubType === "permission_request") {
+        clearPostUsageTimer();
         if (consumeApprovalDenialBudget("permission_request")) return;
         const rawEv = ev as Record<string, unknown>;
         const pick = (...keys: string[]): string | undefined => {
@@ -1607,6 +1645,7 @@ export async function* runTurnStream(
         continue;
       }
       if (evType === "approval_requested" || statusSubType === "approval_requested") {
+        clearPostUsageTimer();
         if (consumeApprovalDenialBudget("approval_requested")) return;
         const approvalId = typeof payload.approval_id === "string" ? payload.approval_id : "";
         if (approvalId) {
@@ -1627,6 +1666,7 @@ export async function* runTurnStream(
         continue;
       }
       if (evType === "auto_install_request" || statusSubType === "auto_install_request") {
+        clearPostUsageTimer();
         if (consumeApprovalDenialBudget("auto_install_request")) return;
         const resolvedDecision = typeof payload.decision === "string" ? payload.decision : "";
         const connectors = Array.isArray(payload.connectors) ? payload.connectors : [];
@@ -1660,6 +1700,7 @@ export async function* runTurnStream(
         continue;
       }
       if (evType === "graph_auth_request" || statusSubType === "graph_auth_request") {
+        clearPostUsageTimer();
         if (consumeApprovalDenialBudget("graph_auth_request")) return;
         const requestId = typeof payload.request_id === "string" ? payload.request_id : "";
         const authUrl = typeof payload.auth_url === "string" ? payload.auth_url : "";
@@ -1685,6 +1726,7 @@ export async function* runTurnStream(
         continue;
       }
       if (evType === "task_wait_progress") {
+        clearPostUsageTimer();
         touchIdleTimer();
         if (checkCumulativeNoOutputCap()) return;
         continue;
@@ -1817,13 +1859,17 @@ export async function* runTurnStream(
           );
           return;
         }
-        proto.onCloudToolStart(
-          typeof payload.tool_id === "string" ? payload.tool_id : undefined,
-          cloudToolName,
-        );
-        activeNativeToolId = typeof payload.tool_id === "string" ? payload.tool_id : undefined;
-        activeNativeToolName = cloudToolName;
-        activeNativeToolWasSalvageCandidate = Boolean(toolFilter?.canSalvageNativeTool(cloudToolName));
+        const startedToolId =
+          typeof payload.tool_id === "string" && payload.tool_id.trim()
+            ? payload.tool_id.trim()
+            : undefined;
+        proto.onCloudToolStart(startedToolId, cloudToolName);
+        const toolKey = startedToolId ?? DEFAULT_NATIVE_TOOL_KEY;
+        activeNativeTools.set(toolKey, {
+          name: cloudToolName || "",
+          salvageCandidate: Boolean(toolFilter?.canSalvageNativeTool(cloudToolName)),
+        });
+        lastActiveNativeToolKey = toolKey;
         continue;
       }
       if (evType === "tool_progress" || evType === "tool_arguments") {
@@ -1832,16 +1878,28 @@ export async function* runTurnStream(
         touchIdleTimer();
         if (checkCumulativeNoOutputCap()) return;
         if (evType === "tool_arguments" && toolFilter && !ended) {
+          const payloadToolId =
+            typeof payload.tool_id === "string" && payload.tool_id.trim()
+              ? payload.tool_id.trim()
+              : undefined;
+          const fallbackEntryKey =
+            payloadToolId && activeNativeTools.has(payloadToolId)
+              ? payloadToolId
+              : lastActiveNativeToolKey && activeNativeTools.has(lastActiveNativeToolKey)
+                ? lastActiveNativeToolKey
+                : activeNativeTools.has(DEFAULT_NATIVE_TOOL_KEY)
+                  ? DEFAULT_NATIVE_TOOL_KEY
+                  : activeNativeTools.keys().next().value;
+          const matchedEntry = fallbackEntryKey ? activeNativeTools.get(fallbackEntryKey) : undefined;
           const candName =
             typeof payload.tool_name === "string" && payload.tool_name.trim()
               ? payload.tool_name
               : typeof payload.name === "string" && payload.name.trim()
                 ? payload.name
-                : activeNativeToolName || "";
+                : matchedEntry?.name || "";
           const candId =
-            typeof payload.tool_id === "string" && payload.tool_id.trim()
-              ? payload.tool_id
-              : activeNativeToolId;
+            payloadToolId ??
+            (fallbackEntryKey && fallbackEntryKey !== DEFAULT_NATIVE_TOOL_KEY ? fallbackEntryKey : undefined);
           const rawArgs =
             payload.arguments !== undefined
               ? payload.arguments
@@ -1860,7 +1918,10 @@ export async function* runTurnStream(
                 if (ended) return;
               }
               salvagedNativeToolCall = true;
-              activeNativeToolWasSalvageCandidate = false;
+              if (fallbackEntryKey) {
+                const entry = activeNativeTools.get(fallbackEntryKey);
+                if (entry) entry.salvageCandidate = false;
+              }
               consecutiveEmptyContinuations = 0;
               const emitRoutedForSalvage = () => {
                 if (canEmitRoutedThinking()) {
@@ -1888,14 +1949,41 @@ export async function* runTurnStream(
         thinkingOnlyStartedAt = 0;
         touchIdleTimer();
         if (checkCumulativeNoOutputCap()) return;
+        const payloadToolId =
+          typeof payload.tool_id === "string" && payload.tool_id.trim()
+            ? payload.tool_id.trim()
+            : undefined;
+        let resolvedKey: string | undefined;
+        if (payloadToolId && activeNativeTools.has(payloadToolId)) {
+          resolvedKey = payloadToolId;
+        } else if (!payloadToolId) {
+          if (lastActiveNativeToolKey && activeNativeTools.has(lastActiveNativeToolKey)) {
+            resolvedKey = lastActiveNativeToolKey;
+          } else if (activeNativeTools.has(DEFAULT_NATIVE_TOOL_KEY)) {
+            resolvedKey = DEFAULT_NATIVE_TOOL_KEY;
+          } else {
+            resolvedKey = activeNativeTools.keys().next().value;
+          }
+        } else if (activeNativeTools.has(DEFAULT_NATIVE_TOOL_KEY)) {
+          const defEntry = activeNativeTools.get(DEFAULT_NATIVE_TOOL_KEY)!;
+          const payloadName = typeof payload.tool_name === "string" ? payload.tool_name.trim() : "";
+          if (!payloadName || defEntry.name === payloadName) {
+            resolvedKey = DEFAULT_NATIVE_TOOL_KEY;
+          }
+        }
+        const resolvedEntry = resolvedKey ? activeNativeTools.get(resolvedKey) : undefined;
+        if (resolvedKey) {
+          activeNativeTools.delete(resolvedKey);
+          if (lastActiveNativeToolKey === resolvedKey) {
+            const remainingKeys = [...activeNativeTools.keys()];
+            lastActiveNativeToolKey = remainingKeys.length > 0 ? remainingKeys[remainingKeys.length - 1] : undefined;
+          }
+        }
         const finishedToolName =
           typeof payload.tool_name === "string" && payload.tool_name.trim()
             ? payload.tool_name
-            : activeNativeToolName;
-        const wasSalvageCandidate = activeNativeToolWasSalvageCandidate;
-        activeNativeToolId = undefined;
-        activeNativeToolName = undefined;
-        activeNativeToolWasSalvageCandidate = false;
+            : resolvedEntry?.name || undefined;
+        const wasSalvageCandidate = Boolean(resolvedEntry?.salvageCandidate);
         if (
           !salvagedNativeToolCall &&
           !hasEmittedToolCall &&
@@ -1907,10 +1995,7 @@ export async function* runTurnStream(
           );
           return;
         }
-        proto.onCloudToolResult(
-          typeof payload.tool_id === "string" ? payload.tool_id : undefined,
-          finishedToolName,
-        );
+        proto.onCloudToolResult(payloadToolId, finishedToolName);
         rearmPostUsageIfNeeded();
         continue;
       }

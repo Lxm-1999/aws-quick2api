@@ -9491,12 +9491,14 @@ setInterval(() => {}, 10_000);
 
     const futureAgentPrompt = [
       "You are NovaCoder, an AI coding assistant running in the user's terminal.",
-      "You are an autonomous agent built by Acme Labs.",
+      "You are an autonomous agent built by OpenAI.",
+      "You are a financial advisor built by Acme Bank.",
       "You are reviewing a Go PR for race conditions.",
     ].join("\n");
     const softenedFuture = sanitizeClientSystemPromptForQuick(futureAgentPrompt);
     assert.ok(!/NovaCoder/i.test(softenedFuture), "must soften unknown brand-name AI agent identity");
-    assert.ok(!/built by Acme Labs/i.test(softenedFuture), "must soften generic 'built by' AI agent identity");
+    assert.ok(!/built by OpenAI/i.test(softenedFuture), "must soften known AI vendor 'built by' identity");
+    assert.ok(softenedFuture.includes("built by Acme Bank"), "must preserve non-IDE enterprise 'built by Acme Bank' persona");
     assert.ok(softenedFuture.includes("You are reviewing a Go PR for race conditions."), "must NOT alter normal task sentences");
 
     const deepIdentity = deepSanitizeClientSystemPrompt(

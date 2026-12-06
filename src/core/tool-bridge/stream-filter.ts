@@ -118,7 +118,10 @@ export class StreamingToolCallFilter {
   private capturing = false;
   private captured = "";
   private readonly fence: FenceState = { char: null, len: 0, linePrefix: "" };
-  private lastEmittedChar = "";
+  private inlineCodeTicks = 0;
+  private trailingTicks = 0;
+  private prevInlineCodeTicksBeforeRun = 0;
+  private sawTrailingNewline = false;
 
   // Incremental streaming state machine fields
   private mode: "text" | "header" | "stream_args" | "post_args" | "buffered_block" | "xml_invoke" = "text";
@@ -223,6 +226,76 @@ export class StreamingToolCallFilter {
     this.postArgsLen = 0;
   }
 
+  private resetInlineCodeState(): void {
+    this.inlineCodeTicks = 0;
+    this.trailingTicks = 0;
+    this.prevInlineCodeTicksBeforeRun = 0;
+    this.sawTrailingNewline = false;
+  }
+
+  private updateMarkdownState(segment: string): void {
+    if (!segment) return;
+    if (!segment.includes("`") && !segment.includes("\n") && !segment.includes("~")) {
+      updateFenceStateForSegment(this.fence, segment);
+      this.trailingTicks = 0;
+      for (let i = 0; i < segment.length; i += 1) {
+        if (segment.charCodeAt(i) !== 13) {
+          this.sawTrailingNewline = false;
+          break;
+        }
+      }
+      return;
+    }
+    let lineStart = 0;
+    while (lineStart < segment.length) {
+      const nlIdx = segment.indexOf("\n", lineStart);
+      const chunkEnd = nlIdx === -1 ? segment.length : nlIdx + 1;
+      const part = segment.slice(lineStart, chunkEnd);
+      const wasInFence = isInsideOpenFence(this.fence);
+      if (!wasInFence) {
+        const scanEnd = nlIdx === -1 ? part.length : part.length - 1;
+        for (let i = 0; i < scanEnd; i += 1) {
+          const ch = part[i]!;
+          if (ch === "\r") continue;
+          this.sawTrailingNewline = false;
+          if (ch === "`") {
+            if (this.trailingTicks === 0) {
+              this.prevInlineCodeTicksBeforeRun = this.inlineCodeTicks;
+            }
+            this.trailingTicks += 1;
+            if (this.prevInlineCodeTicksBeforeRun === 0) {
+              this.inlineCodeTicks = this.trailingTicks;
+            } else {
+              this.inlineCodeTicks =
+                this.trailingTicks === this.prevInlineCodeTicksBeforeRun
+                  ? 0
+                  : this.prevInlineCodeTicksBeforeRun;
+            }
+          } else {
+            this.trailingTicks = 0;
+          }
+        }
+      }
+      updateFenceStateForSegment(this.fence, part);
+      const nowInFence = isInsideOpenFence(this.fence);
+      if (nowInFence) {
+        this.resetInlineCodeState();
+      } else if (nlIdx !== -1) {
+        this.trailingTicks = 0;
+        if (wasInFence) {
+          this.resetInlineCodeState();
+        } else if (this.sawTrailingNewline) {
+          // Paragraph break (`\n\n` / `\r\n\r\n`): reset unclosed stray backtick span.
+          this.inlineCodeTicks = 0;
+          this.prevInlineCodeTicksBeforeRun = 0;
+        } else {
+          this.sawTrailingNewline = true;
+        }
+      }
+      lineStart = chunkEnd;
+    }
+  }
+
   /**
    * Flushes any held partial text tail while in `"text"` mode (used before native `tool_arguments`
    * salvage so preceding text and `stop_sequence` checks settle before emitting the salvaged call).
@@ -231,8 +304,7 @@ export class StreamingToolCallFilter {
     if (this.mode !== "text" || !this.pending) return "";
     const out = this.pending;
     this.pending = "";
-    updateFenceStateForSegment(this.fence, out);
-    this.lastEmittedChar = out[out.length - 1]!;
+    this.updateMarkdownState(out);
     return out;
   }
 
@@ -419,17 +491,15 @@ export class StreamingToolCallFilter {
           if (callIdHold && callIdHold[1]) {
             const holdStr = callIdHold[1];
             const emitPart = combined.slice(0, combined.length - holdStr.length);
-            updateFenceStateForSegment(this.fence, emitPart);
+            this.updateMarkdownState(emitPart);
             if (emitPart.length > 0) {
-              this.lastEmittedChar = emitPart[emitPart.length - 1]!;
               pushText(emitPart);
             }
             this.pending = holdStr;
             break;
           }
-          updateFenceStateForSegment(this.fence, combined);
+          this.updateMarkdownState(combined);
           if (combined.length > 0) {
-            this.lastEmittedChar = combined[combined.length - 1]!;
             pushText(combined);
           }
           this.pending = "";
@@ -472,16 +542,15 @@ export class StreamingToolCallFilter {
               break;
             }
             if (!/\s/.test(afterChar) && afterChar !== ">") {
-              updateFenceStateForSegment(this.fence, combined.slice(searchFrom, idx + tagLen));
+              this.updateMarkdownState(combined.slice(searchFrom, idx + tagLen));
               searchFrom = idx + tagLen;
               continue;
             }
           }
 
           const prefix = combined.slice(searchFrom, idx);
-          updateFenceStateForSegment(this.fence, prefix);
-          const prevChar = idx > 0 ? combined[idx - 1] : this.lastEmittedChar;
-          const isInlineCode = prevChar === "`";
+          this.updateMarkdownState(prefix);
+          const isInlineCode = this.inlineCodeTicks > 0;
           const inlineFenceLine = /^\s*(`{3,}|~{3,})/.test(this.fence.linePrefix);
           if (!isInsideOpenFence(this.fence) && !inlineFenceLine && !isInlineCode) {
             const before = combined.slice(0, idx).replace(ECHOED_CALL_ID_PREFIX_RE, "$1");
@@ -489,7 +558,6 @@ export class StreamingToolCallFilter {
             // so downstream Anthropic/OpenAI streams do not emit spurious empty text blocks between tool_use blocks.
             const suppressInterToolWs = this.nextToolIndex > 0 && !/\S/.test(before);
             if (before.length > 0 && !suppressInterToolWs) {
-              this.lastEmittedChar = before[before.length - 1]!;
               pushText(before);
             }
             this.pending = "";
@@ -506,7 +574,7 @@ export class StreamingToolCallFilter {
             break;
           }
           const skipLen = matchLen;
-          updateFenceStateForSegment(this.fence, combined.slice(idx, idx + skipLen));
+          this.updateMarkdownState(combined.slice(idx, idx + skipLen));
           searchFrom = idx + skipLen;
         }
         if (enteredTool) continue;
@@ -521,9 +589,8 @@ export class StreamingToolCallFilter {
           }
         }
         const emit = combined.slice(0, emitEnd);
-        updateFenceStateForSegment(this.fence, emit.slice(Math.min(searchFrom, emit.length)));
+        this.updateMarkdownState(emit.slice(Math.min(searchFrom, emit.length)));
         if (emit.length > 0) {
-          this.lastEmittedChar = emit[emit.length - 1]!;
           pushText(emit);
         }
         this.pending = combined.slice(emitEnd);
@@ -591,6 +658,16 @@ export class StreamingToolCallFilter {
           continue;
         }
 
+        // If header grew beyond 512 chars (e.g. `"arguments"` appeared before `"name"`), switch to O(n) buffered recovery
+        // immediately before doing any full-buffer scans.
+        if (this.blockBuf.length > 512) {
+          input = this.blockBuf;
+          this.blockBuf = "";
+          this.mode = "buffered_block";
+          this.resetBufferedBlockScan();
+          continue;
+        }
+
         // Non-streaming `<tool_call>` block (e.g. reversed key order or plain text inside tags):
         // O(1) tail pre-check prevents O(N^2) rescans before `</tool_call>` arrives.
         const tailMayClose = this.blockBuf
@@ -617,21 +694,21 @@ export class StreamingToolCallFilter {
             } else if (!this.shouldSuppressDisallowedParsedBlock(parsed)) {
               const rawText = `${TOOL_CALL_OPEN}${this.blockBuf.slice(0, closeIdx)}${TOOL_CALL_CLOSE}`;
               pushText(rawText);
-              if (rawText.length > 0) this.lastEmittedChar = rawText[rawText.length - 1]!;
             }
             this.blockBuf = "";
             this.fence.linePrefix = "";
+            this.resetInlineCodeState();
             this.mode = "text";
             input = after;
             continue;
           }
         }
 
-        // If header grew beyond 512 chars (e.g. `"arguments"` appeared before `"name"`) or a nested `<tool_call>`
-        // arrived after a complete JSON object (omitted `</tool_call>`), switch to buffered recovery immediately.
+        // Nested `<tool_call>` inside non-JSON prose (e.g. `<tool_call>literal<tool_call>{...}`) or after a complete
+        // JSON object (omitted `</tool_call>`): hand off immediately to `buffered_block` recovery.
         if (
-          this.blockBuf.length > 512 ||
-          (this.blockBuf.toLowerCase().includes(openLower) && findBalancedJsonObjectEnd(this.blockBuf, 0) !== -1)
+          this.blockBuf.toLowerCase().includes(openLower) &&
+          (!trimmedStart.startsWith("{") || findBalancedJsonObjectEnd(this.blockBuf, 0) !== -1)
         ) {
           input = this.blockBuf;
           this.blockBuf = "";
@@ -895,6 +972,7 @@ export class StreamingToolCallFilter {
           this.blockBuf = "";
           this.resetPostArgsScan();
           this.fence.linePrefix = "";
+          this.resetInlineCodeState();
           this.mode = "text";
           input = after;
           continue;
@@ -906,6 +984,7 @@ export class StreamingToolCallFilter {
           this.blockBuf = "";
           this.resetPostArgsScan();
           this.fence.linePrefix = "";
+          this.resetInlineCodeState();
           this.mode = "text";
           input = after;
           continue;
@@ -917,6 +996,7 @@ export class StreamingToolCallFilter {
           this.blockBuf = "";
           this.resetPostArgsScan();
           this.fence.linePrefix = "";
+          this.resetInlineCodeState();
           this.mode = "xml_invoke";
           this.resetXmlInvokeScan();
           input = after;
@@ -963,6 +1043,7 @@ export class StreamingToolCallFilter {
           this.resetXmlInvokeScan();
           this.blockBuf = "";
           this.fence.linePrefix = "";
+          this.resetInlineCodeState();
           this.mode = "text";
           if (!hdr.isAllowedXml && hdr.isKnownDisallowedTool) {
             this.justParsedXmlInvoke = true;
@@ -982,9 +1063,8 @@ export class StreamingToolCallFilter {
             this.justParsedXmlInvoke = true;
           } else {
             const rawText = `${hdr.prefixRaw}${res.innerBody}${res.matchedCloseTag}`;
-            updateFenceStateForSegment(this.fence, rawText);
+            this.updateMarkdownState(rawText);
             if (rawText.length > 0) {
-              this.lastEmittedChar = rawText[rawText.length - 1]!;
               pushText(rawText);
             }
           }
@@ -1014,9 +1094,8 @@ export class StreamingToolCallFilter {
             this.blockBuf = "";
             this.resetXmlInvokeScan();
             this.mode = "text";
-            updateFenceStateForSegment(this.fence, rejectedTag);
+            this.updateMarkdownState(rejectedTag);
             if (rejectedTag.length > 0) {
-              this.lastEmittedChar = rejectedTag[rejectedTag.length - 1]!;
               pushText(rejectedTag);
             }
             input = remainder;
@@ -1038,9 +1117,8 @@ export class StreamingToolCallFilter {
             this.blockBuf = "";
             this.resetXmlInvokeScan();
             this.mode = "text";
-            updateFenceStateForSegment(this.fence, rejectedTag);
+            this.updateMarkdownState(rejectedTag);
             if (rejectedTag.length > 0) {
-              this.lastEmittedChar = rejectedTag[rejectedTag.length - 1]!;
               pushText(rejectedTag);
             }
             input = remainder;
@@ -1053,9 +1131,8 @@ export class StreamingToolCallFilter {
             this.blockBuf = "";
             this.resetXmlInvokeScan();
             this.mode = "text";
-            updateFenceStateForSegment(this.fence, rejectedTag);
+            this.updateMarkdownState(rejectedTag);
             if (rejectedTag.length > 0) {
-              this.lastEmittedChar = rejectedTag[rejectedTag.length - 1]!;
               pushText(rejectedTag);
             }
             input = remainder;
@@ -1082,9 +1159,8 @@ export class StreamingToolCallFilter {
           this.blockBuf = "";
           this.resetXmlInvokeScan();
           this.mode = "text";
-          updateFenceStateForSegment(this.fence, rejectedTag);
+          this.updateMarkdownState(rejectedTag);
           if (rejectedTag.length > 0) {
-            this.lastEmittedChar = rejectedTag[rejectedTag.length - 1]!;
             pushText(rejectedTag);
           }
           input = remainder;
@@ -1103,6 +1179,7 @@ export class StreamingToolCallFilter {
         if (!initRes.matched) break;
         this.resetXmlInvokeScan();
         this.fence.linePrefix = "";
+        this.resetInlineCodeState();
         this.mode = "text";
         if (!isAllowedXml && isKnownDisallowedTool) {
           this.justParsedXmlInvoke = true;
@@ -1122,9 +1199,8 @@ export class StreamingToolCallFilter {
           this.justParsedXmlInvoke = true;
         } else {
           const rawText = `${prefixRaw}${initRes.innerBody}${initRes.matchedCloseTag}`;
-          updateFenceStateForSegment(this.fence, rawText);
+          this.updateMarkdownState(rawText);
           if (rawText.length > 0) {
-            this.lastEmittedChar = rawText[rawText.length - 1]!;
             pushText(rawText);
           }
         }
@@ -1171,8 +1247,7 @@ export class StreamingToolCallFilter {
                   this.bufferedFirstOpenOutsideStrIdx = absPos;
                 }
                 pos += TOOL_CALL_OPEN.length;
-                if (this.bufferedBalancedEnd !== -1) break;
-                continue;
+                break;
               }
               if (pos >= safeScanLimit) {
                 // Incomplete `<...` prefix at chunk tail: hold in `bufferedScanWindow` for next chunk.
@@ -1225,11 +1300,11 @@ export class StreamingToolCallFilter {
           } else if (!this.shouldSuppressDisallowedParsedBlock(parsed)) {
             const rawText = `${TOOL_CALL_OPEN}${fullBuf.slice(0, closeIdx)}${TOOL_CALL_CLOSE}`;
             pushText(rawText);
-            if (rawText.length > 0) this.lastEmittedChar = rawText[rawText.length - 1]!;
           }
           this.blockBuf = "";
           this.resetBufferedBlockScan();
           this.fence.linePrefix = "";
+          this.resetInlineCodeState();
           this.mode = "text";
           input = after;
           continue;
@@ -1261,11 +1336,28 @@ export class StreamingToolCallFilter {
           } else if (!this.shouldSuppressDisallowedParsedBlock(parsedBalanced)) {
             const rawText = `${TOOL_CALL_OPEN}${fullBuf.slice(0, balancedEnd)}`;
             pushText(rawText);
-            if (rawText.length > 0) this.lastEmittedChar = rawText[rawText.length - 1]!;
           }
           this.blockBuf = "";
           this.resetBufferedBlockScan();
           this.fence.linePrefix = "";
+          this.resetInlineCodeState();
+          this.mode = "text";
+          input = after;
+          continue;
+        }
+        // Recover cleanly when an unclosed literal/non-JSON outer `<tool_call>` precedes a real inner
+        // `<tool_call>` (e.g. `<tool_call>literal<tool_call>{"name":"Read",...}</tool_call>`): emit the
+        // literal outer prefix up to the inner tag and restart parsing from the inner `<tool_call>` instead of stalling until EOF.
+        if (this.bufferedFirstOpenOutsideStrIdx !== -1 && this.bufferedBalancedEnd === -1) {
+          const fullBuf = this.bufferedChunks.join("");
+          const innerOpenIdx = this.bufferedFirstOpenOutsideStrIdx;
+          const rawPrefix = `${TOOL_CALL_OPEN}${fullBuf.slice(0, innerOpenIdx)}`;
+          const after = fullBuf.slice(innerOpenIdx);
+          pushText(rawPrefix);
+          this.blockBuf = "";
+          this.resetBufferedBlockScan();
+          this.fence.linePrefix = "";
+          this.resetInlineCodeState();
           this.mode = "text";
           input = after;
           continue;
@@ -1287,6 +1379,7 @@ export class StreamingToolCallFilter {
     if (this.mode === "text") {
       const rem = this.pending;
       this.pending = "";
+      this.resetInlineCodeState();
       if (rem) ordered.push({ kind: "text", text: rem });
       return { remainingText: rem, events, ordered };
     }
@@ -1452,6 +1545,7 @@ export class StreamingToolCallFilter {
       events.push(endEv);
       ordered.push(endEv);
       this.blockBuf = "";
+      this.resetInlineCodeState();
       this.mode = "text";
       return { remainingText: "", events, ordered };
     }
@@ -1465,6 +1559,7 @@ export class StreamingToolCallFilter {
         .trim();
       this.blockBuf = "";
       this.resetPostArgsScan();
+      this.resetInlineCodeState();
       this.mode = "text";
       if (rem) {
         const parsedTail = parseToolCallsFromText(rem, this.allowedToolNames, this.customToolNames, this.allDeclaredToolNames);
@@ -1485,6 +1580,7 @@ export class StreamingToolCallFilter {
         : this.blockBuf;
       this.blockBuf = "";
       this.resetXmlInvokeScan();
+      this.resetInlineCodeState();
       this.mode = "text";
       const parsedXml = parseToolCallsFromText(rawXml, this.allowedToolNames, this.customToolNames, this.allDeclaredToolNames);
       if (parsedXml.cleanText) ordered.push({ kind: "text", text: parsedXml.cleanText });
@@ -1508,6 +1604,7 @@ export class StreamingToolCallFilter {
     );
     this.blockBuf = "";
     this.resetBufferedBlockScan();
+    this.resetInlineCodeState();
     this.mode = "text";
     const filteredCleanText = this.stripDisallowedBlocksFromText(cleanText).trim();
     if (filteredCleanText) ordered.push({ kind: "text", text: filteredCleanText });
@@ -1536,20 +1633,18 @@ export class StreamingToolCallFilter {
       const idx = lower.indexOf(openLower, searchFrom);
       if (idx === -1) break;
       const prefix = combined.slice(searchFrom, idx);
-      updateFenceStateForSegment(this.fence, prefix);
-      const prevChar = idx > 0 ? combined[idx - 1] : this.lastEmittedChar;
-      const isInlineCode = prevChar === "`";
+      this.updateMarkdownState(prefix);
+      const isInlineCode = this.inlineCodeTicks > 0;
       const inlineFenceLine = /^\s*(`{3,}|~{3,})/.test(this.fence.linePrefix);
       if (!isInsideOpenFence(this.fence) && !inlineFenceLine && !isInlineCode) {
         const before = combined.slice(0, idx);
-        if (before.length > 0) this.lastEmittedChar = before[before.length - 1]!;
         this.capturing = true;
         this.captured = combined.slice(idx);
         this.pending = "";
         return before;
       }
       const skipLen = openLower.length;
-      updateFenceStateForSegment(this.fence, combined.slice(idx, idx + skipLen));
+      this.updateMarkdownState(combined.slice(idx, idx + skipLen));
       searchFrom = idx + skipLen;
     }
 
@@ -1563,8 +1658,7 @@ export class StreamingToolCallFilter {
       }
     }
     const emit = holdLen > 0 ? combined.slice(0, combined.length - holdLen) : combined;
-    updateFenceStateForSegment(this.fence, emit.slice(searchFrom));
-    if (emit.length > 0) this.lastEmittedChar = emit[emit.length - 1]!;
+    this.updateMarkdownState(emit.slice(Math.min(searchFrom, emit.length)));
     this.pending = holdLen > 0 ? combined.slice(combined.length - holdLen) : "";
     return emit;
   }
@@ -1573,11 +1667,13 @@ export class StreamingToolCallFilter {
     if (!this.capturing) {
       const rem = this.pending;
       this.pending = "";
+      this.resetInlineCodeState();
       return { remainingText: rem, toolCalls: [] };
     }
     const { cleanText, toolCalls } = parseToolCallsFromText(this.captured, this.allowedToolNames, this.customToolNames, this.allDeclaredToolNames);
     this.captured = "";
     this.capturing = false;
+    this.resetInlineCodeState();
     return { remainingText: cleanText, toolCalls };
   }
 }

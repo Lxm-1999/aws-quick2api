@@ -18,6 +18,7 @@ import type {
   ExecutionLaneTurnHandle,
 } from "./execution-lanes.js";
 import { buildWarmTaskToolIndexReminder } from "./tool-bridge.js";
+import type { ToolChoiceMode } from "./types.js";
 import { isLikelySoftRefusal, stripCodeAndQuotesForRefusalCheck } from "./upstream-errors.js";
 import { normalizeSystemPromptForHash } from "../utils/hash.js";
 
@@ -565,9 +566,19 @@ export class TaskLaneRegistry {
   }
 }
 
-function buildToolSignature(tools: readonly { name: string; deferLoading?: boolean }[]): string {
+function normalizeToolChoiceForSignature(toolChoice?: ToolChoiceMode): string {
+  if (!toolChoice || toolChoice === "auto") return "auto";
+  if (toolChoice === "none" || toolChoice === "required") return toolChoice;
+  return `tool:${toolChoice.name.trim()}`;
+}
+
+function buildToolSignature(
+  tools: readonly { name: string; deferLoading?: boolean }[],
+  toolChoice?: ToolChoiceMode,
+  disableParallelToolUse?: boolean,
+): string {
   if (!tools.length) return "";
-  return tools
+  const namesPart = tools
     .map((t) => {
       const n = t.name.trim();
       return n ? (t.deferLoading ? `${n}:d` : n) : "";
@@ -575,18 +586,25 @@ function buildToolSignature(tools: readonly { name: string; deferLoading?: boole
     .filter(Boolean)
     .sort()
     .join(",");
+  if (!namesPart) return "";
+  const choicePart = normalizeToolChoiceForSignature(toolChoice);
+  const parallelPart = disableParallelToolUse ? "single" : "multi";
+  return `${namesPart}|choice=${choicePart}|parallel=${parallelPart}`;
 }
 
 /**
- * Hashes the declared active tool-name set (stripping `:d` defer flags) so:
+ * Hashes the declared active tool-name set (stripping `:d` defer flags and trailing `|choice=...` metadata) so:
  * - tool-less side requests (`tools: []` title/summary/completion checks) get `"none"` and never evict the main warm thread;
  * - sub-agents with distinct declared tool sets get their own isolated thread;
- * - `ToolSearch` activations (`deferLoading: true -> false` on the same declared tool list) keep the SAME thread key and trigger `needsToolSpecRefresh = true`.
+ * - `ToolSearch` activations (`deferLoading: true -> false`) and `toolChoice`/`disableParallelToolUse` switches keep the SAME thread key and trigger `needsToolSpecRefresh = true`.
  */
 function hashToolListForKey(toolSignature?: string): string {
   const trimmed = (toolSignature || "").trim();
   if (!trimmed) return "none";
-  const canonicalNames = trimmed
+  const metaIdx = trimmed.indexOf("|choice=");
+  const toolListPart = (metaIdx >= 0 ? trimmed.slice(0, metaIdx) : trimmed).trim();
+  if (!toolListPart) return "none";
+  const canonicalNames = toolListPart
     .split(",")
     .map((entry) => entry.trim().replace(/:d$/, ""))
     .filter(Boolean)
@@ -701,7 +719,15 @@ export class TaskLaneStrategy implements ExecutionLaneStrategy {
       const accountKey = `${oauthCred.wsHost}::${oauthCred.clientId}`;
       this.scheduleOrphanSweep(accountKey, oauthCred, anchor.agentId, input.effectiveProxy);
       const stateless = !this.resolveStateful(input.runtimeConfig);
-      const toolSignature = input.hasActiveClientTools ? buildToolSignature(input.turn.tools) : "";
+      const rawTc =
+        input.turn.rawBody?.tool_choice && typeof input.turn.rawBody.tool_choice === "object"
+          ? (input.turn.rawBody.tool_choice as { disable_parallel_tool_use?: unknown })
+          : undefined;
+      const disableParallelToolUse =
+        input.turn.rawBody?.parallel_tool_calls === false || rawTc?.disable_parallel_tool_use === true;
+      const toolSignature = input.hasActiveClientTools
+        ? buildToolSignature(input.turn.tools, input.turn.toolChoice, disableParallelToolUse)
+        : "";
       const hashSource =
         input.systemPromptForHash !== undefined ? input.systemPromptForHash : (input.customPrompt || "");
       const systemPromptHash = hashSource
@@ -774,7 +800,6 @@ export class TaskLaneStrategy implements ExecutionLaneStrategy {
         ...(inlineCustomPromptMode ? { inlineCustomPromptMode } : {}),
         overridePromptText: input.overridePromptText,
         onTurnCompleted: (nextPrefixHashes, meta?: ExecutionLaneTurnCompletedMeta) => {
-          completed = true;
           if (!plan.ephemeral) {
             const emittedCount = meta?.emittedToolCallsCount ?? 0;
             const respText = meta?.responseText || "";
@@ -788,7 +813,7 @@ export class TaskLaneStrategy implements ExecutionLaneStrategy {
               input.hasActiveClientTools &&
               emittedCount === 0 &&
               (/<tool_call>|client_tool_call/i.test(proseRespText) || isLikelySoftRefusal(respText));
-            this.registry.markCompleted(
+            completed = this.registry.markCompleted(
               plan.key,
               plan.threadId,
               input.turn.priorAssistantTurns ?? 0,
@@ -799,6 +824,8 @@ export class TaskLaneStrategy implements ExecutionLaneStrategy {
               plan.accountGeneration,
               { sentFullToolSpec, drifted },
             );
+          } else {
+            completed = true;
           }
         },
         onTurnError: (err) => {
@@ -814,9 +841,9 @@ export class TaskLaneStrategy implements ExecutionLaneStrategy {
           if (released) return;
           released = true;
           if (!plan.ephemeral) {
-            // N2: If an incremental continuation aborted/ended without completing, invalidate and
-            // retire the thread so a client retry doesn't append duplicate user messages into it.
-            if (plan.incremental && !completed) {
+            // N2: If ANY stateful run (cold or incremental) aborted/ended without completing, invalidate and
+            // retire the thread so it never lingers as a stuck active warm entry or orphan upstream run.
+            if (!completed) {
               this.registry.invalidate(plan.key, { emitRetire: true, expectedThreadId: plan.threadId });
             }
             this.registry.releaseInflight(plan.key, plan.threadId);
@@ -829,8 +856,9 @@ export class TaskLaneStrategy implements ExecutionLaneStrategy {
         },
       };
     } catch (err) {
-      // N3: Release inflight reservation if anything threw after `plan()` succeeded.
+      // N3: Invalidate & release inflight reservation if anything threw after `plan()` succeeded.
       if (plannedStateful) {
+        this.registry.invalidate(plannedStateful.key, { emitRetire: true, expectedThreadId: plannedStateful.threadId });
         this.registry.releaseInflight(plannedStateful.key, plannedStateful.threadId);
       }
       // Never fail the request because of the lane: degrade to the normal cloud lane.

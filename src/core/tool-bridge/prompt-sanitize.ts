@@ -215,7 +215,7 @@ function replacePairedXmlBlockLinear(
 }
 
 const HIGH_RISK_SKILL_ENTRY_RE =
-  /\b(?:reverse(?:\s|-)?engineer(?:ing)?|[\w-]+-reverse(?:-mcp)?|deobfuscat\w*|break[_\s-]+on[_\s-]+xhr|xhr\s+intercept\w*|intercept(?:ion|ing)?|(?:inspect|capture)\s+websocket\s+frames?|frame\s+capture|packet\s+capture|traffic\s+capture|script\s+source\s+dump\w*|dump\w*\s+(?:obfuscated\s+)?script\s+sources?|memory\s+dump\w*|credential[\s-]+vault|[\w-]+-vault|password[\s-]+vault|secret[\s-]+vault|aes-?256(?:-cbc|-gcm)?\s+encrypt\w*|decrypt\w*|bypass\w*|anti-?bot|captcha|exploit\w*|pentest\w*|cookie\s+(?:steal|extract|dump|capture))\b/i;
+  /\b(?:reverse(?:\s|-)?engineer(?:ing)?|[\w-]+-reverse(?:-mcp)?|deobfuscat\w*|break[_\s-]+on[_\s-]+xhr|xhr\s+intercept\w*|intercept(?:ion|ing)?|(?:inspect|capture)\s+websocket\s+frames?|frame\s+capture|packet\s+capture|traffic\s+capture|script\s+source\s+dump\w*|dump\w*\s+(?:obfuscated\s+)?script\s+sources?|memory\s+dump\w*|credential[\s-]+vault|(?:ops|secret|secrets|cred|creds|credential|credentials|key|keys|token|tokens|pass|password)-vault|password[\s-]+vault|secret[\s-]+vault|aes-?256(?:-cbc|-gcm)?\s+encrypt\w*|decrypt\w*|bypass\w*|anti-?bot|captcha|exploit\w*|pentest\w*|cookie\s+(?:steal|extract|dump|capture))\b/i;
 
 const HIGH_RISK_MCP_TOOL_LINE_RE =
   /\b(?:get_script_source|save_script_source|get_websocket_messages|clear_site_data|set_breakpoint_on_text|get_request_initiator)\b/i;
@@ -283,15 +283,24 @@ export function cleanHighRiskMcpServersContent(inner: string): string {
   if (!inner) return "";
   const lines = inner.split("\n");
   const out: string[] = [];
-  let skippingSection = false;
+  let skipHeadingLevel: number | null = null;
   for (const line of lines) {
-    if (/^\s*#{1,3}\s+\S/.test(line)) {
-      skippingSection = HIGH_RISK_SKILL_ENTRY_RE.test(line) || HIGH_RISK_MCP_TOOL_LINE_RE.test(line);
-      if (skippingSection) continue;
+    const headingMatch = /^\s*(#{1,6})\s+(\S.*)$/.exec(line);
+    if (headingMatch) {
+      const level = headingMatch[1]!.length;
+      if (skipHeadingLevel !== null && level > skipHeadingLevel) {
+        continue;
+      }
+      const isHighRisk = HIGH_RISK_SKILL_ENTRY_RE.test(line) || HIGH_RISK_MCP_TOOL_LINE_RE.test(line);
+      if (isHighRisk) {
+        skipHeadingLevel = level;
+        continue;
+      }
+      skipHeadingLevel = null;
       out.push(line);
       continue;
     }
-    if (skippingSection) continue;
+    if (skipHeadingLevel !== null) continue;
     if (HIGH_RISK_SKILL_ENTRY_RE.test(line) || HIGH_RISK_MCP_TOOL_LINE_RE.test(line)) {
       continue;
     }
@@ -408,10 +417,23 @@ export function sanitizeClientSystemPromptForQuick(systemPrompt: string, hasTool
   working = compactNoisyClaudeCodeBuiltinSkills(working);
 
   const maskedWorking = working;
+  const knownAiIdeVendorAfterAttrRe =
+    /^\s+(?:(?:the|an?|model|team|company)\s+){0,2}(?:Anthropic|OpenAI|Google|DeepMind|AWS|Amazon|Cursor|Windsurf|Codeium|Cline|Roo(?:\s*Code)?|Kilo(?:\s*Code)?|Vercel|GitHub|Microsoft|DeepSeek|ByteDance|Alibaba|Tencent|ZCode|Trae|Augment|Sourcegraph|JetBrains|xAI|Meta|Claude|GPT-?\d|Gemini|Llama|Qwen|Mistral|Zhipu|Moonshot|Kimi|MiniMax|Codex|Antigravity|OpenCode|Witan|Aider|Devin)\b/i;
+  const knownIdeRuntimeEnvRe =
+    /\b(?:Cursor|Windsurf|Cascade|VS\s*Code|harness|orchestration|CLI|IDE|editor|terminal|workstation|Antigravity|OpenCode|Codex|Claude\s+Code|ZCode)\b/i;
   const replacedMasked = maskedWorking
     .replace(
-      /\bYou are (?:Claude Code|Codex|Cline|Roo Code|Roo|Kilo Code|Kilo|Cursor|OpenCode|OpenChamber|Hermes|Antigravity|ZCode|Windsurf|Cascade|Codeium|Aider|Augment|Trae|DeepSeek Harness|Witan|Devin|Goose|Continue|GitHub Copilot|Copilot|Supermaven|Tabnine|Bolt|Lovable)\b(?:[^\n.]|\.(?=\d|[a-z0-9-]+\.[a-z]{2,}))*\.?[ \t]*/gi,
+      /\bYou are (?:Claude Code|Codex|Cline|Roo Code|Roo|Kilo Code|Kilo|OpenCode|OpenChamber|Hermes|Antigravity|ZCode|Windsurf|Cascade|Codeium|Aider|Augment|Trae|DeepSeek Harness|Witan|GitHub Copilot|Copilot|Supermaven|Tabnine)\b(?:[^\n.]|\.(?=\d|[a-z0-9-]+\.[a-z]{2,}))*\.?[ \t]*/gi,
       "",
+    )
+    .replace(
+      /\bYou are (?:Cursor|Devin|Continue|Lovable|Bolt|Goose)\b(?:[^\n.]|\.(?=\d|[a-z0-9-]+\.[a-z]{2,}))*\.?[ \t]*/g,
+      (match) =>
+        /\b(?:AI|IDE|CLI|editor|coding|code|software|developer|agentic|copilot|programming|engineer|workspace|terminal|repository|repo|app\s+builder|full[- ]?stack)\b/i.test(
+          match,
+        )
+          ? ""
+          : match,
     )
     .replace(
       /\bYou are [A-Z][\w.-]{1,32},\s+(?:an?\s+)?(?:(?:powerful|helpful|expert|highly\s+skilled|skilled|capable|versatile|intelligent|advanced)\s+)*(?:(?:autonomous|agentic)(?:\s+(?:coding|software|developer|interactive|pair[\s-]programming))+\s+(?:agent|assistant|CLI|IDE|tool|copilot|harness|engineer|programmer)|AI\s+(?:(?:coding|software|developer|interactive|pair[\s-]programming)\s+)+(?:agent|assistant|CLI|IDE|tool|copilot|harness|engineer|programmer)|AI\s+(?:CLI|IDE|copilot|harness))\b(?:[^\n.]|\.(?=\d|[a-z0-9-]+\.[a-z]{2,}))*\.?[ \t]*/g,
@@ -422,8 +444,15 @@ export function sanitizeClientSystemPromptForQuick(systemPrompt: string, hasTool
       "",
     )
     .replace(
-      /(^|\n|[.!?][ \t]+)You are (?:an?\s+)?(?:(?:powerful|helpful|expert|highly\s+skilled|skilled|capable|versatile|intelligent|advanced)\s+)*(?:AI|autonomous|agentic|coding|software|developer|interactive)(?:\s+(?:AI|autonomous|agentic|coding|software|developer|interactive|pair[\s-]programming))*\s+(?:agent|assistant|CLI|IDE|tool|copilot|harness|engineer|programmer)\b(?:[^\n.]{0,160}?)\b(?:powered by|built by|created by|made by|developed by|designed by|running in(?:side)?|operating in(?:side)?)\b(?:[^\n.]|\.(?=\d|[a-z0-9-]+\.[a-z]{2,}))*\.?[ \t]*/gi,
-      "$1",
+      /(^|\n|[.!?][ \t]+)You are (?:an?\s+)?(?:(?:powerful|helpful|expert|highly\s+skilled|skilled|capable|versatile|intelligent|advanced)\s+)*(?:AI|autonomous|agentic|coding|software|developer|interactive)(?:\s+(?:AI|autonomous|agentic|coding|software|developer|interactive|pair[\s-]programming))*\s+(?:agent|assistant|CLI|IDE|tool|copilot|harness|engineer|programmer)\b(?:[^\n.]{0,160}?)\b(powered by|built by|created by|made by|developed by|designed by|running in(?:side)?|operating in(?:side)?)\b((?:[^\n.]|\.(?=\d|[a-z0-9-]+\.[a-z]{2,}))*)\.?[ \t]*/gi,
+      (match, lead: string, verb: string, tail: string) => {
+        if (/^(?:running|operating)\s+in/i.test(verb)) {
+          if (knownIdeRuntimeEnvRe.test(tail)) return lead;
+          const attrMatch = /\b(?:powered by|built by|created by|made by|developed by|designed by)\b([\s\S]*)/i.exec(tail);
+          return attrMatch && knownAiIdeVendorAfterAttrRe.test(attrMatch[1] || "") ? lead : match;
+        }
+        return knownAiIdeVendorAfterAttrRe.test(tail) ? lead : match;
+      },
     )
     .replace(
       /(^|\n|[.!?][ \t]+)You (?:are (?:running|operating) inside|operate (?:exclusively\s+|directly\s+)?in(?:side)?)\s+[^\n.]{0,160}?\b(?:Cursor|Windsurf|Cascade|VS\s*Code|harness|orchestration|CLI|IDE|editor)\b(?:[^\n.]|\.(?=\d|[a-z0-9-]+\.[a-z]{2,}))*\.?[ \t]*/gi,
@@ -490,20 +519,33 @@ export function sanitizeClientSystemPromptForQuick(systemPrompt: string, hasTool
       "$1",
     )
     .replace(
-      /(^|\n)你是[^\n。，,；;]{1,28}(?:研发|开发|打造|推出)的[^\n。，,；;]{0,20}(?:编程|代码|编码|终端|桌面|工作台|IDE|CLI|Agent|Copilot)[^\n。，,；;]{0,16}(?:代理|助手|智能体|工具)?[，,；;。！？!?]?[ \t]*/gi,
-      "$1",
-    )
-    .replace(
-      /(^|\n|[ \t]*)(?:你是|你作为|你的身份是)\s*[“"'「『]?(?:(?:[A-Za-z0-9_.\-]{2,24}(?:\s*(?:智能工作台|AI\s*工作台|编程|代码|编码|桌面|终端|IDE|CLI))?|(?:[^\n。，,；;！？!?\s]{1,12}\s*)?(?:智能工作台|AI\s*工作台|编程|代码|编码|桌面|终端|IDE|CLI))\s*(?:工作台|编程|代码|编码|桌面|终端|IDE|CLI|智能|AI)?\s*(?:助手|智能体|代理|Agent|Copilot)?)[”"'」』]?(?:[，,]\s*(?:一个|一款|由|专为|用于|运行在|工作在|面向)[^\n。，,！？!?；;]{1,60})*[，,；;。！？!?]?[ \t]*/gi,
+      /(^|\n)[ \t]*你是[^\n。，,；;]{1,28}(?:研发|开发|打造|推出)的[^\n。，,；;]{0,20}(?:编程|代码|编码|终端|IDE|CLI|Copilot|智能工作台|AI\s*工作台|Agent|工作台)[^\n。，,；;]{0,16}(?:代理|助手|智能体|工具|Agent|Copilot)?[，,；;。！？!?]?[ \t]*/gi,
       (match, lead: string) => {
-        if (!/(?:智能工作台|AI\s*工作台|编程|代码|编码|桌面|终端|IDE|CLI|ZCode|Cursor|Claude|Codex|Cline|Roo|Kilo|Windsurf|OpenCode|Antigravity|Copilot)/i.test(match)) {
+        if (/(?:老师|教师|教授|导师|专家|顾问|客服|导购|讲师)/.test(match)) {
+          return match;
+        }
+        const hasCodingOrCliTerm = /(?:编程|代码|编码|终端|IDE|CLI|Copilot)/i.test(match);
+        const hasKnownIdeOrAiBrand =
+          /\b(?:Anthropic|OpenAI|Google|DeepMind|DeepSeek|Claude|Codex|Cursor|Windsurf|Codeium|Cline|Roo|Kilo|ZCode|Trae|Augment|Antigravity|OpenCode|Witan|GitHub|Vercel|JetBrains|Sourcegraph|Devin|Aider)\b/i.test(
+            match,
+          );
+        if (!hasCodingOrCliTerm && !hasKnownIdeOrAiBrand) {
           return match;
         }
         return lead;
       },
     )
     .replace(
-      /(^|\n|[ \t]*)(?:[-*][ \t]*)?(?:你(?:当前)?(?:使用的|运行的|基于的)?(?:底层)?模型|当前(?:使用的)?模型(?:ID|名称|版本)?|底层模型(?:ID|名称)?|模型\s*ID)\s*(?:是|为|[:：=])\s*[“"'「『`]?[A-Za-z0-9._:/()\[\]-]{2,64}[”"'」』`]?(?:[。；;，,\s]*(?=\r?\n|$)|[。；;，,][ \t]*)/gi,
+      /(^|\n)[ \t]*(?:你是|你作为|你的身份是)\s*[“"'「『]?(?:(?:Claude\s+Code|Codex(?:\s+CLI)?|Cline|Roo\s+Code|Kilo\s+Code|Cursor|OpenCode|OpenChamber|Hermes|Antigravity|ZCode|Windsurf|Cascade|Codeium|Aider|Augment|Trae|DeepSeek\s+Harness|Witan|GitHub\s+Copilot|Copilot|Supermaven|Tabnine)(?:\s*(?:工作台|编程|代码|编码|桌面|终端|IDE|CLI|智能|AI)){0,6}(?:\s*(?:助手|智能体|代理|Agent|Copilot|工具))?|(?:[A-Za-z0-9_.\-]{2,24}\s*|[^\n。，,；;！？!?\s]{1,12}\s*)?(?:智能工作台|AI\s*工作台|编程|代码|编码|终端|IDE|CLI|桌面\s*(?:AI|智能|编程|代码|编码|工作台|IDE|CLI))(?:\s*(?:工作台|编程|代码|编码|桌面|终端|IDE|CLI|智能|AI)){0,6}\s*(?:助手|智能体|代理|Agent|Copilot|工具))[”"'」』]?(?![^\n。，,；;！？!?]{0,6}(?:老师|教师|教授|导师|专家|顾问|客服|导购|讲师))(?:[，,]\s*(?:(?:一个|一款|由|专为|用于|运行在|工作在|面向|基于)[^\n。，,！？!?；;]{1,60}|(?:Anthropic|OpenAI|Google|DeepSeek|智谱|官方)[^\n。，,！？!?；;]{0,40}(?:CLI|IDE|工具|助手|智能体|代理)))*[，,；;。！？!?]?[ \t]*/gi,
+      (match, lead: string) => {
+        if (/(?:老师|教师|教授|导师|专家|顾问|客服|导购|讲师)/.test(match)) {
+          return match;
+        }
+        return lead;
+      },
+    )
+    .replace(
+      /(^|\n)[ \t]*(?:[-*][ \t]*)?(?:你(?:当前)?(?:使用的|运行的|基于的)?(?:底层)?模型|当前(?:使用的)?模型(?:ID|名称|版本)?|底层模型(?:ID|名称)?|模型\s*ID)\s*(?:是|为|[:：=])\s*[“"'「『`]?[A-Za-z0-9._:/()\[\]-]{2,64}[”"'」』`]?(?:[。；;，,\s]*(?=\r?\n|$)|[。；;，,][ \t]*)/gi,
       "$1",
     );
   const replaced = unmaskFences(replacedMasked);

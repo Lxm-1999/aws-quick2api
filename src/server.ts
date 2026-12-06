@@ -544,27 +544,48 @@ export function createGatewayServer(options: GatewayServerOptions): GatewayServe
     }
   }
 
+  function isModelDisallowedForClient(
+    clientAuth: AuthenticatedClientIdentity,
+    modelId: string,
+  ): boolean {
+    if (!modelAccess.isModelEnabled(modelId)) return true;
+    try {
+      clientKeys.assertModelPermitted(clientAuth, modelId);
+      return false;
+    } catch (err) {
+      if (
+        err instanceof GatewayError &&
+        err.status === 403 &&
+        err.code === "model_not_allowed_for_key"
+      ) {
+        return true;
+      }
+      throw err;
+    }
+  }
+
   /**
    * Enforce global disabled-model and per-key allowlist rules.
    * When Claude Code 2.1.x sends its implicit default `thinking: { type: "adaptive", display: "omitted" }`
    * on a non-`-think` base model (e.g. `quick-smart` or `quick-balanced`), keep thinking enabled when the
    * `-think` capability is permitted, or cleanly fall back to the base model with thinking `"off"` if only
    * the base model is allowed (preventing spurious 403s on restricted keys/servers).
+   * Also locks thinking disabled whenever the caller runs on a base model (`thinkingEffort === "off"`)
+   * whose `-think` capability variant is globally disabled or disallowed for `clientAuth`.
    */
   function enforceModelAccessWithAdaptiveFallback(
     clientAuth: AuthenticatedClientIdentity,
     canonicalModelId: string,
     selection: ResolvedModelSelection,
-    rawBody: Record<string, unknown>,
-  ): { fallbackToBase: boolean } {
+  ): { fallbackToBase: boolean; lockThinkingDisabled: boolean } {
     const effectiveModelId = resolveEffectiveCapabilityModelId(selection);
+    let fallbackToBase = false;
     if (selection.implicitAdaptiveOmitted && effectiveModelId !== canonicalModelId) {
       modelAccess.assertModelAllowed(canonicalModelId);
       clientKeys.assertModelPermitted(clientAuth, canonicalModelId);
       try {
         modelAccess.assertModelAllowed(effectiveModelId);
         clientKeys.assertModelPermitted(clientAuth, effectiveModelId);
-        return { fallbackToBase: false };
       } catch (err) {
         if (
           err instanceof GatewayError &&
@@ -573,16 +594,30 @@ export function createGatewayServer(options: GatewayServerOptions): GatewayServe
         ) {
           selection.thinkingEffort = "off";
           selection.explicitThinkingEffort = true;
-          return { fallbackToBase: true };
+          fallbackToBase = true;
+        } else {
+          throw err;
         }
-        throw err;
+      }
+    } else {
+      modelAccess.assertModelAllowed(canonicalModelId);
+      modelAccess.assertModelAllowed(effectiveModelId);
+      clientKeys.assertModelPermitted(clientAuth, canonicalModelId);
+      clientKeys.assertModelPermitted(clientAuth, effectiveModelId);
+    }
+
+    let lockThinkingDisabled = fallbackToBase;
+    if (!lockThinkingDisabled && selection.thinkingEffort === "off") {
+      const thinkVariantId = resolveEffectiveCapabilityModelId({ ...selection, thinkingEffort: "high" });
+      if (
+        thinkVariantId !== canonicalModelId &&
+        isModelDisallowedForClient(clientAuth, thinkVariantId)
+      ) {
+        selection.explicitThinkingEffort = true;
+        lockThinkingDisabled = true;
       }
     }
-    modelAccess.assertModelAllowed(canonicalModelId, rawBody);
-    modelAccess.assertModelAllowed(effectiveModelId);
-    clientKeys.assertModelPermitted(clientAuth, canonicalModelId, rawBody);
-    clientKeys.assertModelPermitted(clientAuth, effectiveModelId);
-    return { fallbackToBase: false };
+    return { fallbackToBase, lockThinkingDisabled };
   }
 
   async function* tapStreamWithTrace(
@@ -1011,7 +1046,7 @@ export function createGatewayServer(options: GatewayServerOptions): GatewayServe
           const { selection: countSelection } = resolveModelSelection(rawCountModel, countBodyObj, undefined, {
             taskLaneEnabled,
           });
-          enforceModelAccessWithAdaptiveFallback(clientAuth, canonicalModelId, countSelection, countBodyObj);
+          enforceModelAccessWithAdaptiveFallback(clientAuth, canonicalModelId, countSelection);
         }
         sendJson(res, 200, { input_tokens: estimateAnthropicTokens(body) }, { allowCors: true });
         return;
@@ -1116,17 +1151,17 @@ export function createGatewayServer(options: GatewayServerOptions): GatewayServe
             reqSelection = resolveModelSelection(turn.requestedModel, turn.rawBody, undefined, {
               taskLaneEnabled,
             }).selection;
-            const { fallbackToBase } = enforceModelAccessWithAdaptiveFallback(
+            const { lockThinkingDisabled } = enforceModelAccessWithAdaptiveFallback(
               clientAuth,
               canonicalModelId,
               reqSelection,
-              turn.rawBody,
             );
-            if (fallbackToBase) {
-              const { thinking: _omittedAdaptiveThinking, ...restBody } = turn.rawBody;
+            if (lockThinkingDisabled) {
               // Lock thinking explicitly disabled so `engine.ts` (`explicitThinkingEffort=true`) cannot
-              // re-upgrade a disabled `-think` model to `"low"` when `SMART_TOOLS_DEFAULT_LOW_EFFORT=true`.
-              turn.rawBody = { ...restBody, thinking: { type: "disabled" } };
+              // silently upgrade a disabled/disallowed `-think` capability to `"low"` via
+              // `SMART_TOOLS_DEFAULT_LOW_EFFORT=true` or `tool_soft_refusal_retry`, even when `rawBody`
+              // had no `thinking` field.
+              turn.rawBody = { ...(turn.rawBody ?? {}), thinking: { type: "disabled" } };
             }
             clientKeys.tryReserveRequest(clientKeyId);
           } catch (err) {

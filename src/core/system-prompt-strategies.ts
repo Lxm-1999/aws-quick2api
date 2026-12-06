@@ -9,6 +9,7 @@ import {
   sanitizeClientSystemPromptForQuick,
   trimRedundantIdeBoilerplateWhenToolsActive,
 } from "./tool-bridge/prompt-sanitize.js";
+import { type FenceState, isInsideOpenFence, updateFenceStateForSegment } from "./tool-bridge/shared.js";
 import type { SanitizeClientSystemPromptMode } from "./types.js";
 
 export interface SystemPromptStrategyContext {
@@ -76,7 +77,7 @@ export function looksLikeForeignCodingIdeSystemPrompt(raw: string): boolean {
 export function extractDeferredToolSearchBlock(rawSystemPrompt: string): string {
   if (!rawSystemPrompt) return "";
   const match =
-    /(?:^|\n)(The following deferred tools are now available via ToolSearch[^\n]*\n[\s\S]+?)(?=\n\n|$)/i.exec(
+    /(?:^|\n)(The following deferred tools are now available via ToolSearch[^\n]*\n[\s\S]+?)(?=\n\n|\n<\/system[-_]reminder>|\n\[\/Context note\]|$)/i.exec(
       rawSystemPrompt,
     );
   if (!match?.[1]) return "";
@@ -87,6 +88,31 @@ const SIBLING_IDE_BOUNDARY_INNER =
   "(?:Contents of |Instructions from:|The following (?:deferred tools|skills)\\b|={4,}|<(?:environment_context|user_info|user_information|system-reminder|skills|skills_instructions|mcp_servers|workspace_context|mode_instructions|memories|user_rules|project_rules|workspace_rules|cursor_rules_context|custom_instructions)\\b|<\\/(?:system-reminder|instructions|user_instructions|project_instructions|workspace_instructions|context|claude_md)>|#[ \\t]+(?:Environment|Doing tasks|Executing actions|Using your tools|Tone and style|Tool usage|Tool Guidelines|Tool definitions|Available Tools|Output efficiency|How you work|AGENTS\\.md spec|Task Management|System)[ \\t]*(?=\\r?\\n|$))";
 
 const SIBLING_IDE_BOUNDARY = `(?=\\n${SIBLING_IDE_BOUNDARY_INNER}|$)`;
+const SIBLING_IDE_BOUNDARY_LINE_RE = new RegExp(`^${SIBLING_IDE_BOUNDARY_INNER}`, "i");
+
+/**
+ * Finds the UTF-16 offset of the next sibling IDE boundary line at or after `fromOffset`,
+ * tracking CommonMark fenced code blocks (` ``` ` / `~~~`) line-by-line so `====` or
+ * `# Environment` inside a fenced code block in user rules never prematurely ends the block.
+ */
+function findNextSiblingIdeBoundaryOutsideFence(text: string, fromOffset: number): number {
+  const fence: FenceState = { char: null, len: 0, linePrefix: "" };
+  let pos = fromOffset;
+  const len = text.length;
+  while (pos < len) {
+    const nlIdx = text.indexOf("\n", pos);
+    const lineEnd = nlIdx === -1 ? len : nlIdx;
+    const rawLine = text.slice(pos, lineEnd);
+    const line = rawLine.endsWith("\r") ? rawLine.slice(0, -1) : rawLine;
+    if (!isInsideOpenFence(fence) && SIBLING_IDE_BOUNDARY_LINE_RE.test(line)) {
+      return pos;
+    }
+    updateFenceStateForSegment(fence, `${line}\n`);
+    if (nlIdx === -1) break;
+    pos = nlIdx + 1;
+  }
+  return len;
+}
 
 /** Hard scan ceiling (512KB) & match caps for whitelist rule extraction to guarantee O(n) latency even on multi-MB floods. */
 const MAX_WHITELIST_SCAN_CHARS = 512_000;
@@ -104,9 +130,9 @@ function extractLinearXmlTagBlocks(
   openTagRe: RegExp,
   closeTagLowerPrefix: string,
   opts: { maxMatches: number; wholeMatch?: boolean; closeRequiresGt?: boolean },
-): Array<{ start: number; end: number; content: string }> {
+): Array<{ start: number; end: number; bodyStart: number; closeIdx: number; content: string }> {
   if (!asciiLowerText.includes(closeTagLowerPrefix)) return [];
-  const out: Array<{ start: number; end: number; content: string }> = [];
+  const out: Array<{ start: number; end: number; bodyStart: number; closeIdx: number; content: string }> = [];
   openTagRe.lastIndex = 0;
   let m: RegExpExecArray | null;
   while ((m = openTagRe.exec(text)) && out.length < opts.maxMatches) {
@@ -136,7 +162,7 @@ function extractLinearXmlTagBlocks(
     }
     if (closeIdx === -1 || end === -1) break;
     const content = opts.wholeMatch ? text.slice(start, end) : text.slice(bodyStart, closeIdx);
-    out.push({ start, end, content });
+    out.push({ start, end, bodyStart, closeIdx, content });
     openTagRe.lastIndex = end;
   }
   return out;
@@ -255,12 +281,11 @@ export function extractWhitelistClientSystemPrompt(systemPrompt: string): {
   const isInsideExplicitRange = (start: number, end: number): boolean =>
     coveredExplicitRanges.some(([s, e]) => start >= s && end <= e);
 
-  // Zero-copy linear-time O(n) scanner for `Contents of <ruleFile>:\n...` blocks using `lastIndex` directly
-  // on `scanText` (eliminates both regex backtracking and O(K^2) slice/range-scan amplification on header floods).
+  // Zero-copy linear-time O(n) fence-aware scanner for `Contents of <ruleFile>:\n...` blocks
+  // (tracks ``` / ~~~ fences so `====` or `# Environment` inside code fences never prematurely terminates rules).
   const ruleFileRe = defaultClientProfileRegistry.getRuleFileRegex();
   if (ruleFileRe) {
     const contentsHeaderRe = /^(Contents of [^\n]{1,512})\r?\n/gim;
-    const siblingBoundaryGlobalRe = new RegExp(`^${SIBLING_IDE_BOUNDARY_INNER}`, "gim");
     let hm: RegExpExecArray | null;
     let matches = 0;
     while ((hm = contentsHeaderRe.exec(scanText)) && matches < MAX_RULE_MATCHES_PER_PATTERN && kept.length < MAX_KEPT_WHITELIST_BLOCKS) {
@@ -269,9 +294,7 @@ export function extractWhitelistClientSystemPrompt(systemPrompt: string): {
       matches += 1;
       const mStart = hm.index;
       const bodyStart = hm.index + hm[0].length;
-      siblingBoundaryGlobalRe.lastIndex = bodyStart;
-      const boundaryMatch = siblingBoundaryGlobalRe.exec(scanText);
-      const mEnd = boundaryMatch ? boundaryMatch.index : scanText.length;
+      const mEnd = findNextSiblingIdeBoundaryOutsideFence(scanText, bodyStart);
       if (isInsideExplicitRange(mStart, mEnd)) {
         contentsHeaderRe.lastIndex = Math.max(bodyStart, mEnd);
         continue;
@@ -332,9 +355,56 @@ export function extractWhitelistClientSystemPrompt(systemPrompt: string): {
             return cleanedMcp ? `## Available MCP Servers\n${cleanedMcp}` : "";
           })()
         : b.content;
+      // When an outer rule container (e.g. `<user_rules>`) exceeds `maxChars`, decompose nested
+      // `<RULE[...]>` blocks first so valid rules past the 12KB mark are never truncated & locked out.
+      if (!isMcpServersContainer && spec.closePrefix !== "</rule" && rawContent.length > spec.maxChars) {
+        const bodySlice = scanText.slice(b.bodyStart, b.closeIdx);
+        const bodyLower = scanLower.slice(b.bodyStart, b.closeIdx);
+        const innerRules = extractLinearXmlTagBlocks(
+          bodySlice,
+          bodyLower,
+          /<RULE\[[^\]]{0,512}\]>/gi,
+          "</rule",
+          { maxMatches: MAX_RULE_MATCHES_PER_PATTERN, wholeMatch: true, closeRequiresGt: true },
+        );
+        if (innerRules.length > 0) {
+          const outsideParts: string[] = [];
+          let cursor = 0;
+          for (const ir of innerRules) {
+            const before = bodySlice.slice(cursor, ir.start).trim();
+            if (before) outsideParts.push(before);
+            cursor = ir.end;
+          }
+          const trailing = bodySlice.slice(cursor).trim();
+          if (trailing) outsideParts.push(trailing);
+          const outsideText = truncateAtLineBoundary(outsideParts.join("\n\n"), spec.maxChars);
+          if (outsideText) {
+            pushUnique(outsideText);
+          }
+          for (const ir of innerRules) {
+            if (kept.length >= MAX_KEPT_WHITELIST_BLOCKS) break;
+            const absStart = b.bodyStart + ir.start;
+            const absEnd = b.bodyStart + ir.end;
+            if (isInsideExplicitRange(absStart, absEnd)) continue;
+            const irBlk = truncateAtLineBoundary(ir.content, 12000);
+            if (irBlk) {
+              addCoveredRange(absStart, absEnd);
+              pushUnique(irBlk);
+            }
+          }
+          addCoveredRange(b.start, b.end);
+          continue;
+        }
+      }
       const blk = truncateAtLineBoundary(rawContent, spec.maxChars);
       if (blk) {
-        addCoveredRange(b.start, b.end);
+        if (rawContent.length > spec.maxChars && !isMcpServersContainer) {
+          const leadWs = rawContent.length - rawContent.trimStart().length;
+          const keptEnd = Math.min(b.end, (spec.wholeMatch ? b.start : b.bodyStart) + leadWs + blk.length);
+          addCoveredRange(b.start, keptEnd);
+        } else {
+          addCoveredRange(b.start, b.end);
+        }
         pushUnique(blk);
       }
     }

@@ -248,7 +248,7 @@ export function parseAnthropicTools(rawTools: unknown): {
       name,
       ...(typeof item.description === "string" && item.description ? { description: item.description } : {}),
       inputSchema: isRecord(item.input_schema) ? item.input_schema : { type: "object", properties: {} },
-      ...(item.defer_loading === true ? { deferLoading: true } : {}),
+      ...(typeof item.defer_loading === "boolean" ? { deferLoading: item.defer_loading } : {}),
     });
   }
   return { customTools, nativeSdkTools: [...nativeSet] };

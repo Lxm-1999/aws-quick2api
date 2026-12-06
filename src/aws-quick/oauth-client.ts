@@ -60,6 +60,7 @@ const identityCache = new Map<string, OAuthUserIdentity>();
 const identityNegativeCache = new Map<string, number>();
 const IDENTITY_NEGATIVE_CACHE_TTL_MS = 60_000;
 const IDENTITY_WS_TIMEOUT_MS = 2_200;
+const IDENTITY_WS_PROXY_TIMEOUT_MS = 6_000;
 
 const AWS_QUICK_WSHOST_RE = /^(?:[a-z0-9-]+\.)+(?:plato\.ai\.aws\.dev|quick\.aws\.com|quicksight\.aws\.amazon\.com)$/i;
 
@@ -93,7 +94,7 @@ export function cacheOAuthUserIdentity(clientId: string, info: OAuthUserIdentity
     ...(info.name?.trim() ? { name: info.name.trim() } : {}),
     ...(info.accountId?.trim() ? { accountId: info.accountId.trim() } : {}),
   };
-  if (next.email) {
+  if (next.email && next.accountId) {
     identityNegativeCache.delete(clientId);
   }
   if (next.email || next.name || next.accountId) {
@@ -143,12 +144,23 @@ export async function fetchOAuthUserIdentity(
   proxyUrl?: string,
 ): Promise<OAuthUserIdentity | null> {
   const cached = identityCache.get(cred.clientId);
-  if (cached?.email) return cached;
-  if (cred.email && cred.name) {
+  if (cached?.email && cached.accountId) return cached;
+  const fallbackEmail = cached?.email || cred.email?.trim() || undefined;
+  const fallbackName = cached?.name || cred.name?.trim() || undefined;
+  const fallbackAccountId = cached?.accountId || cred.accountId?.trim() || undefined;
+  const fallback: OAuthUserIdentity | null =
+    fallbackEmail || fallbackName || fallbackAccountId
+      ? {
+          ...(fallbackEmail ? { email: fallbackEmail } : {}),
+          ...(fallbackName ? { name: fallbackName } : {}),
+          ...(fallbackAccountId ? { accountId: fallbackAccountId } : {}),
+        }
+      : null;
+  if (cred.email && cred.name && cred.accountId) {
     const info: OAuthUserIdentity = {
       email: cred.email,
       name: cred.name,
-      ...(cred.accountId ? { accountId: cred.accountId } : {}),
+      accountId: cred.accountId,
     };
     identityNegativeCache.delete(cred.clientId);
     identityCache.set(cred.clientId, info);
@@ -156,7 +168,7 @@ export async function fetchOAuthUserIdentity(
   }
   const negUntil = identityNegativeCache.get(cred.clientId);
   if (negUntil && negUntil > Date.now()) {
-    return cached ?? null;
+    return fallback;
   }
 
   try {
@@ -176,6 +188,8 @@ export async function fetchOAuthUserIdentity(
     const wsUrl = `wss://${cred.wsHost}/streaming/quickwork-chat-bidirectional-stream?${qs.toString()}`;
     const effectiveProxy = resolveEffectiveProxyUrl(proxyUrl, `https://${cred.wsHost}/`);
     const agent = getProxyAgent(effectiveProxy);
+    const probeTimeoutMs = effectiveProxy ? IDENTITY_WS_PROXY_TIMEOUT_MS : IDENTITY_WS_TIMEOUT_MS;
+    const handshakeTimeoutMs = Math.max(2_000, probeTimeoutMs - 200);
 
     const user = await new Promise<OAuthUserIdentity | null>((resolve) => {
       let settled = false;
@@ -191,7 +205,7 @@ export async function fetchOAuthUserIdentity(
           "X-Agent-Service-Type": "UNIFIED_QUICK",
           "X-Working-Session-Id": workingSessionId,
         },
-        handshakeTimeout: 2_000,
+        handshakeTimeout: handshakeTimeoutMs,
       });
       ws.on("error", () => { });
       const finish = (val: OAuthUserIdentity | null) => {
@@ -202,7 +216,7 @@ export async function fetchOAuthUserIdentity(
         try { ws.close(); } catch { }
         resolve(val);
       };
-      const timer = setTimeout(() => finish(null), IDENTITY_WS_TIMEOUT_MS);
+      const timer = setTimeout(() => finish(null), probeTimeoutMs);
       timer.unref?.();
       ws.once("open", () => {
         try {
@@ -265,15 +279,24 @@ export async function fetchOAuthUserIdentity(
       ws.once("error", () => finish(null));
       ws.once("close", () => finish(null));
     });
-    if (!user?.email && cred.clientId) {
+    const merged: OAuthUserIdentity | null = user
+      ? {
+          ...(fallback ?? {}),
+          ...user,
+        }
+      : fallback;
+    if (merged && (merged.email || merged.name || merged.accountId) && cred.clientId) {
+      cacheOAuthUserIdentity(cred.clientId, merged);
+    }
+    if ((!merged?.email || !merged?.accountId) && cred.clientId) {
       identityNegativeCache.set(cred.clientId, Date.now() + IDENTITY_NEGATIVE_CACHE_TTL_MS);
     }
-    return user;
+    return merged;
   } catch {
     if (cred.clientId) {
       identityNegativeCache.set(cred.clientId, Date.now() + IDENTITY_NEGATIVE_CACHE_TTL_MS);
     }
-    return null;
+    return fallback;
   }
 }
 

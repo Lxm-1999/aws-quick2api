@@ -67,7 +67,7 @@ const SECRET_RULES = [
   { name: "Real Gateway Sub-Key", re: /\bsk-aq-(?!(?:0123456789abcdef|fedcba9876543210){2}\b)[0-9a-f]{32,}\b/i },
   { name: "Local macOS User Path", re: /\/Users\/[A-Za-z0-9._-]+\// },
   { name: "Local Linux User Path", re: /\/home\/(?!runner\b|node\b|ubuntu\b|user\b)[A-Za-z0-9._-]+\// },
-  { name: "Real Proxy Credentials", re: /(?:https?|socks5h?):\/\/(?!(?:user:pass|alice:secret|\*\*\*))[^/\s:@]+:[^/\s@]+@[A-Za-z0-9.-]+:\d+/i },
+  { name: "Real Proxy Credentials", re: /(?:https?|socks5h?):\/\/(?!(?:user:pass(?:%3A2|%zz|%251|#bad)?|alice:secret|\*\*\*:\*\*\*|\*\*\*)@)[^/\s:@]+:[^/\s@]+@[A-Za-z0-9.-]+:\d+/i },
 ];
 
 const SKIP_SCAN_EXTS = new Set([".png", ".jpg", ".jpeg", ".gif", ".webp", ".ico", ".woff", ".woff2", ".lock"]);

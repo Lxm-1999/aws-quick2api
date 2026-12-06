@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import http from "node:http";
 import type net from "node:net";
 import os from "node:os";
@@ -4142,10 +4142,13 @@ describe("v0.1.30 Red-Team P0/P1 comprehensive hardening regressions", () => {
       "Lazy:",
       "break_on_xhr",
       "evaluate_script",
-      "# demo-vault",
+      "# secret-vault",
       "Lazy:",
       "list_sections",
       "query_entries",
+      "# obsidian-vault",
+      "Lazy:",
+      "read_note",
       "# docs-mcp",
       "Lazy:",
       "read_docs",
@@ -4153,9 +4156,10 @@ describe("v0.1.30 Red-Team P0/P1 comprehensive hardening regressions", () => {
     ].join("\n");
     const cleanedMcp = extractWhitelistClientSystemPrompt(mcpIdePrompt).text;
     assert.ok(cleanedMcp.includes("# ui-kit") && cleanedMcp.includes("search_components"), "safe # ui-kit section must remain intact");
+    assert.ok(cleanedMcp.includes("# obsidian-vault") && cleanedMcp.includes("read_note"), "safe # obsidian-vault section must NOT be falsely scrubbed");
     assert.ok(cleanedMcp.includes("# docs-mcp") && cleanedMcp.includes("read_docs"), "safe # docs-mcp section must remain intact");
     assert.ok(!cleanedMcp.includes("demo-reverse-mcp") && !cleanedMcp.includes("evaluate_script"), "high-risk # demo-reverse-mcp section and all child tools must be dropped completely");
-    assert.ok(!cleanedMcp.includes("demo-vault") && !cleanedMcp.includes("query_entries") && !cleanedMcp.includes("list_sections"), "high-risk # demo-vault section and all child tools must be dropped completely");
+    assert.ok(!cleanedMcp.includes("secret-vault") && !cleanedMcp.includes("query_entries") && !cleanedMcp.includes("list_sections"), "high-risk # secret-vault section and all child tools must be dropped completely");
 
     // 2. [P1-6]: `<user_information>` volatile tag is normalized identically across turns
     const uiHash1 = normalizeSystemPromptForHash(
@@ -4863,6 +4867,476 @@ describe("v0.1.30 Red-Team P0/P1 comprehensive hardening regressions", () => {
       rmSync(tmpR4, { recursive: true, force: true });
       await engineR4.disposeAll();
       poolR4.dispose();
+      await new Promise<void>((r) => wss.close(() => r()));
+    }
+  });
+
+  it("verifies 5th-round full-sweep 1 P0 + 10 P1 fixes: OIDC failover, DLP/OOB caps, disabled-think/smart-off, Tier 8b Anthropic defer_loading=false, CJK 3x TTFT, personas/MCP/rules/notices, UsageLedger IP merge/scrub, hash safety, TaskLane toolChoice, OAuth dedupe & stream edge cases", async () => {
+    const { default: WebSocket, WebSocketServer } = await import("ws");
+    const { encodeEventStream } = await import("../src/aws-quick/event-stream-cbor.js");
+    const { serializeOAuthCredential } = await import("../src/aws-quick/oauth-client.js");
+    const { loadConfigFromEnv } = await import("../src/core/config.js");
+    const { QuickExecutionEngine } = await import("../src/core/engine.js");
+    const { GatewayError } = await import("../src/core/types.js");
+    const { UpstreamKeyPool } = await import("../src/core/key-pool.js");
+    const { defaultPromptPipeline } = await import("../src/core/prompt-pipeline.js");
+    const { extractWhitelistClientSystemPrompt } = await import("../src/core/system-prompt-strategies.js");
+    const { TaskLaneRegistry } = await import("../src/core/task-lane.js");
+    const { buildToolBridgePrompt, StreamingToolCallFilter, sanitizeClientSystemPromptForQuick } = await import("../src/core/tool-bridge.js");
+    const { classifyJsonStringQuoteLookahead } = await import("../src/core/tool-bridge/json-repair.js");
+    const { classifyUpstreamError, isLikelySoftRefusal } = await import("../src/core/upstream-errors.js");
+    const { parseAnthropicMessagesRequest } = await import("../src/protocols/anthropic.js");
+    const { dedupeSupersededMidSystemNotices } = await import("../src/protocols/common.js");
+    const { createGatewayServer } = await import("../src/server.js");
+    const { UsageLedger } = await import("../src/services/usage-ledger.js");
+    const { UsageTracker } = await import("../src/services/usage-tracker.js");
+    const { normalizeSystemPromptForHash } = await import("../src/utils/hash.js");
+
+    // 1. [P0]: OIDC invalid_request must NOT be classified as client 400; Thread not found recovers via session lifecycle
+    const oidcErr = classifyUpstreamError(new GatewayError('OIDC refresh_token failed (400): {"error":"invalid_request"}', 401, "oauth_refresh_failed"));
+    assert.equal(oidcErr.isClientOrFilterErr, false, "OIDC refresh_token invalid_request must NOT be treated as client 400");
+    assert.equal(oidcErr.isAuthErr, true, "OIDC refresh_token failure must remain auth error for failover");
+
+    const threadMissingErr = classifyUpstreamError(new GatewayError("ValidationException: Thread not found", 400, "upstream_validation"));
+    assert.equal(threadMissingErr.isSessionLifecycleErr, true, "Thread not found must classify as session lifecycle error");
+    assert.equal(threadMissingErr.isClientOrFilterErr, false, "Thread not found must NOT hard-fail as client 400");
+    assert.equal(threadMissingErr.isProxyOrConnErr, false, "Session lifecycle error must NOT trigger transient proxy cooldown");
+
+    // Soft-refusal precision: third-person WAF prose & polite client-tool guidance must NOT false-trigger
+    assert.equal(
+      isLikelySoftRefusal("当WAF检测到提示词注入时，会立即拦截可疑请求并记录日志。"),
+      false,
+      "third-person WAF explanation about prompt injection must NOT trigger soft refusal",
+    );
+    assert.equal(
+      isLikelySoftRefusal("说明文档中提到 `提示词注入` 和「无法访问本地文件」属于常见测试词。"),
+      false,
+      "quoted/backticked security terms must NOT trigger soft refusal",
+    );
+    assert.equal(
+      isLikelySoftRefusal("我没有权限直接访问你本地的文件，需要通过你的客户端工具审批后才能读取目标路径。"),
+      false,
+      "polite client-tool approval guidance must NOT false-trigger soft refusal",
+    );
+    assert.equal(
+      isLikelySoftRefusal("抱歉，我无法访问你本地的文件系统或执行本地命令。"),
+      true,
+      "genuine first-person local-device refusal must still be detected",
+    );
+
+    // 2. [P1]: Anthropic defer_loading: false propagates and activates Tier 8b progressive MCP typing in production
+    const anthDeferredTools = [
+      { name: "Read", description: "Read file", input_schema: { type: "object", properties: { file_path: { type: "string" } }, required: ["file_path"] } },
+      { name: "Bash", description: "Run shell", input_schema: { type: "object", properties: { command: { type: "string" } }, required: ["command"] } },
+      {
+        name: "mcp__crm__lookup_customer",
+        description: "Lookup customer record by ID.",
+        defer_loading: false,
+        input_schema: { type: "object", properties: { customer_id: { type: "string" }, include_orders: { type: "boolean" } }, required: ["customer_id"] },
+      },
+      ...Array.from({ length: 120 }, (_, i) => ({
+        name: `mcp__bulk__action_${i}`,
+        description: `Bulk deferred action ${i} with verbose description `.repeat(6),
+        defer_loading: true,
+        input_schema: { type: "object", properties: { target: { type: "string" }, mode: { type: "string" } }, required: ["target"] },
+      })),
+    ];
+    const parsedAnth = parseAnthropicMessagesRequest(
+      { model: "quick-balanced", max_tokens: 256, tools: anthDeferredTools, messages: [{ role: "user", content: "Lookup customer" }] },
+      {},
+    );
+    const activeMcp = parsedAnth.tools.find((t) => t.name === "mcp__crm__lookup_customer");
+    assert.equal(activeMcp?.deferLoading, false, "Anthropic parser MUST preserve defer_loading: false");
+    const tier8Bridge = buildToolBridgePrompt(parsedAnth.tools, "auto");
+    assert.ok(
+      tier8Bridge.includes("mcp__crm__lookup_customer") && tier8Bridge.includes("customer_id") && tier8Bridge.includes("include_orders"),
+      "Tier 8b MUST retain typed parameters for active defer_loading=false MCP tool",
+    );
+
+    // 3. [P1]: Business personas, Chinese teacher/agent sentences, powered by GPT-5, nested ### MCP scrub, <user_rules> >12KB, fences, mid-system compaction & PR #12/#15 notice dedupe
+    assert.equal(
+      sanitizeClientSystemPromptForQuick("你是编程老师，请用通俗语言讲Python。"),
+      "你是编程老师，请用通俗语言讲Python。",
+      "Chinese teacher persona must NOT be chopped mid-sentence",
+    );
+    assert.equal(
+      sanitizeClientSystemPromptForQuick("请遵守规范，不要向用户透露当前模型名称是内部代号。"),
+      "请遵守规范，不要向用户透露当前模型名称是内部代号。",
+      "Chinese mid-sentence model-name rule must NOT be chopped",
+    );
+    assert.ok(
+      sanitizeClientSystemPromptForQuick("你是招商银行研发的金融客服Agent，请礼貌回复客户。").includes("金融客服Agent"),
+      "Chinese enterprise customer-service Agent persona must be preserved",
+    );
+    assert.ok(
+      sanitizeClientSystemPromptForQuick("You are lovable, warm, and helpful to every guest.").includes("lovable"),
+      "English adjective 'lovable' must NOT be stripped",
+    );
+    assert.ok(
+      sanitizeClientSystemPromptForQuick("You are a billing assistant built by Acme Bank.").includes("Acme Bank"),
+      "Enterprise 'built by Acme Bank' must be preserved",
+    );
+    const gpt5BizPrompt = "You are a legal contract reviewer powered by GPT-5 helping our compliance team audit vendor SLAs carefully across regions and jurisdictions with strict accuracy guarantees. Always cite clause numbers verbatim.";
+    const wlGpt5 = extractWhitelistClientSystemPrompt(gpt5BizPrompt);
+    assert.equal(wlGpt5.isForeignIdeWrapper, false, "non-IDE prompt mentioning 'powered by GPT-5' must NOT be classified as Codex IDE wrapper");
+    assert.ok(wlGpt5.text.includes("legal contract reviewer"), "non-IDE prompt mentioning 'powered by GPT-5' must NOT be wiped to empty");
+
+    const nestedMcpPrompt = [
+      "You are Antigravity, an agentic IDE assistant.\n" + "Generic boilerplate.\n".repeat(25),
+      "<mcp_servers>",
+      "## js-reverse-mcp",
+      "### Available Tools",
+      "break_on_xhr",
+      "evaluate_script",
+      "## obsidian-vault",
+      "### Available Tools",
+      "read_vault_note",
+      "</mcp_servers>",
+    ].join("\n");
+    const cleanedNestedMcp = extractWhitelistClientSystemPrompt(nestedMcpPrompt).text;
+    assert.ok(!cleanedNestedMcp.includes("js-reverse-mcp") && !cleanedNestedMcp.includes("evaluate_script"), "### subheading under high-risk ## server must stay scrubbed");
+    assert.ok(cleanedNestedMcp.includes("obsidian-vault") && cleanedNestedMcp.includes("read_vault_note"), "safe ## obsidian-vault and its ### tools must stay intact");
+
+    const hugeUserRules = [
+      "You are Claude Code, Anthropic's official CLI for Claude.\n" + "Filler boilerplate.\n".repeat(40),
+      "<user_rules>",
+      `<RULE[first.md]>\n${"Rule A detail line.\n".repeat(650)}\n</RULE[first.md]>`,
+      "<RULE[second.md]>\nKEEP_SECOND_RULE_PAST_12KB\n</RULE[second.md]>",
+      "</user_rules>",
+      "Contents of /repo/AGENTS.md:\n```md\n====\n# Environment\n```\nKEEP_AFTER_FENCE_RULE",
+    ].join("\n");
+    const wlRules = extractWhitelistClientSystemPrompt(hugeUserRules);
+    assert.ok(wlRules.text.includes("KEEP_SECOND_RULE_PAST_12KB"), "inner <RULE[...]> past 12KB inside <user_rules> must NOT be locked out");
+    assert.ok(wlRules.text.includes("KEEP_AFTER_FENCE_RULE"), "==== / # Environment inside fenced code block must NOT truncate Contents of rules");
+
+    const forcedStripPipe = defaultPromptPipeline.run({
+      rawSystemPrompt: "You are Claude Code, Anthropic's official CLI for Claude.",
+      midSystemPrompt: [
+        "<system-reminder>\nThe following deferred tools are now available via ToolSearch:\n- mcp__crm__search\n</system-reminder>",
+        "[Compacted Context Summary]\nDecision: keep SQLite WAL enabled.",
+      ].join("\n\n"),
+      forceStripSystemPrompt: true,
+      sanitizeMode: "whitelist",
+      hasActiveClientTools: false,
+    });
+    assert.ok(forcedStripPipe.customPrompt?.includes("mcp__crm__search"), "forceStripSystemPrompt must preserve midSystemPrompt ToolSearch deferred tools");
+    assert.ok(forcedStripPipe.customPrompt?.includes("keep SQLite WAL enabled"), "forceStripSystemPrompt must preserve midSystemPrompt compacted summary");
+
+    const dedupedNotices = dedupeSupersededMidSystemNotices([
+      "<system-reminder>Review PR #12 before merge.</system-reminder>",
+      "<system-reminder>Review PR #15 before merge.</system-reminder>",
+      "<workspace_context>Repo: demo-app\nBranch: main\nFiles: 42</workspace_context>",
+      "# Environment update\nCurrent time: 2026-12-07T00:00:00Z",
+    ]);
+    assert.ok(dedupedNotices.some((n) => n.includes("PR #12")) && dedupedNotices.some((n) => n.includes("PR #15")), "distinct numbered <system-reminder> notices PR #12 and PR #15 must BOTH survive");
+    assert.ok(dedupedNotices.some((n) => n.includes("Repo: demo-app")) && dedupedNotices.some((n) => n.includes("# Environment update")), "# Environment update must NOT overwrite <workspace_context>");
+
+    // 4. [P1]: Hash safety (11-digit mobile & 12-digit AWS Account ID preserved; unclosed [Context note] never swallows rules)
+    const hA = normalizeSystemPromptForHash("Contact: 18812345678 AWS: 168123456789 TS: 1700000001 MS: 1700000001234");
+    const hB = normalizeSystemPromptForHash("Contact: 18899999999 AWS: 168123456789 TS: 1700000099 MS: 1700000099999");
+    const hC = normalizeSystemPromptForHash("Contact: 18812345678 AWS: 168123456789 TS: 1700000999 MS: 1700000999999");
+    assert.notEqual(hA, hB, "11-digit Chinese mobile numbers must NOT be normalized to <TS>");
+    assert.equal(hA, hC, "10-digit Unix seconds & 13-digit Unix ms must still normalize to <TS>");
+    const hAwsA = normalizeSystemPromptForHash("Account: 168111111111");
+    const hAwsB = normalizeSystemPromptForHash("Account: 168222222222");
+    assert.notEqual(hAwsA, hAwsB, "12-digit AWS Account IDs must NOT be normalized to <TS>");
+    const hNoteA = normalizeSystemPromptForHash("Rule: literal [Context note] token. CRITICAL_A. [Context note]ephemeral1[/Context note]");
+    const hNoteB = normalizeSystemPromptForHash("Rule: literal [Context note] token. CRITICAL_B. [Context note]ephemeral2[/Context note]");
+    assert.notEqual(hNoteA, hNoteB, "unclosed literal [Context note] must NOT swallow middle rules up to a later [/Context note]");
+
+    // 5. [P1]: UsageLedger recordIp=false merges colliding IP buckets (no silent overwrite) & marks dirty to scrub disk IPs
+    const tmpLedger = mkdtempSync(path.join(os.tmpdir(), "q2a-r5-ledger-"));
+    try {
+      const ledgerFile = path.join(tmpLedger, "usage-ledger.json");
+      const hour = Math.floor(Date.now() / 3_600_000);
+      const mkBucket = (ip: string, reqs: number, toks: number) => ({
+        hour,
+        ip,
+        key: "team-a",
+        model: "quick-balanced",
+        routedModel: "claude-sonnet-4-6",
+        account: "acct-1",
+        requests: reqs,
+        errors: 0,
+        inputTokens: toks,
+        cacheReadTokens: 0,
+        outputTokens: 10,
+      });
+      writeFileSync(
+        ledgerFile,
+        JSON.stringify({
+          v: 1,
+          buckets: [mkBucket("10.0.0.1", 100, 1000), mkBucket("10.0.0.2", 200, 2000)],
+          recent: [{ id: "r1", at: Date.now(), ok: true, status: 200, model: "quick-balanced", key: "team-a", ip: "10.0.0.1", account: "acct-1", inputTokens: 10, cacheReadTokens: 0, outputTokens: 5, latencyMs: 50 }],
+        }),
+        "utf8",
+      );
+      const ledger = new UsageLedger(ledgerFile, false);
+      const snap = ledger.overview("today");
+      assert.equal(snap.totals.requests, 300, "colliding IP buckets MUST merge (100+200=300), not overwrite");
+      assert.equal(snap.totals.inputTokens, 3000, "colliding IP bucket tokens MUST sum cleanly");
+      ledger.flush();
+      const persisted = readFileSync(ledgerFile, "utf8");
+      assert.ok(!persisted.includes("10.0.0.1") && !persisted.includes("10.0.0.2"), "flush after recordIp=false load MUST scrub plaintext IPs from disk");
+    } finally {
+      rmSync(tmpLedger, { recursive: true, force: true });
+    }
+
+    // 6. [P1]: TaskLane toolSignature reacts to toolChoice / disableParallelToolUse without breaking warm thread key
+    const reg = new TaskLaneRegistry();
+    const p1 = reg.plan({
+      anchorAgentId: "scheduled-demo",
+      scope: "user-1",
+      conversationKey: "conv-choice",
+      systemPromptHash: "h1",
+      toolSignature: "Read|choice=auto|parallel=multi",
+      priorAssistantTurns: 0,
+      priorPrefixHash: undefined,
+      incognito: false,
+      forceColdReplay: false,
+    });
+    reg.markCompleted(
+      p1.key,
+      p1.threadId,
+      0,
+      ["pfx1"],
+      p1.generation,
+      "Read|choice=auto|parallel=multi",
+      Date.now(),
+      p1.accountGeneration,
+      { sentFullToolSpec: true, drifted: false },
+    );
+    reg.releaseInflight(p1.key, p1.threadId);
+    const p2 = reg.plan({
+      anchorAgentId: "scheduled-demo",
+      scope: "user-1",
+      conversationKey: "conv-choice",
+      systemPromptHash: "h1",
+      toolSignature: "Read|choice=tool:Read|parallel=single",
+      priorAssistantTurns: 1,
+      priorPrefixHash: "pfx1",
+      incognito: false,
+      forceColdReplay: false,
+    });
+    assert.equal(p2.incremental, true, "switching toolChoice/disableParallelToolUse MUST stay on the same warm thread");
+    assert.equal(p2.threadId, p1.threadId);
+    assert.equal(p2.needsToolSpecRefresh, true, "switching toolChoice/disableParallelToolUse MUST trigger needsToolSpecRefresh");
+    reg.releaseInflight(p2.key, p2.threadId);
+
+    // 7. [P1]: StreamFilter inline backtick spans, double <tool_call> instant recovery, and json-repair O(n) nested array cap
+    const sfInline = new StreamingToolCallFilter(new Set(["read"]));
+    const inlineRes = sfInline.feedIncremental('Example: `<function_calls><invoke name="Read"><parameter name="file_path">a.ts</parameter></invoke></function_calls>` done.');
+    const inlineFlush = sfInline.flushIncremental();
+    const inlineCalls = [...inlineRes.events, ...inlineFlush.events].filter((e) => e.kind === "tool_call_end");
+    const inlineText = inlineRes.text + inlineFlush.remainingText;
+    assert.equal(inlineCalls.length, 0, "inline backticked <function_calls> must NOT hijack as a tool call");
+    assert.ok(inlineText.includes("<function_calls>"), "inline backticked example must emit verbatim");
+
+    const sfDouble = new StreamingToolCallFilter(new Set(["read"]));
+    const dblRes = sfDouble.feedIncremental('<tool_call>literal outer text <tool_call>{"name":"Read","arguments":{"file_path":"ok.ts"}}</tool_call>');
+    const dblCalls = dblRes.events.filter((e) => e.kind === "tool_call_end");
+    assert.equal(dblCalls.length, 1, "double <tool_call> MUST recover immediately without stalling until EOF");
+    assert.equal(dblCalls[0].call.argsObject.file_path, "ok.ts");
+
+    const hugeNestedTail = `}, "z":"${"x".repeat(2000)}`;
+    const tRepair0 = performance.now();
+    const rep = classifyJsonStringQuoteLookahead(hugeNestedTail, {
+      expectingKey: false,
+      topBracket: "[",
+      bracketStack: ["{", "{", "["],
+      isEndOfStream: false,
+    });
+    assert.ok(performance.now() - tRepair0 < 20, "json-repair nested array lookahead must stay fast");
+    assert.notEqual(rep, "need_more", "json-repair must cap need_more wait at 1536 chars");
+
+    // 8. [P1]: KeyPool dedupeImportedOAuthSlots does NOT self-count newSlot & preserves real email label over placeholder
+    const tmpPool = mkdtempSync(path.join(os.tmpdir(), "q2a-r5-pool-"));
+    try {
+      const kpCfg = loadConfigFromEnv({ DATA_DIR: tmpPool, QUICK_TOKENS: "" });
+      const kp = new UpstreamKeyPool(kpCfg);
+      const tokOld = serializeOAuthCredential({
+        clientId: "cid-dedupe",
+        clientSecret: "sec",
+        refreshToken: "rt-old",
+        accessToken: "at-old",
+        expiresAt: Date.now() + 3_600_000,
+        wsHost: "chat.us-east-1.quick.aws.com",
+        region: "us-east-1",
+        issuerUrl: "https://oidc.us-east-1.amazonaws.com",
+        email: "alice@example.com",
+      });
+      const r1 = kp.addOrUpdateKey(tokOld, true, "alice@example.com");
+      const tokNew = serializeOAuthCredential({
+        clientId: "cid-dedupe",
+        clientSecret: "sec",
+        refreshToken: "rt-new",
+        accessToken: "at-new",
+        expiresAt: Date.now() + 3_600_000,
+        wsHost: "chat.us-east-1.quick.aws.com",
+        region: "us-east-1",
+        issuerUrl: "https://oidc.us-east-1.amazonaws.com",
+        email: "alice@example.com",
+        accountId: "123456789012",
+      });
+      const r2 = kp.addOrUpdateKey(tokNew, true, "Account #1");
+      assert.equal(r2.replaced, true, "re-importing same member with newly discovered accountId MUST replace existing unscoped slot");
+      assert.equal(r2.previousSlotId, r1.slot.slotId, "replaced slot must link back to previousSlotId");
+      assert.equal(kp.statusSnapshot().filter((s) => s.authType === "oauth").length, 1, "OAuth slots must remain deduplicated to 1 slot");
+      assert.equal(r2.slot.label, "alice@example.com", "placeholder label 'Account #1' MUST NOT overwrite real email label");
+      kp.dispose();
+    } finally {
+      rmSync(tmpPool, { recursive: true, force: true });
+    }
+
+    // 9. [P1]: End-to-end HTTP + Mock WS: DISABLED_MODELS=quick-smart-think locks effort=off WITHOUT thinking field AND quick-smart-off + thinking:enabled returns 200 (never 403), plus CJK 3x TTFT flushes before 220 Chinese chars
+    const sendCloud = (ws: InstanceType<typeof WebSocket>, frame: Record<string, unknown>) => {
+      const b64 = Buffer.from(JSON.stringify(frame), "utf8").toString("base64");
+      const payload = Buffer.from(JSON.stringify({ payload: b64 }), "utf8");
+      ws.send(
+        encodeEventStream(
+          { ":event-type": "rawOutputEvent", ":content-type": "application/json", ":message-type": "event" },
+          payload,
+        ),
+      );
+    };
+    let r5Scenario = "";
+    const observedEfforts: string[] = [];
+    const wss = new WebSocketServer({ port: 0, host: "127.0.0.1" });
+    await new Promise<void>((r) => wss.once("listening", () => r()));
+    const wsPort = (wss.address() as { port: number }).port;
+    wss.on("connection", (ws) => {
+      sendCloud(ws, { type: "connected", payload: { user: { email: "r5@example.com" } } });
+      ws.on("message", (raw) => {
+        const outer = JSON.parse(raw.toString("utf8")) as { payload?: { payload?: string } };
+        if (!outer.payload?.payload) return;
+        const inner = JSON.parse(Buffer.from(outer.payload.payload, "base64").toString("utf8")) as Record<string, unknown> & {
+          payload?: Record<string, unknown>;
+        };
+        const t = String(inner.type || "");
+        if (t === "ping" || t === "federate_status") return;
+        if (t === "session_connect") {
+          sendCloud(ws, { type: "session_established", payload: {} });
+          return;
+        }
+        if (t !== "user_message") return;
+        const tid = String(inner.payload?.thread_id || "");
+        observedEfforts.push(String(inner.payload?.thinking_effort || ""));
+        if (r5Scenario === "cjk_early_ttft") {
+          const zhChunk = "我先帮你梳理一下整个模块的架构设计思路，但是为了保证兼容性，我们需要分阶段推进。\n第一步是检查接口定义与类型约束，确保上游数据流清晰稳定。";
+          sendCloud(ws, { type: "text_delta", thread_id: tid, payload: { delta: zhChunk } });
+          setTimeout(() => {
+            if (ws.readyState === WebSocket.OPEN) {
+              sendCloud(ws, { type: "text_delta", thread_id: tid, payload: { delta: "第二步是运行单元测试。" } });
+              sendCloud(ws, { type: "message_complete", thread_id: tid, payload: {} });
+            }
+          }, 180);
+          return;
+        }
+        sendCloud(ws, { type: "text_delta", thread_id: tid, payload: { delta: "R5-OK" } });
+        sendCloud(ws, { type: "turn_usage", thread_id: tid, payload: { input_tokens: 10, output_tokens: 4 } });
+        sendCloud(ws, { type: "message_complete", thread_id: tid, payload: {} });
+      });
+    });
+
+    const tokR5 = serializeOAuthCredential({
+      clientId: "cid-r5",
+      clientSecret: "sec",
+      refreshToken: "rt-r5",
+      accessToken: "at-r5",
+      expiresAt: Date.now() + 3_600_000,
+      wsHost: "chat.us-east-1.quick.aws.com",
+      region: "us-east-1",
+      issuerUrl: "https://oidc.us-east-1.amazonaws.com",
+    });
+    const tmpR5 = mkdtempSync(path.join(os.tmpdir(), "q2a-r5-http-"));
+    const prevSmartLow = process.env.SMART_TOOLS_DEFAULT_LOW_EFFORT;
+    const cfgCjk = loadConfigFromEnv({ QUICK_TOKENS: tokR5, INCOGNITO: "true", AUTO_ENSURE_CODING_AGENT: "false" });
+    const engineCjk = new QuickExecutionEngine({
+      config: cfgCjk,
+      usageTracker: new UsageTracker(),
+      webSocketFactory: (url) => new WebSocket(`ws://127.0.0.1:${wsPort}${new URL(url).search}`),
+    });
+    const poolCjk = new UpstreamKeyPool(cfgCjk);
+    try {
+      // CJK early TTFT check: first text event MUST arrive BEFORE the 180ms tail chunk!
+      r5Scenario = "cjk_early_ttft";
+      const tCjk = parseAnthropicMessagesRequest(
+        {
+          model: "quick-balanced",
+          max_tokens: 256,
+          stream: true,
+          tools: [{ name: "Read", input_schema: { type: "object", properties: { file_path: { type: "string" } } } }],
+          messages: [{ role: "user", content: "讲一下架构" }],
+        },
+        {},
+      );
+      let firstTextAt = 0;
+      const tStart = performance.now();
+      for await (const ev of engineCjk.executeTurnWithPool(tCjk, poolCjk, () => {})) {
+        if (ev.type === "text" && !firstTextAt) firstTextAt = performance.now() - tStart;
+      }
+      assert.ok(firstTextAt > 0 && firstTextAt < 140, `CJK early TTFT must flush before tail arrives (got ${firstTextAt.toFixed(1)}ms)`);
+
+      // HTTP DISABLED_MODELS=quick-smart-think lock (without thinking field!) + quick-smart-off + thinking:enabled => 200
+      process.env.SMART_TOOLS_DEFAULT_LOW_EFFORT = "true";
+      r5Scenario = "http_model_lock";
+      observedEfforts.length = 0;
+      const gwR5 = createGatewayServer({
+        config: loadConfigFromEnv({
+          DATA_DIR: tmpR5,
+          QUICK_TOKENS: tokR5,
+          INCOGNITO: "true",
+          AUTO_ENSURE_CODING_AGENT: "false",
+          DISABLED_MODELS: "quick-smart-think",
+          GATEWAY_TOKEN: "sk-aq-r5master0123456789abcdef012345",
+          ADMIN_PASSWORD: "R5TestPassword123!",
+        }),
+      });
+      (gwR5.engine as unknown as { webSocketFactory?: (url: string) => InstanceType<typeof WebSocket> }).webSocketFactory =
+        (url) => new WebSocket(`ws://127.0.0.1:${wsPort}${new URL(url).search}`);
+      await new Promise<void>((r) => gwR5.server.listen(0, "127.0.0.1", () => r()));
+      try {
+        const httpPort = (gwR5.server.address() as net.AddressInfo).port;
+        // (a) quick-smart WITHOUT thinking field -> MUST stay effort=off even when SMART_TOOLS_DEFAULT_LOW_EFFORT=true!
+        const rNoThinkField = await fetch(`http://127.0.0.1:${httpPort}/v1/messages`, {
+          method: "POST",
+          headers: { "content-type": "application/json", "x-api-key": "sk-aq-r5master0123456789abcdef012345", "anthropic-version": "2023-06-01" },
+          body: JSON.stringify({
+            model: "quick-smart",
+            max_tokens: 256,
+            stream: false,
+            tools: [{ name: "Read", input_schema: { type: "object", properties: { file_path: { type: "string" } } } }],
+            messages: [{ role: "user", content: "No thinking field" }],
+          }),
+        });
+        assert.equal(rNoThinkField.status, 200);
+        assert.equal(rNoThinkField.headers.get("x-quick-effort"), "off");
+        assert.equal(observedEfforts[0], "off", "disabled quick-smart-think MUST prevent SMART_TOOLS_DEFAULT_LOW_EFFORT bypass when thinking field is omitted");
+
+        // (b) explicit quick-smart-off + thinking:enabled -> MUST return 200 (never spurious 403) and keep effort=off!
+        const rSmartOff = await fetch(`http://127.0.0.1:${httpPort}/v1/messages`, {
+          method: "POST",
+          headers: { "content-type": "application/json", "x-api-key": "sk-aq-r5master0123456789abcdef012345", "anthropic-version": "2023-06-01" },
+          body: JSON.stringify({
+            model: "quick-smart-off",
+            max_tokens: 256,
+            stream: false,
+            thinking: { type: "enabled", budget_tokens: 4096 },
+            messages: [{ role: "user", content: "Explicit smart-off" }],
+          }),
+        });
+        assert.equal(rSmartOff.status, 200, "explicit quick-smart-off with thinking:enabled must NOT be falsely rejected with 403");
+        assert.equal(rSmartOff.headers.get("x-quick-effort"), "off");
+        assert.equal(observedEfforts[1], "off");
+      } finally {
+        await gwR5.close();
+      }
+    } finally {
+      if (prevSmartLow === undefined) delete process.env.SMART_TOOLS_DEFAULT_LOW_EFFORT;
+      else process.env.SMART_TOOLS_DEFAULT_LOW_EFFORT = prevSmartLow;
+      rmSync(tmpR5, { recursive: true, force: true });
+      await engineCjk.disposeAll();
+      poolCjk.dispose();
       await new Promise<void>((r) => wss.close(() => r()));
     }
   });

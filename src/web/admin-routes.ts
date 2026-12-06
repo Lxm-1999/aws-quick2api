@@ -1417,7 +1417,6 @@ export async function tryHandleWebAdminRoute(
     }
     if (action === "recheck") {
       const preSnapMap = new Map(keyPool.statusSnapshot().map((s) => [s.slotId, s] as const));
-      const validIds: string[] = [];
       const probeIds: string[] = [];
       const preMaskedByProbeId = new Map<string, string>();
       const seenIds = new Set<string>();
@@ -1427,7 +1426,6 @@ export async function tryHandleWebAdminRoute(
         const pre = preSnapMap.get(resolved);
         if (!pre) continue;
         seenIds.add(resolved);
-        validIds.push(resolved);
         // Never probe or re-enable manually disabled slots (`!pre.enabled && !pre.autoDisabledKind`).
         if (pre.enabled || pre.autoDisabledKind) {
           probeIds.push(resolved);
@@ -1468,13 +1466,13 @@ export async function tryHandleWebAdminRoute(
         }
       }
       const snap = keyPool.statusSnapshot();
-      const resolvedSet = new Set(validIds.map((id) => keyPool.resolveSlotId(id)));
+      const resolvedSet = new Set(probeIds.map((id) => keyPool.resolveSlotId(id)));
       const checked = snap.filter((s) => resolvedSet.has(s.slotId));
       const okCount = checked.filter((s) => s.enabled && !s.lastSyncError).length;
       const failedCount = checked.length - okCount;
       sendJson(res, 200, {
         ok: true,
-        affected: validIds.length,
+        affected: probeIds.length,
         okCount,
         failedCount,
         reports,
@@ -1484,7 +1482,6 @@ export async function tryHandleWebAdminRoute(
       return true;
     }
     let affected = 0;
-    const enabledSlotIds: string[] = [];
     for (const id of ids) {
       try {
         const resolvedId = keyPool.resolveSlotId(id);
@@ -1493,16 +1490,12 @@ export async function tryHandleWebAdminRoute(
           engine.invalidateWarmSessionsForSlot(resolvedId);
         } else {
           keyPool.updateSlotMeta(resolvedId, { enabled: action === "enable" });
-          if (action === "enable") enabledSlotIds.push(resolvedId);
           if (action === "disable") engine.invalidateWarmSessionsForSlot(resolvedId);
         }
         affected += 1;
       } catch {
         // skip missing slotId
       }
-    }
-    if (action === "enable" && enabledSlotIds.length > 0) {
-      await ctx.syncKeyQuotas({ slotIds: enabledSlotIds, includeDisabled: false }).catch(() => undefined);
     }
     sendJson(res, 200, {
       ok: true,

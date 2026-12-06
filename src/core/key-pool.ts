@@ -292,6 +292,12 @@ function normalizeAccountIdForMatch(raw?: string): string | undefined {
   return v;
 }
 
+function isGenericPlaceholderLabel(raw?: string): boolean {
+  const v = String(raw || "").trim();
+  if (!v) return true;
+  return /^(?:AWS #[A-Za-z0-9]+|Account #\d+|OAuth #\d+|Key #\d+)$/i.test(v);
+}
+
 export class UpstreamKeyPool {
   private readonly slots: InternalKeySlot[] = [];
   private readonly accountGroups = new Set<string>();
@@ -2321,6 +2327,7 @@ export class UpstreamKeyPool {
     email?: string,
     wsHost?: string,
     issuerUrl?: string,
+    excludeSlotId?: string,
   ): InternalKeySlot[] {
     const normEmail = normalizeRealEmailForMatch(email);
     if (!normEmail) return [];
@@ -2329,6 +2336,7 @@ export class UpstreamKeyPool {
     const normIssuerUrl = issuerUrl?.trim().toLowerCase().replace(/\/+$/, "") || undefined;
     const rawEmailMatches = this.slots.flatMap((slot) => {
       if (slot.authType !== "oauth") return [];
+      if (excludeSlotId && slot.slotId === excludeSlotId) return [];
       const identity = this.extractOAuthAccountIdentity(slot);
       return identity.email === normEmail ? [{ slot, ...identity }] : [];
     });
@@ -2351,9 +2359,23 @@ export class UpstreamKeyPool {
     );
     const isSharedRegionalWsHost = !normWsHost || /^(?:chat|api)\.[a-z0-9-]+\.quick\.aws\.com$/i.test(normWsHost);
     if (normAccountId) {
-      if ([...allKnownAccountIds].some((id) => id !== normAccountId) || distinctWorkspaceScopes.size > 1) {
+      const hasConflictingAccountId = [...allKnownAccountIds].some((id) => id !== normAccountId);
+      if (hasConflictingAccountId) {
         // Same email exists in another workspace; require exact accountId match so ambiguous unscoped slots are never absorbed.
         return compatible.filter((m) => m.accountId === normAccountId).map((m) => m.slot);
+      }
+      if (distinctWorkspaceScopes.size > 1) {
+        // Zero conflicting accountIds: allow exact accountId matches plus older unscoped slots on the same wsHost|issuerUrl.
+        const targetHostScope = `${normWsHost || ""}|${normIssuerUrl || ""}`;
+        return compatible
+          .filter((m) => {
+            if (m.accountId === normAccountId) return true;
+            if (!m.accountId && (normWsHost || normIssuerUrl)) {
+              return `${m.wsHost || ""}|${m.issuerUrl || ""}` === targetHostScope;
+            }
+            return false;
+          })
+          .map((m) => m.slot);
       }
     } else if (
       allKnownAccountIds.size > 1 ||
@@ -2423,7 +2445,9 @@ export class UpstreamKeyPool {
         existing.lastSyncError = undefined;
         existing.cooldownUntil = 0;
         existing.connLimitCooldownUntil = 0;
-        if (label?.trim()) existing.label = label.trim();
+        if (label?.trim() && (!isGenericPlaceholderLabel(label) || isGenericPlaceholderLabel(existing.label))) {
+          existing.label = label.trim();
+        }
         if (proxyUrl !== undefined) existing.proxyUrl = validProxy;
         if (chatAgentId !== undefined) existing.chatAgentId = validChatAgentId;
         if (group !== undefined) existing.group = validGroup;
@@ -2481,7 +2505,9 @@ export class UpstreamKeyPool {
           existing.authPermanentlyRevoked = false;
           existing.authFailureCategory = undefined;
           this.lastAuthFailureBySlot.delete(existing.slotId);
-          if (label?.trim()) existing.label = label.trim();
+          if (label?.trim() && (!isGenericPlaceholderLabel(label) || isGenericPlaceholderLabel(existing.label))) {
+            existing.label = label.trim();
+          }
           if (proxyUrl !== undefined) existing.proxyUrl = validProxy;
           if (chatAgentId !== undefined) existing.chatAgentId = validChatAgentId;
           if (group !== undefined) existing.group = validGroup;
@@ -2579,6 +2605,7 @@ export class UpstreamKeyPool {
         newId.email,
         newId.wsHost,
         newId.issuerUrl,
+        newSlot.slotId,
       ).filter((s) => s.slotId !== newSlot.slotId && s.activeInflight === 0);
       const prevNewGroup = newSlot.group || "";
       const prevNewProxy = newSlot.proxyUrl || "";
@@ -2590,11 +2617,13 @@ export class UpstreamKeyPool {
         if (!newSlot.proxyUrl && oldSlot.proxyUrl) newSlot.proxyUrl = oldSlot.proxyUrl;
         if (!newSlot.chatAgentId && oldSlot.chatAgentId) newSlot.chatAgentId = oldSlot.chatAgentId;
         const trimmedNewLabel = newSlot.label?.trim() || "";
-        const isAutoPlaceholder =
-          !trimmedNewLabel ||
-          /^(?:AWS #\d{4}|Account #\d+)$/i.test(trimmedNewLabel) ||
+        const trimmedOldLabel = oldSlot.label?.trim() || "";
+        const newIsAutoPlaceholder =
+          isGenericPlaceholderLabel(trimmedNewLabel) ||
           (Boolean(newId.email) && normalizeRealEmailForMatch(trimmedNewLabel) === newId.email);
-        if (isAutoPlaceholder && oldSlot.label) newSlot.label = oldSlot.label;
+        if (newIsAutoPlaceholder && trimmedOldLabel && !isGenericPlaceholderLabel(trimmedOldLabel)) {
+          newSlot.label = trimmedOldLabel;
+        }
 
         const idx = this.slots.findIndex((s) => s.slotId === oldSlot.slotId);
         if (idx >= 0) {

@@ -37,10 +37,10 @@ export const BUILTIN_CLIENT_PROFILES: readonly ClientProfile[] = [
     label: "Claude Code / Agent SDK",
     personaPatterns: [
       "You are Claude Code\\b",
-      "Anthropic's official CLI\\b",
+      "\\b(?:You are|I am)\\b(?:\\s+(?:an?|the))?(?:[^\\n.!?]{0,40},\\s*|\\s+)Anthropic's official CLI\\b",
       "You are a Claude agent,\\s+built on Anthropic's",
     ],
-    brandPatterns: ["Claude Code", "Claude Agent SDK"],
+    brandPatterns: ["Claude Code", "Claude Agent SDK", "Anthropic's official CLI"],
     ruleFilePatterns: ["CLAUDE\\.md", "CLAUDE\\.local\\.md", "\\.claude\\/rules", "MEMORY\\.md"],
     structuralMarkers: [
       /\bbypassPermissions\b/,
@@ -54,8 +54,8 @@ export const BUILTIN_CLIENT_PROFILES: readonly ClientProfile[] = [
   {
     id: "codex-cli",
     label: "OpenAI Codex CLI",
-    personaPatterns: [`You are Codex${GENERIC_PERSONA_SUFFIX}`, "powered by GPT-5\\b"],
-    brandPatterns: ["Codex CLI"],
+    personaPatterns: [`You are Codex${GENERIC_PERSONA_SUFFIX}`],
+    brandPatterns: ["Codex CLI", "powered by GPT-5"],
     ruleFilePatterns: ["AGENTS\\.md", "AGENTS\\.override\\.md"],
     structuralMarkers: [/\bapply_patch\b/, /<environment_context>/i, /\bexec_command\b/, /\bwrite_stdin\b/],
   },

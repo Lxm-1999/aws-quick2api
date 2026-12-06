@@ -780,7 +780,12 @@ export const DASHBOARD_CLIENT_ACCOUNTS_SCRIPT = `    // ==================== COR
             btn.textContent = tr("复制第 1 步链接（识别账号）", "Copy Step 1 URL (Identify Account)");
           }, 2200);
         } else {
-          notify(tr("剪贴板复制失败，请检查浏览器权限。", "Clipboard copy failed. Check browser permissions."), true);
+          await uiPrompt({
+            title: tr("复制第 1 步识别链接", "Copy Step 1 Discovery URL"),
+            desc: tr("当前环境浏览器剪贴板受限（如局域网非 HTTPS），请直接复制下方链接并到已登录该账号的浏览器窗口打开：", "Browser clipboard is restricted (e.g. non-HTTPS LAN). Copy the URL below and open it in your signed-in browser:"),
+            value: currentDiscoveryUrl,
+            okText: tr("关闭", "Close")
+          });
         }
       };
     }
@@ -891,7 +896,12 @@ export const DASHBOARD_CLIENT_ACCOUNTS_SCRIPT = `    // ==================== COR
             btn.textContent = tr("复制授权链接（去点 Allow access）", "Copy Auth URL (Click Allow access)");
           }, 2200);
         } else {
-          notify(tr("剪贴板复制失败，请检查浏览器权限。", "Clipboard copy failed. Check browser permissions."), true);
+          await uiPrompt({
+            title: tr("复制 OAuth 授权链接", "Copy OAuth Auth URL"),
+            desc: tr("当前环境浏览器剪贴板受限（如局域网非 HTTPS），请直接复制下方链接并在同一个浏览器打开、点击 Allow access：", "Browser clipboard is restricted (e.g. non-HTTPS LAN). Copy the URL below, open it in the same browser, and click Allow access:"),
+            value: currentOAuthAuthUrl,
+            okText: tr("关闭", "Close")
+          });
         }
       };
     }

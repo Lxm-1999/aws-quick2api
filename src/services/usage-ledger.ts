@@ -277,15 +277,41 @@ export class UsageLedger {
     try {
       const data = JSON.parse(readFileSync(this.filePath, "utf8")) as { buckets?: Bucket[]; recent?: LedgerRecord[] };
       const cutoff = Math.floor(Date.now() / HOUR) - RETENTION_HOURS;
+      let scrubbedIpOnLoad = false;
       for (const b of data.buckets ?? []) {
+        const rawIp = b.ip || UNKNOWN;
+        if (!this.recordIp && rawIp !== UNKNOWN) scrubbedIpOnLoad = true;
         if (typeof b.hour !== "number" || b.hour < cutoff) continue;
-        const ip = this.recordIp ? b.ip || UNKNOWN : UNKNOWN;
-        this.buckets.set(`${b.hour}|${b.model}|${b.routedModel || ""}|${b.key}|${ip}|${b.account}`, { ...zero(), ...b, ip });
+        const ip = this.recordIp ? rawIp : UNKNOWN;
+        const normalized: Bucket = {
+          ...zero(),
+          ...b,
+          ip,
+          requests: Number.isFinite(b.requests) ? b.requests : 0,
+          errors: Number.isFinite(b.errors) ? b.errors : 0,
+          inputTokens: Number.isFinite(b.inputTokens) ? b.inputTokens : 0,
+          cacheReadTokens: Number.isFinite(b.cacheReadTokens) ? b.cacheReadTokens : 0,
+          outputTokens: Number.isFinite(b.outputTokens) ? b.outputTokens : 0,
+        };
+        const key = `${b.hour}|${b.model}|${b.routedModel || ""}|${b.key}|${ip}|${b.account}`;
+        const existing = this.buckets.get(key);
+        if (existing) {
+          add(existing, normalized);
+        } else {
+          this.buckets.set(key, normalized);
+        }
       }
-      this.recent = (data.recent ?? []).slice(0, RECENT_LIMIT).map((r) => ({
-        ...r,
-        ip: this.recordIp ? r.ip || UNKNOWN : UNKNOWN,
-      }));
+      this.recent = (data.recent ?? []).slice(0, RECENT_LIMIT).map((r) => {
+        const rawIp = r.ip || UNKNOWN;
+        if (!this.recordIp && rawIp !== UNKNOWN) scrubbedIpOnLoad = true;
+        return {
+          ...r,
+          ip: this.recordIp ? rawIp : UNKNOWN,
+        };
+      });
+      if (scrubbedIpOnLoad) {
+        this.markDirty();
+      }
     } catch {
       // A corrupt ledger must never block startup; start empty.
     }

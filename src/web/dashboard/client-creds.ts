@@ -1196,10 +1196,18 @@ export const DASHBOARD_CLIENT_CREDS_SCRIPT = `    const selectedCredIds = new Se
         if (activeCredBatch) return;
         const filterActive = isCredFilterActive();
         const scopeSlots = filterActive ? getFilteredCreds() : poolSlotsCache;
-        const abnormalIds = scopeSlots.filter((s) => !s.enabled || s.lastSyncError || s.cooldownRemainingMs > 0).map((s) => s.slotId);
+        const isRecheckable = (s) => {
+          if (!s.enabled && !s.autoDisabledKind) return false;
+          if (classifySlotStatus(s) === "account_suspended") return false;
+          return true;
+        };
+        const recheckableSlots = scopeSlots.filter(isRecheckable);
+        const abnormalIds = recheckableSlots
+          .filter((s) => !s.enabled || s.lastSyncError || s.cooldownRemainingMs > 0)
+          .map((s) => s.slotId);
         const rawIds = selectedCredIds.size > 0
           ? [...selectedCredIds]
-          : (abnormalIds.length ? abnormalIds : scopeSlots.map((s) => s.slotId));
+          : (abnormalIds.length ? abnormalIds : recheckableSlots.map((s) => s.slotId));
         const ids = sortTargetIdsByVisualOrder(rawIds);
         if (!ids.length) {
           return notify(filterActive ? tr("当前筛选结果为空，没有可检测的凭证。", "No matching credentials to check.") : tr("当前没有可检测的凭证。", "No credentials to check."), true);

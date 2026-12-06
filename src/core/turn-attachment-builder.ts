@@ -369,8 +369,8 @@ export async function buildPromptAndAttachmentsForTurn(
         const fileName = `conversation_context_${threadId.slice(0, 8)}${suffix}.txt`;
         const promptBytes = Buffer.from(predictedCombined, "utf8");
         const uploadTimeoutSignal = turn.signal
-          ? AbortSignal.any([turn.signal, AbortSignal.timeout(65_000)])
-          : AbortSignal.timeout(65_000);
+          ? AbortSignal.any([turn.signal, AbortSignal.timeout(105_000)])
+          : AbortSignal.timeout(105_000);
         const doTextUpload = () =>
           isOAuthAccount && oauthCred
             ? uploadOAuthTextAttachment(oauthCred, threadId, fileName, predictedCombined, effectiveProxy, uploadTimeoutSignal)
@@ -493,8 +493,8 @@ export async function finalizePromptChunksAndOutOfBandText(params: {
       })
     ) {
       const uploadTimeoutSignal = turn.signal
-        ? AbortSignal.any([turn.signal, AbortSignal.timeout(65_000)])
-        : AbortSignal.timeout(65_000);
+        ? AbortSignal.any([turn.signal, AbortSignal.timeout(105_000)])
+        : AbortSignal.timeout(105_000);
       try {
         const suffix = isWarmIncremental ? `_${crypto.randomUUID().slice(0, 4)}` : "";
         const fileName = `conversation_context_${threadId.slice(0, 8)}${suffix}.txt`;

@@ -136,12 +136,14 @@ export const DASHBOARD_CLIENT_SETTINGS_SCRIPT = `    function setRoutingAutoSave
     }
     if ($("cfgTaskLaneToolSpecEvery")) {
       $("cfgTaskLaneToolSpecEvery").onchange = async () => {
+        if (typeof window.__syncPromptUiState === "function") window.__syncPromptUiState();
         await saveRoutingSettingsNow(tr("长对话工具防漂移周期已自动保存。", "Long-thread tool refresh interval saved."));
         if (typeof refreshPromptInspectorIfOpen === "function") void refreshPromptInspectorIfOpen();
       };
     }
     if ($("cfgProactiveWorkspaceTools")) {
       $("cfgProactiveWorkspaceTools").onchange = async () => {
+        if (typeof window.__syncPromptUiState === "function") window.__syncPromptUiState();
         await saveRoutingSettingsNow(
           $("cfgProactiveWorkspaceTools").checked
             ? tr("已开启工作区工具主动行动力提示。", "Proactive workspace tool lookup enabled.")

@@ -295,6 +295,9 @@ function serializeMassiveMcpHybrid(
   // Keep active/already-loaded MCP tools (`deferLoading !== true`) ahead of deferred tools so
   // budget truncation never drops active tools before deferred ones.
   mcpTools.sort((a, b) => Number(a.deferLoading === true) - Number(b.deferLoading === true));
+  const hasDeferredTools = tools.some((t) => t.deferLoading === true);
+  const isActiveTypedMcpTool = (t: NormalizedTool): boolean =>
+    t.deferLoading === false || (hasDeferredTools && t.deferLoading !== true);
 
   const coreSpecs = coreTools.map((t) => ({
     name: wireNameOf(t),
@@ -329,7 +332,7 @@ function serializeMassiveMcpHybrid(
             });
     let typedMcpLeft = maxTypedActiveMcp;
     const mcpPayload = mcpSlice.map((t) => {
-      if (t.deferLoading === false && typedMcpLeft > 0) {
+      if (isActiveTypedMcpTool(t) && typedMcpLeft > 0) {
         typedMcpLeft -= 1;
         return {
           name: wireNameOf(t),
@@ -343,7 +346,7 @@ function serializeMassiveMcpHybrid(
     return JSON.stringify([...corePayload, ...mcpPayload]);
   };
 
-  const activeMcpCap = Math.min(16, mcpTools.filter((t) => t.deferLoading === false).length);
+  const activeMcpCap = Math.min(16, mcpTools.filter(isActiveTypedMcpTool).length);
   const fitBestTypedActiveMcp = (
     mcpSlice: readonly NormalizedTool[],
     coreMode: "flat" | "skeleton" | "ultra",
@@ -544,67 +547,71 @@ function serializeCompactedToolSchemas(
     return cached;
   }
 
-  const compactSpecs = tools.map((t) => ({
-    name: wireNameOf(t),
-    ...(t.description ? { description: trimText(t.description, 200) } : {}),
-    parameters: compactJsonSchema(t.inputSchema, 100),
-  }));
-  serialized = JSON.stringify(compactSpecs);
-
-  if (utf8ByteLengthExceeds(serialized, 20_000) || exceedsLiveWireBudget(serialized)) {
-    // Tier 3 (25-40 tools or large system prompt): preserve concise descriptions on required parameters so complex MCP tools stay callable.
-    const requiredOnlySpecs = tools.map((t) => ({
-      name: wireNameOf(t),
-      ...(t.description ? { description: trimText(t.description, 100) } : {}),
-      parameters: compactJsonSchema(t.inputSchema, 0, 0, 48),
-    }));
-    serialized = JSON.stringify(requiredOnlySpecs);
-  }
-  if (utf8ByteLengthExceeds(serialized, 26_000) || exceedsLiveWireBudget(serialized)) {
-    // Tier 4 (40-60+ MCP/orchestration tools): strip all parameter descriptions so `custom_prompt` keeps headroom
-    // for the client's system prompt inside the single-frame 44KB budget (avoiding slow 2-chunk splitting).
-    const minimalSpecs = tools.map((t) => ({
-      name: wireNameOf(t),
-      ...(t.description ? { description: trimText(t.description, 72) } : {}),
-      parameters: compactJsonSchema(t.inputSchema, 0),
-    }));
-    serialized = JSON.stringify(minimalSpecs);
-  }
-  if (utf8ByteLengthExceeds(serialized, 30_000) || exceedsLiveWireBudget(serialized)) {
-    // Tier 5 (60-80 oversized schemas): ultra-compact tool descriptions so schema + system prompt stay single-frame.
-    const ultraSpecs = tools.map((t) => ({
-      name: wireNameOf(t),
-      ...(t.description ? { description: trimText(t.description, 40) } : {}),
-      parameters: compactJsonSchema(t.inputSchema, 0),
-    }));
-    serialized = JSON.stringify(ultraSpecs);
-  }
-  if (
-    (tools.length >= 85 && utf8ByteLengthExceeds(serialized, 20_000)) ||
-    utf8ByteLengthExceeds(serialized, 26_000) ||
-    exceedsLiveWireBudget(serialized)
-  ) {
-    // Tier 6 (85-150+ heavy MCP toolsets, e.g. Claude Desktop `claude-desktop-3p` with 115 `mcp__ccd_*` tools):
-    // note every `"` inside `serialized` doubles to `\"` on the JSON wire (`jsonStringUtf8Bytes`), so omit prose
-    // descriptions and flatten top-level property schemas (~17KB wire JSON) to leave >=26KB room in `custom_prompt`.
-    const flatSpecs = tools.map((t) => ({
-      name: wireNameOf(t),
-      parameters: compactJsonSchemaFlatTypes(t.inputSchema),
-    }));
-    serialized = JSON.stringify(flatSpecs);
-  }
-  if (utf8ByteLengthExceeds(serialized, 28_000) || exceedsLiveWireBudget(serialized)) {
-    // Tier 7 (145-185 extreme MCP toolsets): keep tool name, required array, and concise property key map
-    // so `Schemas` JSON stays strictly valid and inside `custom_prompt` single-frame budget.
-    const skeletonSpecs = tools.map((t) => ({
-      name: wireNameOf(t),
-      parameters: compactJsonSchemaSkeleton(t.inputSchema),
-    }));
-    serialized = JSON.stringify(skeletonSpecs);
-  }
   const hasAnyMcp = tools.some((t) => !isNonMcpCoreTool(t));
+  const isMassiveMcpHybrid = tools.length >= CORE_MCP_HYBRID_TRIGGER_TOOLS && hasAnyMcp;
+
+  if (!isMassiveMcpHybrid) {
+    const compactSpecs = tools.map((t) => ({
+      name: wireNameOf(t),
+      ...(t.description ? { description: trimText(t.description, 200) } : {}),
+      parameters: compactJsonSchema(t.inputSchema, 100),
+    }));
+    serialized = JSON.stringify(compactSpecs);
+
+    if (utf8ByteLengthExceeds(serialized, 20_000) || exceedsLiveWireBudget(serialized)) {
+      // Tier 3 (25-40 tools or large system prompt): preserve concise descriptions on required parameters so complex MCP tools stay callable.
+      const requiredOnlySpecs = tools.map((t) => ({
+        name: wireNameOf(t),
+        ...(t.description ? { description: trimText(t.description, 100) } : {}),
+        parameters: compactJsonSchema(t.inputSchema, 0, 0, 48),
+      }));
+      serialized = JSON.stringify(requiredOnlySpecs);
+    }
+    if (utf8ByteLengthExceeds(serialized, 26_000) || exceedsLiveWireBudget(serialized)) {
+      // Tier 4 (40-60+ MCP/orchestration tools): strip all parameter descriptions so `custom_prompt` keeps headroom
+      // for the client's system prompt inside the single-frame 44KB budget (avoiding slow 2-chunk splitting).
+      const minimalSpecs = tools.map((t) => ({
+        name: wireNameOf(t),
+        ...(t.description ? { description: trimText(t.description, 72) } : {}),
+        parameters: compactJsonSchema(t.inputSchema, 0),
+      }));
+      serialized = JSON.stringify(minimalSpecs);
+    }
+    if (utf8ByteLengthExceeds(serialized, 30_000) || exceedsLiveWireBudget(serialized)) {
+      // Tier 5 (60-80 oversized schemas): ultra-compact tool descriptions so schema + system prompt stay single-frame.
+      const ultraSpecs = tools.map((t) => ({
+        name: wireNameOf(t),
+        ...(t.description ? { description: trimText(t.description, 40) } : {}),
+        parameters: compactJsonSchema(t.inputSchema, 0),
+      }));
+      serialized = JSON.stringify(ultraSpecs);
+    }
+    if (
+      (tools.length >= 85 && utf8ByteLengthExceeds(serialized, 20_000)) ||
+      utf8ByteLengthExceeds(serialized, 26_000) ||
+      exceedsLiveWireBudget(serialized)
+    ) {
+      // Tier 6 (85-150+ heavy MCP toolsets, e.g. Claude Desktop `claude-desktop-3p` with 115 `mcp__ccd_*` tools):
+      // note every `"` inside `serialized` doubles to `\"` on the JSON wire (`jsonStringUtf8Bytes`), so omit prose
+      // descriptions and flatten top-level property schemas (~17KB wire JSON) to leave >=26KB room in `custom_prompt`.
+      const flatSpecs = tools.map((t) => ({
+        name: wireNameOf(t),
+        parameters: compactJsonSchemaFlatTypes(t.inputSchema),
+      }));
+      serialized = JSON.stringify(flatSpecs);
+    }
+    if (utf8ByteLengthExceeds(serialized, 28_000) || exceedsLiveWireBudget(serialized)) {
+      // Tier 7 (145-185 extreme MCP toolsets): keep tool name, required array, and concise property key map
+      // so `Schemas` JSON stays strictly valid and inside `custom_prompt` single-frame budget.
+      const skeletonSpecs = tools.map((t) => ({
+        name: wireNameOf(t),
+        parameters: compactJsonSchemaSkeleton(t.inputSchema),
+      }));
+      serialized = JSON.stringify(skeletonSpecs);
+    }
+  }
   if (
-    (tools.length >= CORE_MCP_HYBRID_TRIGGER_TOOLS && hasAnyMcp) ||
+    isMassiveMcpHybrid ||
     utf8ByteLengthExceeds(serialized, 30_000) ||
     exceedsLiveWireBudget(serialized)
   ) {
@@ -613,7 +620,7 @@ function serializeCompactedToolSchemas(
     // and pack MCP tools into ultra-dense `"name(req1,req2)"` signatures strictly under the live wire budget
     // (capped at the 22KB soft ceiling) to avoid repetitive JSON bloat that triggers Bedrock `BUILT_IN` HTTP 400.
     const hybridMaxWire = Math.max(4_096, Math.min(wireBudgetBytes, MASSIVE_MCP_WIRE_SOFT_CEILING));
-    if (tools.length >= CORE_MCP_HYBRID_TRIGGER_TOOLS && hasAnyMcp) {
+    if (isMassiveMcpHybrid) {
       const hybrid = serializeMassiveMcpHybrid(tools, wireNameOf, hybridMaxWire);
       serialized = hybrid.serialized;
       if (hybrid.truncated) {

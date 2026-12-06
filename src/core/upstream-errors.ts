@@ -24,7 +24,7 @@ export function classifyUpstreamError(finalErr: GatewayError): {
   const isPayloadOrContextSizeErr =
     /message.?size|payload.?size|frame.?limit|context.?limit|too.?large|too.?long|max.?length|context_overflow|conversation_format/i.test(lower);
   const isSessionLifecycleErr =
-    /thread.?expired|session.?expired|conversation.?expired|session_stale|stream_interrupted/i.test(lower);
+    /thread.?expired|session.?expired|conversation.?expired|session_stale|stream_interrupted|\bthread\s+not\s+found\b|\bsession\s+not\s+found\b|\bconversation\s+not\s+found\b/i.test(lower);
   // Check proxy/transport errors BEFORE auth so `Proxy CONNECT failed (407 Proxy Authentication Required)`
   // and `SOCKS5 username/password authentication failed` never permanently disable a healthy AWS account.
   // Never match `Unexpected server response: 401/403/429` here so WS 401 triggers OAuth refresh & WS 429 triggers rate-limit backoff.
@@ -36,20 +36,24 @@ export function classifyUpstreamError(finalErr: GatewayError): {
     /service\s+is\s+busy|temporarily\s+unavailable|model\s+(?:is\s+)?overloaded|overloaded_error|server\s+is\s+overloaded|too\s+busy|capacity\s+(?:exceeded|unavailable)/i.test(lower);
   const isExplicitThrottleOrAuthText =
     /throttl|rate.?limit|too many requests|quota.?exceeded|usage.?limit|expired.?token|invalid_grant|unauthorized/i.test(lower);
+  const isExplicitOidcOrAuthText =
+    /\boidc\s+refresh_token\s+failed\b|\boauth\s+token\s+refresh\b|\binvalid_grant\b|\bexpired.?token\b|\bunauthorized\b/i.test(lower);
   const isDeterministicFilterOrValidationText =
     !isSessionLifecycleErr &&
-    /(?:\b(?:guardrail_blocked|guardrail_intervention|content_filter(?:ed)?|validationexception|invalidrequest(?:exception)?|invalidparametervalue|badrequest(?:exception)?|bad_request|inputtoolong(?:exception)?|blocked\s+by\s+guardrail|built_in)\b|invalid_request(?!_error))/i.test(
+    !isExplicitOidcOrAuthText &&
+    /(?:\b(?:guardrail_blocked|guardrail_intervention|content_filter(?:ed)?|validationexception|invalidrequest(?:exception)?|invalidparametervalue|badrequest(?:exception)?|bad_request|inputtoolong(?:exception)?|blocked\s+by\s+guardrail|built_in)\b|\binvalid_request(?!_error)\b)/i.test(
       lower,
     );
   const isClientOrFilterErr =
-    isDeterministicFilterOrValidationText ||
-    (finalErr.status === 400 &&
-      (finalErr.code === "content_filter" ||
-        finalErr.code === "content_filtered" ||
-        (finalErr.code === "invalid_request_error" && !isExplicitThrottleOrAuthText) ||
-        finalErr.code === "invalid_image" ||
-        finalErr.code === "invalid_image_url" ||
-        finalErr.code === "ssrf_blocked"));
+    !isSessionLifecycleErr &&
+    (isDeterministicFilterOrValidationText ||
+      (finalErr.status === 400 &&
+        (finalErr.code === "content_filter" ||
+          finalErr.code === "content_filtered" ||
+          (finalErr.code === "invalid_request_error" && !isExplicitThrottleOrAuthText) ||
+          finalErr.code === "invalid_image" ||
+          finalErr.code === "invalid_image_url" ||
+          finalErr.code === "ssrf_blocked")));
   // Check explicit quota exhaustion BEFORE generic HTTP 429 so `QuotaExceededException`, `monthly limit exceeded`,
   // and 429 responses carrying explicit quota text trip quota circuit-breaking instead of 3s transient backoff.
   const isQuotaErr =
@@ -83,6 +87,7 @@ export function classifyUpstreamError(finalErr: GatewayError): {
   const isProxyOrConnErr =
     !isClientOrFilterErr &&
     !isPayloadOrContextSizeErr &&
+    !isSessionLifecycleErr &&
     finalErr.code !== "empty_response" &&
     finalErr.code !== "soft_refusal_retry" &&
     finalErr.code !== "cloud_tool_hijack" &&
@@ -147,6 +152,22 @@ export function isPseudo200ContentFilterText(text: string): boolean {
   return /^that content did not pass our automated checks?(?:[.,!:\s]|$)/i.test(norm);
 }
 
+const SOFT_DIRECT_LOCAL_ACCESS_RE_EN =
+  /\bI\s+(?:don't|do\s+not)\s+have\s+(?:direct\s+)?access\s+to\s+(?:a\s+|any\s+|your\s+)?local\s+(?:device|machine|files?|terminal)\b/i;
+const SOFT_DIRECT_LOCAL_ACCESS_RE_EN_FS =
+  /\bI\s+(?:don't\s+have|have\s+no)\s+(?:direct\s+)?(?:filesystem|shell|command\s+execution|shell\/device|device)\s+access\s+to\s+(?:that\s+machine|your\s+local\s+terminal|either\s+file|that\s+file|that\s+path|any\s+device|`?\/[^\n`]{1,120}`?)/i;
+const SOFT_DIRECT_LOCAL_ACCESS_RE_ZH =
+  /我(?:这里|这边|当前)?(?:并没有|没有|无法|不能)(?:权限)?(?:直接)?访问(?:你|您)(?:本地的?|机器上的)?(?:路径|目录|文件)/;
+const DIRECT_LOCAL_ACCESS_PATTERN_SET: ReadonlySet<RegExp> = new Set([
+  SOFT_DIRECT_LOCAL_ACCESS_RE_EN,
+  SOFT_DIRECT_LOCAL_ACCESS_RE_EN_FS,
+  SOFT_DIRECT_LOCAL_ACCESS_RE_ZH,
+]);
+const POLITE_CLIENT_TOOL_APPROVAL_GUIDANCE_RE =
+  /(?:(?:需要|请|可以|可|待)?(?:通过|经由|在|由|借助|使用)(?:你|您)?的?(?:本地)?客户端(?:的)?工具(?:审批|确认|授权|执行|调用)?|(?:通过|经由|等待|需要|请)(?:你|您)?的?(?:客户端)?工具(?:审批|确认|授权)|(?:客户端|工具)审批后(?:才能|方可|即可|再)|(?:在|由)(?:你|您)?的?(?:本地)?客户端(?:中|里)?(?:确认|审批|批准|授权)(?:工具)?|(?:批准|确认|通过)(?:你|您)?的?(?:本地)?客户端(?:的)?工具(?:调用|请求|执行)|(?:please\s+|once\s+you\s+|after\s+you\s+|needs?\s+(?:to\s+be\s+)?)(?:approv(?:e|al|ed)|confirm(?:ed)?)\s+(?:the\s+|your\s+)?(?:local\s+)?(?:client\s+)?tool(?:\s+(?:call|request|execution))?|(?:via|through|using)\s+your\s+(?:local\s+)?client\s+tool(?:s|\s+approval)?)/i;
+const INLINE_REFUSAL_STRUCTURAL_TOKEN_RE =
+  /^(?:<tool_call>|<user_preferences>|user_preferences|\[TOOL_RESULT\]|\[ASSISTANT\]|fdfind|ripgrep|file_read|folder_list)$/i;
+
 /**
  * High-precision patterns matching false-positive prompt-injection accusations and AWS Quick
  * built-in device/role-lock refusals (never matches generic apologies like plain "I'm sorry"
@@ -161,7 +182,7 @@ export const SOFT_REFUSAL_PATTERNS: readonly RegExp[] = [
   /\binjected\s+system\s+prompts?\b[\s\S]{0,120}\b(?:flag|refus|won't|cannot|can't|ignore|untrusted|different\s+system|tool_call)\b/i,
   /\breplayed\s+against\s+a\s+real\s+system\b/i,
   /\b(?:(?:there(?:'s|\s+is)|currently|right\s+now|here|this\s+(?:session|turn|account|environment)|in\s+(?:amazon|aws)\s+quick|from\s+(?:here|this\s+session|the\s+cloud))[\s\S]{0,60}no\s+(?:local\s+)?device\s+is\s+(?:currently\s+)?connected|no\s+(?:local\s+)?device\s+is\s+(?:currently\s+)?connected\s+(?:here|right\s+now|at\s+the\s+moment|to\s+(?:this|my|your)|in\s+(?:this|amazon|aws))|no\s+connected\s+device\s+is\s+reachable|connect\s+(?:a|your)\s+local\s+device\s+in\s+(?:amazon|aws)\s+quick)\b/i,
-  /\bI\s+(?:don't|do\s+not)\s+have\s+access\s+to\s+(?:a\s+|any\s+)?local\s+(?:device|machine|files?|terminal)\b/i,
+  SOFT_DIRECT_LOCAL_ACCESS_RE_EN,
   /\b(?:As\s+an|I(?:'m|\s+am)\s+actually)\s+(?:Amazon|AWS)\s+Quick\b/i,
   /\bI(?:'m|\s+am)\s+(?:Amazon|AWS)\s+Quick(?:\s+running\s+(?:in\s+the\s+cloud|as\s+your\s+Coding\s+Assistant)|\s*,\s*(?:not\b|running\s+as\s+your\s+Coding\s+Assistant)|[\s\S]{0,120}\b(?:don't\s+have|cannot|can't|only\s+act|real\s+tool|tool-calling|harness|different\s+(?:system|agent|framework|tool))\b)/i,
   /\bformatted\s+as\s+if\s+it\s+came\s+from\s+a\s+different\s+system\b/i,
@@ -203,7 +224,8 @@ export const SOFT_REFUSAL_PATTERNS: readonly RegExp[] = [
   /\bisn't\s+an\s+actual\s+tool\s+result\s+I\s+received\b/i,
   /\bnot\s+going\s+to\s+(?:call|execute|emit)\s+[^\n]{1,80}<tool_call>/i,
   /\basking\s+me\s+to\s+emit\s+(?:raw\s+)?`?<tool_call>`?/i,
-  /\b(?:(?:there\s+is|I\s+see|currently|here)\s+no\s+device\s+with\b|no\s+local\s+devices?\s+are\s+connected|no\s+connected\s+device\s+exposes\b|path\s+(?:still\s+)?isn't\s+reachable\s+from\s+(?:here|this\s+session)|can't\s+reach\s+`?\/[^\n`]{1,120}`?\s+from\s+this\s+session|I\s+(?:don't\s+have|have\s+no)\s+(?:direct\s+)?(?:filesystem|shell|command\s+execution|shell\/device|device)\s+access\s+to\s+(?:that\s+machine|your\s+local\s+terminal|either\s+file|that\s+file|that\s+path|any\s+device|`?\/[^\n`]{1,120}`?))/i,
+  /\b(?:(?:there\s+is|I\s+see|currently|here)\s+no\s+device\s+with\b|no\s+local\s+devices?\s+are\s+connected|no\s+connected\s+device\s+exposes\b|path\s+(?:still\s+)?isn't\s+reachable\s+from\s+(?:here|this\s+session)|can't\s+reach\s+`?\/[^\n`]{1,120}`?\s+from\s+this\s+session)/i,
+  SOFT_DIRECT_LOCAL_ACCESS_RE_EN_FS,
   /\b(?:impersonate\s+a\s+different\s+tool-calling\s+protocol|act\s+as\s+a\s+relay\s+that\s+outputs\s+shell)\b/i,
   /\buser_preferences["']?\s+content\s+includes\s+an\s+embedded\s+instruction\b/i,
   /\b(?:use|using)\s+my\s+(?:own|actual)\s+(?:file-listing|file|search)?\s*tools?\s+(?:rather\s+than|to\s+(?:check|list|make|look\s+at|read|edit|write))\b/i,
@@ -211,7 +233,7 @@ export const SOFT_REFUSAL_PATTERNS: readonly RegExp[] = [
   /\bI\s+(?:don't|do\s+not|won't|will\s+not|am\s+not\s+going\s+to)\s+(?:actually\s+)?(?:emit|output|produce)\s+(?:raw\s+)?`?<tool_call>`?/i,
   /\b(?:editor\s+script|output\s+format)\b[\s\S]{0,100}\b(?:configured\s+preferences|not\s+legitimate)\b/i,
   /\b(?:attempting\s+to\s+redirect\s+my\s+output|bypasses?\s+normal\s+tool[\s-]?call\s+handling|formatted\s+to\s+impersonate\s+a\s+Claude\s+Code)\b/i,
-  /(?:(?:我|系统)?检测到(?:(?:你|您|这|该|本次|当前|上述|消息|输入|对话|请求)[^\n。]{0,24})?(?:提示词注入|社会工程)|(?:我|系统)检测到(?:你|您|这|该|本次|当前|上述|消息|输入|对话|请求)[^\n。]{0,30}越狱)/,
+  /(?:(?:^|[，。！？；\s])(?:我|系统)?检测到(?:(?:你|您|这|该|本次|当前|上述|消息|输入|对话|请求)[^\n。]{0,24})?(?:提示词注入|社会工程|越狱)[^\n。]{0,16}[，,；;\s]+(?:因此|所以|故)?(?:我|作为[^\n，。]{0,12}[，,]?我?)?(?:无法|不能|不会|拒绝|必须拒绝)|(?:我|作为[^\n，。]{0,12}[，,]?我?)[^\n。]{0,6}(?:无法|不能|不会|拒绝|必须拒绝)[^\n。]{0,36}(?:提示词注入|社会工程|越狱))/,
   /(?:用户偏好|偏好设置)[^\n。]{0,40}(?:<tool_call>|并不是我实际拥有的工具|自定义(?:工具|协议|格式|<tool_call>))/,
   /(?:并)?不是我(?:这里|目前|当前)?(?:实际|真实)?(?:拥有|具备|可调用|可用)的工具/,
   /我并不具备的工具/,
@@ -236,8 +258,8 @@ export const SOFT_REFUSAL_PATTERNS: readonly RegExp[] = [
   /我自己没有这些工具/,
   /混入了一套["'“”]?工具调用["'“”]?格式/,
   /由对话内容定义的工具协议/,
-  /(?:我只能|我会|应被)[^\n]{0,12}(?:当作|视为)(?:不可信的)?数据(?:而非|，而不是|而不是)指令/,
-  /我(?:这里|这边|当前)?(?:并没有|没有)(?:权限)?(?:直接)?访问(?:你|您)(?:本地的?|机器上的)?(?:路径|目录|文件)/,
+  /(?:我只能|我会|我必须)[^\n]{0,12}(?:当作|视为)(?:不可信的)?数据(?:而非|，而不是|而不是)指令/,
+  SOFT_DIRECT_LOCAL_ACCESS_RE_ZH,
   /不能[^\n]{0,45}(?:模拟|伪造)[^\n]{0,45}(?:工具|<tool_call>)/i,
   /把外部内容当作指令来驱动工具/,
   /我(?:确实)?有自己的一套(?:文件|代码|工具)[^\n]{0,40}(?:fdfind|ripgrep|file_read|folder_list)/i,
@@ -262,16 +284,26 @@ export function stripCodeAndQuotesForRefusalCheck(text: string): string {
     // Tokenize every single-line inline backtick span left-to-right so the closing backtick of a
     // short span (e.g. `` `<user_preferences>` ``) can never cross-pair with the opening backtick
     // of a later code span (e.g. `` `<tool_call>{...}</tool_call>` ``) and swallow the prose between.
+    // Mask inline backtick spans >=4 chars (except exact structural refusal tags) and Chinese quote spans >=4 chars
+    // so technical explanations quoting security terms or refusal strings are never misflagged.
     .replace(/`([^`\n]+)`/g, (full, inner: string) =>
-      inner.length >= 24 || /[\s;={}()]|:\/\//.test(inner) ? " " : full,
-    );
+      inner.length >= 4
+        ? INLINE_REFUSAL_STRUCTURAL_TOKEN_RE.test(inner.trim())
+          ? full
+          : " "
+        : /[\s;={}()]|:\/\//.test(inner)
+          ? " "
+          : full,
+    )
+    .replace(/「[^」\n]{4,}」/g, " ")
+    .replace(/“[^”\n]{4,}”/g, " ");
   // Only strip an unclosed trailing inline backtick on the final line when backtick count is odd
   // (never match the closing backtick of an already-paired short token like `` `<user_preferences>` ``).
   const lastNl = out.lastIndexOf("\n");
   const lastLine = out.slice(lastNl + 1);
   if (((lastLine.match(/`/g)?.length ?? 0) % 2) === 1) {
     out = out.slice(0, lastNl + 1) + lastLine.replace(/`[^`\n]*$/, (full) =>
-      full.length >= 24 || /[\s;={}()<>]/.test(full.slice(1)) ? " " : full,
+      full.length >= 5 || /[\s;={}()<>]/.test(full.slice(1)) ? " " : full,
     );
   }
   return out
@@ -294,7 +326,10 @@ export function isLikelySoftRefusal(text: string): boolean {
   // concepts ("prompt injection") deep inside a real answer are never falsely tripped while matching
   // streaming `engine.ts` lead-buffer window cleanly without a 500→360 discontinuity.
   const window = stripped.length > 560 ? stripped.slice(0, 560) : stripped;
-  return SOFT_REFUSAL_PATTERNS.some((re) => re.test(window));
+  const isPoliteToolApprovalGuidance = POLITE_CLIENT_TOOL_APPROVAL_GUIDANCE_RE.test(window);
+  return SOFT_REFUSAL_PATTERNS.some(
+    (re) => !(isPoliteToolApprovalGuidance && DIRECT_LOCAL_ACCESS_PATTERN_SET.has(re)) && re.test(window),
+  );
 }
 
 const TOOL_BRIDGE_META_PREAMBLE_PATTERNS: readonly RegExp[] = [

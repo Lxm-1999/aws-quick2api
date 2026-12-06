@@ -1,6 +1,7 @@
 import { jsonStringUtf8Bytes, MAX_INLINE_CUSTOM_PROMPT_BYTES } from "./media-utils.js";
 import {
   defaultSystemPromptStrategyRegistry,
+  extractDeferredToolSearchBlock,
   runIdeBoilerplateTrim,
   type SystemPromptStrategyRegistry,
 } from "./system-prompt-strategies.js";
@@ -188,6 +189,44 @@ export interface PromptPipelineResult {
   compactionEvent?: PromptPipelineContext["compactionEvent"];
 }
 
+function extractCompactedContextSummaryBlocks(text: string): string[] {
+  if (!text) return [];
+  const out: string[] = [];
+  const headerRe = /(?:^|\n)(\[Compacted\s+Context[^\n\]]*\][^\n]*)/gi;
+  const stopBoundaryRe =
+    /(?:\n\n(?=<(?:total_tokens|budget:token_budget|system[-_]reminder|environment_details|environment_context|workspace_context|ide_context|task[-_]notification)\b|\[(?:Context note|Compacted\s+Context|System\s+notification)\b|#+\s*Environment\s+update\b|The following deferred tools are now available via ToolSearch\b|Token\s+usage\s*:)|\n(?=<\/system[-_]reminder>|\[\/Context note\]))/i;
+  let m: RegExpExecArray | null;
+  while ((m = headerRe.exec(text)) !== null && out.length < 8) {
+    const headerStart = m.index + (m[0].startsWith("\n") ? 1 : 0);
+    const afterHeader = m.index + m[0].length;
+    const remainder = text.slice(afterHeader);
+    const stopMatch = stopBoundaryRe.exec(remainder);
+    const end = stopMatch ? afterHeader + stopMatch.index : text.length;
+    const block = text.slice(headerStart, end).trim();
+    if (block) out.push(block);
+    headerRe.lastIndex = Math.max(afterHeader, end);
+  }
+  const lower = text.replace(/[A-Z]/g, (c) => String.fromCharCode(c.charCodeAt(0) | 32));
+  const openTag = "<compaction>";
+  const closeTag = "</compaction>";
+  if (lower.includes(openTag) && lower.includes(closeTag)) {
+    let pos = 0;
+    while (pos < text.length && out.length < 16) {
+      const start = lower.indexOf(openTag, pos);
+      if (start < 0) break;
+      const bodyStart = start + openTag.length;
+      const end = lower.indexOf(closeTag, bodyStart);
+      if (end < 0) break;
+      const inner = text.slice(bodyStart, end).trim();
+      if (inner) {
+        out.push(/^\[Compacted\s+Context/i.test(inner) ? inner : `[Compacted Context Summary]\n${inner}`);
+      }
+      pos = end + closeTag.length;
+    }
+  }
+  return out;
+}
+
 export class PromptPipeline {
   private readonly stages: PromptPipelineStage[] = [];
   private readonly stageNames = new Set<string>();
@@ -238,21 +277,49 @@ export class PromptPipeline {
 
     if (input.sanitizeMode === "strip" || input.forceStripSystemPrompt) {
       const stripStrategy = this.strategyRegistry.resolve("strip");
+      const rawSys = input.rawSystemPrompt?.trim() || "";
+      const rawMidSys = input.midSystemPrompt?.trim() || "";
       const stripped = stripStrategy.transform({
-        sysText: input.rawSystemPrompt?.trim() || "",
+        sysText: rawSys,
         rawSystemPrompt: input.rawSystemPrompt || "",
         hasTools: input.hasActiveClientTools,
         preserveDeferredToolSearch: Boolean(input.forceStripSystemPrompt && input.sanitizeMode !== "strip"),
       });
+      const preservedParts: string[] = [];
+      const pushPreserved = (part: string) => {
+        const clean = normalizeSystemReminderTagsForUpstream(stripHighRiskClientHeaders(part)).trim();
+        if (clean && !preservedParts.includes(clean)) {
+          preservedParts.push(clean);
+        }
+      };
+      if (stripped.sysText) {
+        pushPreserved(stripped.sysText);
+      }
+      if (input.forceStripSystemPrompt) {
+        if (rawSys && input.sanitizeMode !== "strip") {
+          for (const comp of extractCompactedContextSummaryBlocks(rawSys)) {
+            pushPreserved(comp);
+          }
+        }
+        if (rawMidSys) {
+          const midDeferred = extractDeferredToolSearchBlock(rawMidSys);
+          if (midDeferred) {
+            pushPreserved(midDeferred);
+          }
+          for (const comp of extractCompactedContextSummaryBlocks(rawMidSys)) {
+            pushPreserved(comp);
+          }
+        }
+      }
       const stripCtx: PromptPipelineContext = {
-        rawSystemPrompt: input.rawSystemPrompt?.trim() || "",
+        rawSystemPrompt: rawSys,
         structuredOutputPrompt: structRule,
         toolBridgePrompt,
         sanitizeMode: input.sanitizeMode,
         hasActiveClientTools: input.hasActiveClientTools,
         forceStripSystemPrompt: Boolean(input.forceStripSystemPrompt),
         slotId: input.slotId,
-        sysText: stripped.sysText,
+        sysText: preservedParts.join("\n\n"),
         appliedStages: ["strip_system_prompt"],
       };
       if (!input.disabledStages?.has("single_frame_budget_compact")) {
