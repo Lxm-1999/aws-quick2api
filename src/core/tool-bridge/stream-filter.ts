@@ -656,6 +656,7 @@ export class StreamingToolCallFilter {
             while (call.bracketStack.length > 0 && call.bracketStack[call.bracketStack.length - 1] === "[") {
               call.bracketStack.pop();
               call.expectingKeyStack.pop();
+              deltaOut += "]";
             }
             if (call.bracketStack.length > 0 && call.bracketStack[call.bracketStack.length - 1] === "{") {
               call.bracketStack.pop();
@@ -700,15 +701,22 @@ export class StreamingToolCallFilter {
       }
 
       if (this.mode === "post_args") {
+        const prevPostLen = this.blockBuf.length;
         this.blockBuf += input;
         input = "";
-        const lowerBuf = this.blockBuf.toLowerCase();
-        const closeIdx = lowerBuf.indexOf(closeLower);
-        const nextOpenIdx = lowerBuf.indexOf(openLower);
-        const nextXmlMatch = findNextXmlInvokeStart(this.blockBuf, 0);
-        const nextXmlIdx = nextXmlMatch ? nextXmlMatch.index : -1;
-        const nextFcIdxA = lowerBuf.indexOf("<function_calls>");
-        const nextFcIdxB = lowerBuf.indexOf("<antml:function_calls>");
+        const scanFrom = Math.max(0, prevPostLen - 96);
+        const tailBuf = scanFrom === 0 ? this.blockBuf : this.blockBuf.slice(scanFrom);
+        const tailLower = tailBuf.toLowerCase();
+        const relClose = tailLower.indexOf(closeLower);
+        const closeIdx = relClose === -1 ? -1 : scanFrom + relClose;
+        const relNextOpen = tailLower.indexOf(openLower);
+        const nextOpenIdx = relNextOpen === -1 ? -1 : scanFrom + relNextOpen;
+        const nextXmlMatch = findNextXmlInvokeStart(tailBuf, 0);
+        const nextXmlIdx = nextXmlMatch ? scanFrom + nextXmlMatch.index : -1;
+        const relFcA = tailLower.indexOf("<function_calls>");
+        const nextFcIdxA = relFcA === -1 ? -1 : scanFrom + relFcA;
+        const relFcB = tailLower.indexOf("<antml:function_calls>");
+        const nextFcIdxB = relFcB === -1 ? -1 : scanFrom + relFcB;
         let earliestXmlIdx = nextXmlIdx;
         for (const cand of [nextFcIdxA, nextFcIdxB]) {
           if (cand !== -1 && (earliestXmlIdx === -1 || cand < earliestXmlIdx)) earliestXmlIdx = cand;
@@ -925,10 +933,10 @@ export class StreamingToolCallFilter {
           }
         }
         // Recover cleanly when a model omitted `</tool_call>` before starting a second `<tool_call>`
-        // instead of buffering/deadlocking until EOF.
+        // instead of buffering/deadlocking until EOF. Only scan from index 0 when `<tool_call>` actually
+        // arrived in the newly appended window (strictly O(n) across chunk streams).
         const openScanStart = needFullScan ? 0 : Math.max(0, prevLen - (TOOL_CALL_OPEN.length - 1));
-        const mayHaveNestedOpen =
-          tailMayClose || this.blockBuf.slice(openScanStart).toLowerCase().includes(openLower);
+        const mayHaveNestedOpen = this.blockBuf.slice(openScanStart).toLowerCase().includes(openLower);
         if (mayHaveNestedOpen) {
           const balancedEnd = findBalancedJsonObjectEnd(this.blockBuf, 0);
           if (balancedEnd !== -1 && this.blockBuf.slice(balancedEnd).toLowerCase().includes(openLower)) {
@@ -1067,6 +1075,11 @@ export class StreamingToolCallFilter {
                 tail += rc;
               }
             } else if (rc === "}") {
+              while (call.bracketStack.length > 0 && call.bracketStack[call.bracketStack.length - 1] === "[") {
+                call.bracketStack.pop();
+                call.expectingKeyStack.pop();
+                tail += "]";
+              }
               if (call.bracketStack[call.bracketStack.length - 1] === "{") {
                 call.argsDepth = Math.max(0, call.argsDepth - 1);
                 call.bracketStack.pop();

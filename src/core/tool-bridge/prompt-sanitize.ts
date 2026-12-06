@@ -101,8 +101,15 @@ export function normalizeSystemReminderTagsForUpstream(input: string): string {
   const fence: FenceState = { char: null, len: 0, linePrefix: "" };
   let out = "";
   let pos = 0;
+  let cachedCloseIdx = -2; // -2 = uninitialized, -1 = none left in remainder
+  let cachedNextOpenIdx = -2;
   while (pos < input.length) {
-    const start = lower.indexOf(openTag, pos);
+    const start =
+      cachedNextOpenIdx >= pos
+        ? cachedNextOpenIdx
+        : cachedNextOpenIdx === -1
+          ? -1
+          : (cachedNextOpenIdx = lower.indexOf(openTag, pos));
     if (start < 0) {
       out += input.slice(pos);
       break;
@@ -111,6 +118,7 @@ export function normalizeSystemReminderTagsForUpstream(input: string): string {
     updateFenceStateForSegment(fence, segBefore);
     out += segBefore;
 
+    const afterOpenPos = start + openTag.length;
     const prevChar = start > 0 ? input[start - 1] : "";
     const inCodeOrQuote =
       isInsideOpenFence(fence) ||
@@ -119,29 +127,46 @@ export function normalizeSystemReminderTagsForUpstream(input: string): string {
       prevChar === '"' ||
       prevChar === "'";
     if (inCodeOrQuote) {
-      out += input.slice(start, start + openTag.length);
+      out += input.slice(start, afterOpenPos);
       updateFenceStateForSegment(fence, openTag);
-      pos = start + openTag.length;
+      pos = afterOpenPos;
+      if (cachedNextOpenIdx !== -1 && cachedNextOpenIdx < pos) {
+        cachedNextOpenIdx = lower.indexOf(openTag, pos);
+      }
       continue;
     }
 
-    const end = lower.indexOf(closeTag, start + openTag.length);
-    const nextOpen = lower.indexOf(openTag, start + openTag.length);
-    // If unclosed OR another `<system-reminder>` appears before `</system-reminder>`, leave literal tag untouched.
-    if (end < 0 || (nextOpen !== -1 && nextOpen < end)) {
-      out += input.slice(start, start + openTag.length);
+    if (cachedCloseIdx === -2 || (cachedCloseIdx !== -1 && cachedCloseIdx < afterOpenPos)) {
+      cachedCloseIdx = lower.indexOf(closeTag, afterOpenPos);
+    }
+    if (cachedNextOpenIdx !== -1 && cachedNextOpenIdx < afterOpenPos) {
+      cachedNextOpenIdx = lower.indexOf(openTag, afterOpenPos);
+    }
+    const end = cachedCloseIdx;
+    const nextOpen = cachedNextOpenIdx;
+    // If no closing `</system-reminder>` exists anywhere in the remainder, emit tail verbatim in O(1).
+    if (end < 0) {
+      out += input.slice(start);
+      break;
+    }
+    // If another `<system-reminder>` appears before `</system-reminder>`, leave outer literal tag untouched.
+    if (nextOpen !== -1 && nextOpen < end) {
+      out += input.slice(start, afterOpenPos);
       updateFenceStateForSegment(fence, openTag);
-      pos = start + openTag.length;
+      pos = afterOpenPos;
       continue;
     }
 
-    const rawInner = input.slice(start + openTag.length, end).trim();
+    const rawInner = input.slice(afterOpenPos, end).trim();
     const inner = sanitizeSystemReminderInnerForUpstream(rawInner);
     if (inner) {
       out += `[Context note]\n${inner}\n[/Context note]`;
     }
     fence.linePrefix = "";
     pos = end + closeTag.length;
+    if (cachedNextOpenIdx !== -1 && cachedNextOpenIdx < pos) {
+      cachedNextOpenIdx = lower.indexOf(openTag, pos);
+    }
   }
   return out.trim();
 }
@@ -378,7 +403,7 @@ export function sanitizeClientSystemPromptForQuick(systemPrompt: string, hasTool
       "",
     )
     .replace(
-      /\bYou are [A-Z][\w.-]{1,32},\s+(?:an?\s+)?(?:(?:powerful|helpful|expert|highly\s+skilled|skilled|capable|versatile|intelligent|advanced)\s+)*(?:(?:autonomous|agentic)(?:\s+(?:AI|coding|software|developer|interactive|pair[\s-]programming))*\s+(?:agent|assistant|CLI|IDE|tool|copilot|harness|engineer|programmer)|AI\s+(?:(?:coding|software|developer|interactive|pair[\s-]programming)\s+)+(?:agent|assistant|CLI|IDE|tool|copilot|harness|engineer|programmer)|AI\s+(?:agent|CLI|IDE|copilot|harness|engineer|programmer))\b(?:[^\n.]|\.(?=\d|[a-z0-9-]+\.[a-z]{2,}))*\.?[ \t]*/g,
+      /\bYou are [A-Z][\w.-]{1,32},\s+(?:an?\s+)?(?:(?:powerful|helpful|expert|highly\s+skilled|skilled|capable|versatile|intelligent|advanced)\s+)*(?:(?:autonomous|agentic)(?:\s+(?:coding|software|developer|interactive|pair[\s-]programming))+\s+(?:agent|assistant|CLI|IDE|tool|copilot|harness|engineer|programmer)|AI\s+(?:(?:coding|software|developer|interactive|pair[\s-]programming)\s+)+(?:agent|assistant|CLI|IDE|tool|copilot|harness|engineer|programmer)|AI\s+(?:CLI|IDE|copilot|harness))\b(?:[^\n.]|\.(?=\d|[a-z0-9-]+\.[a-z]{2,}))*\.?[ \t]*/g,
       "",
     )
     .replace(

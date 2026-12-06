@@ -24,11 +24,24 @@ export interface FenceState {
   linePrefix: string;
 }
 
+function capLinePrefix(line: string): string {
+  if (line.length <= 96) return line;
+  const head = line.slice(0, 64);
+  const restHasBacktick = line.indexOf("`", 64) !== -1;
+  const restHasNonSpace = /\S/.test(line.slice(64));
+  return `${head}${restHasBacktick ? "`" : restHasNonSpace ? "x" : ""}`;
+}
+
 export function updateFenceStateForSegment(state: FenceState, segment: string): void {
   if (!segment) return;
+  const nlIdx = segment.indexOf("\n");
+  if (nlIdx === -1) {
+    state.linePrefix = capLinePrefix(state.linePrefix + segment);
+    return;
+  }
   const combined = state.linePrefix + segment;
   const lines = combined.split("\n");
-  state.linePrefix = lines.pop() ?? "";
+  state.linePrefix = capLinePrefix(lines.pop() ?? "");
   for (const line of lines) {
     applyFenceLine(state, line);
   }

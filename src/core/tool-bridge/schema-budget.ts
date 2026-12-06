@@ -304,6 +304,7 @@ function serializeMassiveMcpHybrid(
     mcpSlice: readonly NormalizedTool[],
     coreMode: "flat" | "skeleton" | "ultra",
     bareDeferredMcp = false,
+    typedActiveMcp = false,
   ): string => {
     const corePayload =
       coreMode === "flat"
@@ -326,15 +327,43 @@ function serializeMassiveMcpHybrid(
                 : [];
               return req.length > 0 ? { name, required: req } : formatCompactMcpToolSig(name, t.inputSchema);
             });
-    const mcpPayload = mcpSlice.map((t) =>
-      bareDeferredMcp && t.deferLoading === true
+    let typedMcpLeft = typedActiveMcp ? 16 : 0;
+    const mcpPayload = mcpSlice.map((t) => {
+      if (t.deferLoading === false && typedMcpLeft > 0) {
+        typedMcpLeft -= 1;
+        return {
+          name: wireNameOf(t),
+          parameters: compactJsonSchemaFlatTypes(t.inputSchema),
+        };
+      }
+      return bareDeferredMcp && t.deferLoading === true
         ? wireNameOf(t)
-        : formatCompactMcpToolSig(wireNameOf(t), t.inputSchema),
-    );
+        : formatCompactMcpToolSig(wireNameOf(t), t.inputSchema);
+    });
     return JSON.stringify([...corePayload, ...mcpPayload]);
   };
 
+  const hasExplicitlyActivatedMcp = mcpTools.some((t) => t.deferLoading === false);
+  if (hasExplicitlyActivatedMcp) {
+    candidate_typed: {
+      const typedFlat = buildHybrid(mcpTools, "flat", false, true);
+      if (jsonStringUtf8Bytes(typedFlat) <= maxWireBytes) {
+        return { serialized: typedFlat, keptTools: tools.length, truncated: false };
+      }
+      const typedBareDeferred = buildHybrid(mcpTools, "flat", true, true);
+      if (jsonStringUtf8Bytes(typedBareDeferred) <= maxWireBytes) {
+        return { serialized: typedBareDeferred, keptTools: tools.length, truncated: false };
+      }
+      break candidate_typed;
+    }
+  }
+
   let candidate = buildHybrid(mcpTools, "flat");
+  if (jsonStringUtf8Bytes(candidate) <= maxWireBytes) {
+    return { serialized: candidate, keptTools: tools.length, truncated: false };
+  }
+  // Compress deferred MCP tools to bare names BEFORE downgrading core local workspace tools to untyped skeleton!
+  candidate = buildHybrid(mcpTools, "flat", true);
   if (jsonStringUtf8Bytes(candidate) <= maxWireBytes) {
     return { serialized: candidate, keptTools: tools.length, truncated: false };
   }
@@ -420,10 +449,13 @@ function serializeCompactedToolSchemas(
     return serialized;
   }
 
+  const deferMask = tools.some((t) => t.deferLoading !== undefined)
+    ? tools.map((t) => (t.deferLoading === true ? "d" : t.deferLoading === false ? "a" : "_")).join("")
+    : "";
   const hashKey = crypto
     .createHash("sha256")
     .update(serialized)
-    .update(`\0${budgetBucket}`)
+    .update(`\0${budgetBucket}\0${deferMask}`)
     .digest("hex");
   const cached = lruGet(toolSchemaHashCache, hashKey);
   if (cached !== undefined) {
@@ -707,8 +739,8 @@ export function buildToolBridgePrompt(
       (singleOnly ? ` ${SINGLE_TOOL_CALL_CONSTRAINT}` : "");
   } else if (toolChoice === "required") {
     choiceRule = singleOnly
-      ? `Active workflow mode: My automated parser expects one \`<tool_call>\` snippet from \`Schemas\` above on this turn (even if my message looks like a plain question or says no tools are needed, please route or record it through the closest schema above instead of replying in plain text). ${SINGLE_TOOL_CALL_CONSTRAINT}`
-      : "Active workflow mode: My automated parser expects at least one `<tool_call>` snippet from `Schemas` above on this turn (even if my message looks like a plain question or says no tools are needed, please route or record it through the closest schema above instead of replying in plain text).";
+      ? `Active workflow mode: My automated parser expects one \`<tool_call>\` snippet from \`Schemas\` above on this turn (selecting the closest matching schema above so my workflow receives structured parameters). ${SINGLE_TOOL_CALL_CONSTRAINT}`
+      : "Active workflow mode: My automated parser expects at least one `<tool_call>` snippet from `Schemas` above on this turn (selecting the closest matching schema above so my workflow receives structured parameters).";
   } else {
     choiceRule = singleOnly
       ? `When my request matches one of the schemas above, output the corresponding \`<tool_call>\` block directly with no preamble about cloud execution, local device access, or formatting preferences; otherwise reply in plain text. ${SINGLE_TOOL_CALL_CONSTRAINT}`

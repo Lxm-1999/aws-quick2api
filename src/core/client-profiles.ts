@@ -35,14 +35,18 @@ export const BUILTIN_CLIENT_PROFILES: readonly ClientProfile[] = [
   {
     id: "claude-code",
     label: "Claude Code / Agent SDK",
-    personaPatterns: ["You are Claude Code\\b", "Anthropic's official CLI\\b"],
+    personaPatterns: [
+      "You are Claude Code\\b",
+      "Anthropic's official CLI\\b",
+      "You are a Claude agent,\\s+built on Anthropic's",
+    ],
     brandPatterns: ["Claude Code", "Claude Agent SDK"],
     ruleFilePatterns: ["CLAUDE\\.md", "CLAUDE\\.local\\.md", "\\.claude\\/rules", "MEMORY\\.md"],
     structuralMarkers: [
       /\bbypassPermissions\b/,
       /\bdangerously-skip-permissions\b/,
       /\bToolSearch\b/,
-      /^Primary working directory:/im,
+      /^[ \t]*(?:[-*•][ \t]+)?Primary working directory:/im,
       /^#{1,3}\s*claudeMd\b/im,
       /\bTodoWrite\b/,
     ],
@@ -104,8 +108,8 @@ export const BUILTIN_CLIENT_PROFILES: readonly ClientProfile[] = [
   {
     id: "zcode",
     label: "ZCode",
-    personaPatterns: [`You are ZCode${GENERIC_PERSONA_SUFFIX}`],
-    brandPatterns: ["ZCode\\s+(?:IDE|CLI|Agent)"],
+    personaPatterns: [`You are ZCode${GENERIC_PERSONA_SUFFIX}`, "(?:你是|你作为|你的身份是)\\s*ZCode\\b"],
+    brandPatterns: ["ZCode\\s*(?:IDE|CLI|Agent|智能|编程|助手)"],
     ruleFilePatterns: ["AGENTS\\.md", "CLAUDE\\.md"],
   },
   {
@@ -135,7 +139,7 @@ export const BUILTIN_CLIENT_PROFILES: readonly ClientProfile[] = [
 ];
 
 const COMMON_IDE_CORROBORATORS: readonly RegExp[] = [
-  /^(?:Working directory|Current working directory|Primary working directory):/im,
+  /^[ \t]*(?:[-*•][ \t]+)?(?:Working directory|Current working directory|Primary working directory):/im,
   /^Instructions from:[ \t]*\S+/im,
   /^Contents of [^\n]{1,300}\b(?:CLAUDE|AGENTS|GEMINI|MEMORY|rules|copilot-instructions)/im,
   /^#{1,2}[ \t]+(?:Doing tasks|Using your tools|Output efficiency|Tone and style|Executing actions)[ \t]*$/im,
@@ -186,25 +190,29 @@ export class ClientProfileRegistry {
       const patterns: string[] = [];
       for (const p of this.profiles.values()) {
         for (const frag of p.personaPatterns ?? []) {
-          if (frag) patterns.push(frag);
+          if (!frag) continue;
+          // Only prepend `\b` when fragment starts with an ASCII word character so CJK personas (`你是 ZCode`) match cleanly.
+          patterns.push(/^[A-Za-z0-9_]/.test(frag) ? `\\b${frag}` : frag);
         }
       }
-      this.cachedPersonaRe = patterns.length > 0 ? new RegExp(`\\b(?:${patterns.join("|")})`, "i") : null;
+      this.cachedPersonaRe = patterns.length > 0 ? new RegExp(`(?:${patterns.join("|")})`, "i") : null;
     }
     return this.cachedPersonaRe;
   }
 
-  /** Strict whole-word brand regex (`\b(?:...)\b`) so `Kilo Codes` never matches `Kilo Code`. */
+  /** Strict whole-word brand regex (`\b...\b` on ASCII boundaries) so `Kilo Codes` never matches `Kilo Code`. */
   getBrandRegex(): RegExp {
     if (!this.cachedBrandRe) {
       const patterns: string[] = [];
       for (const p of this.profiles.values()) {
         for (const frag of p.brandPatterns) {
-          if (frag) patterns.push(frag);
+          if (!frag) continue;
+          const lead = /^[A-Za-z0-9_]/.test(frag) ? "\\b" : "";
+          const tail = /[A-Za-z0-9_]$/.test(frag) ? "\\b" : "";
+          patterns.push(`${lead}${frag}${tail}`);
         }
       }
-      this.cachedBrandRe =
-        patterns.length > 0 ? new RegExp(`\\b(?:${patterns.join("|")})\\b`, "i") : /(?!)/;
+      this.cachedBrandRe = patterns.length > 0 ? new RegExp(`(?:${patterns.join("|")})`, "i") : /(?!)/;
     }
     return this.cachedBrandRe;
   }

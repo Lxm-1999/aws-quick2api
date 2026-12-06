@@ -271,8 +271,18 @@ function repairJsonOutsideStrings(input: string): string {
       } else if (ch === "[") {
         bracketStack.push("[");
         expectingKeyStack.push(false);
-      } else if (ch === "}" || ch === "]") {
-        if (bracketStack.length > 0) {
+      } else if (ch === "]") {
+        if (bracketStack.length > 0 && bracketStack[bracketStack.length - 1] === "[") {
+          bracketStack.pop();
+          expectingKeyStack.pop();
+        }
+      } else if (ch === "}") {
+        while (bracketStack.length > 0 && bracketStack[bracketStack.length - 1] === "[") {
+          bracketStack.pop();
+          expectingKeyStack.pop();
+          escapedOut += "]";
+        }
+        if (bracketStack.length > 0 && bracketStack[bracketStack.length - 1] === "{") {
           bracketStack.pop();
           expectingKeyStack.pop();
         }

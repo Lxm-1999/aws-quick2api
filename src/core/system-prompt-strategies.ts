@@ -214,7 +214,7 @@ export function extractWhitelistClientSystemPrompt(systemPrompt: string): {
 
   // 1. Concise workspace environment lines & <environment_context>/<user_info>/<user_information>/<workspace_context>
   const envLineRe =
-    /^(?:Primary working directory|Working directory|Current working directory|cwd|Platform|OS Version|Operating System|OS|Default Shell|Shell|Home Directory|Is directory a git repo|Today's date|Current date|Git branch):/i;
+    /^(?:[-*•][ \t]+)?(?:Primary working directory|Working directory|Current working directory|cwd|Platform|OS Version|Operating System|OS|Default Shell|Shell|Home Directory|Is (?:directory )?a git repo(?:sitory)?|Today's date(?:\s+is\b|:)|Current date:|Git branch:)/i;
   const envLines: string[] = [];
   for (const line of scanText.split("\n")) {
     const t = line.trim();
@@ -312,6 +312,7 @@ export function extractWhitelistClientSystemPrompt(systemPrompt: string): {
     },
     { openRe: /<mode_instructions>/gi, closePrefix: "</mode_instructions>", maxChars: 8000 },
     { openRe: /<memories>/gi, closePrefix: "</memories>", maxChars: 8000 },
+    { openRe: /<mcp_servers>/gi, closePrefix: "</mcp_servers>", maxChars: 12000 },
   ];
   for (const spec of linearXmlRuleContainers) {
     if (kept.length >= MAX_KEPT_WHITELIST_BLOCKS) break;
