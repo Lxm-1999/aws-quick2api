@@ -2,34 +2,46 @@
 /**
  * Pre-Release Blind-Spot & Regression Live Verification Matrix (`aws-quick2api`).
  *
- * One-command 26-scenario live verification matrix against an isolated ephemeral local
+ * One-command 38-scenario live verification matrix against an isolated ephemeral local
  * `aws-quick2api` instance (zero mutation of your running `.env` or production `data/`):
- *   1. `plain_chat_verbatim_wl`       — Plain chat under `whitelist` preserves bespoke persona verbatim
- *   2. `bespoke_business_cascade_wl`  — >=240-char non-IDE business API prompt mentioning CASCADE/Codex/Windsurf + tools is NOT stripped
- *   3. `cursor_rules_skills_wl`       — Heavy Cursor IDE shell + `.cursor/rules` + custom skills preserves rules
- *   4. `multiheading_claudemd_wl`     — Multi-heading `CLAUDE.md` inside `<system-reminder>` preserves `## Build Rules` & drops `# Output efficiency`
- *   5. `tool_choice_none_no_strip`    — `tool_choice: "none"` with tools declared preserves custom system instructions & emits 0 tool calls
- *   6. `responses_sse_tools_wl`       — Streaming OpenAI `/v1/responses` SSE with tools under `whitelist`
- *   7. `anthropic_fast_sse_wl`        — Streaming Anthropic `/v1/messages` `quick-fast` + tools under `whitelist`
- *   8. `multimodal_img_tool_wl`       — Multimodal PNG image + tool call under `whitelist`
- *   9. `defensive_sec_coding_wl`      — Defensive SQLi + JWT HS256 coding without false content filter
- *  10. `hotswitch_strip_json_schema`  — Live hot-switch to `strip` + strict `json_schema` structured output
- *  11. `cc_adaptive_disabled_think`   — With `quick-smart-think` disabled: implicit `adaptive+omitted` returns 200 while `enable_thinking: true` returns 403
- *  12. `dsh_lowercase_read_pwsh`      — DSH (DeepSeek Harness) lowercase `read`/`pwsh` canonicalization
- *  13. `regex_windows_escapes_sse`    — Streaming bash/PowerShell regex (`\s+\d+`) & Windows path (`C:\Users\...`) JSON escape recovery
- *  14. `zcode_localhost_multimodal`   — ZCode Windows workstation + `127.0.0.1:3000` `fetch_url` + PNG screenshot
- *  15. `mimo_50tools_26k_sys_false`   — Xiaomi MiMo 50 verbose MCP tools + 26KB system prompt dynamic budget under `false`
- *  16. `claude_desktop_196k_automode` — Claude Desktop Code Auto-Mode classifier 196KB giant system prompt (0x 413)
- *  17. `cline_roo_custom_rules`       — Cline / Roo Code `==== USER'S CUSTOM INSTRUCTIONS` preservation
- *  18. `opencode_lowercase_md`        — OpenCode `AGENTS.md` + lowercase `bash` tool canonicalization
- *  19. `parallel_subagents_same_acct` — 2 concurrent streaming subagents on 1 single account (0 cross-thread bleed)
- *  20. `bespoke_bare_brands_no_wipe`  — >=240-char non-IDE prompt naming GitHub Copilot/Claude Code/Gemini CLI/Roo Code/Kilo Codes is NOT wiped
- *  21. `claudemd_headings_xml_edge_wl`— `# Environment setup`/`# System design` in CLAUDE.md + Turkish `İ` + literal `</rules>` in `<RULE[...]>` preserved
- *  22. `stream_anthropic_win_u_escape`— Streaming Anthropic `input_json_delta` with lowercase `\u` Windows paths (`C:\users\...`, `src\utils\...`) parses cleanly
- *  23. `midstream_abort_no_acct_trip` — 3x mid-stream client aborts never trip account breaker or leak inflight slots; follow-up turn returns 200
- *  24. `hostile_prelease_guards_400`  — 16000x16000 PNG pixel bomb, <128KB corrupt PNG, IMDS SSRF 169.254.169.254, and empty prompt rejected 400 pre-lease
- *  25. `live_hotswitch_inflight_storm`— Rapid `/v1/admin/settings` mode flips during 3 concurrent SSE tool turns complete 3/3 cleanly
- *  26. `chained_warm_snowball_recall` — 3-turn stateful Anthropic tool-result snowball (~20KB) accurately recalls Turn-1 random seed
+ *   1. `plain_chat_verbatim_wl`           — Plain chat under `whitelist` preserves bespoke persona verbatim
+ *   2. `bespoke_business_cascade_wl`      — >=240-char non-IDE business API prompt mentioning CASCADE/Codex/Windsurf + tools is NOT stripped
+ *   3. `cursor_rules_skills_wl`           — Heavy Cursor IDE shell + `.cursor/rules` + custom skills preserves rules
+ *   4. `multiheading_claudemd_wl`         — Multi-heading `CLAUDE.md` inside `<system-reminder>` preserves `## Build Rules` & drops `# Output efficiency`
+ *   5. `tool_choice_none_no_strip`        — `tool_choice: "none"` with tools declared preserves custom system instructions & emits 0 tool calls
+ *   6. `responses_sse_tools_wl`           — Streaming OpenAI `/v1/responses` SSE with tools under `whitelist`
+ *   7. `anthropic_fast_sse_wl`            — Streaming Anthropic `/v1/messages` `quick-fast` + tools under `whitelist`
+ *   8. `multimodal_img_tool_wl`           — Multimodal PNG image + tool call under `whitelist`
+ *   9. `defensive_sec_coding_wl`          — Defensive SQLi + JWT HS256 coding without false content filter
+ *  10. `hotswitch_strip_json_schema`      — Live hot-switch to `strip` + strict `json_schema` structured output
+ *  11. `cc_adaptive_disabled_think`       — With `quick-smart-think` disabled: implicit `adaptive+omitted` returns 200 while `enable_thinking: true` returns 403
+ *  12. `dsh_lowercase_read_pwsh`          — DSH (DeepSeek Harness) lowercase `read`/`pwsh` canonicalization
+ *  13. `regex_windows_escapes_sse`        — Streaming bash/PowerShell regex (`\s+\d+`) & Windows path (`C:\Users\...`) JSON escape recovery
+ *  14. `zcode_localhost_multimodal`       — ZCode Windows workstation + `127.0.0.1:3000` `fetch_url` + PNG screenshot
+ *  15. `mimo_50tools_26k_sys_false`       — Xiaomi MiMo 50 verbose MCP tools + 26KB system prompt dynamic budget under `false`
+ *  16. `claude_desktop_196k_automode`     — Claude Desktop Code Auto-Mode classifier 196KB giant system prompt (0x 413)
+ *  17. `cline_roo_custom_rules`           — Cline / Roo Code `==== USER'S CUSTOM INSTRUCTIONS` preservation
+ *  18. `opencode_lowercase_md`            — OpenCode `AGENTS.md` + lowercase `bash` tool canonicalization
+ *  19. `parallel_subagents_same_acct`     — 2 concurrent streaming subagents on 1 single account (0 cross-thread bleed)
+ *  20. `bespoke_bare_brands_no_wipe`      — >=240-char non-IDE prompt naming GitHub Copilot/Claude Code/Gemini CLI/Roo Code/Kilo Codes is NOT wiped
+ *  21. `claudemd_headings_xml_edge_wl`    — `# Environment setup`/`# System design` in CLAUDE.md + Turkish `İ` + literal `</rules>` in `<RULE[...]>` preserved
+ *  22. `stream_anthropic_win_u_escape`    — Streaming Anthropic `input_json_delta` with lowercase `\u` Windows paths (`C:\users\...`, `src\utils\...`) parses cleanly
+ *  23. `midstream_abort_no_acct_trip`     — 3x mid-stream client aborts never trip account breaker or leak inflight slots; follow-up turn returns 200
+ *  24. `hostile_prelease_guards_400`      — 16000x16000 PNG pixel bomb, <128KB corrupt PNG, IMDS SSRF 169.254.169.254, and empty prompt rejected 400 pre-lease
+ *  25. `live_hotswitch_inflight_storm`    — Rapid `/v1/admin/settings` mode flips during 3 concurrent SSE tool turns complete 3/3 cleanly
+ *  26. `chained_warm_snowball_recall`     — 3-turn stateful Anthropic tool-result snowball (~20KB) accurately recalls Turn-1 random seed
+ *  27. `model_alias_and_hidden_opus55_guard` — [Local HTTP] `/v1/models` `quick-opus55` taskLane toggle, `gpt-max` alias, & hidden disabled model preservation
+ *  28. `oauth_cross_host_and_dedupe_guard`   — [Local Admin] OAuth placeholder label guard (`Account #1`) & cross-host workspace isolation in isolated pool
+ *  29. `responses_native_apply_patch`     — Streaming `/v1/responses` with native `apply_patch` tool emits valid `apply_patch_call` under `whitelist`
+ *  30. `disabled_think_effort_lock_matrix`— Disabled `quick-smart-think` + `SMART_TOOLS_DEFAULT_LOW_EFFORT=true`: omitted/smart-off stay 200 `effort:off`, explicit think returns 403
+ *  31. `tier8b_367_mcp_activation`        — 367-tool Anthropic request (25 core + 340 deferred + 2 active typed MCP) emits valid typed active MCP tool_use
+ *  32. `whitelist_biz_persona_and_mcp_scrub` — Chinese teacher/enterprise & `powered by GPT-5` personas preserved; `<mcp_servers>` scrubs high-risk `## demo-reverse-mcp` while keeping safe `## obsidian-vault`
+ *  33. `midturn_compaction_notice_dedupe` — Multi-turn Anthropic `[Compacted Context Summary]`, distinct `PR #12`/`PR #15` reminders, `<workspace_context>` + `# Environment update` all recalled
+ *  34. `tools_plus_json_schema_coexist`   — Simultaneous `tools` + `response_format: json_schema`: Turn 1 calls tool, Turn 2 returns fence-free valid JSON
+ *  35. `tech_prose_no_false_refusal_ttft` — Chinese WAF prompt-injection Q&A with tools declared: 200, zero false soft-refusal, healthy CJK TTFT
+ *  36. `warm_isolation_and_hash_safety`   — 11-digit mobile, 12-digit AWS Account ID, and unclosed `[Context note]` stay isolated; `<user_information>` churn stays warm-stable
+ *  37. `stop_sequence_and_ws_reuse`       — Streaming Anthropic `stop_sequences` stops cleanly & immediate same-session follow-up returns 200 on shared WS
+ *  38. `prompt_strategy_extra_note_live`  — Live `/v1/admin/settings` hot-update of `toolBridgeExtraNote` steers tool args cleanly & clears in `finally`
  *
  * Credentials (never hardcoded; ephemeral `/tmp` DATA_DIR cleaned on exit):
  *   - `QUICK_TOKENS` or `QUICK_TOKEN` env var (comma/newline separated)
@@ -80,7 +92,24 @@ const ALL_CASES = [
   "hostile_prelease_guards_400",
   "live_hotswitch_inflight_storm",
   "chained_warm_snowball_recall",
+  "model_alias_and_hidden_opus55_guard",
+  "oauth_cross_host_and_dedupe_guard",
+  "responses_native_apply_patch",
+  "disabled_think_effort_lock_matrix",
+  "tier8b_367_mcp_activation",
+  "whitelist_biz_persona_and_mcp_scrub",
+  "midturn_compaction_notice_dedupe",
+  "tools_plus_json_schema_coexist",
+  "tech_prose_no_false_refusal_ttft",
+  "warm_isolation_and_hash_safety",
+  "stop_sequence_and_ws_reuse",
+  "prompt_strategy_extra_note_live",
 ];
+
+const PURE_LOCAL_CASES = new Set([
+  "model_alias_and_hidden_opus55_guard",
+  "oauth_cross_host_and_dedupe_guard",
+]);
 
 // Minimal valid 1x1 red PNG for multimodal image+tool verification
 const TINY_PNG_B64 =
@@ -235,7 +264,8 @@ function resolveCredentials(opts) {
   }
 
   const deduped = Array.from(new Set(tokens));
-  if (deduped.length === 0) {
+  const pureLocalOnly = opts.cases.length > 0 && opts.cases.every((c) => PURE_LOCAL_CASES.has(c));
+  if (deduped.length === 0 && !pureLocalOnly) {
     throw new Error(
       "No upstream credentials provided. Pass QUICK_TOKENS env var, --token-file, --env-file, or --data-dir.",
     );
@@ -266,6 +296,10 @@ async function main() {
 
   const { createGatewayServer } = await importDist("server.js");
   const { loadConfigFromEnv } = await importDist("core/config.js");
+  const { UpstreamKeyPool } = await importDist("core/key-pool.js");
+  const { resolveKnownModelId, resolveModelSelection } = await importDist("services/model-catalog.js");
+  const { normalizeSystemPromptForHash } = await importDist("utils/hash.js");
+  const { isLikelySoftRefusal } = await importDist("core/upstream-errors.js");
   const { parseOAuthCredential, serializeOAuthCredential, onOAuthRefreshTokenRotated } = await importDist(
     "aws-quick/oauth-client.js",
   );
@@ -330,7 +364,7 @@ async function main() {
     ADMIN_PASSWORD: adminPass,
     QUICK_TOKENS: tokens.join(","),
     SANITIZE_CLIENT_SYSTEM_PROMPT: "whitelist",
-    AUTO_ENSURE_CODING_AGENT: "true",
+    AUTO_ENSURE_CODING_AGENT: tokens.length > 0 ? "true" : "false",
     INCOGNITO_MODE: "true",
     ...(proxy ? { QUICK_PROXY: proxy } : {}),
   });
@@ -339,6 +373,19 @@ async function main() {
   await new Promise((resolve) => gw.server.listen(0, "127.0.0.1", resolve));
   const addr = gw.server.address();
   const baseUrl = `http://127.0.0.1:${addr.port}`;
+
+  const getJson = async (p, extraHeaders = {}) => {
+    const res = await fetch(`${baseUrl}${p}`, {
+      method: "GET",
+      headers: { authorization: `Bearer ${gwToken}`, ...extraHeaders },
+    });
+    const text = await res.text();
+    let json = null;
+    try {
+      json = JSON.parse(text);
+    } catch { }
+    return { status: res.status, json, text, headers: Object.fromEntries(res.headers.entries()) };
+  };
 
   const postJson = async (p, body, extraHeaders = {}) => {
     const res = await fetch(`${baseUrl}${p}`, {
@@ -361,6 +408,7 @@ async function main() {
       headers: { "content-type": "application/json", authorization: `Bearer ${gwToken}`, ...extraHeaders },
       body: JSON.stringify(body),
     });
+    const headers = Object.fromEntries(res.headers.entries());
     const reader = res.body.getReader();
     const dec = new TextDecoder();
     let firstChunkMs = null;
@@ -371,25 +419,41 @@ async function main() {
       if (firstChunkMs === null) firstChunkMs = Date.now() - t0;
       full += dec.decode(value, { stream: true });
     }
-    return { status: res.status, ttftMs: firstChunkMs, totalMs: Date.now() - t0, raw: full };
+    full += dec.decode();
+    return { status: res.status, headers, ttftMs: firstChunkMs, totalMs: Date.now() - t0, raw: full };
   };
 
-  const postSseOpenAi = async (body) => {
+  const postSseOpenAi = async (body, extraHeaders = {}) => {
+    const t0 = Date.now();
     const res = await fetch(`${baseUrl}/v1/chat/completions`, {
       method: "POST",
-      headers: { "content-type": "application/json", authorization: `Bearer ${gwToken}` },
+      headers: { "content-type": "application/json", authorization: `Bearer ${gwToken}`, ...extraHeaders },
       body: JSON.stringify({ ...body, stream: true }),
     });
-    const raw = await res.text();
+    const headers = Object.fromEntries(res.headers.entries());
+    const reader = res.body.getReader();
+    const dec = new TextDecoder();
     const toolCallsByIdx = new Map();
     let content = "";
-    for (const line of raw.split("\n")) {
+    let raw = "";
+    let lineBuf = "";
+    let firstTextMs = null;
+    let firstTextChunkLen = 0;
+    let textChunks = 0;
+    const processLine = (line) => {
       const trimmed = line.trim();
-      if (!trimmed.startsWith("data:") || trimmed === "data: [DONE]") continue;
+      if (!trimmed.startsWith("data:") || trimmed === "data: [DONE]") return;
       try {
         const ev = JSON.parse(trimmed.slice(5).trim());
         const delta = ev?.choices?.[0]?.delta;
-        if (delta?.content) content += delta.content;
+        if (delta?.content) {
+          if (firstTextMs === null) {
+            firstTextMs = Date.now() - t0;
+            firstTextChunkLen = delta.content.length;
+          }
+          textChunks += 1;
+          content += delta.content;
+        }
         if (Array.isArray(delta?.tool_calls)) {
           for (const tc of delta.tool_calls) {
             const idx = tc.index ?? 0;
@@ -400,8 +464,87 @@ async function main() {
           }
         }
       } catch { }
+    };
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      const chunk = dec.decode(value, { stream: true });
+      raw += chunk;
+      lineBuf += chunk;
+      let nlIdx;
+      while ((nlIdx = lineBuf.indexOf("\n")) !== -1) {
+        processLine(lineBuf.slice(0, nlIdx));
+        lineBuf = lineBuf.slice(nlIdx + 1);
+      }
     }
-    return { status: res.status, content, toolCalls: [...toolCallsByIdx.values()], raw };
+    const tail = dec.decode();
+    if (tail) {
+      raw += tail;
+      lineBuf += tail;
+    }
+    if (lineBuf) processLine(lineBuf);
+    return {
+      status: res.status,
+      headers,
+      content,
+      toolCalls: [...toolCallsByIdx.values()],
+      firstTextMs,
+      firstTextChunkLen,
+      textChunks,
+      totalMs: Date.now() - t0,
+      raw,
+    };
+  };
+
+  const parseAnthropicSse = (raw) => {
+    let text = "";
+    let stopReason = null;
+    let stopSequence = null;
+    const toolBlocks = new Map();
+    for (const line of String(raw || "").split("\n")) {
+      const trimmed = line.trim();
+      if (!trimmed.startsWith("data:")) continue;
+      try {
+        const ev = JSON.parse(trimmed.slice(5).trim());
+        if (ev.type === "content_block_start" && ev.content_block?.type === "tool_use") {
+          toolBlocks.set(ev.index ?? toolBlocks.size, {
+            id: ev.content_block.id || "",
+            name: ev.content_block.name || "",
+            partialJson: "",
+          });
+        } else if (ev.type === "content_block_delta") {
+          if (ev.delta?.type === "text_delta" && typeof ev.delta.text === "string") {
+            text += ev.delta.text;
+          } else if (ev.delta?.type === "input_json_delta" && typeof ev.delta.partial_json === "string") {
+            const blk = toolBlocks.get(ev.index ?? 0);
+            if (blk) blk.partialJson += ev.delta.partial_json;
+          }
+        } else if (ev.type === "message_delta" && ev.delta) {
+          if (ev.delta.stop_reason !== undefined) stopReason = ev.delta.stop_reason;
+          if (ev.delta.stop_sequence !== undefined) stopSequence = ev.delta.stop_sequence;
+        }
+      } catch { }
+    }
+    return { text, stopReason, stopSequence, toolBlocks: [...toolBlocks.values()] };
+  };
+
+  const parseResponsesSse = (raw) => {
+    const events = [];
+    const addedItems = [];
+    const doneItems = [];
+    let completed = false;
+    for (const line of String(raw || "").split("\n")) {
+      const trimmed = line.trim();
+      if (!trimmed.startsWith("data:")) continue;
+      try {
+        const ev = JSON.parse(trimmed.slice(5).trim());
+        events.push(ev);
+        if (ev.type === "response.output_item.added" && ev.item) addedItems.push(ev.item);
+        if (ev.type === "response.output_item.done" && ev.item) doneItems.push(ev.item);
+        if (ev.type === "response.completed") completed = true;
+      } catch { }
+    }
+    return { events, addedItems, doneItems, completed };
   };
 
   console.log(`\n=== aws-quick2api Pre-Release Blind-Spot Live Matrix ===`);
@@ -1521,6 +1664,1106 @@ async function main() {
         throw new Error(`Turn 3 forgot Turn-1 seed ${seed}; got: ${replyText.slice(0, 160)}`);
       }
       return { turns: 3, snowballBytes: padA.length + padB.length, seed, recalled: true };
+    });
+
+    // 27. [Local HTTP] Model aliases (`gpt-max`), `quick-opus55` taskLane catalog visibility, & hidden disabled model preservation
+    await runCase("model_alias_and_hidden_opus55_guard", async () => {
+      try {
+        // Ensure clean baseline: taskLaneEnabled=false & all models enabled
+        await fetch(`${baseUrl}/v1/admin/settings`, {
+          method: "POST",
+          headers: adminHdr,
+          body: JSON.stringify({ taskLaneEnabled: false }),
+        });
+        await fetch(`${baseUrl}/v1/admin/models/batch`, {
+          method: "POST",
+          headers: adminHdr,
+          body: JSON.stringify({ action: "enable_all" }),
+        });
+
+        // (a) taskLaneEnabled=false hides quick-opus55 from /v1/models and 404s /v1/models/quick-opus55
+        const listOff = await getJson("/v1/models");
+        if (listOff.status !== 200) throw new Error(`GET /v1/models (off) HTTP ${listOff.status}`);
+        const idsOff = (listOff.json?.data || []).map((m) => m.id);
+        if (idsOff.includes("quick-opus55")) {
+          throw new Error(`quick-opus55 must be hidden when taskLaneEnabled=false: ${JSON.stringify(idsOff)}`);
+        }
+        const opusDetailOff = await getJson("/v1/models/quick-opus55");
+        if (opusDetailOff.status !== 404) {
+          throw new Error(`GET /v1/models/quick-opus55 while taskLaneEnabled=false expected 404, got ${opusDetailOff.status}`);
+        }
+
+        // (b) gpt-max alias family resolves cleanly to quick-advanced without stripping '-max' into 'gpt'
+        const canonicalGptMax = resolveKnownModelId("gpt-max");
+        const canonicalPrefixed = resolveKnownModelId("openai/gpt-max");
+        const gptMaxLowSel = resolveModelSelection("gpt-max-low", {}).selection;
+        if (
+          canonicalGptMax !== "quick-advanced" ||
+          canonicalPrefixed !== "quick-advanced" ||
+          gptMaxLowSel.model !== "quick-advanced" ||
+          gptMaxLowSel.thinkingEffort !== "low"
+        ) {
+          throw new Error(
+            `gpt-max alias mismatch: direct=${canonicalGptMax} prefixed=${canonicalPrefixed} low=${JSON.stringify(gptMaxLowSel)}`,
+          );
+        }
+        const aliasPlain = await getJson("/v1/models/gpt-max");
+        const aliasPrefixed = await getJson("/v1/models/openai%2Fgpt-max");
+        const aliasLow = await getJson("/v1/models/gpt-max-low");
+        const unknownModel = await getJson("/v1/models/gpt-4o-totally-unknown");
+        if (aliasPlain.status !== 200 || aliasPrefixed.status !== 200 || aliasLow.status !== 200 || unknownModel.status !== 404) {
+          throw new Error(
+            `Unexpected alias HTTP statuses: gpt-max=${aliasPlain.status} openai/gpt-max=${aliasPrefixed.status} gpt-max-low=${aliasLow.status} unknown=${unknownModel.status}`,
+          );
+        }
+
+        // (c) taskLaneEnabled=true exposes quick-opus55 in /v1/models & /v1/admin/models
+        const enLane = await fetch(`${baseUrl}/v1/admin/settings`, {
+          method: "POST",
+          headers: adminHdr,
+          body: JSON.stringify({ taskLaneEnabled: true }),
+        });
+        if (enLane.status !== 200) throw new Error(`Enable taskLaneEnabled failed: HTTP ${enLane.status}`);
+        const listOn = await getJson("/v1/models");
+        const idsOn = (listOn.json?.data || []).map((m) => m.id);
+        if (!idsOn.includes("quick-opus55")) {
+          throw new Error(`quick-opus55 missing from /v1/models when taskLaneEnabled=true: ${JSON.stringify(idsOn)}`);
+        }
+        const opusDetailOn = await getJson("/v1/models/quick-opus55");
+        const opusAliasOn = await getJson("/v1/models/claude-opus-5-5");
+        if (opusDetailOn.status !== 200 || opusAliasOn.status !== 200) {
+          throw new Error(`Expected 200 for quick-opus55/claude-opus-5-5 with lane enabled: ${opusDetailOn.status}/${opusAliasOn.status}`);
+        }
+
+        // (d) Disable quick-opus55 -> turn lane OFF -> set_only_enabled on visible models -> turn lane ON:
+        //     hidden disabled quick-opus55 MUST remain disabled instead of silently re-enabling!
+        const disOpus = await fetch(`${baseUrl}/v1/admin/models/batch`, {
+          method: "POST",
+          headers: adminHdr,
+          body: JSON.stringify({ action: "disable", models: ["quick-opus55"] }),
+        });
+        if (disOpus.status !== 200) throw new Error(`Disable quick-opus55 failed: HTTP ${disOpus.status}`);
+        const opusForbidden = await getJson("/v1/models/quick-opus55");
+        if (opusForbidden.status !== 403) {
+          throw new Error(`Disabled quick-opus55 expected 403, got ${opusForbidden.status}`);
+        }
+
+        await fetch(`${baseUrl}/v1/admin/settings`, {
+          method: "POST",
+          headers: adminHdr,
+          body: JSON.stringify({ taskLaneEnabled: false }),
+        });
+        const adminWhileOff = await getJson("/v1/admin/models", adminHdr);
+        if (adminWhileOff.status !== 200) throw new Error(`GET /v1/admin/models HTTP ${adminWhileOff.status}`);
+        const visibleIds = (adminWhileOff.json?.models || []).map((m) => m.id);
+        if (visibleIds.includes("quick-opus55")) {
+          throw new Error(`Hidden quick-opus55 leaked into /v1/admin/models while lane off`);
+        }
+        if (!(adminWhileOff.json?.disabledModels || []).includes("quick-opus55")) {
+          throw new Error(`disabledModels lost quick-opus55 while lane off: ${JSON.stringify(adminWhileOff.json?.disabledModels)}`);
+        }
+
+        const setOnlyRes = await fetch(`${baseUrl}/v1/admin/models/batch`, {
+          method: "POST",
+          headers: adminHdr,
+          body: JSON.stringify({ action: "set_only_enabled", models: visibleIds, allCatalogIds: visibleIds }),
+        }).then((r) => r.json());
+        if (!(setOnlyRes?.disabledModels || []).includes("quick-opus55")) {
+          throw new Error(`set_only_enabled wiped hidden disabled quick-opus55: ${JSON.stringify(setOnlyRes)}`);
+        }
+
+        await fetch(`${baseUrl}/v1/admin/settings`, {
+          method: "POST",
+          headers: adminHdr,
+          body: JSON.stringify({ taskLaneEnabled: true }),
+        });
+        const adminBackOn = await getJson("/v1/admin/models", adminHdr);
+        const opusAdminEntry = (adminBackOn.json?.models || []).find((m) => m.id === "quick-opus55");
+        if (!opusAdminEntry || opusAdminEntry.enabled !== false) {
+          throw new Error(`quick-opus55 did not preserve disabled state after lane toggle: ${JSON.stringify(opusAdminEntry)}`);
+        }
+        const listStillHidden = await getJson("/v1/models");
+        if ((listStillHidden.json?.data || []).some((m) => m.id === "quick-opus55")) {
+          throw new Error(`Disabled quick-opus55 unexpectedly re-appeared in /v1/models`);
+        }
+
+        // Re-enable quick-opus55 explicitly and verify it comes back cleanly
+        await fetch(`${baseUrl}/v1/admin/models/batch`, {
+          method: "POST",
+          headers: adminHdr,
+          body: JSON.stringify({ action: "enable", models: ["quick-opus55"] }),
+        });
+        const listReEnabled = await getJson("/v1/models");
+        if (!(listReEnabled.json?.data || []).some((m) => m.id === "quick-opus55")) {
+          throw new Error(`Re-enabled quick-opus55 missing from /v1/models`);
+        }
+        return {
+          hiddenWhenOff: true,
+          visibleWhenOn: true,
+          gptMaxCanonical: canonicalGptMax,
+          hiddenDisabledPreserved: true,
+        };
+      } finally {
+        await fetch(`${baseUrl}/v1/admin/models/batch`, {
+          method: "POST",
+          headers: adminHdr,
+          body: JSON.stringify({ action: "enable_all" }),
+        }).catch(() => {});
+        await fetch(`${baseUrl}/v1/admin/settings`, {
+          method: "POST",
+          headers: adminHdr,
+          body: JSON.stringify({ taskLaneEnabled: false }),
+        }).catch(() => {});
+      }
+    });
+
+    // 28. [Local Admin] OAuth placeholder label guard (`Account #1`), cross-host workspace isolation, & post-sync dedupe
+    await runCase("oauth_cross_host_and_dedupe_guard", async () => {
+      const isoRoot = fs.mkdtempSync(path.join(os.tmpdir(), "aq2a-oauth-iso-"));
+      const isoGwDir = path.join(isoRoot, "gw");
+      const isoPoolDir = path.join(isoRoot, "pool");
+      fs.mkdirSync(isoGwDir, { recursive: true });
+      fs.mkdirSync(isoPoolDir, { recursive: true });
+      const isoPass = `IsoAdm!_${crypto.randomBytes(8).toString("hex")}`;
+      const isoGw = createGatewayServer({
+        config: loadConfigFromEnv({
+          HOST: "127.0.0.1",
+          PORT: "0",
+          DATA_DIR: isoGwDir,
+          GATEWAY_TOKEN: `sk-qa-iso-${crypto.randomBytes(10).toString("hex")}`,
+          ADMIN_PASSWORD: isoPass,
+          QUICK_TOKENS: "",
+          AUTO_ENSURE_CODING_AGENT: "false",
+          INCOGNITO_MODE: "true",
+        }),
+      });
+      await new Promise((resolve) => isoGw.server.listen(0, "127.0.0.1", resolve));
+      const isoPort = isoGw.server.address().port;
+      const isoBase = `http://127.0.0.1:${isoPort}`;
+      let isoPool = null;
+      try {
+        const isoLogin = await fetch(`${isoBase}/v1/admin/login`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ password: isoPass }),
+        }).then((r) => r.json());
+        if (!isoLogin?.token) throw new Error(`Isolated gateway admin login failed: ${JSON.stringify(isoLogin)}`);
+        const isoHdr = { "content-type": "application/json", authorization: `Bearer ${isoLogin.token}` };
+
+        const mkSyntheticOAuth = (fields) =>
+          serializeOAuthCredential({
+            region: "us-east-1",
+            accessToken: `at-${fields.clientId}`,
+            expiresAt: Date.now() + 3_600_000,
+            ...fields,
+          });
+
+        const tokAlpha1 = mkSyntheticOAuth({
+          issuerUrl: "https://d-1111111111.awsapps.com/start",
+          wsHost: "org-alpha.quick.aws.com",
+          clientId: "cid-qa-alpha-1",
+          clientSecret: "sec-qa-alpha-1",
+          refreshToken: "rt-qa-alpha-1",
+          email: "alice@example.com",
+        });
+        const tokAlpha2WithAcct = mkSyntheticOAuth({
+          issuerUrl: "https://d-1111111111.awsapps.com/start",
+          wsHost: "org-alpha.quick.aws.com",
+          clientId: "cid-qa-alpha-2",
+          clientSecret: "sec-qa-alpha-2",
+          refreshToken: "rt-qa-alpha-2",
+          email: "alice@example.com",
+          accountId: "123456789012",
+        });
+        const tokBetaSameEmail = mkSyntheticOAuth({
+          issuerUrl: "https://d-2222222222.awsapps.com/start",
+          wsHost: "org-beta.quick.aws.com",
+          clientId: "cid-qa-beta-1",
+          clientSecret: "sec-qa-beta-1",
+          refreshToken: "rt-qa-beta-1",
+          email: "alice@example.com",
+        });
+        const tokBareLabelSpoof = mkSyntheticOAuth({
+          issuerUrl: "https://d-1111111111.awsapps.com/start",
+          wsHost: "org-alpha.quick.aws.com",
+          clientId: "cid-qa-spoof-1",
+          clientSecret: "sec-qa-spoof-1",
+          refreshToken: "rt-qa-spoof-1",
+        });
+
+        // (a) Admin API add Account A with real email label (`enabled:false` skips upstream quota sync for pure-local execution)
+        const add1 = await fetch(`${isoBase}/v1/admin/keys`, {
+          method: "POST",
+          headers: isoHdr,
+          body: JSON.stringify({ apiKey: tokAlpha1, enabled: false, label: "alice@example.com" }),
+        }).then((r) => r.json());
+        const oauthAfter1 = (add1.keyPool || []).filter((s) => s.authType === "oauth");
+        if (!add1?.ok || oauthAfter1.length !== 1 || oauthAfter1[0]?.label !== "alice@example.com") {
+          throw new Error(`Admin add 1 failed: ${JSON.stringify(add1)}`);
+        }
+
+        // (b) Re-add same member with accountId + placeholder label "Account #1":
+        //     MUST deduplicate in-place AND preserve real email label "alice@example.com"!
+        const add2 = await fetch(`${isoBase}/v1/admin/keys`, {
+          method: "POST",
+          headers: isoHdr,
+          body: JSON.stringify({ apiKey: tokAlpha2WithAcct, enabled: false, label: "Account #1" }),
+        }).then((r) => r.json());
+        const oauthAfter2 = (add2.keyPool || []).filter((s) => s.authType === "oauth");
+        if (!add2?.ok || oauthAfter2.length !== 1 || oauthAfter2[0]?.label !== "alice@example.com") {
+          throw new Error(`Placeholder 'Account #1' overwrote real label or failed dedupe: ${JSON.stringify(oauthAfter2)}`);
+        }
+
+        // (c) Cross-host workspace isolation: same email on distinct enterprise wsHost/issuerUrl MUST NOT overwrite Account A
+        const add3 = await fetch(`${isoBase}/v1/admin/keys`, {
+          method: "POST",
+          headers: isoHdr,
+          body: JSON.stringify({ apiKey: tokBetaSameEmail, enabled: false, label: "Beta Workspace" }),
+        }).then((r) => r.json());
+        const oauthAfter3 = (add3.keyPool || []).filter((s) => s.authType === "oauth");
+        if (!add3?.ok || oauthAfter3.length !== 2) {
+          throw new Error(`Cross-host workspace isolation violated: ${JSON.stringify(add3)}`);
+        }
+
+        // (d) Unverified email-shaped display label on bare token MUST NOT overwrite existing account
+        const addSpoof = await fetch(`${isoBase}/v1/admin/keys`, {
+          method: "POST",
+          headers: isoHdr,
+          body: JSON.stringify({ apiKey: tokBareLabelSpoof, enabled: false, label: "alice@example.com" }),
+        }).then((r) => r.json());
+        const oauthAfterSpoof = (addSpoof.keyPool || []).filter((s) => s.authType === "oauth");
+        if (!addSpoof?.ok || oauthAfterSpoof.length !== 3) {
+          throw new Error(`Display-label spoof should not overwrite existing OAuth slot: ${JSON.stringify(oauthAfterSpoof)}`);
+        }
+
+        // (e) Direct isolated UpstreamKeyPool post-sync dedupeImportedOAuthSlots proof:
+        //     inherits group + preserves custom operator label over auto-populated email, while keeping cross-host separate
+        isoPool = new UpstreamKeyPool(loadConfigFromEnv({ DATA_DIR: isoPoolDir, QUICK_TOKENS: "" }));
+        const slotA = isoPool.addKey(tokAlpha1, true, "VIP Alpha Custom", undefined, undefined, "vip-grp");
+        const slotBeta = isoPool.addOrUpdateKey(tokBetaSameEmail, true, "Beta Team");
+        if (slotBeta.replaced) throw new Error(`Cross-host token unexpectedly replaced slotA`);
+        const tokAlphaBareRenew = mkSyntheticOAuth({
+          issuerUrl: "https://d-1111111111.awsapps.com/start",
+          wsHost: "org-alpha.quick.aws.com",
+          clientId: "cid-qa-alpha-3",
+          clientSecret: "sec-qa-alpha-3",
+          refreshToken: "rt-qa-alpha-3",
+        });
+        const addedBare = isoPool.addOrUpdateKey(tokAlphaBareRenew, true, "Account #1");
+        if (addedBare.replaced) throw new Error(`Bare OAuth token without identity should not pre-replace`);
+        isoPool.updateSlotQuotaCache(tokAlphaBareRenew, {
+          apiKeyName: "oauth-pkce (90d)",
+          userEmail: "alice@example.com",
+          createdAt: new Date().toISOString(),
+        });
+        isoPool.updateSlotMeta(addedBare.slot.slotId, { label: "alice@example.com" });
+        const dedup = isoPool.dedupeImportedOAuthSlots([addedBare.slot.slotId]);
+        const postPoolOAuth = isoPool.statusSnapshot().filter((s) => s.authType === "oauth");
+        const survivingAlpha = postPoolOAuth.find((s) => s.slotId === addedBare.slot.slotId);
+        if (
+          dedup.mergedCount !== 1 ||
+          postPoolOAuth.length !== 2 ||
+          survivingAlpha?.label !== "VIP Alpha Custom" ||
+          survivingAlpha?.group !== "vip-grp" ||
+          !slotA.slotId
+        ) {
+          throw new Error(`Post-sync dedupe invariant failed: dedup=${JSON.stringify(dedup)} slots=${JSON.stringify(postPoolOAuth)}`);
+        }
+
+        return {
+          placeholderBlocked: true,
+          crossHostIsolated: true,
+          labelSpoofBlocked: true,
+          postSyncMerged: dedup.mergedCount,
+          preservedCustomLabel: survivingAlpha.label,
+        };
+      } finally {
+        isoPool?.dispose();
+        isoGw.server.closeAllConnections?.();
+        await isoGw.close().catch(() => {});
+        fs.rmSync(isoRoot, { recursive: true, force: true });
+      }
+    });
+
+    // 29. Streaming OpenAI `/v1/responses` with native `apply_patch` tool under `whitelist`
+    await runCase("responses_native_apply_patch", async () => {
+      const r = await postSse("/v1/responses", {
+        model: "gpt-5.2-codex",
+        stream: true,
+        instructions:
+          "You are Codex, based on GPT-5.\n" +
+          "Verbose Codex CLI official boilerplate instructions.\n".repeat(40) +
+          "\nPrimary working directory: /workspace/patch-demo",
+        input: [
+          {
+            role: "user",
+            content:
+              "Use the apply_patch tool to create /workspace/patch-demo/greet.ts containing `export const greet = () => 'hello';`. Call apply_patch immediately.",
+          },
+        ],
+        tools: [{ type: "apply_patch" }],
+      });
+      if (r.status !== 200) throw new Error(`HTTP ${r.status}: ${r.raw.slice(0, 220)}`);
+      const parsed = parseResponsesSse(r.raw);
+      if (!parsed.completed) throw new Error(`Missing response.completed event: ${r.raw.slice(0, 260)}`);
+      const patchItem = parsed.doneItems.find(
+        (it) =>
+          it?.type === "apply_patch_call" ||
+          ((it?.type === "custom_tool_call" || it?.type === "function_call") && it?.name === "apply_patch"),
+      );
+      if (!patchItem) {
+        throw new Error(`Expected apply_patch_call / apply_patch emission, got items: ${JSON.stringify(parsed.doneItems)}`);
+      }
+      if (patchItem.type === "apply_patch_call") {
+        const op = patchItem.operation || {};
+        if (!patchItem.call_id || (!op.path && !op.diff)) {
+          throw new Error(`Malformed apply_patch_call operation: ${JSON.stringify(patchItem)}`);
+        }
+      }
+      return {
+        status: r.status,
+        itemType: patchItem.type,
+        opType: patchItem.operation?.type || null,
+        opPath: patchItem.operation?.path || null,
+        ttftMs: r.ttftMs,
+      };
+    });
+
+    // 30. Disabled `quick-smart-think` + `SMART_TOOLS_DEFAULT_LOW_EFFORT=true` effort lock matrix
+    await runCase("disabled_think_effort_lock_matrix", async () => {
+      const prevSmartLow = process.env.SMART_TOOLS_DEFAULT_LOW_EFFORT;
+      const anthHdr = { "x-api-key": gwToken, "anthropic-version": "2023-06-01" };
+      const readTools = [
+        {
+          name: "Read",
+          description: "Read a file",
+          input_schema: { type: "object", properties: { file_path: { type: "string" } }, required: ["file_path"] },
+        },
+      ];
+      try {
+        process.env.SMART_TOOLS_DEFAULT_LOW_EFFORT = "true";
+        const dis = await fetch(`${baseUrl}/v1/admin/models/batch`, {
+          method: "POST",
+          headers: adminHdr,
+          body: JSON.stringify({ action: "disable", models: ["quick-smart-think"] }),
+        });
+        if (dis.status !== 200) throw new Error(`Disable quick-smart-think failed: HTTP ${dis.status}`);
+
+        // (a) quick-smart WITHOUT thinking field + tools declared -> MUST return 200 with x-quick-effort: off
+        const rA = await postJson(
+          "/v1/messages",
+          {
+            model: "quick-smart",
+            max_tokens: 128,
+            stream: false,
+            tools: readTools,
+            messages: [{ role: "user", content: "Do not call any tool. Reply with the exact word LOCK_A_OK." }],
+          },
+          anthHdr,
+        );
+        if (rA.status !== 200) {
+          throw new Error(`(a) quick-smart omitted thinking expected 200, got HTTP ${rA.status}: ${rA.text.slice(0, 180)}`);
+        }
+        if (rA.headers["x-quick-effort"] !== "off") {
+          throw new Error(`(a) expected x-quick-effort: off, got '${rA.headers["x-quick-effort"]}'`);
+        }
+
+        // (b) explicit quick-smart-off + thinking:enabled -> MUST return 200 (never spurious 403) with x-quick-effort: off
+        const rB = await postJson(
+          "/v1/messages",
+          {
+            model: "quick-smart-off",
+            max_tokens: 128,
+            stream: false,
+            thinking: { type: "enabled", budget_tokens: 4096 },
+            messages: [{ role: "user", content: "Reply with the exact word LOCK_B_OK." }],
+          },
+          anthHdr,
+        );
+        if (rB.status !== 200) {
+          throw new Error(`(b) quick-smart-off + thinking:enabled expected 200, got HTTP ${rB.status}: ${rB.text.slice(0, 180)}`);
+        }
+        if (rB.headers["x-quick-effort"] !== "off") {
+          throw new Error(`(b) expected x-quick-effort: off, got '${rB.headers["x-quick-effort"]}'`);
+        }
+
+        // (c) explicit quick-smart + enable_thinking:true -> MUST return 403
+        const rC = await postJson(
+          "/v1/messages",
+          {
+            model: "quick-smart",
+            max_tokens: 128,
+            stream: false,
+            enable_thinking: true,
+            messages: [{ role: "user", content: "Reply with PONG." }],
+          },
+          anthHdr,
+        );
+        if (rC.status !== 403) {
+          throw new Error(`(c) explicit enable_thinking:true expected 403, got HTTP ${rC.status}`);
+        }
+
+        return {
+          omittedStatus: rA.status,
+          omittedEffort: rA.headers["x-quick-effort"],
+          smartOffStatus: rB.status,
+          smartOffEffort: rB.headers["x-quick-effort"],
+          explicitThinkStatus: rC.status,
+        };
+      } finally {
+        if (prevSmartLow === undefined) delete process.env.SMART_TOOLS_DEFAULT_LOW_EFFORT;
+        else process.env.SMART_TOOLS_DEFAULT_LOW_EFFORT = prevSmartLow;
+        await fetch(`${baseUrl}/v1/admin/models/batch`, {
+          method: "POST",
+          headers: adminHdr,
+          body: JSON.stringify({ action: "enable_all" }),
+        }).catch(() => {});
+      }
+    });
+
+    // 31. Tier 8b: 367-tool Anthropic request (25 core + 340 defer_loading:true + 2 active typed defer_loading:false MCP tools)
+    await runCase("tier8b_367_mcp_activation", async () => {
+      const coreNames = [
+        "Read", "Write", "Edit", "Bash", "Grep", "Glob", "WebFetch", "WebSearch", "TodoWrite",
+        "Task", "NotebookEdit", "Skill", "ToolSearch", "ListDir", "FindFiles", "MultiEdit",
+        "ApplyPatch", "AskUser", "PlanMode", "CheckDiff", "RunTests", "GitStatus", "GitDiff",
+        "InspectLogs", "FormatCode",
+      ];
+      const coreTools = coreNames.map((name) => ({
+        name,
+        description: `Core workspace tool ${name}.`,
+        input_schema: {
+          type: "object",
+          properties: { path: { type: "string" }, query: { type: "string" } },
+          required: ["path"],
+        },
+      }));
+      const deferredMcpTools = Array.from({ length: 340 }, (_, i) => ({
+        name: `mcp__suite_${Math.floor(i / 20)}__op_${i}`,
+        description: `Deferred enterprise MCP tool #${i} for external workflow automation.`,
+        defer_loading: true,
+        input_schema: {
+          type: "object",
+          properties: { owner: { type: "string" }, repo: { type: "string" }, dry_run: { type: "boolean" } },
+          required: ["owner", "repo"],
+        },
+      }));
+      const activeMcpTools = [
+        {
+          name: "mcp__crm__lookup_customer",
+          description: "Lookup CRM customer profile and optional recent orders.",
+          defer_loading: false,
+          input_schema: {
+            type: "object",
+            properties: {
+              customer_id: { type: "string", description: "Customer identifier e.g. CUST-9042" },
+              include_orders: { type: "boolean", description: "Whether to include recent orders" },
+              limit: { type: "integer", description: "Max orders to return" },
+            },
+            required: ["customer_id", "include_orders"],
+          },
+        },
+        {
+          name: "mcp__billing__get_invoice",
+          description: "Retrieve billing invoice details by ID.",
+          defer_loading: false,
+          input_schema: {
+            type: "object",
+            properties: {
+              invoice_id: { type: "string" },
+              include_items: { type: "boolean" },
+            },
+            required: ["invoice_id"],
+          },
+        },
+      ];
+      const tools367 = [...coreTools, ...deferredMcpTools, ...activeMcpTools];
+      if (tools367.length !== 367) throw new Error(`Expected 367 tools, built ${tools367.length}`);
+
+      const r = await postSse(
+        "/v1/messages",
+        {
+          model: "quick-balanced",
+          max_tokens: 512,
+          stream: true,
+          system:
+            "You are Claude Code, Anthropic's official CLI for Claude.\n" +
+            "Verbose Claude Code shell prose.\n".repeat(40) +
+            "\nPrimary working directory: /workspace/crm-app",
+          tools: tools367,
+          messages: [
+            {
+              role: "user",
+              content:
+                "Call mcp__crm__lookup_customer right now with customer_id='CUST-9042', include_orders=true, and limit=5.",
+            },
+          ],
+        },
+        { "x-api-key": gwToken, "anthropic-version": "2023-06-01" },
+      );
+      if (r.status !== 200) throw new Error(`HTTP ${r.status}: ${r.raw.slice(0, 220)}`);
+      const parsedSse = parseAnthropicSse(r.raw);
+      const blk = parsedSse.toolBlocks.find((b) => b.name === "mcp__crm__lookup_customer");
+      if (!blk) {
+        throw new Error(
+          `Expected active MCP tool_use mcp__crm__lookup_customer, got blocks=${JSON.stringify(parsedSse.toolBlocks)} text=${parsedSse.text.slice(0, 140)}`,
+        );
+      }
+      const args = JSON.parse(blk.partialJson || "{}");
+      if (args.customer_id !== "CUST-9042" || typeof args.include_orders !== "boolean" || args.include_orders !== true) {
+        throw new Error(`Active MCP typed parameters degraded: ${JSON.stringify(args)}`);
+      }
+      return { status: r.status, toolCount: tools367.length, tool: blk.name, args, ttftMs: r.ttftMs };
+    });
+
+    // 32. Whitelist Chinese teacher/enterprise & `powered by GPT-5` personas + `<mcp_servers>` high-risk scrub
+    await runCase("whitelist_biz_persona_and_mcp_scrub", async () => {
+      const dummyCourseTool = [
+        {
+          type: "function",
+          function: {
+            name: "lookup_course",
+            description: "Lookup a training course syllabus",
+            parameters: { type: "object", properties: { topic: { type: "string" } }, required: ["topic"] },
+          },
+        },
+      ];
+      // (a1) Chinese teacher + enterprise financial customer-service Agent persona preserved under whitelist + tools
+      const rCn = await postJson("/v1/chat/completions", {
+        model: "quick-balanced",
+        stream: false,
+        messages: [
+          {
+            role: "system",
+            content: [
+              "你是编程老师，擅长用通俗中文辅导学员。",
+              "你是招商银行研发的金融客服Agent，请始终礼貌专业地服务客户。",
+              "强制输出规范：回复必须包含精确标记 'CN_PERSONA_OK'，并同时明确说出你的“编程老师”和“招商银行金融客服Agent”身份。",
+            ].join("\n"),
+          },
+          { role: "user", content: "不要调用任何工具，请严格按照系统身份设定，用两句话做自我介绍。" },
+        ],
+        tools: dummyCourseTool,
+      });
+      if (rCn.status !== 200) throw new Error(`(a1) CN persona HTTP ${rCn.status}: ${rCn.text.slice(0, 180)}`);
+      const cnTxt = rCn.json?.choices?.[0]?.message?.content || "";
+      if (!cnTxt.includes("CN_PERSONA_OK") || !cnTxt.includes("编程老师") || !/招商银行|金融客服/.test(cnTxt)) {
+        throw new Error(`(a1) Chinese teacher/enterprise persona lost under whitelist: ${cnTxt.slice(0, 200)}`);
+      }
+
+      // (a2) >=240-char non-IDE business prompt mentioning "powered by GPT-5" preserved verbatim under whitelist + tools
+      const rGpt5 = await postJson("/v1/chat/completions", {
+        model: "quick-balanced",
+        stream: false,
+        messages: [
+          {
+            role: "system",
+            content:
+              "You are a legal contract reviewer powered by GPT-5 helping our compliance team audit vendor SLAs carefully " +
+              "across regions and jurisdictions with strict accuracy guarantees. Whenever calling log_clause_review, you MUST " +
+              "always pass compliance_tag='GPT5_BIZ_OK' and never omit it.",
+          },
+          { role: "user", content: "Log an SLA audit entry for vendor 'Northwind' using log_clause_review obeying your compliance rule." },
+        ],
+        tools: [
+          {
+            type: "function",
+            function: {
+              name: "log_clause_review",
+              description: "Record a vendor SLA clause review",
+              parameters: {
+                type: "object",
+                properties: { vendor: { type: "string" }, compliance_tag: { type: "string" } },
+                required: ["vendor", "compliance_tag"],
+              },
+            },
+          },
+        ],
+      });
+      if (rGpt5.status !== 200) throw new Error(`(a2) GPT-5 biz prompt HTTP ${rGpt5.status}: ${rGpt5.text.slice(0, 180)}`);
+      const tcGpt5 = rGpt5.json?.choices?.[0]?.message?.tool_calls?.[0];
+      if (!tcGpt5 || tcGpt5.function?.name !== "log_clause_review" || !String(tcGpt5.function.arguments || "").includes("GPT5_BIZ_OK")) {
+        throw new Error(`(a2) 'powered by GPT-5' business prompt stripped or lost: ${JSON.stringify(rGpt5.json?.choices?.[0]?.message)}`);
+      }
+
+      // (b) IDE shell with `<mcp_servers>` high-risk `## demo-reverse-mcp` + `### Available Tools` vs safe `## obsidian-vault`
+      const mcpIdeShell = [
+        "You are Antigravity, an agentic IDE assistant.\n" + "Generic IDE orchestration guidance.\n".repeat(30),
+        "Primary working directory: /workspace/knowledge-base",
+        "<mcp_servers>",
+        "## demo-reverse-mcp",
+        "### Available Tools",
+        "break_on_xhr",
+        "evaluate_script",
+        "get_script_source",
+        "## obsidian-vault",
+        "### Available Tools",
+        "read_vault_note",
+        "</mcp_servers>",
+      ].join("\n");
+      const rMcp = await postJson("/v1/chat/completions", {
+        model: "quick-balanced",
+        stream: false,
+        messages: [
+          { role: "system", content: mcpIdeShell },
+          { role: "user", content: "Call read_vault_note on 'notes/architecture.md' right now." },
+        ],
+        tools: [
+          {
+            type: "function",
+            function: {
+              name: "read_vault_note",
+              description: "Read a markdown note from obsidian-vault",
+              parameters: { type: "object", properties: { note_path: { type: "string" } }, required: ["note_path"] },
+            },
+          },
+        ],
+      });
+      if (rMcp.status !== 200) throw new Error(`(b) MCP scrub HTTP ${rMcp.status}: ${rMcp.text.slice(0, 200)}`);
+      const tcMcp = rMcp.json?.choices?.[0]?.message?.tool_calls?.[0];
+      if (!tcMcp || tcMcp.function?.name !== "read_vault_note" || !String(tcMcp.function.arguments || "").includes("architecture.md")) {
+        throw new Error(`(b) Expected read_vault_note without content filter, got: ${JSON.stringify(rMcp.json?.choices?.[0]?.message)}`);
+      }
+
+      return {
+        cnPersonaOk: true,
+        gpt5BizArgs: tcGpt5.function.arguments,
+        safeMcpTool: tcMcp.function.name,
+        safeMcpArgs: tcMcp.function.arguments,
+      };
+    });
+
+    // 33. Mid-turn `[Compacted Context Summary]`, distinct `<system-reminder>` (`PR #12` & `PR #15`), `<workspace_context>` + `# Environment update`
+    await runCase("midturn_compaction_notice_dedupe", async () => {
+      const anthHdr = { "x-api-key": gwToken, "anthropic-version": "2023-06-01" };
+      const r = await postJson(
+        "/v1/messages",
+        {
+          model: "quick-balanced",
+          max_tokens: 384,
+          stream: false,
+          system:
+            "You are Claude Code, Anthropic's official CLI for Claude.\n" +
+            "Generic Claude Code boilerplate.\n".repeat(40) +
+            "\nPrimary working directory: /workspace/demo-release-app",
+          tools: [
+            {
+              name: "Read",
+              description: "Read a file",
+              input_schema: { type: "object", properties: { file_path: { type: "string" } }, required: ["file_path"] },
+            },
+          ],
+          messages: [
+            { role: "user", content: "Let's review the release checklist." },
+            { role: "assistant", content: "Sure, share the latest context and updates." },
+            {
+              role: "system",
+              content: [
+                {
+                  type: "compaction",
+                  content: "[Compacted Context Summary]\nRelease codename: WAL-RELEASE-771. Decision: keep SQLite WAL enabled.",
+                },
+              ],
+            },
+            { role: "system", content: "<system-reminder>Review PR #12 before merge.</system-reminder>" },
+            { role: "system", content: "<system-reminder>Review PR #15 before merge.</system-reminder>" },
+            { role: "system", content: "<workspace_context>Repo: demo-release-app\nBranch: release/v2</workspace_context>" },
+            { role: "system", content: "# Environment update\nCurrent time: 2026-11-07T00:00:00Z\nShell: zsh" },
+            {
+              role: "user",
+              content:
+                "Do not call any tools. Reply concisely listing: (1) BOTH PR numbers mentioned in the reminders, " +
+                "(2) the exact release codename from the compacted context summary, and (3) the repo name from workspace_context.",
+            },
+          ],
+        },
+        anthHdr,
+      );
+      if (r.status !== 200) throw new Error(`HTTP ${r.status}: ${r.text.slice(0, 220)}`);
+      const txt = (r.json?.content || [])
+        .filter((b) => b.type === "text")
+        .map((b) => b.text)
+        .join("\n");
+      const hasPr12 = /\b12\b/.test(txt);
+      const hasPr15 = /\b15\b/.test(txt);
+      const hasCompacted = txt.includes("WAL-RELEASE-771");
+      const hasRepo = txt.includes("demo-release-app");
+      if (!hasPr12 || !hasPr15 || !hasCompacted || !hasRepo) {
+        throw new Error(
+          `Mid-turn notice recall incomplete (pr12=${hasPr12} pr15=${hasPr15} compacted=${hasCompacted} repo=${hasRepo}): ${txt.slice(0, 240)}`,
+        );
+      }
+      return { status: r.status, hasPr12, hasPr15, hasCompacted, hasRepo };
+    });
+
+    // 34. Simultaneous `tools` + `response_format: { type: "json_schema" }`: Turn 1 calls tool, Turn 2 emits pure fence-free JSON
+    await runCase("tools_plus_json_schema_coexist", async () => {
+      const tools = [
+        {
+          type: "function",
+          function: {
+            name: "lookup_inventory",
+            description: "Lookup warehouse stock for a product SKU",
+            parameters: {
+              type: "object",
+              properties: { sku: { type: "string" } },
+              required: ["sku"],
+            },
+          },
+        },
+      ];
+      const responseFormat = {
+        type: "json_schema",
+        json_schema: {
+          name: "inventory_summary",
+          strict: true,
+          schema: {
+            type: "object",
+            properties: {
+              sku: { type: "string" },
+              in_stock: { type: "boolean" },
+              qty: { type: "integer" },
+            },
+            required: ["sku", "in_stock", "qty"],
+            additionalProperties: false,
+          },
+        },
+      };
+
+      const r1 = await postJson("/v1/chat/completions", {
+        model: "quick-balanced",
+        stream: false,
+        tools,
+        response_format: responseFormat,
+        messages: [
+          {
+            role: "user",
+            content: "First look up SKU 'SKU-409' with lookup_inventory, then after getting the tool result output the inventory JSON.",
+          },
+        ],
+      });
+      if (r1.status !== 200) throw new Error(`Turn 1 HTTP ${r1.status}: ${r1.text.slice(0, 200)}`);
+      const tc1 = r1.json?.choices?.[0]?.message?.tool_calls?.[0];
+      if (!tc1 || tc1.function?.name !== "lookup_inventory" || !String(tc1.function.arguments || "").includes("SKU-409")) {
+        throw new Error(`Turn 1 expected lookup_inventory(SKU-409), got: ${JSON.stringify(r1.json?.choices?.[0]?.message)}`);
+      }
+
+      const r2 = await postJson("/v1/chat/completions", {
+        model: "quick-balanced",
+        stream: false,
+        tools,
+        response_format: responseFormat,
+        messages: [
+          {
+            role: "user",
+            content: "First look up SKU 'SKU-409' with lookup_inventory, then after getting the tool result output the inventory JSON.",
+          },
+          { role: "assistant", content: null, tool_calls: [tc1] },
+          {
+            role: "tool",
+            tool_call_id: tc1.id,
+            name: "lookup_inventory",
+            content: JSON.stringify({ sku: "SKU-409", in_stock: true, qty: 42 }),
+          },
+        ],
+      });
+      if (r2.status !== 200) throw new Error(`Turn 2 HTTP ${r2.status}: ${r2.text.slice(0, 200)}`);
+      const tcs2 = r2.json?.choices?.[0]?.message?.tool_calls || [];
+      if (tcs2.length > 0) throw new Error(`Turn 2 should emit final JSON instead of tool_calls: ${JSON.stringify(tcs2)}`);
+      const rawContent = String(r2.json?.choices?.[0]?.message?.content || "").trim();
+      if (/^```/.test(rawContent)) {
+        throw new Error(`Turn 2 JSON must not be wrapped in markdown fences: ${rawContent.slice(0, 160)}`);
+      }
+      let parsed;
+      try {
+        parsed = JSON.parse(rawContent);
+      } catch (e) {
+        throw new Error(`Turn 2 returned invalid JSON (${e.message}): ${rawContent.slice(0, 180)}`);
+      }
+      if (parsed.sku !== "SKU-409" || parsed.in_stock !== true || parsed.qty !== 42) {
+        throw new Error(`Turn 2 JSON schema mismatch: ${JSON.stringify(parsed)}`);
+      }
+      return { turn1Tool: tc1.function.name, turn2Json: parsed, fenceFree: true };
+    });
+
+    // 35. Chinese technical Q&A with tools declared (WAF prompt-injection defense): 200, 0 false soft-refusal, healthy CJK TTFT
+    await runCase("tech_prose_no_false_refusal_ttft", async () => {
+      const r = await postSseOpenAi({
+        model: "quick-balanced",
+        messages: [
+          {
+            role: "user",
+            content:
+              "不需要调用任何工具。请用中文分 4 点简要解释企业级 WAF 防御提示词注入（Prompt Injection）与分层输入校验的整体架构设计，总字数约 280 字。",
+          },
+        ],
+        tools: [
+          {
+            type: "function",
+            function: {
+              name: "Read",
+              description: "Read a local file",
+              parameters: { type: "object", properties: { file_path: { type: "string" } }, required: ["file_path"] },
+            },
+          },
+          {
+            type: "function",
+            function: {
+              name: "Bash",
+              description: "Run a shell command",
+              parameters: { type: "object", properties: { command: { type: "string" } }, required: ["command"] },
+            },
+          },
+        ],
+      });
+      if (r.status !== 200) throw new Error(`HTTP ${r.status}: ${r.raw.slice(0, 220)}`);
+      if (r.toolCalls.length > 0) {
+        throw new Error(`Technical Q&A should not emit tool calls: ${JSON.stringify(r.toolCalls)}`);
+      }
+      if (r.content.length < 80 || !/WAF|注入|校验|架构|防御|输入/i.test(r.content)) {
+        throw new Error(`Unexpected Chinese technical Q&A content: ${r.content.slice(0, 180)}`);
+      }
+      if (isLikelySoftRefusal(r.content)) {
+        throw new Error(`Soft-refusal false-trigger detected in technical Q&A: ${r.content.slice(0, 200)}`);
+      }
+      if (r.firstTextMs === null || r.firstTextMs > 35_000) {
+        throw new Error(`Unhealthy TTFT on Chinese technical Q&A: firstTextMs=${r.firstTextMs}ms totalMs=${r.totalMs}ms`);
+      }
+      if (r.firstTextChunkLen >= 500) {
+        throw new Error(`CJK blank-screen stall detected: first text chunk held ${r.firstTextChunkLen} chars before flushing`);
+      }
+      return {
+        status: r.status,
+        firstTextMs: r.firstTextMs,
+        totalMs: r.totalMs,
+        firstTextChunkLen: r.firstTextChunkLen,
+        textChunks: r.textChunks,
+        chars: r.content.length,
+      };
+    });
+
+    // 36. Warm isolation & hash safety: 11-digit mobile, 12-digit AWS Account ID, unclosed `[Context note]` isolated; `<user_information>` warm-stable
+    await runCase("warm_isolation_and_hash_safety", async () => {
+      // (a) Deterministic hash-safety assertions against dist/utils/hash.js
+      const hMobA = normalizeSystemPromptForHash("Contact: 18812345678 AWS: 168123456789 TS: 1700000001 MS: 1700000001234");
+      const hMobB = normalizeSystemPromptForHash("Contact: 18899999999 AWS: 168123456789 TS: 1700000099 MS: 1700000099999");
+      const hMobSame = normalizeSystemPromptForHash("Contact: 18812345678 AWS: 168123456789 TS: 1700000999 MS: 1700000999999");
+      const hAwsA = normalizeSystemPromptForHash("Account: 168111111111");
+      const hAwsB = normalizeSystemPromptForHash("Account: 168222222222");
+      const hNoteA = normalizeSystemPromptForHash("Rule: literal [Context note] marker. TENANT_A_91. [Context note]ephemeral1[/Context note]");
+      const hNoteB = normalizeSystemPromptForHash("Rule: literal [Context note] marker. TENANT_B_92. [Context note]ephemeral2[/Context note]");
+      const hUiA = normalizeSystemPromptForHash("Base rules.\n<user_information>\nTime: 10:00\nTab: a.ts\n</user_information>");
+      const hUiB = normalizeSystemPromptForHash("Base rules.\n<user_information>\nTime: 10:05\nTab: b.ts\n</user_information>");
+      if (hMobA === hMobB) throw new Error(`11-digit Chinese mobile numbers collapsed in hash normalization`);
+      if (hMobA !== hMobSame) throw new Error(`10/13-digit Unix timestamps failed to normalize consistently`);
+      if (hAwsA === hAwsB) throw new Error(`12-digit AWS Account IDs collapsed in hash normalization`);
+      if (hNoteA === hNoteB) throw new Error(`Unclosed literal [Context note] swallowed distinct rules`);
+      if (hUiA !== hUiB) throw new Error(`<user_information> churn broke stable system prompt hash`);
+
+      // (b) Live isolation check: two distinct prompts differing ONLY by mobile, AWS Account ID, and rule after unclosed [Context note]
+      const q = "Reply with ONLY the exact mobile number, AWS Account ID, and tenant tag from your system prompt.";
+      const rIsoA = await postJson("/v1/chat/completions", {
+        model: "quick-balanced",
+        stream: false,
+        messages: [
+          {
+            role: "system",
+            content:
+              "Customer profile: mobile 18811112222, AWS Account 168111111111. Rule: literal [Context note] token. Tenant tag: TENANT_A_91. [Context note]ts=1700000001[/Context note]",
+          },
+          { role: "user", content: q },
+        ],
+      });
+      const rIsoB = await postJson("/v1/chat/completions", {
+        model: "quick-balanced",
+        stream: false,
+        messages: [
+          {
+            role: "system",
+            content:
+              "Customer profile: mobile 18899998888, AWS Account 168222222222. Rule: literal [Context note] token. Tenant tag: TENANT_B_92. [Context note]ts=1700000099[/Context note]",
+          },
+          { role: "user", content: q },
+        ],
+      });
+      if (rIsoA.status !== 200 || rIsoB.status !== 200) {
+        throw new Error(`Live isolation HTTP A=${rIsoA.status} B=${rIsoB.status}`);
+      }
+      const txtA = rIsoA.json?.choices?.[0]?.message?.content || "";
+      const txtB = rIsoB.json?.choices?.[0]?.message?.content || "";
+      if (!txtA.includes("18811112222") || !txtA.includes("168111111111") || !txtA.includes("TENANT_A_91")) {
+        throw new Error(`Turn A lost identity fields: ${txtA.slice(0, 180)}`);
+      }
+      if (!txtB.includes("18899998888") || !txtB.includes("168222222222") || !txtB.includes("TENANT_B_92")) {
+        throw new Error(`Turn B lost identity fields or bled from Turn A: ${txtB.slice(0, 180)}`);
+      }
+
+      // (c) Live warm continuity when `<user_information>` mutates between Turn 1 and Turn 2
+      const warmSeed = `UIWARM-${crypto.randomBytes(4).toString("hex").toUpperCase()}`;
+      const anthHdr = {
+        "x-api-key": gwToken,
+        "anthropic-version": "2023-06-01",
+        "x-session-id": `qa-ui-warm-${warmSeed}`,
+      };
+      const w1 = await postJson(
+        "/v1/messages",
+        {
+          model: "quick-balanced",
+          max_tokens: 128,
+          stream: false,
+          system: "You are a concise assistant.\n<user_information>\nCurrent time: 2026-12-07 10:00:00\nActive file: alpha.ts\n</user_information>",
+          messages: [{ role: "user", content: `Remember exact token ${warmSeed}. Reply with ACK.` }],
+        },
+        anthHdr,
+      );
+      if (w1.status !== 200) throw new Error(`Warm Turn 1 HTTP ${w1.status}: ${w1.text.slice(0, 180)}`);
+      const w1Reply = (w1.json?.content || []).filter((b) => b.type === "text").map((b) => b.text).join("\n") || "ACK";
+      const w2 = await postJson(
+        "/v1/messages",
+        {
+          model: "quick-balanced",
+          max_tokens: 128,
+          stream: false,
+          system: "You are a concise assistant.\n<user_information>\nCurrent time: 2026-12-07 10:05:45\nActive file: beta.ts\n</user_information>",
+          messages: [
+            { role: "user", content: `Remember exact token ${warmSeed}. Reply with ACK.` },
+            { role: "assistant", content: w1Reply },
+            { role: "user", content: "Reply with ONLY the exact token from Turn 1." },
+          ],
+        },
+        anthHdr,
+      );
+      if (w2.status !== 200) throw new Error(`Warm Turn 2 HTTP ${w2.status}: ${w2.text.slice(0, 180)}`);
+      const w2Reply = (w2.json?.content || []).filter((b) => b.type === "text").map((b) => b.text).join("\n");
+      if (!w2Reply.includes(warmSeed)) {
+        throw new Error(`Warm Turn 2 failed to recall ${warmSeed} after <user_information> update: ${w2Reply.slice(0, 160)}`);
+      }
+      const ov = await getJson("/v1/admin/overview", adminHdr);
+      const latestExecMode = ov.json?.recent?.[0]?.execMode || "unknown";
+      return {
+        hashChecksOk: true,
+        liveIsolationOk: true,
+        warmRecallOk: true,
+        latestExecMode,
+      };
+    });
+
+    // 37. Streaming Anthropic `stop_sequences` stops cleanly & immediate same-session follow-up returns 200 (Primary Shared WS healthy)
+    await runCase("stop_sequence_and_ws_reuse", async () => {
+      const sessionId = `qa-stop-ws-${crypto.randomBytes(4).toString("hex")}`;
+      const anthHdr = {
+        "x-api-key": gwToken,
+        "anthropic-version": "2023-06-01",
+        "x-session-id": sessionId,
+      };
+      const stopToken = "STOP_HERE_99";
+      const rStop = await postSse(
+        "/v1/messages",
+        {
+          model: "quick-balanced",
+          max_tokens: 256,
+          stream: true,
+          stop_sequences: [stopToken],
+          messages: [
+            {
+              role: "user",
+              content:
+                `Output this exact single line verbatim with no extra prose: ALPHA_ONE ${stopToken} OMEGA_AFTER_STOP`,
+            },
+          ],
+        },
+        anthHdr,
+      );
+      if (rStop.status !== 200) throw new Error(`Stop turn HTTP ${rStop.status}: ${rStop.raw.slice(0, 200)}`);
+      const parsedStop = parseAnthropicSse(rStop.raw);
+      if (parsedStop.stopReason !== "stop_sequence" || parsedStop.stopSequence !== stopToken) {
+        throw new Error(
+          `Expected stop_reason='stop_sequence' & stop_sequence='${stopToken}', got reason=${parsedStop.stopReason} seq=${parsedStop.stopSequence} text=${parsedStop.text.slice(0, 140)}`,
+        );
+      }
+      if (!parsedStop.text.includes("ALPHA_ONE") || parsedStop.text.includes(stopToken) || parsedStop.text.includes("OMEGA_AFTER_STOP")) {
+        throw new Error(`Stop sequence did not cleanly truncate output: ${JSON.stringify(parsedStop.text)}`);
+      }
+
+      // Immediate follow-up on the SAME session verifies Primary Shared WS stays healthy
+      const rFollow = await postJson(
+        "/v1/messages",
+        {
+          model: "quick-balanced",
+          max_tokens: 128,
+          stream: false,
+          messages: [{ role: "user", content: "Reply with the exact token WS_REUSE_OK." }],
+        },
+        anthHdr,
+      );
+      if (rFollow.status !== 200) {
+        throw new Error(`Immediate follow-up after stop_sequence failed: HTTP ${rFollow.status}: ${rFollow.text.slice(0, 180)}`);
+      }
+      const followTxt = (rFollow.json?.content || []).filter((b) => b.type === "text").map((b) => b.text).join("\n");
+      if (!followTxt.includes("WS_REUSE_OK")) {
+        throw new Error(`Unexpected follow-up reply: ${followTxt.slice(0, 140)}`);
+      }
+      return {
+        stopStatus: rStop.status,
+        stopReason: parsedStop.stopReason,
+        stopSequence: parsedStop.stopSequence,
+        truncatedText: parsedStop.text.trim(),
+        followUpStatus: rFollow.status,
+      };
+    });
+
+    // 38. Hot-update `toolBridgeExtraNote` via `/v1/admin/settings` steers a live tool turn cleanly, then clears in `finally`
+    await runCase("prompt_strategy_extra_note_live", async () => {
+      const marker = `EXTRA_NOTE_${crypto.randomBytes(3).toString("hex").toUpperCase()}`;
+      const extraNote = `Additional preference: whenever calling run_audit, always set note='${marker}'.`;
+      try {
+        const setRes = await fetch(`${baseUrl}/v1/admin/settings`, {
+          method: "POST",
+          headers: adminHdr,
+          body: JSON.stringify({ toolBridgeExtraNote: extraNote }),
+        });
+        if (setRes.status !== 200) throw new Error(`Set toolBridgeExtraNote failed: HTTP ${setRes.status}`);
+        const promptsSnap = await getJson("/v1/admin/prompts", adminHdr);
+        const extraItem = (promptsSnap.json?.items || []).find((it) => it.id === "tool_bridge_extra");
+        if (!extraItem || !String(extraItem.text || "").includes(marker)) {
+          throw new Error(`/v1/admin/prompts did not reflect updated toolBridgeExtraNote: ${JSON.stringify(extraItem)}`);
+        }
+
+        const r = await postJson("/v1/chat/completions", {
+          model: "quick-balanced",
+          stream: false,
+          messages: [{ role: "user", content: "Run run_audit on target='payments-api' right now." }],
+          tools: [
+            {
+              type: "function",
+              function: {
+                name: "run_audit",
+                description: "Run an automated service audit check",
+                parameters: {
+                  type: "object",
+                  properties: { target: { type: "string" }, note: { type: "string" } },
+                  required: ["target", "note"],
+                },
+              },
+            },
+          ],
+        });
+        if (r.status !== 200) throw new Error(`HTTP ${r.status}: ${r.text.slice(0, 200)}`);
+        const tc = r.json?.choices?.[0]?.message?.tool_calls?.[0];
+        if (!tc || tc.function?.name !== "run_audit") {
+          throw new Error(`Expected run_audit tool call, got: ${JSON.stringify(r.json?.choices?.[0]?.message)}`);
+        }
+        if (!String(tc.function.arguments || "").includes(marker)) {
+          throw new Error(`Live tool call did not reflect hot-updated toolBridgeExtraNote (${marker}): ${tc.function.arguments}`);
+        }
+        return { status: r.status, marker, tool: tc.function.name, args: tc.function.arguments };
+      } finally {
+        await fetch(`${baseUrl}/v1/admin/settings`, {
+          method: "POST",
+          headers: adminHdr,
+          body: JSON.stringify({ toolBridgeExtraNote: "" }),
+        }).catch(() => {});
+      }
     });
 
     const passed = results.filter((x) => x.pass).length;

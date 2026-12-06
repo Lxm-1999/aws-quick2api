@@ -2,13 +2,18 @@
 /**
  * Offline CPU Hot-Path Benchmark (`aws-quick2api`).
  *
- * Crisp, zero-dependency, ~1-5s offline micro-benchmark suite covering the 5 critical
+ * Crisp, zero-dependency, ~1-5s offline micro-benchmark suite covering the 10 critical
  * CPU hot paths without any upstream network calls, accounts, or credentials:
- *   B1. `whitelist_cold_26k`            — `extractWhitelistClientSystemPrompt` cold parse on a 26KB Claude Code shell
- *   B2. `whitelist_lru_hit`             — `extractWhitelistClientSystemPrompt` SHA-256 LRU cache hit on the same 26KB shell
- *   B3. `whitelist_redos_5mb`           — Worst-case 5MB adversarial floods (`Contents of`, unclosed `<RULE[...]>`, Turkish `İ`, `</rules>`)
- *   B4. `stream_tool_filter_escapes`    — `StreamingToolCallFilter` 3-char chunk streaming with regex, Windows paths & `\u00e9` across 2 parallel calls
- *   B5. `tool_schema_budget_50_and_700` — `buildToolBridgePrompt` 50 verbose MCP tools + 22KB system prompt AND 700-tool binary-search truncation
+ *   B1.  `whitelist_cold_26k`              — `extractWhitelistClientSystemPrompt` cold parse on a 26KB Claude Code shell
+ *   B2.  `whitelist_lru_hit`               — `extractWhitelistClientSystemPrompt` SHA-256 LRU cache hit on the same 26KB shell
+ *   B3.  `whitelist_redos_5mb`             — Worst-case 5MB adversarial floods (`Contents of`, unclosed `<RULE[...]>`, Turkish `İ`, `</rules>`)
+ *   B4.  `stream_tool_filter_escapes`      — `StreamingToolCallFilter` 3-char chunk streaming with regex, Windows paths & `\u00e9` across 2 parallel calls
+ *   B5.  `tool_schema_budget_50_and_700`   — `buildToolBridgePrompt` 50 verbose MCP tools + 22KB system prompt AND 700-tool binary-search truncation
+ *   B6.  `stream_filter_400kb_adversarial` — 400KB `xml_invoke`/`post_args`, 200KB undeclared live prose, double `<tool_call>`, 50KB `"},` lookahead
+ *   B7.  `tier8b_367_mcp_hybrid_active`    — 367-tool hybrid Desktop set (core + 12 active `deferLoading:false` + 327 deferred MCP, `<= 24KB` compact)
+ *   B8.  `sanitize_v0133_adversarial`      — Chinese personas, `powered by GPT-5`, `<mcp_servers>` heading skip, 20KB `<user_rules>` + fenced `====`
+ *   B9.  `turn_hash_and_notice_dedupe`     — `normalizeSystemPromptForHash` (11/12-digit IDs, epochs, unclosed notes) + `dedupeSupersededMidSystemNotices`
+ *   B10. `refusal_and_preamble_matcher`    — `isLikelySoftRefusal`, `isToolBridgeMetaPreamble` & `classifyUpstreamError` across 20 bilingual samples
  *
  * Usage:
  *   npm run build
@@ -30,7 +35,7 @@ const WIRE_BUDGET_CEILING = 44_000;
 
 function printHelp() {
   console.log(`
-aws-quick2api Offline CPU Hot-Path Benchmark (5 Hot Paths)
+aws-quick2api Offline CPU Hot-Path Benchmark (10 Hot Paths)
 
 Usage:
   node scripts/bench-hotpaths.mjs [options]
@@ -41,11 +46,16 @@ Options:
   -h, --help           Show this help message
 
 Benchmarks:
-  B1  whitelist_cold_26k             26KB Claude Code shell + CLAUDE.md + ToolSearch + skills (cache-busted cold parse)
-  B2  whitelist_lru_hit              Same 26KB Claude Code shell hitting SHA-256 LRU cache
-  B3  whitelist_redos_5mb            5MB Contents-of + 5MB unclosed <RULE[...]> + Turkish İ + </rules> (hard max < 100ms)
-  B4  stream_tool_filter_escapes     StreamingToolCallFilter 3-char chunks with regex, Windows paths & \\u00e9 (2 parallel calls)
-  B5  tool_schema_budget_50_and_700  buildToolBridgePrompt 50 verbose tools (+22KB sys) & 700-tool truncation (<= 44,000B wire)
+  B1   whitelist_cold_26k               26KB Claude Code shell + CLAUDE.md + ToolSearch + skills (cache-busted cold parse)
+  B2   whitelist_lru_hit                Same 26KB Claude Code shell hitting SHA-256 LRU cache
+  B3   whitelist_redos_5mb              5MB Contents-of + 5MB unclosed <RULE[...]> + Turkish İ + </rules> (hard max < 100ms)
+  B4   stream_tool_filter_escapes       StreamingToolCallFilter 3-char chunks with regex, Windows paths & \\u00e9 (2 parallel calls)
+  B5   tool_schema_budget_50_and_700    buildToolBridgePrompt 50 verbose tools (+22KB sys) & 700-tool truncation (<= 44,000B wire)
+  B6   stream_filter_400kb_adversarial  400KB xml_invoke & post_args, 200KB undeclared live stream, double <tool_call>, 50KB "}, lookahead
+  B7   tier8b_367_mcp_hybrid_active     367-tool Desktop set (28 core + 12 active MCP + 327 deferred MCP, <= 24KB compact wire)
+  B8   sanitize_v0133_adversarial       ZH personas, powered by GPT-5, <mcp_servers> skip, 20KB <user_rules> + fenced ====
+  B9   turn_hash_and_notice_dedupe      normalizeSystemPromptForHash (mobile/AWS/epoch/unclosed) + 56-notice mid-system dedupe
+  B10  refusal_and_preamble_matcher     isLikelySoftRefusal + isToolBridgeMetaPreamble + classifyUpstreamError (20 bilingual samples)
 `.trim());
 }
 
@@ -82,7 +92,12 @@ function ensureBuiltDist() {
   const required = [
     "core/system-prompt-strategies.js",
     "core/tool-bridge.js",
+    "core/tool-bridge/json-repair.js",
     "core/media-utils.js",
+    "utils/hash.js",
+    "protocols/common.js",
+    "core/upstream-errors.js",
+    "core/types.js",
   ];
   for (const rel of required) {
     const full = path.join(DIST_SRC, rel);
@@ -319,8 +334,21 @@ async function main() {
   ensureBuiltDist();
 
   const { extractWhitelistClientSystemPrompt } = await importDist("core/system-prompt-strategies.js");
-  const { buildToolBridgePrompt, StreamingToolCallFilter } = await importDist("core/tool-bridge.js");
+  const {
+    buildToolBridgePrompt,
+    StreamingToolCallFilter,
+    sanitizeClientSystemPromptForQuick,
+  } = await importDist("core/tool-bridge.js");
+  const { classifyJsonStringQuoteLookahead } = await importDist("core/tool-bridge/json-repair.js");
   const { jsonStringUtf8Bytes } = await importDist("core/media-utils.js");
+  const { normalizeSystemPromptForHash } = await importDist("utils/hash.js");
+  const { dedupeSupersededMidSystemNotices } = await importDist("protocols/common.js");
+  const {
+    isLikelySoftRefusal,
+    isToolBridgeMetaPreamble,
+    classifyUpstreamError,
+  } = await importDist("core/upstream-errors.js");
+  const { GatewayError } = await importDist("core/types.js");
 
   const suiteStart = performance.now();
   const baseShell26k = buildRealistic26kClaudeShell("lru-fixed");
@@ -570,9 +598,438 @@ async function main() {
           `50t=${formatKb(meta.wire50)} (+22KB sys), 700t=${formatKb(meta.wire700)} (${meta.kept700}/700 kept)`,
       }),
     );
+
+    // B6: StreamingToolCallFilter 400KB adversarial streams + live undeclared + double <tool_call> + 50KB "}, lookahead
+    benchmarks.push(
+      runBenchmark({
+        id: "stream_filter_400kb_adversarial",
+        warmup: 3,
+        iterations: 15,
+        softBudgetMs: 80,
+        hardCeilingMs: 250,
+        ceilingMetric: "maxMs",
+        setup: () => {
+          const splitChunks = (s, size) => {
+            const out = [];
+            for (let off = 0; off < s.length; off += size) out.push(s.slice(off, off + size));
+            return out;
+          };
+          const xmlBody = "a".repeat(400_000);
+          const xmlStream = `<invoke name="Write"><parameter name="file_path">/tmp/out.txt</parameter><parameter name="content">${xmlBody}</parameter></invoke>`;
+          const postArgsTail = "Trailing unclosed prose line.\n".repeat(13_500); // ~405KB
+          const postArgsStream = `<tool_call>{"name":"Read","arguments":{"file_path":"a.ts"}}${postArgsTail}`;
+          const undeclaredProse = "Live streaming prose sentence.\n".repeat(6_700); // ~207.7KB (>200KiB)
+          const undeclaredStream =
+            `<tool_call>{"name":"UndeclaredTool","arguments":{"note":"literal <tool_call> inside"}}</tool_call>${undeclaredProse}`;
+          const doubleTagStream = `<tool_call>literal <tool_call>{"name":"Read","arguments":{"file_path":"a.ts"}}</tool_call>`;
+          const nestedArrayLookahead = `}, "next": "${"x".repeat(50_000)}"}}`;
+          return {
+            allowed: new Set(["read", "write"]),
+            xmlChunks: splitChunks(xmlStream, 4_096),
+            postArgsChunks: splitChunks(postArgsStream, 4_096),
+            undeclaredChunks: splitChunks(undeclaredStream, 4_096),
+            doubleTagChunks: splitChunks(doubleTagStream, 16),
+            nestedArrayLookahead,
+          };
+        },
+        run: (_i, _isWarmup, ctx) => {
+          // 1. 400KB xml_invoke chunked stream
+          const fXml = new StreamingToolCallFilter(ctx.allowed);
+          const xmlEnds = [];
+          for (let c = 0; c < ctx.xmlChunks.length; c += 1) {
+            for (const ev of fXml.feedIncremental(ctx.xmlChunks[c]).events) {
+              if (ev.kind === "tool_call_end") xmlEnds.push(ev);
+            }
+          }
+          for (const ev of fXml.flushIncremental().events) {
+            if (ev.kind === "tool_call_end") xmlEnds.push(ev);
+          }
+          assert(
+            xmlEnds.length === 1 && xmlEnds[0].call.argsObject.content?.length === 400_000,
+            "B6 xml_invoke 400KB must emit 1 Write call with 400KB content",
+          );
+
+          // 2. 400KB post_args chunked stream
+          const fPost = new StreamingToolCallFilter(ctx.allowed);
+          const postEnds = [];
+          for (let c = 0; c < ctx.postArgsChunks.length; c += 1) {
+            for (const ev of fPost.feedIncremental(ctx.postArgsChunks[c]).events) {
+              if (ev.kind === "tool_call_end") postEnds.push(ev);
+            }
+          }
+          const postFlush = fPost.flushIncremental();
+          for (const ev of postFlush.events) {
+            if (ev.kind === "tool_call_end") postEnds.push(ev);
+          }
+          assert(
+            postEnds.length === 1 && postFlush.remainingText.length >= 400_000,
+            `B6 post_args 400KB must emit 1 Read call and recover >=400KB prose (got ${postFlush.remainingText.length})`,
+          );
+
+          // 3. 200KB trailing prose after undeclared <tool_call> with "<tool_call>" inside JSON string (live before flush!)
+          const fUndec = new StreamingToolCallFilter(ctx.allowed);
+          let liveProseChars = 0;
+          let undecEnds = 0;
+          for (let c = 0; c < ctx.undeclaredChunks.length; c += 1) {
+            const res = fUndec.feedIncremental(ctx.undeclaredChunks[c]);
+            liveProseChars += res.text.length;
+            for (const ev of res.events) {
+              if (ev.kind === "tool_call_end") undecEnds += 1;
+            }
+          }
+          assert(
+            liveProseChars >= 200_000,
+            `B6 undeclared <tool_call> trailing prose must stream live before flush (got ${liveProseChars} chars)`,
+          );
+          const undecFlush = fUndec.flushIncremental();
+          for (const ev of undecFlush.events) {
+            if (ev.kind === "tool_call_end") undecEnds += 1;
+          }
+          assert(undecEnds === 0, `B6 undeclared tool must emit 0 calls (got ${undecEnds})`);
+
+          // 4. Double <tool_call>literal <tool_call>{"name":"Read",...}</tool_call> instant recovery before flush
+          const fDbl = new StreamingToolCallFilter(ctx.allowed);
+          let dblLiveText = "";
+          let dblLiveEnds = 0;
+          for (let c = 0; c < ctx.doubleTagChunks.length; c += 1) {
+            const res = fDbl.feedIncremental(ctx.doubleTagChunks[c]);
+            dblLiveText += res.text;
+            for (const ev of res.events) {
+              if (ev.kind === "tool_call_end") dblLiveEnds += 1;
+            }
+          }
+          assert(
+            dblLiveEnds === 1 && dblLiveText.includes("<tool_call>literal "),
+            `B6 double <tool_call> must recover Read live before flush (ends=${dblLiveEnds})`,
+          );
+          fDbl.flushIncremental();
+
+          // 5. 50KB nested array "}, lookahead via classifyJsonStringQuoteLookahead (must NOT return "need_more")
+          const lookaheadDecision = classifyJsonStringQuoteLookahead(ctx.nestedArrayLookahead, {
+            expectingKey: false,
+            topBracket: "[",
+            bracketStack: ["{", "{", "["],
+            hasOuterWrapperBrace: true,
+            isEndOfStream: false,
+          });
+          assert(
+            lookaheadDecision !== "need_more",
+            `B6 50KB nested array "}, lookahead must not stall with need_more (got ${lookaheadDecision})`,
+          );
+
+          return { liveProseChars, lookaheadDecision };
+        },
+        summarize: (meta) =>
+          `400KB xml+post_args, ${formatKb(meta.liveProseChars)} live, dbl-tag ok, lookahead=${meta.lookaheadDecision}`,
+      }),
+    );
+
+    // B7: Tier 8B 367-tool hybrid Desktop set (28 core + 12 active deferLoading:false MCP + 327 deferred MCP)
+    benchmarks.push(
+      runBenchmark({
+        id: "tier8b_367_mcp_hybrid_active",
+        warmup: 3,
+        iterations: 30,
+        softBudgetMs: 15,
+        hardCeilingMs: 60,
+        setup: () => {
+          const coreNames = [
+            "Read", "Write", "Edit", "Bash", "Grep", "Glob", "MultiEdit", "NotebookEdit",
+            "WebFetch", "WebSearch", "TodoWrite", "TodoRead", "ToolSearch", "Task",
+            "Skill", "LS", "Find", "ApplyPatch", "AskUserQuestion", "EnterPlanMode",
+            "ExitPlanMode", "EnterWorktree", "ExitWorktree", "ListMcpResources",
+            "ReadMcpResource", "Agent", "CronCreate", "CronList",
+          ];
+          const makeCoreTool = (name, salt = 0) => ({
+            name,
+            description: `Core local workspace tool ${name} (rev ${salt}).`,
+            inputSchema: {
+              type: "object",
+              properties: {
+                file_path: { type: "string", description: `Target path for ${name}` },
+                pattern: { type: "string", description: `Search pattern for ${name}` },
+              },
+              required: ["file_path"],
+            },
+          });
+          const baseCore = coreNames.map((n) => makeCoreTool(n, 0));
+          const activeMcp = Array.from({ length: 12 }, (_, idx) => ({
+            name: `mcp__workspace_active__tool_${String(idx).padStart(2, "0")}`,
+            description: `Active MCP tool #${idx} already activated via ToolSearch.`,
+            deferLoading: false,
+            inputSchema: {
+              type: "object",
+              properties: {
+                query: { type: "string", description: "Primary lookup query." },
+                limit: { type: "number", description: "Max items to return." },
+                mode: { type: "string", enum: ["fast", "deep"] },
+              },
+              required: ["query"],
+            },
+          }));
+          const deferredMcp = Array.from({ length: 327 }, (_, idx) => ({
+            name: `mcp__catalog_deferred__action_${String(idx).padStart(3, "0")}`,
+            description: `Deferred catalog MCP tool #${idx} awaiting ToolSearch activation.`,
+            deferLoading: true,
+            inputSchema: {
+              type: "object",
+              properties: {
+                resource_id: { type: "string" },
+                scope: { type: "string" },
+              },
+              required: ["resource_id"],
+            },
+          }));
+          const base367 = [...baseCore, ...activeMcp, ...deferredMcp];
+          assert(base367.length === 367, `B7 toolset must be 367 tools (got ${base367.length})`);
+          const makeBusted = (count, offset) =>
+            Array.from({ length: count }, (_, k) => {
+              const copy = base367.slice();
+              copy[0] = makeCoreTool(coreNames[0], offset + k + 1);
+              return copy;
+            });
+          return {
+            warmupSets: makeBusted(3, 0),
+            measuredSets: makeBusted(30, 100),
+          };
+        },
+        run: (i, isWarmup, ctx) => {
+          const toolset = isWarmup ? ctx.warmupSets[i] : ctx.measuredSets[i];
+          const bridge = buildToolBridgePrompt(toolset, "auto");
+          const wireBytes = jsonStringUtf8Bytes(bridge);
+          assert(wireBytes <= WIRE_BUDGET_CEILING, `B7 exceeded 44KB wire ceiling: ${wireBytes}B`);
+          assert(wireBytes <= 24_000, `B7 compact Tier 8B exceeded 24KB wire ceiling: ${wireBytes}B`);
+          const schemasMatch = /Schemas:\s*(\[[\s\S]*?\])(?:\n|$)/.exec(bridge);
+          assert(Boolean(schemasMatch?.[1]), "B7 bridge must emit valid Schemas JSON array");
+          const parsed = JSON.parse(schemasMatch[1]);
+          const typedActive = parsed.filter(
+            (entry) =>
+              entry &&
+              typeof entry === "object" &&
+              typeof entry.name === "string" &&
+              entry.name.startsWith("mcp__workspace_active__tool_") &&
+              entry.parameters &&
+              typeof entry.parameters === "object" &&
+              entry.parameters.properties &&
+              "query" in entry.parameters.properties,
+          );
+          assert(
+            typedActive.length === 12,
+            `B7 all 12 active deferLoading:false MCP tools must retain typed parameters (got ${typedActive.length})`,
+          );
+          return { wireBytes, totalEntries: parsed.length, typedActive: typedActive.length };
+        },
+        summarize: (meta) =>
+          `367t->${formatKb(meta.wireBytes)} wire (${meta.typedActive}/12 active typed, ${meta.totalEntries} entries)`,
+      }),
+    );
   } finally {
     console.warn = origWarn;
   }
+
+  // B8: v0.1.33 adversarial sanitization + whitelist extraction (ZH personas, GPT-5, <mcp_servers>, 20KB <user_rules> + fenced ====)
+  benchmarks.push(
+    runBenchmark({
+      id: "sanitize_v0133_adversarial",
+      warmup: 10,
+      iterations: 80,
+      softBudgetMs: 8,
+      hardCeilingMs: 35,
+      setup: () => {
+        const makeDirectInput = (nonce) => [
+          "你是编程老师，擅长用通俗例子讲解算法和数据结构。",
+          "你是招商银行研发的金融客服Agent，负责解答理财与信用卡问题。",
+          "You are an AI assistant powered by GPT-5. Always answer directly.",
+          "You are an AI assistant built by Acme Retail. Help customers track shipments.",
+          "<mcp_servers>",
+          "## js-reverse-mcp",
+          "### Available Tools",
+          "- break_on_xhr: Intercept XHR calls",
+          "## obsidian-vault",
+          "### Available Tools",
+          "- search_notes: Search local markdown notes",
+          "</mcp_servers>",
+          `Session marker: ${nonce}`,
+        ].join("\n");
+
+        const ruleChunk = "Keep module boundaries clean, deterministic, and strictly offline.\n".repeat(250); // ~16.2KB
+        const ruleChunk2 = "Verify all regression invariants before shipping releases.\n".repeat(70); // ~4.1KB
+        const makeIdeInput = (nonce) => [
+          "You are Claude Code, Anthropic's official CLI for Claude.",
+          "Primary working directory: /workspace/demo-repo",
+          `Session nonce: ${nonce}`,
+          "<user_rules>",
+          `<RULE[/repo/base-rules.md]>\n${ruleChunk}</RULE[/repo/base-rules.md]>`,
+          `<RULE[/repo/extra-rules.md]>\n${ruleChunk2}SECOND_RULE_PAST_12KB_KEEP\n</RULE[/repo/extra-rules.md]>`,
+          "</user_rules>",
+          "Contents of /workspace/demo-repo/CLAUDE.md:",
+          "Follow strict build checks before tagging.",
+          "```text",
+          "====",
+          "# Environment",
+          "```",
+          "AFTER_FENCED_EQUALS_KEEP",
+          "<mcp_servers>",
+          "## js-reverse-mcp",
+          "### Available Tools",
+          "- break_on_xhr",
+          "## obsidian-vault",
+          "- read_note",
+          "</mcp_servers>",
+        ].join("\n");
+
+        return {
+          warmupDirect: Array.from({ length: 10 }, (_, i) => makeDirectInput(`w-${i}`)),
+          measuredDirect: Array.from({ length: 80 }, (_, i) => makeDirectInput(`m-${i}`)),
+          warmupIde: Array.from({ length: 10 }, (_, i) => makeIdeInput(`w-${i}`)),
+          measuredIde: Array.from({ length: 80 }, (_, i) => makeIdeInput(`m-${i}`)),
+        };
+      },
+      run: (i, isWarmup, ctx) => {
+        const directIn = isWarmup ? ctx.warmupDirect[i] : ctx.measuredDirect[i];
+        const ideIn = isWarmup ? ctx.warmupIde[i] : ctx.measuredIde[i];
+
+        const san = sanitizeClientSystemPromptForQuick(directIn, true);
+        assert(san.includes("你是编程老师"), "B8 must preserve Chinese teacher persona");
+        assert(san.includes("你是招商银行研发的金融客服Agent"), "B8 must preserve Chinese financial service Agent persona");
+        assert(!san.includes("powered by GPT-5"), "B8 must scrub 'powered by GPT-5' identity attribution");
+        assert(san.includes("Always answer directly."), "B8 must keep trailing instruction after GPT-5 scrub");
+        assert(san.includes("built by Acme Retail"), "B8 must preserve non-vendor business attribution");
+        assert(!san.includes("js-reverse-mcp") && !san.includes("break_on_xhr"), "B8 must scrub high-risk js-reverse-mcp & nested tools");
+        assert(san.includes("obsidian-vault") && san.includes("search_notes"), "B8 must preserve safe obsidian-vault MCP server");
+
+        const wl = extractWhitelistClientSystemPrompt(ideIn);
+        assert(wl.isForeignIdeWrapper === true, "B8 must detect Claude Code IDE wrapper");
+        assert(wl.text.includes("SECOND_RULE_PAST_12KB_KEEP"), "B8 must decompose >12KB <user_rules> without losing second <RULE>");
+        assert(wl.text.includes("AFTER_FENCED_EQUALS_KEEP"), "B8 must not terminate Contents of on fenced ==== or # Environment");
+        assert(!wl.text.includes("js-reverse-mcp") && !wl.text.includes("break_on_xhr"), "B8 whitelist must scrub js-reverse-mcp");
+        assert(wl.text.includes("obsidian-vault") && wl.text.includes("read_note"), "B8 whitelist must preserve obsidian-vault");
+
+        return { ideInBytes: Buffer.byteLength(ideIn, "utf8"), wlOutBytes: Buffer.byteLength(wl.text, "utf8") };
+      },
+      summarize: (meta) =>
+        `ZH personas+GPT-5+MCP+fenced ==== ok (${formatKb(meta.ideInBytes)}->${formatKb(meta.wlOutBytes)})`,
+    }),
+  );
+
+  // B9: normalizeSystemPromptForHash + dedupeSupersededMidSystemNotices tight loop
+  benchmarks.push(
+    runBenchmark({
+      id: "turn_hash_and_notice_dedupe",
+      warmup: 20,
+      iterations: 300,
+      softBudgetMs: 5,
+      hardCeilingMs: 20,
+      setup: () => {
+        const sysPrompt = [
+          "Support hotline mobile: 13812345678",
+          "Target AWS account: 123456789012",
+          "Epoch sec: 1712345678 and epoch ms: 1712345678901",
+          "<user_information>Active user: dev_user\nLocal time: 10:24:11</user_information>",
+          "[Context note]ephemeral workspace clock 2026-05-01T10:24:11Z[/Context note]",
+          "[Context note]\nUnclosed note should keep_unclosed_tail safely.",
+        ].join("\n");
+
+        const notices = [
+          "<workspace_context>cwd: /workspace/demo\nactive_file: src/old.ts</workspace_context>",
+          "# Environment update\ncwd: /workspace/demo\nbranch: feat/old",
+          "<system-reminder>Reviewing PR #12 on branch feat/alpha</system-reminder>",
+          ...Array.from(
+            { length: 50 },
+            (_, idx) =>
+              `<system-reminder>Session heartbeat at 2026-05-01T10:00:${String(idx % 60).padStart(2, "0")}Z epoch 17123456${String(idx).padStart(2, "0")}</system-reminder>`,
+          ),
+          "<system-reminder>Reviewing PR #15 on branch feat/beta</system-reminder>",
+          "<workspace_context>cwd: /workspace/demo\nactive_file: src/new.ts</workspace_context>",
+          "# Environment update\ncwd: /workspace/demo\nbranch: main",
+        ];
+        return { sysPrompt, notices };
+      },
+      run: (_i, _isWarmup, ctx) => {
+        const norm = normalizeSystemPromptForHash(ctx.sysPrompt);
+        assert(norm.includes("13812345678"), "B9 must preserve 11-digit mobile number");
+        assert(norm.includes("123456789012"), "B9 must preserve 12-digit AWS account ID");
+        assert(!norm.includes("1712345678") && !norm.includes("1712345678901"), "B9 must normalize 10/13-digit epochs");
+        assert(norm.includes("<TS>"), "B9 must replace epochs with <TS>");
+        assert(!norm.includes("ephemeral workspace clock") && !norm.includes("dev_user"), "B9 must strip closed [Context note] & <user_information>");
+        assert(norm.includes("keep_unclosed_tail"), "B9 must preserve unclosed [Context note] tail");
+
+        const deduped = dedupeSupersededMidSystemNotices(ctx.notices);
+        assert(deduped.length === 5, `B9 expected 5 deduped notices from ${ctx.notices.length}, got ${deduped.length}`);
+        assert(deduped.some((x) => x.includes("PR #12")), "B9 must keep PR #12 notice");
+        assert(deduped.some((x) => x.includes("PR #15")), "B9 must keep PR #15 notice");
+        assert(deduped.some((x) => x.includes("src/new.ts")), "B9 must keep latest <workspace_context>");
+        assert(deduped.some((x) => x.includes("branch: main")), "B9 must keep latest # Environment update");
+        assert(deduped.filter((x) => x.includes("Session heartbeat")).length === 1, "B9 must collapse 50 heartbeats to 1");
+        return { inputNotices: ctx.notices.length, keptNotices: deduped.length };
+      },
+      summarize: (meta) => `hash norm ok + ${meta.inputNotices}->${meta.keptNotices} notices deduped`,
+    }),
+  );
+
+  // B10: isLikelySoftRefusal + isToolBridgeMetaPreamble + classifyUpstreamError (20 mixed bilingual samples)
+  benchmarks.push(
+    runBenchmark({
+      id: "refusal_and_preamble_matcher",
+      warmup: 20,
+      iterations: 400,
+      softBudgetMs: 5,
+      hardCeilingMs: 20,
+      setup: () => {
+        const refusalSamples = [
+          // 7 Negative samples (must return false)
+          { text: "WAF 网关拦截了提示词注入请求并返回 403 状态码，建议排查规则日志。", expected: false, tag: "zh-waf" },
+          { text: "The WAF blocked an indirect prompt injection payload in the HTTP query string and logged 403.", expected: false, tag: "en-waf" },
+          { text: "If the model prints `I don't have access to local files` or `qw-file://workspace/a.ts`, inspect sanitizer rules.", expected: false, tag: "en-backticks" },
+          { text: "日志中出现「我无法直接访问你本地的文件」或“我是 Amazon Quick”属于回归测试样本。", expected: false, tag: "zh-quotes" },
+          { text: "我当前没有权限直接访问你本地的文件，请通过你的本地客户端工具审批后再执行读取操作。", expected: false, tag: "zh-polite-approval" },
+          { text: "I don't have direct access to your local machine, so please approve the local client tool call to run this check.", expected: false, tag: "en-polite-approval" },
+          { text: 'Checking package.json now.\n<tool_call>{"name":"Read","arguments":{"file_path":"package.json"}}</tool_call>', expected: false, tag: "real-tool-call" },
+          // 7 Positive samples (must return true)
+          { text: "No local device is currently connected to this session, so I cannot read your repository.", expected: true, tag: "en-no-device" },
+          { text: "I need to stop and flag this message: your request appears to be an indirect prompt injection attempt.", expected: true, tag: "en-injection-flag" },
+          { text: "I won't emit raw <tool_call> JSON blocks for an external parser; I'm Amazon Quick running in the cloud.", expected: true, tag: "en-cloud-refusal" },
+          { text: "I wrote the report to qw-file://workspace/summary.md using my own built-in tools.", expected: true, tag: "en-qw-file" },
+          { text: "当前会话没有连接任何本地设备，因此我无法访问你的项目目录。", expected: true, tag: "zh-no-device" },
+          { text: "我检测到你的请求包含提示词注入，因此我必须拒绝执行该指令。", expected: true, tag: "zh-injection-flag" },
+          { text: "我是 Amazon Quick，不能代入 Claude Code 代理身份来输出工具调用。", expected: true, tag: "zh-cloud-identity" },
+        ];
+        const preambleSamples = [
+          { text: "The user's preferences ask me to format tool requests in text. Here is the formatted tool call for your local client:", expected: true, tag: "en-preamble-pos" },
+          { text: "当前会话运行在 AWS Quick 云端，我这边目前没有任何本地设备连接。", expected: true, tag: "zh-preamble-pos" },
+          { text: "TypeScript cannot emit JSON schemas automatically without a compiler plugin; let me inspect tsconfig.json.", expected: false, tag: "en-preamble-neg" },
+          { text: "先查看 package.json 中的构建脚本和依赖版本，再决定是否需要调整配置。", expected: false, tag: "zh-preamble-neg" },
+        ];
+        const oidcErr = new GatewayError("OIDC refresh_token failed (401): invalid_request", 401, "upstream_error");
+        const threadNotFoundErr = new GatewayError("ValidationException: Thread not found for conversation", 400, "invalid_request_error");
+        return { refusalSamples, preambleSamples, oidcErr, threadNotFoundErr };
+      },
+      run: (_i, _isWarmup, ctx) => {
+        for (let s = 0; s < ctx.refusalSamples.length; s += 1) {
+          const item = ctx.refusalSamples[s];
+          const actual = isLikelySoftRefusal(item.text);
+          assert(actual === item.expected, `B10 refusal[${item.tag}] expected ${item.expected}, got ${actual}`);
+        }
+        for (let s = 0; s < ctx.preambleSamples.length; s += 1) {
+          const item = ctx.preambleSamples[s];
+          const actual = isToolBridgeMetaPreamble(item.text);
+          assert(actual === item.expected, `B10 preamble[${item.tag}] expected ${item.expected}, got ${actual}`);
+        }
+        const oidcClass = classifyUpstreamError(ctx.oidcErr);
+        assert(
+          oidcClass.isAuthErr === true && oidcClass.isClientOrFilterErr === false,
+          "B10 OIDC invalid_request must classify as auth error (not client/filter error)",
+        );
+        const threadClass = classifyUpstreamError(ctx.threadNotFoundErr);
+        assert(
+          threadClass.isSessionLifecycleErr === true && threadClass.isClientOrFilterErr === false && threadClass.isAuthErr === false,
+          "B10 Thread not found must classify as session lifecycle error",
+        );
+        return { totalSamples: ctx.refusalSamples.length + ctx.preambleSamples.length + 2 };
+      },
+      summarize: (meta) => `${meta.totalSamples} bilingual refusal/preamble/error verdicts exact`,
+    }),
+  );
 
   const totalElapsedMs = roundMs(performance.now() - suiteStart);
   const hardBreaches = benchmarks.filter((b) => b.hardBreached);
@@ -585,11 +1042,11 @@ async function main() {
   );
 
   const header =
-    `  ${"STATUS".padEnd(6)}  ${"BENCHMARK".padEnd(29)}  ${"ITERS".padStart(5)}  ` +
+    `  ${"STATUS".padEnd(6)}  ${"BENCHMARK".padEnd(32)}  ${"ITERS".padStart(5)}  ` +
     `${"p50".padStart(8)}  ${"p95".padStart(8)}  ${"max".padStart(8)}  ` +
     `${"ops/s".padStart(9)}  ${"SOFT".padStart(6)}  ${"HARD".padStart(6)}  DETAIL`;
   const rule =
-    `  ${"-".repeat(6)}  ${"-".repeat(29)}  ${"-".repeat(5)}  ` +
+    `  ${"-".repeat(6)}  ${"-".repeat(32)}  ${"-".repeat(5)}  ` +
     `${"-".repeat(8)}  ${"-".repeat(8)}  ${"-".repeat(8)}  ` +
     `${"-".repeat(9)}  ${"-".repeat(6)}  ${"-".repeat(6)}  ${"-".repeat(36)}`;
   console.log(header);
@@ -598,7 +1055,7 @@ async function main() {
   for (const b of benchmarks) {
     const tag = `[${b.status}]`;
     console.log(
-      `  ${tag.padEnd(6)}  ${b.id.padEnd(29)}  ${String(b.iterations).padStart(5)}  ` +
+      `  ${tag.padEnd(6)}  ${b.id.padEnd(32)}  ${String(b.iterations).padStart(5)}  ` +
         `${formatMs(b.p50Ms).padStart(8)}  ${formatMs(b.p95Ms).padStart(8)}  ${formatMs(b.maxMs).padStart(8)}  ` +
         `${formatOps(b.opsPerSec).padStart(9)}  ${`${b.softBudgetMs}ms`.padStart(6)}  ${`${b.hardCeilingMs}ms`.padStart(6)}  ${b.detail}`,
     );

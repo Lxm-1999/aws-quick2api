@@ -2,8 +2,9 @@
 /**
  * Release-Grade Multi-Viewport Headless UI & Geometry Gate (`npm run qa:ui`)
  *
- * Sweeps all 6 Dashboard views, 6 modals, slide-over Trace Drawer, floating dropdowns,
- * 5-per-batch progressive sync + Stop button, and "Copy All for AI" Markdown export across:
+ * Sweeps all 6 Dashboard views, 11 modals/tab panes, slide-over Trace Drawer, floating dropdowns,
+ * 5-per-batch progressive sync + Stop cancellation, abnormal recheck filters, BaseHash update diff,
+ * One-Click Share / Playground dynamic model sync, scoped JSON import, and dynamic-fence "Copy All for AI" export across:
  *   - Viewports: 1440x900 (Desktop), 1024x820 (Compact Laptop), 768x920 (Tablet / Narrow)
  *   - Languages: zh-CN & English (zero untranslated CJK leaks in EN mode)
  *   - Themes:    Light & Dark
@@ -128,35 +129,52 @@ const stateSettings = {
   showRoutedModelInThinking: "true",
 };
 
-const pool = Array.from({ length: 8 }, (_, idx) => ({
-  slotId: `slot-${String(idx + 1).padStart(2, "0")}`,
-  label: `acct-${idx + 1}@example.com`,
-  group: idx < 2 ? "prod-us" : "",
-  authType: "oauth",
-  addedAt: now - (idx + 1) * 86_400_000,
-  maskedKey: `oauth:90d***${String(idx + 1).padStart(4, "0")}`,
-  region: "us-east-1",
-  enabled: idx !== 7,
-  healthy: idx !== 7,
-  authFailureCategory: idx === 7 ? "account_suspended" : undefined,
-  autoDisabledKind: idx === 7 ? "auth" : undefined,
-  activeInflight: 0,
-  stickySessions: 1,
-  affinityHits: 5,
-  cooldownRemainingMs: 0,
-  totalSelected: 12 * idx,
-  rateLimitHits: 0,
-  cloudSessionCount: 0,
-  chatAgentId: "agent-custom-01",
-  identity: { userEmail: `acct-${idx + 1}@example.com`, displayName: `user_${idx + 1}`, region: "us-east-1" },
-  quota: {
-    membershipType: idx >= 4 ? "FREE_TRIAL" : "LITE_FREE_TIER",
-    daysRemainingInCycle: 27,
-    apiDisplayMessage: idx === 4 ? "5h 37m / 10h 0m" : "0m / 10h 0m",
-    premiumApiPool: { usedPercent: idx === 4 ? 33.8 : 0, remainingPercent: idx === 4 ? 66.2 : 100 },
-    sessionPool: { usedPercent: 0 },
-  },
-}));
+const mockGroups = [
+  { name: "prod-us", defined: true, totalAccounts: 2, enabledAccounts: 2, healthyAccounts: 2, boundKeys: 1 },
+];
+const disabledModelIds = new Set();
+const quotaCalls = [];
+const batchCalls = [];
+const syncAgentCalls = [];
+const importJsonCalls = [];
+const settingsPosts = [];
+
+const pool = Array.from({ length: 10 }, (_, idx) => {
+  const isSuspended = idx === 7;
+  const isManualDisabled = idx === 8;
+  const isAutoDisabledRecoverable = idx === 9;
+  const isEnabled = idx < 7;
+  return {
+    slotId: `slot-${String(idx + 1).padStart(2, "0")}`,
+    label: `acct-${idx + 1}@example.com`,
+    group: idx < 2 ? "prod-us" : "",
+    authType: "oauth",
+    addedAt: now - (idx + 1) * 86_400_000,
+    maskedKey: `oauth:90d***${String(idx + 1).padStart(4, "0")}`,
+    region: "us-east-1",
+    enabled: isEnabled,
+    healthy: isEnabled,
+    authFailureCategory: isSuspended ? "account_suspended" : isAutoDisabledRecoverable ? "token_expired" : undefined,
+    autoDisabledKind: isSuspended || isAutoDisabledRecoverable ? "auth" : undefined,
+    activeInflight: 0,
+    stickySessions: isEnabled ? 1 : 0,
+    affinityHits: isEnabled ? 5 : 0,
+    cooldownRemainingMs: 0,
+    totalSelected: 12 * idx,
+    rateLimitHits: 0,
+    cloudSessionCount: 0,
+    chatAgentId: "agent-custom-01",
+    identity: { userEmail: `acct-${idx + 1}@example.com`, displayName: `user_${idx + 1}`, region: "us-east-1" },
+    quota: {
+      membershipType: idx >= 4 ? "FREE_TRIAL" : "LITE_FREE_TIER",
+      daysRemainingInCycle: 27,
+      apiDisplayMessage: idx === 4 ? "5h 37m / 10h 0m" : "0m / 10h 0m",
+      premiumApiPool: { usedPercent: idx === 4 ? 33.8 : 0, remainingPercent: idx === 4 ? 66.2 : 100 },
+      sessionPool: { usedPercent: 0 },
+    },
+    ...(isManualDisabled ? { lastSyncError: "" } : {}),
+  };
+});
 
 const sampleLogs = [
   {
@@ -305,31 +323,156 @@ const server = http.createServer((req, res) => {
     req.on("data", (c) => { body += c; });
     req.on("end", () => {
       const parsed = JSON.parse(body || "{}");
-      Object.assign(stateSettings, parsed);
+      settingsPosts.push(parsed);
+      const defAgentHash = crypto.createHash("sha256").update(DEFAULT_CODING_AGENT_INSTRUCTIONS.trim()).digest("hex").slice(0, 8);
+      const defAnchorHash = crypto.createHash("sha256").update(TASK_LANE_ANCHOR_PROMPT.trim()).digest("hex").slice(0, 8);
+      const { acknowledgePromptUpdate, ...rest } = parsed;
+      Object.assign(stateSettings, rest);
+      if (typeof parsed.customAgentPrompt === "string") {
+        const clean = parsed.customAgentPrompt.trim();
+        if (!clean || clean === DEFAULT_CODING_AGENT_INSTRUCTIONS.trim()) {
+          stateSettings.customAgentPrompt = "";
+          stateSettings.customAgentPromptBaseHash = "";
+        } else if (!parsed.customAgentPromptBaseHash && !acknowledgePromptUpdate) {
+          stateSettings.customAgentPromptBaseHash = defAgentHash;
+        }
+      }
+      if (typeof parsed.taskLaneAnchorPrompt === "string") {
+        const clean = parsed.taskLaneAnchorPrompt.trim();
+        if (!clean || clean === TASK_LANE_ANCHOR_PROMPT.trim()) {
+          stateSettings.taskLaneAnchorPrompt = "";
+          stateSettings.taskLaneAnchorPromptBaseHash = "";
+        } else if (!parsed.taskLaneAnchorPromptBaseHash && !acknowledgePromptUpdate) {
+          stateSettings.taskLaneAnchorPromptBaseHash = defAnchorHash;
+        }
+      }
+      if (acknowledgePromptUpdate === "agent") {
+        stateSettings.customAgentPromptBaseHash = defAgentHash;
+      } else if (acknowledgePromptUpdate === "anchor") {
+        stateSettings.taskLaneAnchorPromptBaseHash = defAnchorHash;
+      }
       sendJson({
         ok: true,
         settings: {
           ...stateSettings,
           defaultCustomAgentPrompt: DEFAULT_CODING_AGENT_INSTRUCTIONS,
-          defaultCustomAgentPromptHash: crypto.createHash("sha256").update(DEFAULT_CODING_AGENT_INSTRUCTIONS.trim()).digest("hex").slice(0, 8),
+          defaultCustomAgentPromptHash: defAgentHash,
           defaultTaskLaneAnchorPrompt: TASK_LANE_ANCHOR_PROMPT,
-          defaultTaskLaneAnchorPromptHash: crypto.createHash("sha256").update(TASK_LANE_ANCHOR_PROMPT.trim()).digest("hex").slice(0, 8),
+          defaultTaskLaneAnchorPromptHash: defAnchorHash,
         },
       });
     });
     return;
   }
   if (p === "/v1/admin/models") {
+    const baseModels = [
+      { id: "quick-balanced", displayName: "Quick Balanced", description: "Balanced Sonnet", parameters: ["effort"] },
+      { id: "quick-balanced-think", displayName: "Quick Balanced Think", description: "Extended Thinking", parameters: ["effort"] },
+      ...(stateSettings.taskLaneEnabled
+        ? [{ id: "quick-opus55", displayName: "Quick Opus 5.5", description: "Flagship Opus 5.5", parameters: ["effort"] }]
+        : []),
+    ];
     return sendJson({
-      models: [
-        { id: "quick-balanced", displayName: "Quick Balanced", description: "Balanced Sonnet", enabled: true, parameters: ["effort"] },
-        { id: "quick-balanced-think", displayName: "Quick Balanced Think", description: "Extended Thinking", enabled: true, parameters: ["effort"] },
-        { id: "quick-opus55", displayName: "Quick Opus 5.5", description: "Flagship Opus 5.5", enabled: true, parameters: ["effort"] },
-      ],
+      models: baseModels.map((m) => ({ ...m, enabled: !disabledModelIds.has(m.id) })),
+      disabledModels: [...disabledModelIds],
       aliases: [
         { target: "quick-balanced", aliases: ["claude-sonnet-4-6", "gpt-4o"], note: "Default balanced alias" },
       ],
     });
+  }
+  if (p === "/v1/admin/models/batch" && req.method === "POST") {
+    let body = "";
+    req.on("data", (c) => { body += c; });
+    req.on("end", () => {
+      const parsed = JSON.parse(body || "{}");
+      const list = Array.isArray(parsed.models) ? parsed.models : [];
+      const allIds = Array.isArray(parsed.allCatalogIds) ? parsed.allCatalogIds : [];
+      if (parsed.action === "disable") {
+        list.forEach((m) => disabledModelIds.add(m));
+      } else if (parsed.action === "enable") {
+        list.forEach((m) => disabledModelIds.delete(m));
+      } else if (parsed.action === "enable_all") {
+        disabledModelIds.clear();
+      } else if (parsed.action === "set_only_enabled") {
+        const allow = new Set(list);
+        allIds.forEach((m) => {
+          if (allow.has(m)) disabledModelIds.delete(m);
+          else disabledModelIds.add(m);
+        });
+      }
+      sendJson({ ok: true, disabledModels: [...disabledModelIds] });
+    });
+    return;
+  }
+  if (p === "/v1/admin/groups" && req.method === "GET") {
+    return sendJson({ ok: true, groups: mockGroups });
+  }
+  if (p === "/v1/admin/oauth/discovery-url" && req.method === "GET") {
+    return sendJson({
+      ok: true,
+      discoveryUrl: "https://example.invalid/oauth/discovery?redirect=http://127.0.0.1:18080/callback",
+    });
+  }
+  if (p === "/v1/admin/playground" && req.method === "POST") {
+    let body = "";
+    req.on("data", (c) => { body += c; });
+    req.on("end", () => {
+      const parsed = JSON.parse(body || "{}");
+      sendJson({
+        model: parsed.model || "quick-balanced",
+        system_fingerprint: "us.anthropic.claude-sonnet-4-6",
+        choices: [
+          {
+            message: {
+              reasoning_content: "0.1 and 0.2 are repeating fractions in binary floating point.",
+              content: "Binary floating-point representation introduces small rounding errors.",
+            },
+          },
+        ],
+        usage: { prompt_tokens: 18, completion_tokens: 12, total_tokens: 30 },
+      });
+    });
+    return;
+  }
+  if (p === "/v1/admin/keys/batch" && req.method === "POST") {
+    let body = "";
+    req.on("data", (c) => { body += c; });
+    req.on("end", () => {
+      const parsed = JSON.parse(body || "{}");
+      const ids = Array.isArray(parsed.slotIds) ? parsed.slotIds : [];
+      batchCalls.push({ action: parsed.action || "", slotIds: ids, body: parsed });
+      const finish = () =>
+        sendJson({
+          ok: true,
+          affected: ids.length,
+          changed: ids.length,
+          okCount: ids.length,
+          failedCount: 0,
+          groups: mockGroups,
+          keyPool: pool,
+        });
+      if (parsed.action === "recheck" && holdBatchOpen) pendingResponses.push(finish);
+      else finish();
+    });
+    return;
+  }
+  if (p === "/v1/admin/keys/import-json" && req.method === "POST") {
+    let body = "";
+    req.on("data", (c) => { body += c; });
+    req.on("end", () => {
+      const parsed = JSON.parse(body || "[]");
+      const items = Array.isArray(parsed) ? parsed : Array.isArray(parsed.credentials) ? parsed.credentials : [parsed];
+      importJsonCalls.push({ count: items.length, body: parsed });
+      sendJson({
+        ok: true,
+        imported: items.length,
+        added: items.length,
+        updated: 0,
+        skipped: 0,
+        slotIds: ["slot-01"],
+      });
+    });
+    return;
   }
   if (p === "/v1/admin/client-keys") {
     return sendJson({
@@ -394,11 +537,18 @@ const server = http.createServer((req, res) => {
   }
   if (p === "/v1/quota") {
     const ids = (u.searchParams.get("slotIds") || "").split(",").filter(Boolean);
+    quotaCalls.push({ url: req.url || "", slotIds: ids, force: u.searchParams.get("force") === "1" });
     const finish = () => sendJson({
       accounts: ids.map((id) => ({ slotId: id, status: "ok" })),
-      settings: stateSettings,
+      settings: {
+        ...stateSettings,
+        defaultCustomAgentPrompt: DEFAULT_CODING_AGENT_INSTRUCTIONS,
+        defaultCustomAgentPromptHash: crypto.createHash("sha256").update(DEFAULT_CODING_AGENT_INSTRUCTIONS.trim()).digest("hex").slice(0, 8),
+        defaultTaskLaneAnchorPrompt: TASK_LANE_ANCHOR_PROMPT,
+        defaultTaskLaneAnchorPromptHash: crypto.createHash("sha256").update(TASK_LANE_ANCHOR_PROMPT.trim()).digest("hex").slice(0, 8),
+      },
       runtime: { standbyWs: 7, warmIdleSessions: 2, warmIncrementalSessions: 1 },
-      groups: [{ name: "prod-us", defined: true, totalAccounts: 2, enabledAccounts: 2, healthyAccounts: 2, boundKeys: 1 }],
+      groups: mockGroups,
       keyPool: pool,
     });
     if (holdBatchOpen) pendingResponses.push(finish);
@@ -411,6 +561,7 @@ const server = http.createServer((req, res) => {
     req.on("end", () => {
       const parsed = JSON.parse(body || "{}");
       const ids = parsed.slotIds || [];
+      syncAgentCalls.push({ slotIds: ids, mode: parsed.mode || "", body: parsed });
       const finish = () => sendJson({ ok: true, upgraded: ids.length, created: 0, unchanged: 0, failedCount: 0, keyPool: pool });
       if (holdBatchOpen) pendingResponses.push(finish);
       else finish();
@@ -639,7 +790,7 @@ try {
     if (res.length) issues.push({ label, problems: res });
   };
 
-  // ==================== 1. 1440x900 Desktop Functional + Batching + Copy-for-AI Gate ====================
+  // ==================== 1. 1440x900 Desktop Functional + Regressions (a)-(f) + Batching + Copy-for-AI Gate ====================
   await setViewport(1440, 900);
   await cdp("Page.navigate", { url: `http://127.0.0.1:${port}/dashboard` }, sessionId);
   await cdp("Page.bringToFront", {}, sessionId);
@@ -650,25 +801,276 @@ try {
   await sleep(140);
   await auditCurrentView("1440-zh-light-credentials");
 
-  // Active quota batching + Stop button geometry check on Credentials & Overview
-  await evalJs(`["slot-01", "slot-02", "slot-03", "slot-04", "slot-05", "slot-06"].forEach((id) => window.toggleCredSelect(id, true))`);
+  // --- Regression (a.1): 5-per-batch chunking + Stop halts Batch 2 + #uiConfirmModal geometry ---
+  await evalJs(`["slot-01", "slot-02", "slot-03", "slot-04", "slot-05", "slot-06", "slot-07"].forEach((id) => window.toggleCredSelect(id, true))`);
   await sleep(80);
+  quotaCalls.length = 0;
   holdBatchOpen = true;
   await evalJs(`document.getElementById("credSyncQuotaBtn").click()`);
-  await sleep(60);
+  await sleep(70);
+  await auditCurrentView("1440-zh-light-modal-confirm");
   await evalJs(`document.getElementById("uiConfirmOkBtn").click()`);
-  await sleep(100);
+  await sleep(120);
+  assert.equal(quotaCalls.length, 1, "Batch 1 should dispatch exactly 1 /v1/quota request while held open");
+  assert.equal(quotaCalls[0].slotIds.length, 5, "Batch 1 must enforce 5-per-batch chunk size");
   await auditCurrentView("1440-zh-light-credentials-batching");
   await evalJs(`document.querySelector('[data-tab="overview"]').click()`);
   await sleep(100);
   await auditCurrentView("1440-zh-light-overview-batching");
+  await evalJs(`document.querySelector('[data-tab="credentials"]').click()`);
+  await sleep(80);
+  // Click Stop while Batch 1 is in flight -> Batch 2 must NOT be dispatched!
+  await evalJs(`document.getElementById("credCancelBatchBtn").click()`);
+  await sleep(40);
   holdBatchOpen = false;
   releasePending();
-  await sleep(220);
+  await sleep(240);
+  assert.equal(quotaCalls.length, 1, "Clicking Stop must halt Batch 2 (expected 1 total quota batch, got " + quotaCalls.length + ")");
+  const stillBatchingAfterStop = await evalJs(`Boolean(document.getElementById("credSyncSplit")?.classList.contains("is-batching"))`);
+  assert.equal(stillBatchingAfterStop, false, "#credSyncSplit must exit .is-batching cleanly after Stop");
 
-  // Routing simplified layout + Unified 11-group Prompt Suite + "Copy All for AI" export check
+  // Run un-stopped 6-slot sync to verify multi-batch 5 + 1 progression
+  await evalJs(`(() => {
+    document.getElementById("credClearSelBtn")?.click();
+    ["slot-01", "slot-02", "slot-03", "slot-04", "slot-05", "slot-06"].forEach((id) => window.toggleCredSelect(id, true));
+  })()`);
+  await sleep(60);
+  quotaCalls.length = 0;
+  await evalJs(`document.getElementById("credSyncQuotaBtn").click()`);
+  await sleep(60);
+  await evalJs(`document.getElementById("uiConfirmOkBtn").click()`);
+  await sleep(240);
+  assert.equal(quotaCalls.length, 2, "6 selected slots must split into 2 batches (5 + 1)");
+  assert.deepEqual(quotaCalls.map((c) => c.slotIds.length), [5, 1], "Batch chunk sizes must be [5, 1]");
+
+  // --- Regression (a.2): Batch enable triggers zero double sync (single scoped /v1/quota call) ---
+  await evalJs(`(() => {
+    document.getElementById("credClearSelBtn")?.click();
+    ["slot-01", "slot-02"].forEach((id) => window.toggleCredSelect(id, true));
+  })()`);
+  await sleep(60);
+  quotaCalls.length = 0;
+  batchCalls.length = 0;
+  await evalJs(`document.getElementById("credBatchEnableBtn").click()`);
+  await sleep(60);
+  await evalJs(`document.getElementById("uiConfirmOkBtn").click()`);
+  await sleep(240);
+  const enableBatchCalls = batchCalls.filter((c) => c.action === "enable");
+  assert.equal(enableBatchCalls.length, 1, "Batch enable must issue 1 /v1/admin/keys/batch enable call");
+  assert.equal(quotaCalls.length, 1, "Batch enable must trigger exactly 1 scoped quota sync (zero double sync)");
+  assert.deepEqual([...quotaCalls[0].slotIds].sort(), ["slot-01", "slot-02"], "Batch enable quota sync must be strictly scoped to enabled slots");
+
+  // --- Regression (a.3): Abnormal recheck excludes manually disabled (slot-09) & account_suspended (slot-08), includes recoverable (slot-10) ---
+  await evalJs(`document.getElementById("credClearSelBtn")?.click()`);
+  await sleep(60);
+  batchCalls.length = 0;
+  await evalJs(`document.getElementById("credBatchRecheckBtn").click()`);
+  await sleep(60);
+  await evalJs(`document.getElementById("uiConfirmOkBtn").click()`);
+  await sleep(220);
+  const recheckCalls = batchCalls.filter((c) => c.action === "recheck");
+  assert.equal(recheckCalls.length, 1, "Abnormal recheck must dispatch /v1/admin/keys/batch recheck");
+  const recheckedIds = recheckCalls.flatMap((c) => c.slotIds);
+  assert.ok(!recheckedIds.includes("slot-08"), "Abnormal recheck MUST exclude account_suspended slot-08");
+  assert.ok(!recheckedIds.includes("slot-09"), "Abnormal recheck MUST exclude manually disabled slot-09");
+  assert.ok(recheckedIds.includes("slot-10"), "Abnormal recheck MUST include auto-disabled recoverable slot-10");
+
+  // --- Regression (d): Previously uncovered modals (#syncAgentModal, #groupsModal, #assignGroupModal, #batchProxyModal) + #addModal tabs ---
+  await evalJs(`document.getElementById("credSyncAgentsBtn").click()`);
+  await sleep(90);
+  assert.equal(await evalJs(`document.getElementById("syncAgentModal").classList.contains("open")`), true, "#syncAgentModal must open");
+  await auditCurrentView("1440-zh-light-modal-sync-agent");
+  await evalJs(`document.getElementById("syncAgentCloseBtn").click()`);
+  await sleep(60);
+
+  await evalJs(`document.getElementById("credManageGroupsBtn").click()`);
+  await sleep(110);
+  assert.equal(await evalJs(`document.getElementById("groupsModal").classList.contains("open")`), true, "#groupsModal must open");
+  await auditCurrentView("1440-zh-light-modal-groups");
+  await evalJs(`window.closeGroupsModal()`);
+  await sleep(60);
+
+  await evalJs(`window.toggleCredSelect("slot-01", true)`);
+  await sleep(50);
+  await evalJs(`document.getElementById("credBatchGroupBtn").click()`);
+  await sleep(90);
+  assert.equal(await evalJs(`document.getElementById("assignGroupModal").classList.contains("open")`), true, "#assignGroupModal must open");
+  await auditCurrentView("1440-zh-light-modal-assign-group");
+  await evalJs(`window.closeAssignGroupModal(null)`);
+  await sleep(60);
+
+  await evalJs(`document.getElementById("credBatchProxyBtn").click()`);
+  await sleep(90);
+  assert.equal(await evalJs(`document.getElementById("batchProxyModal").classList.contains("open")`), true, "#batchProxyModal must open");
+  await auditCurrentView("1440-zh-light-modal-batch-proxy");
+  await evalJs(`window.closeBatchProxyModal()`);
+  await sleep(60);
+  await evalJs(`document.getElementById("credClearSelBtn")?.click()`);
+  await sleep(50);
+
+  // #addModal tabs (OAuth / Cookie / JSON) + Regression (f) Scoped JSON import (unscopedQuotaCalls === 0)
+  await evalJs(`document.querySelector('[data-open-add-modal]').click()`);
+  await sleep(90);
+  await auditCurrentView("1440-zh-light-modal-add-oauth");
+  await evalJs(`document.getElementById("addTabCurl").click()`);
+  await sleep(80);
+  assert.equal(await evalJs(`getComputedStyle(document.getElementById("addPaneCurl")).display !== "none"`), true, "#addPaneCurl must be visible");
+  await auditCurrentView("1440-zh-light-modal-add-curl");
+  await evalJs(`document.getElementById("addTabBatch").click()`);
+  await sleep(80);
+  assert.equal(await evalJs(`getComputedStyle(document.getElementById("addPaneBatch")).display !== "none"`), true, "#addPaneBatch must be visible");
+  await auditCurrentView("1440-zh-light-modal-add-batch");
+
+  // Perform JSON import and confirm zero unscoped /v1/quota calls
+  const quotaCountBeforeImport = quotaCalls.length;
+  importJsonCalls.length = 0;
+  await evalJs(`(() => {
+    const inp = document.getElementById("modalBatchJsonInput");
+    inp.value = JSON.stringify([{ apiKey: "oauth:dummy-qa-import-token", label: "imported-qa@example.com" }]);
+    inp.dispatchEvent(new Event("input", { bubbles: true }));
+    document.getElementById("confirmAddKeyBtn").click();
+  })()`);
+  await sleep(220);
+  assert.equal(importJsonCalls.length, 1, "JSON import must POST to /v1/admin/keys/import-json");
+  assert.equal(await evalJs(`document.getElementById("addModal").classList.contains("open")`), false, "#addModal must close after JSON import");
+  assert.equal(
+    quotaCalls.slice(quotaCountBeforeImport).filter((c) => c.slotIds.length === 0).length,
+    0,
+    "JSON import must NEVER issue unscoped /v1/quota requests",
+  );
+  await evalJs(`localStorage.removeItem("aq_add_modal_mode")`);
+
+  // --- Regression (c): One-Click Share / Playground dynamic model sync ---
+  await evalJs(`document.querySelector('[data-tab="clientkeys"]').click()`);
+  await sleep(140);
+  const shareWithTaskLaneOn = await evalJs(`document.getElementById("snippetShare").textContent`);
+  const pgModelsWithTaskLaneOn = await evalJs(`Array.from(document.getElementById("pgModel").options).map((o) => o.value)`);
+  assert.ok(shareWithTaskLaneOn.includes("quick-opus55"), "One-Click Share must list quick-opus55 when taskLaneEnabled=true");
+  assert.ok(pgModelsWithTaskLaneOn.includes("quick-opus55"), "Playground #pgModel must include quick-opus55 when taskLaneEnabled=true");
+
+  // Toggle taskLaneEnabled OFF on Routing tab -> Share & Playground must drop quick-opus55 dynamically
+  await evalJs(`document.querySelector('[data-tab="routing"]').click()`);
+  await sleep(120);
+  await evalJs(`(() => {
+    const cb = document.getElementById("cfgTaskLaneEnabled");
+    cb.checked = false;
+    cb.dispatchEvent(new Event("change", { bubbles: true }));
+  })()`);
+  await sleep(220);
+  await evalJs(`document.querySelector('[data-tab="clientkeys"]').click()`);
+  await sleep(140);
+  const shareWithTaskLaneOff = await evalJs(`document.getElementById("snippetShare").textContent`);
+  const pgModelsWithTaskLaneOff = await evalJs(`Array.from(document.getElementById("pgModel").options).map((o) => o.value)`);
+  assert.ok(!shareWithTaskLaneOff.includes("quick-opus55"), "One-Click Share must remove quick-opus55 when taskLaneEnabled=false");
+  assert.ok(!pgModelsWithTaskLaneOff.includes("quick-opus55"), "Playground #pgModel must remove quick-opus55 when taskLaneEnabled=false");
+
+  // Disable quick-balanced-think on Models tab -> Share & Playground must drop it dynamically
+  await evalJs(`document.querySelector('[data-tab="models"]').click()`);
+  await sleep(100);
+  await evalJs(`window.toggleSingleModel("quick-balanced-think", false)`);
+  await sleep(200);
+  await evalJs(`document.querySelector('[data-tab="clientkeys"]').click()`);
+  await sleep(120);
+  const shareAfterDisableModel = await evalJs(`document.getElementById("snippetShare").textContent`);
+  const pgModelsAfterDisableModel = await evalJs(`Array.from(document.getElementById("pgModel").options).map((o) => o.value)`);
+  assert.ok(!shareAfterDisableModel.includes("quick-balanced-think"), "One-Click Share must omit disabled models");
+  assert.ok(shareAfterDisableModel.includes("quick-balanced"), "One-Click Share must retain enabled models");
+  assert.ok(!pgModelsAfterDisableModel.includes("quick-balanced-think"), "Playground #pgModel must omit disabled models");
+  await evalJs(`window.setCkConnectTab("test")`);
+  await sleep(80);
+  await auditCurrentView("1440-zh-light-clientkeys-playground");
+  await evalJs(`window.setCkConnectTab("share")`);
+  // Restore quick-balanced-think & taskLaneEnabled=true
+  await evalJs(`document.querySelector('[data-tab="models"]').click()`);
+  await sleep(80);
+  await evalJs(`window.toggleSingleModel("quick-balanced-think", true)`);
+  await sleep(160);
+  await evalJs(`document.querySelector('[data-tab="routing"]').click()`);
+  await sleep(100);
+  await evalJs(`(() => {
+    const cb = document.getElementById("cfgTaskLaneEnabled");
+    cb.checked = true;
+    cb.dispatchEvent(new Event("change", { bubbles: true }));
+  })()`);
+  await sleep(200);
+
+  // --- Regression (b): BaseHash diff expand/acknowledge & badge sync ---
+  stateSettings.customAgentPrompt = "Custom QA coding assistant instructions.";
+  stateSettings.customAgentPromptBaseHash = "00000000";
+  await cdp("Page.reload", {}, sessionId);
+  await sleep(480);
   await evalJs(`document.querySelector('[data-tab="routing"]').click()`);
   await sleep(140);
+  assert.equal(
+    await evalJs(`document.getElementById("promptSuiteStateBadge").classList.contains("pill-warn")`),
+    true,
+    "#promptSuiteStateBadge must display pill-warn when customAgentPromptBaseHash is outdated",
+  );
+  await evalJs(`document.getElementById("openPromptInspectorBtn").click()`);
+  await sleep(180);
+  assert.equal(
+    await evalJs(`Boolean(document.querySelector('#promptInspectorList .pill-warn'))`),
+    true,
+    "Prompt Suite card must display pill-warn when hasDefaultUpdate=true",
+  );
+  await evalJs(`document.querySelector('[data-pinsp-edit="agent"]').click()`);
+  await sleep(100);
+  assert.equal(
+    await evalJs(`getComputedStyle(document.getElementById("promptUpdateBanner")).display !== "none"`),
+    true,
+    "#promptUpdateBanner must be visible when BaseHash is outdated",
+  );
+  assert.equal(
+    await evalJs(`getComputedStyle(document.getElementById("promptDefaultDiffBox")).display`),
+    "none",
+    "#promptDefaultDiffBox must start collapsed",
+  );
+  await evalJs(`document.getElementById("promptToggleDefaultDiffBtn").click()`);
+  await sleep(80);
+  assert.equal(
+    await evalJs(`getComputedStyle(document.getElementById("promptDefaultDiffBox")).display !== "none"`),
+    true,
+    "#promptDefaultDiffBox must expand on toggle click",
+  );
+  assert.ok(
+    (await evalJs(`document.getElementById("promptDefaultDiffPre").textContent.length`)) > 50,
+    "#promptDefaultDiffPre must display built-in default prompt text",
+  );
+  await auditCurrentView("1440-zh-light-prompt-editor-basehash-diff");
+  await evalJs(`document.getElementById("promptAckUpdateBtn").click()`);
+  await sleep(180);
+  assert.equal(
+    await evalJs(`getComputedStyle(document.getElementById("promptUpdateBanner")).display`),
+    "none",
+    "#promptUpdateBanner must hide after acknowledging default update",
+  );
+  assert.equal(
+    await evalJs(`document.getElementById("promptSuiteStateBadge").classList.contains("pill-warn")`),
+    false,
+    "#promptSuiteStateBadge must clear pill-warn after acknowledge",
+  );
+  assert.equal(
+    await evalJs(`document.getElementById("promptSuiteStateBadge").classList.contains("pill-ok")`),
+    true,
+    "#promptSuiteStateBadge must stay pill-ok (custom) after acknowledge",
+  );
+  assert.equal(
+    await evalJs(`Boolean(document.querySelector('#promptInspectorList .pill-warn'))`),
+    false,
+    "Prompt Suite card must clear pill-warn after acknowledge",
+  );
+  // Restore clean built-in default so subsequent sweeps see clean default state
+  await evalJs(`(() => {
+    document.getElementById("promptEditorResetBtn").click();
+    document.getElementById("promptEditorSaveBtn").click();
+  })()`);
+  await sleep(180);
+  assert.equal(stateSettings.customAgentPrompt, "", "Resetting agent prompt must clear customAgentPrompt");
+  assert.equal(stateSettings.customAgentPromptBaseHash, "", "Resetting agent prompt must clear customAgentPromptBaseHash");
+  await evalJs(`document.getElementById("promptInspectorCloseBtn").click()`);
+  await sleep(80);
+
+  // Routing simplified layout + Unified 11-group Prompt Suite + "Copy All for AI" export check
   await evalJs(`document.getElementById("advRoutingToggleBtn").click()`);
   await sleep(100);
   await auditCurrentView("1440-zh-light-routing");
@@ -688,16 +1090,83 @@ try {
   assert.ok(copiedZhMd.includes("## 三、我的调优诉求"), "ZH AI export must end with ready-to-fill tuning prompt");
   if (DUMP_AI_MD_FILE) fs.writeFileSync(DUMP_AI_MD_FILE, copiedZhMd, "utf8");
 
-  // Edit Extra Note via stacked editor & verify live preview refresh + active agent sync Stop button
+  // --- Regression (e): Dynamic maxTicks+1 AI export fence & LAN non-HTTPS clipboard fallback ---
   await evalJs(`document.querySelector('[data-pinsp-edit="extra"]').click()`);
   await sleep(100);
   await auditCurrentView("1440-zh-light-prompt-editor-stacked");
+  await evalJs(`(() => {
+    document.getElementById("promptEditorTextarea").value = "Use this snippet:\\n\`\`\`ts\\nconst x = 1;\\n\`\`\`\\nPrefer concise TypeScript snippets.";
+    document.getElementById("promptEditorSaveBtn").click();
+  })()`);
+  await sleep(180);
+  await evalJs(`document.getElementById("copyAllPromptsForAiBtn").click()`);
+  await sleep(80);
+  const fencedMd = await evalJs(`navigator.clipboard.readText()`);
+  const extraCardIdx = fencedMd.indexOf("[TOOL_BRIDGE_EXTRA_NOTE");
+  assert.ok(extraCardIdx !== -1, "Exported Markdown must include [TOOL_BRIDGE_EXTRA_NOTE card header");
+  const extraCardSection = fencedMd.slice(extraCardIdx, extraCardIdx + 420);
+  assert.ok(
+    extraCardSection.includes("````text\n") &&
+      extraCardSection.includes("```ts\nconst x = 1;\n```") &&
+      extraCardSection.includes("\n````"),
+    "Card containing triple backticks MUST be wrapped in >=4 backtick fence (maxTicks+1)",
+  );
+
+  // Stub navigator.clipboard.writeText to reject (simulating LAN non-HTTPS) and verify fallback without exceptions
+  await evalJs(`(() => {
+    window.__origClipboardWriteText = navigator.clipboard.writeText.bind(navigator.clipboard);
+    navigator.clipboard.writeText = () => Promise.reject(new DOMException("Blocked on non-HTTPS LAN", "NotAllowedError"));
+    document.getElementById("copyAllPromptsForAiBtn").click();
+  })()`);
+  await sleep(90);
+  assert.ok(
+    await evalJs(`typeof window.__lastCopiedPromptsMd === "string" && window.__lastCopiedPromptsMd.includes("\`\`\`\`text")`),
+    "Clipboard fallback on Copy All for AI must complete cleanly without throwing",
+  );
+
+  // Also verify strict non-HTTPS fallback modal (#uiPromptModal) when both clipboard API & execCommand fail on OAuth Discovery Copy
+  await evalJs(`document.getElementById("promptInspectorCloseBtn").click()`);
+  await sleep(60);
+  await evalJs(`document.querySelector('[data-open-add-modal]').click()`);
+  await sleep(100);
+  await evalJs(`(() => {
+    window.__origExecCommand = document.execCommand ? document.execCommand.bind(document) : null;
+    document.execCommand = () => false;
+    document.getElementById("oauthDiscoveryCopyBtn").click();
+  })()`);
+  await sleep(120);
+  assert.equal(
+    await evalJs(`document.getElementById("uiPromptModal").classList.contains("open")`),
+    true,
+    "Non-HTTPS clipboard failure on OAuth copy must open #uiPromptModal manual-copy fallback",
+  );
+  assert.ok(
+    await evalJs(`document.getElementById("uiPromptInput").value.includes("example.invalid/oauth/discovery")`),
+    "#uiPromptModal fallback must populate the discovery URL for manual copy",
+  );
+  await auditCurrentView("1440-zh-light-modal-prompt-fallback");
+  await evalJs(`(() => {
+    document.getElementById("uiPromptCancelBtn").click();
+    window.closeAddModal();
+    if (window.__origClipboardWriteText) navigator.clipboard.writeText = window.__origClipboardWriteText;
+    if (window.__origExecCommand) document.execCommand = window.__origExecCommand;
+    delete window.__origClipboardWriteText;
+    delete window.__origExecCommand;
+  })()`);
+  await sleep(80);
+
+  // Reopen Prompt Suite, set clean extra note, and verify active agent sync Stop button + 5-per-batch sync
+  await evalJs(`document.getElementById("openPromptInspectorBtn").click()`);
+  await sleep(160);
+  await evalJs(`document.querySelector('[data-pinsp-edit="extra"]').click()`);
+  await sleep(80);
   await evalJs(`(() => {
     document.getElementById("promptEditorTextarea").value = "Prefer concise TypeScript snippets.";
     document.getElementById("promptEditorSaveBtn").click();
   })()`);
   await sleep(180);
 
+  syncAgentCalls.length = 0;
   holdBatchOpen = true;
   await evalJs(`document.getElementById("syncAgentPromptAllBtn").click()`);
   await sleep(60);
@@ -707,15 +1176,21 @@ try {
     `Boolean(document.getElementById("routingAgentSyncSplit")?.classList.contains("is-batching"))`
   );
   if (!suiteBatchingActive) {
-    recordIssue("1440-zh-light-prompt-suite-syncing", "#syncAgentPromptAllBtn failed to enter .is-batching state");
+    issues.push({ label: "1440-zh-light-prompt-suite-syncing", problems: ["#syncAgentPromptAllBtn failed to enter .is-batching state"] });
   }
+  assert.equal(syncAgentCalls.length, 1, "Agent sync Batch 1 must dispatch while held open");
+  assert.equal(syncAgentCalls[0].slotIds.length, 5, "Agent sync Batch 1 must enforce 5-per-batch chunk size");
   await auditCurrentView("1440-zh-light-prompt-suite-syncing");
   await evalJs(`document.getElementById("promptInspectorCloseBtn").click()`);
   await sleep(80);
   await auditCurrentView("1440-zh-light-routing-row-syncing");
+  // Click Stop on routing row agent sync -> Batch 2 must NOT be dispatched!
+  await evalJs(`document.getElementById("routingRowCancelBatchBtn").click()`);
+  await sleep(40);
   holdBatchOpen = false;
   releasePending();
   await sleep(220);
+  assert.equal(syncAgentCalls.length, 1, "Stop on agent sync must halt Batch 2");
 
   // ==================== 2. Multi-Viewport (1440 / 1024 / 768) x Bilingual (ZH / EN) x Theme (Light / Dark) ====================
   const tabs = ["overview", "credentials", "clientkeys", "models", "routing", "logs"];
@@ -759,6 +1234,20 @@ try {
           }
           await auditCurrentView(`${vp.tag}-${lang}-${theme}-${tab}`, { checkEnglishNoCjk: checkEn });
           await maybeShoot(`${vp.tag}-${lang}-${theme}-${tab}.png`);
+          if (tab === "clientkeys" && checkEn && theme === "light" && vp.tag === "1440") {
+            // Regression (c): Verify One-Click Share & Playground (#pgOutput + #pgPrompt) have zero CJK in EN mode
+            const shareTextEn = await evalJs(`document.getElementById("snippetShare").textContent`);
+            assert.ok(!/[\u4e00-\u9fff]/.test(shareTextEn), "EN One-Click Share #snippetShare leaked CJK: " + shareTextEn);
+            await evalJs(`window.setCkConnectTab("test")`);
+            await sleep(70);
+            const pgOutEn = await evalJs(`document.getElementById("pgOutput").textContent`);
+            const pgPromptEn = await evalJs(`document.getElementById("pgPrompt").value`);
+            assert.ok(!/[\u4e00-\u9fff]/.test(pgOutEn), "EN Playground #pgOutput leaked CJK: " + pgOutEn);
+            assert.ok(!/[\u4e00-\u9fff]/.test(pgPromptEn), "EN Playground #pgPrompt leaked CJK: " + pgPromptEn);
+            await auditCurrentView(`${vp.tag}-${lang}-${theme}-clientkeys-playground`, { checkEnglishNoCjk: true });
+            await evalJs(`window.setCkConnectTab("share")`);
+            await sleep(50);
+          }
         }
 
         // Audit modals & slide-over drawer at 1024px & 768px (and 1440px EN)
@@ -778,12 +1267,61 @@ try {
           await evalJs(`document.getElementById("promptInspectorCloseBtn").click()`);
           await sleep(60);
 
-          // Add Credential Modal
+          // Add Credential Modal (+ tab checks on 1440 EN & 768)
           await evalJs(`document.querySelector('[data-open-add-modal]').click()`);
           await sleep(90);
           await auditCurrentView(`${vp.tag}-${lang}-${theme}-modal-add-cred`, { checkEnglishNoCjk: checkEn });
+          if ((lang === "en" && vp.tag === "1440") || (vp.tag === "768" && theme === "light")) {
+            await evalJs(`document.getElementById("addTabCurl").click()`);
+            await sleep(60);
+            await auditCurrentView(`${vp.tag}-${lang}-${theme}-modal-add-curl`, { checkEnglishNoCjk: checkEn });
+            await evalJs(`document.getElementById("addTabBatch").click()`);
+            await sleep(60);
+            await auditCurrentView(`${vp.tag}-${lang}-${theme}-modal-add-batch`, { checkEnglishNoCjk: checkEn });
+            await evalJs(`document.getElementById("addTabOAuth").click()`);
+            await sleep(50);
+          }
           await evalJs(`window.closeAddModal()`);
           await sleep(60);
+
+          // Uncovered Credentials modals on EN 1440 & 768 light (zero CJK + narrow viewport fit)
+          if ((lang === "en" && vp.tag === "1440" && theme === "light") || (vp.tag === "768" && theme === "light")) {
+            await evalJs(`document.querySelector('[data-tab="credentials"]').click()`);
+            await sleep(80);
+            await evalJs(`document.getElementById("credSyncAgentsBtn").click()`);
+            await sleep(80);
+            await auditCurrentView(`${vp.tag}-${lang}-${theme}-modal-sync-agent`, { checkEnglishNoCjk: checkEn });
+            await evalJs(`document.getElementById("syncAgentCloseBtn").click()`);
+            await sleep(50);
+
+            await evalJs(`document.getElementById("credManageGroupsBtn").click()`);
+            await sleep(90);
+            await auditCurrentView(`${vp.tag}-${lang}-${theme}-modal-groups`, { checkEnglishNoCjk: checkEn });
+            await evalJs(`window.closeGroupsModal()`);
+            await sleep(50);
+
+            await evalJs(`window.toggleCredSelect("slot-01", true)`);
+            await sleep(40);
+            await evalJs(`document.getElementById("credBatchGroupBtn").click()`);
+            await sleep(80);
+            await auditCurrentView(`${vp.tag}-${lang}-${theme}-modal-assign-group`, { checkEnglishNoCjk: checkEn });
+            await evalJs(`window.closeAssignGroupModal(null)`);
+            await sleep(50);
+
+            await evalJs(`document.getElementById("credBatchProxyBtn").click()`);
+            await sleep(80);
+            await auditCurrentView(`${vp.tag}-${lang}-${theme}-modal-batch-proxy`, { checkEnglishNoCjk: checkEn });
+            await evalJs(`window.closeBatchProxyModal()`);
+            await sleep(50);
+
+            await evalJs(`document.getElementById("credSyncQuotaBtn").click()`);
+            await sleep(70);
+            await auditCurrentView(`${vp.tag}-${lang}-${theme}-modal-confirm`, { checkEnglishNoCjk: checkEn });
+            await evalJs(`document.getElementById("uiConfirmCancelBtn").click()`);
+            await sleep(50);
+            await evalJs(`document.getElementById("credClearSelBtn")?.click()`);
+            await sleep(40);
+          }
 
           // Create Sub-Key Modal
           await evalJs(`document.querySelector('[data-tab="clientkeys"]').click()`);
@@ -814,12 +1352,17 @@ try {
     }
   }
 
+  const unscopedQuotaCalls = quotaCalls.filter((c) => c.slotIds.length === 0).length;
+  assert.equal(unscopedQuotaCalls, 0, "Expected 0 unscoped /v1/quota calls across entire QA run, got " + unscopedQuotaCalls);
+
   const elapsedSec = ((performance.now() - t0) / 1000).toFixed(2);
   console.log(
     JSON.stringify(
       {
-        verdict: issues.length === 0 && consoleErrors.length === 0 ? "PASS" : "FAIL",
+        verdict: issues.length === 0 && consoleErrors.length === 0 && unscopedQuotaCalls === 0 ? "PASS" : "FAIL",
         statesChecked,
+        regressionsVerified: 6,
+        unscopedQuotaCalls,
         viewports: ["1440x900", "1024x820", "768x920"],
         languages: ["zh-CN", "en"],
         themes: ["light", "dark"],
