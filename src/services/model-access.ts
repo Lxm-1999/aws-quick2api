@@ -53,6 +53,7 @@ export class ModelAccessController {
     this.envFilePath = config.envFilePath;
     this.stateFilePath = config.dataDir ? path.join(config.dataDir, "model-access.json") : undefined;
     this.getTaskLaneEnabled = opts?.getTaskLaneEnabled;
+    const initLaneOpts = this.getTaskLaneEnabled ? { taskLaneEnabled: this.getTaskLaneEnabled() } : undefined;
     let loadedFromState = false;
     if (this.stateFilePath && existsSync(this.stateFilePath)) {
       try {
@@ -64,14 +65,14 @@ export class ModelAccessController {
           loadedFromState = true;
           for (const m of parsed.disabledModels) {
             if (typeof m === "string") {
-              const norm = normalizeBaseModelId(m);
+              const norm = normalizeBaseModelId(m, initLaneOpts);
               if (norm) this.disabledSet.add(norm);
             }
           }
           if (Array.isArray(parsed.explicitlyEnabledThink)) {
             for (const m of parsed.explicitlyEnabledThink) {
               if (typeof m === "string") {
-                const norm = normalizeBaseModelId(m);
+                const norm = normalizeBaseModelId(m, initLaneOpts);
                 if (norm) this.explicitlyEnabledThink.add(norm);
               }
             }
@@ -83,7 +84,7 @@ export class ModelAccessController {
     }
     if (!loadedFromState) {
       for (const m of config.disabledModels) {
-        const norm = normalizeBaseModelId(m);
+        const norm = normalizeBaseModelId(m, initLaneOpts);
         if (norm) this.disabledSet.add(norm);
       }
     }
@@ -147,11 +148,12 @@ export class ModelAccessController {
   buildAdminCatalog(liveModels: readonly SDKModel[]): ManagedModelEntry[] {
     const seen = new Set<string>();
     const list: ManagedModelEntry[] = [];
+    const laneOpts = this.getTaskLaneEnabled ? { taskLaneEnabled: this.getTaskLaneEnabled() } : undefined;
 
     for (const m of liveModels) {
       if (!m.id) continue;
       const canonicalDisplayId = m.id === "default" ? "auto" : m.id;
-      const norm = normalizeBaseModelId(canonicalDisplayId);
+      const norm = normalizeBaseModelId(canonicalDisplayId, laneOpts);
       if (seen.has(norm)) continue;
       seen.add(norm);
       const parameterSpecs = (m.parameters ?? []).map((p) => ({

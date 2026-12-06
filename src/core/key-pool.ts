@@ -3,6 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import {
   evictOAuthTokenCache,
+  getCachedOAuthUserIdentity,
   isAccountSuspendedError,
   isPermanentOAuthRevocationError,
   onOAuthRefreshTokenRotated,
@@ -2272,15 +2273,21 @@ export class UpstreamKeyPool {
   private extractOAuthAccountIdentity(slot: InternalKeySlot): {
     clientId?: string;
     accountId?: string;
+    wsHost?: string;
+    issuerUrl?: string;
     email?: string;
   } {
     if (slot.authType !== "oauth") return {};
     const parsed = parseOAuthCredential(slot.rawKey);
+    const cached = parsed?.clientId ? getCachedOAuthUserIdentity(parsed.clientId) : undefined;
     return {
       clientId: parsed?.clientId || undefined,
-      accountId: normalizeAccountIdForMatch(parsed?.accountId),
+      accountId: normalizeAccountIdForMatch(parsed?.accountId || cached?.accountId),
+      wsHost: parsed?.wsHost?.trim().toLowerCase() || undefined,
+      issuerUrl: parsed?.issuerUrl?.trim().toLowerCase().replace(/\/+$/, "") || undefined,
       email:
         normalizeRealEmailForMatch(slot.identity?.userEmail) ||
+        normalizeRealEmailForMatch(cached?.email) ||
         normalizeRealEmailForMatch(parsed?.email) ||
         normalizeRealEmailForMatch(slot.label),
     };
@@ -2290,6 +2297,8 @@ export class UpstreamKeyPool {
     clientId?: string,
     accountId?: string,
     email?: string,
+    wsHost?: string,
+    issuerUrl?: string,
   ): InternalKeySlot | undefined {
     // 1. Exact OIDC clientId match (same client registration token renewal)
     if (clientId) {
@@ -2298,9 +2307,9 @@ export class UpstreamKeyPool {
       );
       if (byClient) return byClient;
     }
-    // 2. An AWS accountId identifies a workspace that can contain multiple distinct members.
-    // When clientId differs, require a verified member email match (scoped by workspace when known).
-    const candidates = this.findMatchingOAuthMembers(accountId, email);
+    // 2. An AWS accountId / Quick instance identifies a workspace that can contain multiple distinct members.
+    // When clientId differs, require a verified member email match scoped by workspace identity.
+    const candidates = this.findMatchingOAuthMembers(accountId, email, wsHost, issuerUrl);
     if (candidates.length === 0) return undefined;
     return (
       candidates.find((s) => !s.enabled || Boolean(s.autoDisabledKind)) ||
@@ -2308,27 +2317,47 @@ export class UpstreamKeyPool {
     );
   }
 
-  private findMatchingOAuthMembers(accountId?: string, email?: string): InternalKeySlot[] {
+  private findMatchingOAuthMembers(
+    accountId?: string,
+    email?: string,
+    wsHost?: string,
+    issuerUrl?: string,
+  ): InternalKeySlot[] {
     const normEmail = normalizeRealEmailForMatch(email);
     if (!normEmail) return [];
     const normAccountId = normalizeAccountIdForMatch(accountId);
-    const matches = this.slots.flatMap((slot) => {
+    const normWsHost = wsHost?.trim().toLowerCase() || undefined;
+    const normIssuerUrl = issuerUrl?.trim().toLowerCase().replace(/\/+$/, "") || undefined;
+    const rawEmailMatches = this.slots.flatMap((slot) => {
       if (slot.authType !== "oauth") return [];
       const identity = this.extractOAuthAccountIdentity(slot);
-      return identity.email === normEmail ? [{ slot, accountId: identity.accountId }] : [];
+      return identity.email === normEmail ? [{ slot, ...identity }] : [];
     });
-    if (matches.length === 0) return [];
-    const knownAccounts = new Set(matches.flatMap((m) => (m.accountId ? [m.accountId] : [])));
-    if (normAccountId) {
-      if ([...knownAccounts].some((id) => id !== normAccountId)) {
-        // Same email exists in another known workspace; only match slots in this workspace.
-        return matches.filter((m) => m.accountId === normAccountId).map((m) => m.slot);
+    if (rawEmailMatches.length === 0) return [];
+
+    // Filter out slots proven to belong to a different AWS account, Quick wsHost, or Identity Center issuerUrl.
+    const compatible = rawEmailMatches.filter((m) => {
+      if (normAccountId && m.accountId && m.accountId !== normAccountId) return false;
+      if (!normAccountId || !m.accountId) {
+        if (normWsHost && m.wsHost && m.wsHost !== normWsHost) return false;
+        if (normIssuerUrl && m.issuerUrl && m.issuerUrl !== normIssuerUrl) return false;
       }
-    } else if (knownAccounts.size > 1) {
-      // Unscoped email matches slots across multiple distinct workspaces — decline ambiguous guess.
+      return true;
+    });
+    if (compatible.length === 0) return [];
+
+    const allKnownAccountIds = new Set(rawEmailMatches.flatMap((m) => (m.accountId ? [m.accountId] : [])));
+    if (normAccountId) {
+      if ([...allKnownAccountIds].some((id) => id !== normAccountId)) {
+        // Same email exists in another known AWS account; require exact accountId match so ambiguous unscoped slots are never absorbed.
+        return compatible.filter((m) => m.accountId === normAccountId).map((m) => m.slot);
+      }
+    } else if (allKnownAccountIds.size > 1) {
+      // Unscoped email (no accountId) matches slots across multiple distinct AWS accounts — decline ambiguous guess
+      // (multiple personal accounts in the same region share `chat.<region>.quick.aws.com` and `oidc.<region>.amazonaws.com`).
       return [];
     }
-    return matches.map((m) => m.slot);
+    return compatible.map((m) => m.slot);
   }
 
   addKey(
@@ -2416,9 +2445,15 @@ export class UpstreamKeyPool {
           normalizeRealEmailForMatch(oauthCred.email) ||
           normalizeRealEmailForMatch(emailHint) ||
           normalizeRealEmailForMatch(label);
-        // Account-level renewal: match by clientId -> accountId -> real email so re-authorized OAuth
+        // Account-level renewal: match by clientId -> workspace-scoped real email so re-authorized OAuth
         // overwrites the existing account slot in place while preserving group/proxy/agent metadata.
-        const existing = this.findMatchingOAuthSlot(oauthCred.clientId, oauthCred.accountId, matchEmail);
+        const existing = this.findMatchingOAuthSlot(
+          oauthCred.clientId,
+          oauthCred.accountId,
+          matchEmail,
+          oauthCred.wsHost,
+          oauthCred.issuerUrl,
+        );
         if (existing) {
           const previousSlotId = existing.slotId;
           const prevClientId = parseOAuthCredential(existing.rawKey)?.clientId;
@@ -2534,19 +2569,35 @@ export class UpstreamKeyPool {
       const newSlot = this.slots.find((s) => s.slotId === this.resolveSlotId(candId));
       if (!newSlot || newSlot.authType !== "oauth" || !newSlot.enabled || newSlot.lastSyncError) continue;
       const newId = this.extractOAuthAccountIdentity(newSlot);
-      const duplicates = this.findMatchingOAuthMembers(newId.accountId, newId.email).filter(
-        (s) => s.slotId !== newSlot.slotId && s.activeInflight === 0,
-      );
+      const duplicates = this.findMatchingOAuthMembers(
+        newId.accountId,
+        newId.email,
+        newId.wsHost,
+        newId.issuerUrl,
+      ).filter((s) => s.slotId !== newSlot.slotId && s.activeInflight === 0);
+      const prevNewGroup = newSlot.group || "";
+      const prevNewProxy = newSlot.proxyUrl || "";
+      const prevNewAgent = newSlot.chatAgentId || "";
+      let mergedIntoNew = false;
 
       for (const oldSlot of duplicates) {
         if (!newSlot.group && oldSlot.group) newSlot.group = oldSlot.group;
         if (!newSlot.proxyUrl && oldSlot.proxyUrl) newSlot.proxyUrl = oldSlot.proxyUrl;
         if (!newSlot.chatAgentId && oldSlot.chatAgentId) newSlot.chatAgentId = oldSlot.chatAgentId;
-        const isAutoPlaceholder = !newSlot.label || /^(?:AWS #\d{4}|Account #\d+)$/i.test(newSlot.label.trim());
+        const trimmedNewLabel = newSlot.label?.trim() || "";
+        const isAutoPlaceholder =
+          !trimmedNewLabel ||
+          /^(?:AWS #\d{4}|Account #\d+)$/i.test(trimmedNewLabel) ||
+          (Boolean(newId.email) && normalizeRealEmailForMatch(trimmedNewLabel) === newId.email);
         if (isAutoPlaceholder && oldSlot.label) newSlot.label = oldSlot.label;
 
         const idx = this.slots.findIndex((s) => s.slotId === oldSlot.slotId);
         if (idx >= 0) {
+          if (!mergedIntoNew && (newSlot.group || "") !== prevNewGroup) {
+            // Drop any ungrouped affinities bound onto `newSlot` before dedupe inherited `oldSlot.group`.
+            this.affinityTable.evictAllForKey(newSlot.rawKey);
+          }
+          mergedIntoNew = true;
           this.slots.splice(idx, 1);
           oldSlot.enabled = false;
           this.seenEnvKeyHashes.add(hashEnvKeyForSeedTracking(oldSlot.rawKey));
@@ -2570,6 +2621,14 @@ export class UpstreamKeyPool {
           mergedCount += 1;
           mutated = true;
         }
+      }
+      if (
+        mergedIntoNew &&
+        ((newSlot.group || "") !== prevNewGroup ||
+          (newSlot.proxyUrl || "") !== prevNewProxy ||
+          (newSlot.chatAgentId || "") !== prevNewAgent)
+      ) {
+        this.emitSlotInvalidated(newSlot.slotId);
       }
     }
 

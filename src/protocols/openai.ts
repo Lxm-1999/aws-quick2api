@@ -245,11 +245,20 @@ export function parseOpenAiTools(rawTools: unknown): {
         inputSchema: {
           type: "object",
           properties: {
+            operation: {
+              type: "object",
+              properties: {
+                type: { type: "string", enum: ["create_file", "update_file", "delete_file"] },
+                path: { type: "string" },
+                diff: { type: "string" },
+              },
+              required: ["type", "path"],
+            },
             input: { type: "string", description: "Raw patch text payload" },
           },
-          required: ["input"],
         },
         toolKind: "custom",
+        nativeApplyPatch: true,
       });
     } else if (rawType === "local_shell" || rawType === "shell") {
       // OpenAI Responses / Codex CLI local shell / GA shell tool
@@ -595,7 +604,7 @@ export function parseChatCompletionsRequest(
   const conversationKey = deriveConversationAffinityKey({
     headers,
     rawBody: body,
-    systemPrompt: systemPromptStable || systemJoined,
+    systemPrompt: sawNonSystemTurn ? systemPromptStable : (systemPromptStable || systemJoined),
     firstUserText: extractFirstUserTurnText(items)
   });
 
@@ -903,7 +912,7 @@ export function parseResponsesRequest(
   const conversationKey = deriveConversationAffinityKey({
     headers,
     rawBody: body,
-    systemPrompt: systemPromptStable || systemJoined,
+    systemPrompt: sawNonSystemTurn ? systemPromptStable : (systemPromptStable || systemJoined),
     firstUserText: extractFirstUserTurnText(items)
   });
   return {
@@ -1146,7 +1155,29 @@ export const openAiResponsesAdapter: ProtocolAdapter = {
       const kind = meta?.toolKind ?? "function";
       const wireName = meta?.wireName ?? tc.name;
       const nsField = meta?.toolNamespace ? { namespace: meta.toolNamespace } : {};
-      if (kind === "custom") {
+      if (meta?.nativeApplyPatch) {
+        const op = isRecord(tc.argsObject.operation)
+          ? tc.argsObject.operation
+          : typeof tc.argsObject.type === "string" && typeof tc.argsObject.path === "string"
+            ? tc.argsObject
+            : {
+                type: "update_file",
+                path: typeof tc.argsObject.path === "string" ? tc.argsObject.path : "",
+                diff:
+                  typeof tc.argsObject.diff === "string"
+                    ? tc.argsObject.diff
+                    : typeof tc.argsObject.input === "string"
+                      ? tc.argsObject.input
+                      : tc.argumentsJson,
+              };
+        output.push({
+          id: `apc_${crypto.randomUUID().replace(/-/g, "")}`,
+          type: "apply_patch_call",
+          status: "completed",
+          call_id: tc.id,
+          operation: op,
+        });
+      } else if (kind === "custom") {
         const inputStr = typeof tc.argsObject.input === "string" ? tc.argsObject.input : tc.argumentsJson;
         output.push({
           id: `ctc_${crypto.randomUUID().replace(/-/g, "")}`,
@@ -1307,7 +1338,31 @@ export const openAiResponsesAdapter: ProtocolAdapter = {
       const wireName = meta?.wireName ?? tc.name;
       const nsField = meta?.toolNamespace ? { namespace: meta.toolNamespace } : {};
       output.push({});
-      if (kind === "custom") {
+      if (meta?.nativeApplyPatch) {
+        const id = newId("apc");
+        const op = isRecord(tc.argsObject.operation)
+          ? tc.argsObject.operation
+          : typeof tc.argsObject.type === "string" && typeof tc.argsObject.path === "string"
+            ? tc.argsObject
+            : {
+                type: "update_file",
+                path: typeof tc.argsObject.path === "string" ? tc.argsObject.path : "",
+                diff:
+                  typeof tc.argsObject.diff === "string"
+                    ? tc.argsObject.diff
+                    : typeof tc.argsObject.input === "string"
+                      ? tc.argsObject.input
+                      : tc.argumentsJson,
+              };
+        const item = { id, type: "apply_patch_call", status: "completed", call_id: tc.id, operation: op };
+        yield sse("response.output_item.added", { output_index: index, item: { ...item, status: "in_progress" } });
+        if (typeof op.diff === "string" && op.diff) {
+          yield sse("response.apply_patch_call_operation_diff.delta", { item_id: id, output_index: index, delta: op.diff });
+          yield sse("response.apply_patch_call_operation_diff.done", { item_id: id, output_index: index, diff: op.diff });
+        }
+        output[index] = item;
+        yield sse("response.output_item.done", { output_index: index, item });
+      } else if (kind === "custom") {
         const id = newId("ctc");
         const inputStr = typeof tc.argsObject.input === "string" ? tc.argsObject.input : tc.argumentsJson;
         const base = { id, type: "custom_tool_call", call_id: tc.id, name: wireName, ...nsField };

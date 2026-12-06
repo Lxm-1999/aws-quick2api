@@ -115,7 +115,11 @@ export class ClientGatewayKeyManager {
   /** Notable startup reconciliation events (pruned / suppressed env keys) for the caller to log. */
   readonly startupEvents: Array<{ event: string; id: string; name: string }> = [];
 
-  constructor(config: Pick<GatewayConfig, "gatewayTokens" | "envFilePath" | "dataDir">) {
+  constructor(
+    config: Pick<GatewayConfig, "gatewayTokens" | "envFilePath" | "dataDir">,
+    opts?: { getTaskLaneEnabled?: () => boolean },
+  ) {
+    this.getTaskLaneEnabled = opts?.getTaskLaneEnabled;
     const dir = config.dataDir ?? (config.envFilePath ? path.dirname(config.envFilePath) : undefined);
     if (dir) {
       this.stateFilePath = path.join(dir, "gateway-keys.json");
@@ -167,7 +171,9 @@ export class ClientGatewayKeyManager {
             const token = typeof rec.token === "string" ? rec.token.trim() : "";
             if (!token) continue;
             const allowedList = Array.isArray(rec.allowedModels)
-              ? rec.allowedModels.filter((x): x is string => typeof x === "string").map((m) => normalizeBaseModelId(m))
+              ? rec.allowedModels
+                  .filter((x): x is string => typeof x === "string")
+                  .map((m) => normalizeBaseModelId(m, this.laneOpts()))
               : [];
             const st = rec.stats && typeof rec.stats === "object" ? (rec.stats as Record<string, unknown>) : {};
             // Files written before `source` existed: a key whose token is currently in `.env` is env-managed, the rest are console keys.

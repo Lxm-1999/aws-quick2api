@@ -48,6 +48,8 @@ export interface NormalizedTool {
   inputSchema: Record<string, unknown>;
   /** OpenAI Responses API tool wire kind (defaults to `"function"`). */
   toolKind?: "function" | "custom" | "local_shell" | "shell";
+  /** True when declared via native OpenAI Responses `{ type: "apply_patch" }` (emits `apply_patch_call` instead of `custom_tool_call`). */
+  nativeApplyPatch?: boolean;
   /** OpenAI Responses API namespace (used by Codex CLI for MCP / grouped tools). */
   toolNamespace?: string;
   /** Original unqualified tool name when bridged under a namespace prefix. */

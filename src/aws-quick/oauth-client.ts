@@ -464,9 +464,23 @@ function extractEmailFromIdToken(idToken?: string | null): string | undefined {
   if (parts.length !== 3) return undefined;
   try {
     const claims = JSON.parse(Buffer.from(parts[1]!, "base64url").toString("utf8")) as Record<string, unknown>;
-    for (const k of ["email", "preferred_username", "name"]) {
+    for (const k of ["email", "preferred_username", "upn"]) {
       const v = claims[k];
-      if (typeof v === "string" && v.trim()) return v.trim();
+      if (typeof v === "string" && v.trim() && v.includes("@")) return v.trim();
+    }
+  } catch { }
+  return undefined;
+}
+
+function extractNameFromIdToken(idToken?: string | null): string | undefined {
+  if (!idToken || typeof idToken !== "string") return undefined;
+  const parts = idToken.split(".");
+  if (parts.length !== 3) return undefined;
+  try {
+    const claims = JSON.parse(Buffer.from(parts[1]!, "base64url").toString("utf8")) as Record<string, unknown>;
+    for (const k of ["name", "given_name"]) {
+      const v = claims[k];
+      if (typeof v === "string" && v.trim() && !v.includes("@")) return v.trim();
     }
   } catch { }
   return undefined;
@@ -504,6 +518,7 @@ async function exchangeAuthCode(flow: PendingOAuthFlow, code: string): Promise<O
   }
   const expiresAt = Date.now() + Math.max(300, Number(data.expiresIn || 3600)) * 1000;
   const email = extractEmailFromIdToken(data.idToken);
+  const name = extractNameFromIdToken(data.idToken);
   const cred: OAuthCredential = {
     region: flow.region,
     issuerUrl: flow.issuerUrl,
@@ -515,6 +530,7 @@ async function exchangeAuthCode(flow: PendingOAuthFlow, code: string): Promise<O
     expiresAt,
     ...(flow.accountId ? { accountId: flow.accountId } : {}),
     ...(email ? { email } : {}),
+    ...(name ? { name } : {}),
   };
   tokenCache.set(flow.clientId, {
     accessToken: data.accessToken,
@@ -524,7 +540,7 @@ async function exchangeAuthCode(flow: PendingOAuthFlow, code: string): Promise<O
   // Best-effort single WS connected-frame handshake to capture real user email & display name
   const wsIdentity = await fetchOAuthUserIdentity(cred, flow.proxyUrl).catch(() => null);
   if (wsIdentity) {
-    if (wsIdentity.email && !cred.email) cred.email = wsIdentity.email;
+    if (wsIdentity.email && (!cred.email || !cred.email.includes("@"))) cred.email = wsIdentity.email;
     if (wsIdentity.name && !cred.name) cred.name = wsIdentity.name;
     if (wsIdentity.accountId && !cred.accountId) cred.accountId = wsIdentity.accountId;
   }
