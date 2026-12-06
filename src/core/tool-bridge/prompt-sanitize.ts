@@ -281,12 +281,23 @@ function foldHighRiskSkillDescriptions(skillsInner: string): string {
 
 export function cleanHighRiskMcpServersContent(inner: string): string {
   if (!inner) return "";
-  const folded = foldHighRiskSkillDescriptions(inner);
-  return folded
-    .split("\n")
-    .filter((line) => !HIGH_RISK_SKILL_ENTRY_RE.test(line) && !HIGH_RISK_MCP_TOOL_LINE_RE.test(line))
-    .join("\n")
-    .trim();
+  const lines = inner.split("\n");
+  const out: string[] = [];
+  let skippingSection = false;
+  for (const line of lines) {
+    if (/^\s*#{1,3}\s+\S/.test(line)) {
+      skippingSection = HIGH_RISK_SKILL_ENTRY_RE.test(line) || HIGH_RISK_MCP_TOOL_LINE_RE.test(line);
+      if (skippingSection) continue;
+      out.push(line);
+      continue;
+    }
+    if (skippingSection) continue;
+    if (HIGH_RISK_SKILL_ENTRY_RE.test(line) || HIGH_RISK_MCP_TOOL_LINE_RE.test(line)) {
+      continue;
+    }
+    out.push(line);
+  }
+  return foldHighRiskSkillDescriptions(out.join("\n")).trim();
 }
 
 function softenOverrideImperatives(text: string): string {

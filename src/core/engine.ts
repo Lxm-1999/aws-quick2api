@@ -1507,6 +1507,7 @@ export class QuickExecutionEngine {
           const oauthAlreadyRefreshed = Boolean((err as { oauthAlreadyRefreshed?: boolean })?.oauthAlreadyRefreshed);
           let msg = finalErr.message || "";
           let {
+            isClientOrFilterErr,
             isConnLimitErr,
             isPayloadOrContextSizeErr,
             isSessionLifecycleErr,
@@ -1533,7 +1534,7 @@ export class QuickExecutionEngine {
             stochasticFilterFailoverCount < 1;
           if (
             !canFailoverStochasticFilter &&
-            preClass.isClientOrFilterErr &&
+            isClientOrFilterErr &&
             finalErr.status >= 500 &&
             !hasEmittedClientText
           ) {

@@ -25,6 +25,83 @@ export interface CollectedTurnResult {
  */
 export function dedupeSupersededMidSystemNotices(parts: readonly string[]): string[] {
   if (parts.length <= 1) return [...parts];
+  const STANDING_DIRECTIVE_RE =
+    /\b(?:must|never|always|do\s+not|strictly|forbidden|rule|policy|guideline|convention|require[ds]?|deploy|secret|security|architecture|respond\s+in|reply\s+in)\b|必须|严禁|禁止|规则|规范|始终|请使用/i;
+  const ENV_META_LINE_RE =
+    /^(?:[-*]\s+)?(?:cwd|pwd|working\s+directory|primary\s+working\s+directory|root|workspace|repo(?:sitory)?|branch|git\s+branch|git\s+status|commit|os|os\s+version|platform|shell|date|today(?:'s)?\s+date|time|timezone|node|python|active\s+file|current\s+file|open\s+files?|cursor(?:\s+line)?|selection|editor|ide|model|session|user|home|path|env(?:ironment)?)\s*:/i;
+
+  const isPureTokenBudgetNotice = (trimmed: string): boolean => {
+    if (trimmed.length > 600 || STANDING_DIRECTIVE_RE.test(trimmed)) return false;
+    // Strip optional outer `<system-reminder>` wrapper first so pure token reminders inside it still match cleanly.
+    const unwrapped = trimmed
+      .replace(/^<system[-_]reminder>\s*([\s\S]*?)\s*<\/system[-_]reminder>$/i, "$1")
+      .trim();
+    if (!unwrapped) return false;
+    if (/^<(total_tokens|budget:token_budget)\b[^>]*>[\s\S]*<\/\1>$/i.test(unwrapped)) {
+      return true;
+    }
+    if (unwrapped.includes("\n\n")) return false;
+    const lines = unwrapped
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .filter(Boolean);
+    if (lines.length === 0 || lines.length > 3) return false;
+    return lines.every(
+      (line) =>
+        /^<(total_tokens|budget:token_budget)\b[^>]*>[\s\S]*<\/\1>$/i.test(line) ||
+        /^(?:token\s+usage\s*:\s*[\d,]+\s*\/\s*[\d,]+|(?:total\s+)?tokens?\s*(?:used|left|remaining|budget)\b|token[s_\s-]*budget\b|budget\s*:|you\s+have\s+[\d,]+\s+tokens?\s+(?:left|remaining)|[\d,]+(?:\s*\/\s*[\d,]+)?\s*(?:tokens?\s*)?(?:used|left|remaining)\b)/i.test(
+          line,
+        ),
+    );
+  };
+
+  const isPureEnvironmentUpdateNotice = (trimmed: string): boolean => {
+    if (trimmed.length > 2_400 || STANDING_DIRECTIVE_RE.test(trimmed)) return false;
+    if (
+      /^<(environment_details|environment_context|workspace_context|ide_context)\b[^>]*>[\s\S]*<\/\1>$/i.test(
+        trimmed,
+      )
+    ) {
+      return true;
+    }
+    if (!/^#+\s*environment\s+update\b/i.test(trimmed)) return false;
+    const lines = trimmed
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .filter(Boolean);
+    if (lines.length === 0) return false;
+    // Reject mixed blocks containing additional markdown headings or arbitrary prose paragraphs.
+    for (let li = 1; li < lines.length; li += 1) {
+      const line = lines[li]!;
+      if (/^#+\s+/.test(line)) return false;
+      if (
+        !ENV_META_LINE_RE.test(line) &&
+        !/^[-*]\s+\S+/.test(line) &&
+        !/^Today's date is\b/i.test(line)
+      ) {
+        return false;
+      }
+    }
+    return true;
+  };
+
+  const isPureTodoReminderNotice = (trimmed: string): boolean => {
+    if (trimmed.length > 600 || STANDING_DIRECTIVE_RE.test(trimmed)) return false;
+    const unwrapped = trimmed
+      .replace(/^<system[-_]reminder>\s*([\s\S]*?)\s*<\/system[-_]reminder>$/i, "$1")
+      .trim();
+    if (!unwrapped || unwrapped.includes("\n\n")) return false;
+    const lines = unwrapped
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .filter(Boolean);
+    if (lines.length === 0 || lines.length > 4) return false;
+    return (
+      /\b(?:todowrite|todo_write|todo\s+list)\b/i.test(unwrapped) &&
+      /\b(?:haven't\s+used|remember\s+to\s+use|update\s+your\s+todo|current\s+todos?)\b/i.test(unwrapped)
+    );
+  };
+
   const classifyVolatileFamily = (raw: string): string | null => {
     const trimmed = raw.trim();
     if (!trimmed) return null;
@@ -32,33 +109,19 @@ export function dedupeSupersededMidSystemNotices(parts: readonly string[]): stri
     if (/<task[-_]notification\b|\[system\s+notification\b|\[compacted\s+context\b/i.test(trimmed)) {
       return null;
     }
-    if (
-      trimmed.length <= 800 &&
-      /(?:<total_tokens>|<budget:token_budget\b|\btokens?\s+(?:used|left|remaining)\b|\btoken[s_\s-]*budget\b)/i.test(
-        trimmed,
-      ) &&
-      !/\b(?:must|never|always|rule|forbidden)\b/i.test(trimmed)
-    ) {
+    if (isPureTokenBudgetNotice(trimmed)) {
       return "volatile:token_budget";
     }
-    if (
-      trimmed.length <= 2_400 &&
-      /^(?:#+\s*environment\s+update\b|<(?:environment_details|environment_context|workspace_context|ide_context)\b[\s\S]*<\/(?:environment_details|environment_context|workspace_context|ide_context)>$)/i.test(
-        trimmed,
-      )
-    ) {
+    if (isPureEnvironmentUpdateNotice(trimmed)) {
       return "volatile:environment_update";
     }
-    if (
-      trimmed.length <= 800 &&
-      /\b(?:todowrite|todo_write|todo\s+list)\b/i.test(trimmed) &&
-      /\b(?:haven't\s+used|remember\s+to\s+use|update\s+your\s+todo|current\s+todos?|reminder)\b/i.test(trimmed)
-    ) {
+    if (isPureTodoReminderNotice(trimmed)) {
       return "volatile:todo_reminder";
     }
     if (
-      trimmed.length <= 600 &&
-      /^(?:<system[-_]reminder>|\[system[-_\s]*reminder\])/i.test(trimmed)
+      trimmed.length <= 500 &&
+      !STANDING_DIRECTIVE_RE.test(trimmed) &&
+      /^<system[-_]reminder>[\s\S]*<\/system[-_]reminder>$/i.test(trimmed)
     ) {
       return `shape:${trimmed.replace(/\d+/g, "#")}`;
     }

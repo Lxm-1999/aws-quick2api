@@ -420,25 +420,28 @@ export function parseAnthropicMessagesRequest(
     // deferred tools, available agents/skills). Route them into `systemPrompt` instead of
     // coercing them into `[USER]:` after the user's real request.
     if (rawMsg.role === "system") {
-      let extractedSys = "";
+      const blockParts: string[] = [];
       if (typeof rawMsg.content === "string") {
-        extractedSys = rawMsg.content.trim();
+        if (rawMsg.content.trim()) blockParts.push(rawMsg.content.trim());
       } else if (Array.isArray(rawMsg.content)) {
-        const parts: string[] = [];
         for (const block of rawMsg.content) {
           if (typeof block === "string") {
-            if (block.trim()) parts.push(block.trim());
+            if (block.trim()) blockParts.push(block.trim());
           } else if (isRecord(block)) {
             if (block.type === "text" && typeof block.text === "string" && block.text.trim()) {
-              parts.push(block.text.trim());
+              blockParts.push(block.text.trim());
             } else if (block.type === "compaction" && typeof block.content === "string" && block.content.trim()) {
-              parts.push(block.content.trim());
+              const compacted = block.content.trim();
+              blockParts.push(
+                /^\[Compacted\s+Context/i.test(compacted)
+                  ? compacted
+                  : `[Compacted Context Summary]\n${compacted}`,
+              );
             }
           }
         }
-        if (parts.length > 0) extractedSys = parts.join("\n\n");
       }
-      if (extractedSys) {
+      for (const extractedSys of blockParts) {
         midConversationSystemParts.push(extractedSys);
         if (!sawNonSystemTurn) {
           leadingSystemParts.push(extractedSys);

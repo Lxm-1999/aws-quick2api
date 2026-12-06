@@ -572,7 +572,7 @@ export function createGatewayServer(options: GatewayServerOptions): GatewayServe
           (err.code === "model_disabled" || err.code === "model_not_allowed_for_key")
         ) {
           selection.thinkingEffort = "off";
-          selection.explicitThinkingEffort = false;
+          selection.explicitThinkingEffort = true;
           return { fallbackToBase: true };
         }
         throw err;

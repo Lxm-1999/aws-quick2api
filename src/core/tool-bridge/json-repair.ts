@@ -139,8 +139,8 @@ export function classifyJsonStringQuoteLookahead(
       return "escape";
     }
     if (ch === "}" && ctx.topBracket !== "{") {
-      // Malformed string array before `}`: either `]` was omitted (`{"items":["a","b"}}`)
-      // or `}` was emitted as a typo for `]` before the next sibling property (`{"items":["a","b"},"next":"ok"}`).
+      // Malformed string array before `}`: either `]` was omitted (`{"items":["a","b"}`)
+      // or `}` was emitted as a typo for `]` (`{"items":["a","b"}}` or `{"items":["a","b"},"next":"ok"}`).
       while (stackIdx >= 0 && stack[stackIdx] === "[") {
         stackIdx -= 1;
       }
@@ -152,8 +152,40 @@ export function classifyJsonStringQuoteLookahead(
       if (nextNonWs >= lookahead.length && !ctx.isEndOfStream) {
         return "need_more";
       }
-      const isBracketTypoBeforeComma = nextNonWs < lookahead.length && lookahead[nextNonWs] === "," && stackIdx === 0;
-      if (!isBracketTypoBeforeComma) {
+      let openBracesInStack = 0;
+      for (let si = 0; si <= stackIdx; si += 1) {
+        if (stack[si] === "{") openBracesInStack += 1;
+      }
+      const maxExpectedBraces = openBracesInStack + (ctx.hasOuterWrapperBrace ? 1 : 0);
+      let consecutiveBraces = 1;
+      let scanB = nextNonWs;
+      while (scanB < lookahead.length && lookahead[scanB] === "}") {
+        consecutiveBraces += 1;
+        scanB += 1;
+        while (scanB < lookahead.length && /\s/.test(lookahead[scanB]!)) scanB += 1;
+      }
+      if (scanB >= lookahead.length && !ctx.isEndOfStream && consecutiveBraces <= maxExpectedBraces) {
+        return "need_more";
+      }
+      const hasCommaAhead = nextNonWs < lookahead.length && lookahead[nextNonWs] === ",";
+      let isBracketTypoBeforeComma = false;
+      if (hasCommaAhead) {
+        if (stackIdx === 0) {
+          isBracketTypoBeforeComma = true;
+        } else {
+          const restAfterComma = lookahead.slice(nextNonWs);
+          const closeIdxInLookahead = restAfterComma.toLowerCase().indexOf(TOOL_CALL_CLOSE.toLowerCase());
+          const braceSlice = closeIdxInLookahead >= 0 ? restAfterComma.slice(0, closeIdxInLookahead) : restAfterComma;
+          const netBracesAhead = countNetUnquotedClosingBraces(braceSlice);
+          if (netBracesAhead >= maxExpectedBraces) {
+            isBracketTypoBeforeComma = true;
+          } else if (!ctx.isEndOfStream && closeIdxInLookahead < 0) {
+            return "need_more";
+          }
+        }
+      }
+      const isBracketTypoBeforeExtraBrace = consecutiveBraces > maxExpectedBraces;
+      if (!isBracketTypoBeforeComma && !isBracketTypoBeforeExtraBrace) {
         stackIdx -= 1; // `}` also closes the enclosing `{`
       }
     } else {
@@ -286,7 +318,7 @@ export function classifyJsonStringQuoteLookahead(
   return "escape";
 }
 
-function countNetUnquotedClosingBraces(slice: string): number {
+export function countNetUnquotedClosingBraces(slice: string): number {
   let inStr = false;
   let esc = false;
   let netClose = 0;
@@ -520,8 +552,9 @@ export function buildNormalizedToolCall(
   } else {
     return null;
   }
+  const explicitId = typeof parsed.id === "string" && parsed.id.trim() ? parsed.id.trim() : "";
   return {
-    id: `call_${crypto.randomBytes(8).toString("hex")}`,
+    id: explicitId || `call_${crypto.randomBytes(8).toString("hex")}`,
     name,
     argumentsJson: JSON.stringify(argsObject),
     argsObject,

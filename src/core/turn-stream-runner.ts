@@ -802,7 +802,31 @@ export async function* runTurnStream(
   let salvagedNativeToolCall = false;
   let activeNativeToolId: string | undefined;
   let activeNativeToolName: string | undefined;
+  let activeNativeToolWasSalvageCandidate = false;
   let hasEmittedToolCall = false;
+  const MAX_APPROVAL_DENIALS_PER_TURN = 8;
+  let approvalDenialsCount = 0;
+  const MAX_EMPTY_CONTINUATIONS_PER_TURN = 4;
+  let consecutiveEmptyContinuations = 0;
+
+  const consumeApprovalDenialBudget = (kind: string): boolean => {
+    approvalDenialsCount += 1;
+    if (approvalDenialsCount > MAX_APPROVAL_DENIALS_PER_TURN) {
+      clearAllStreamTimers();
+      ended = true;
+      push({
+        type: "__error",
+        error: new GatewayError(
+          `AWS Quick exceeded maximum interactive approval requests (${MAX_APPROVAL_DENIALS_PER_TURN}) in one turn (${kind}).`,
+          502,
+          "upstream_error",
+        ),
+      });
+      safeCloseWs();
+      return true;
+    }
+    return false;
+  };
 
   const flushBufferedTextBeforeToolCall = (): boolean => {
     let droppedMetaPreamble = false;
@@ -985,6 +1009,18 @@ export async function* runTurnStream(
       hasEmittedText ||
       assistantOutputText.length > 0 ||
       completedStreamToolCalls.length > 0;
+    if (
+      !hasVisibleOutput &&
+      !salvagedNativeToolCall &&
+      !hasEmittedToolCall &&
+      activeNativeToolWasSalvageCandidate &&
+      (hijackGuardActive || (guardCloudToolStartEarlyStop && !hasEmittedText))
+    ) {
+      abortForCloudToolHijack(
+        `AWS Quick ${selection.agentMode} mode invoked native tool '${activeNativeToolName || "unknown"}' without emitting arguments or client <tool_call>.`,
+      );
+      return;
+    }
     if (!hasVisibleOutput && !sawRealThinking && (!finalMetrics || finalMetrics.outputTokens <= 0)) {
       console.warn(
         JSON.stringify({
@@ -996,7 +1032,7 @@ export async function* runTurnStream(
         }),
       );
       let reclaimedPrimaryOnEmpty = false;
-      if (allowParkWs && warmPool.isPrimarySharedWs(slotId, ws)) {
+      if (allowParkWs && !deferredGraceClose && warmPool.isPrimarySharedWs(slotId, ws)) {
         reclaimedPrimaryOnEmpty = warmPool.releaseUntouchedWs(slotId, ws);
       }
       wsParked = reclaimedPrimaryOnEmpty;
@@ -1157,7 +1193,7 @@ export async function* runTurnStream(
       }
     }
     let reclaimedPrimary = false;
-    if (!parkedForReuse && allowParkWs && warmPool.isPrimarySharedWs(slotId, ws)) {
+    if (!parkedForReuse && !deferredGraceClose && allowParkWs && warmPool.isPrimarySharedWs(slotId, ws)) {
       reclaimedPrimary = warmPool.releaseUntouchedWs(slotId, ws);
     }
     wsParked = parkedForReuse || reclaimedPrimary;
@@ -1530,6 +1566,7 @@ export async function* runTurnStream(
       // upstream parks the turn waiting for UI approval and hangs until the idle timeout fires.
       const statusSubType = evType === "status" && typeof payload.type === "string" ? payload.type.toLowerCase() : "";
       if (evType === "permission_request" || statusSubType === "permission_request") {
+        if (consumeApprovalDenialBudget("permission_request")) return;
         const rawEv = ev as Record<string, unknown>;
         const pick = (...keys: string[]): string | undefined => {
           for (const k of keys) {
@@ -1566,6 +1603,7 @@ export async function* runTurnStream(
         continue;
       }
       if (evType === "approval_requested" || statusSubType === "approval_requested") {
+        if (consumeApprovalDenialBudget("approval_requested")) return;
         const approvalId = typeof payload.approval_id === "string" ? payload.approval_id : "";
         if (approvalId) {
           try {
@@ -1585,6 +1623,7 @@ export async function* runTurnStream(
         continue;
       }
       if (evType === "auto_install_request" || statusSubType === "auto_install_request") {
+        if (consumeApprovalDenialBudget("auto_install_request")) return;
         const resolvedDecision = typeof payload.decision === "string" ? payload.decision : "";
         const connectors = Array.isArray(payload.connectors) ? payload.connectors : [];
         const skills = Array.isArray(payload.skills) ? payload.skills : [];
@@ -1617,6 +1656,7 @@ export async function* runTurnStream(
         continue;
       }
       if (evType === "graph_auth_request" || statusSubType === "graph_auth_request") {
+        if (consumeApprovalDenialBudget("graph_auth_request")) return;
         const requestId = typeof payload.request_id === "string" ? payload.request_id : "";
         const authUrl = typeof payload.auth_url === "string" ? payload.auth_url : "";
         if (requestId && authUrl) {
@@ -1779,6 +1819,7 @@ export async function* runTurnStream(
         );
         activeNativeToolId = typeof payload.tool_id === "string" ? payload.tool_id : undefined;
         activeNativeToolName = cloudToolName;
+        activeNativeToolWasSalvageCandidate = Boolean(toolFilter?.canSalvageNativeTool(cloudToolName));
         continue;
       }
       if (evType === "tool_progress" || evType === "tool_arguments") {
@@ -1807,6 +1848,8 @@ export async function* runTurnStream(
             const salvagedEvents = toolFilter.salvageNativeToolCall(candName, rawArgs, candId);
             if (salvagedEvents && salvagedEvents.length > 0) {
               salvagedNativeToolCall = true;
+              activeNativeToolWasSalvageCandidate = false;
+              consecutiveEmptyContinuations = 0;
               const emitRoutedForSalvage = () => {
                 if (canEmitRoutedThinking()) {
                   if (resolvedModelId) emitOrDeferRoutedThinking(resolvedModelId, true);
@@ -1815,10 +1858,13 @@ export async function* runTurnStream(
                 }
               };
               emitStreamingToolEvents(salvagedEvents, emitRoutedForSalvage);
+              if (ended) return;
               if (ws.readyState === WebSocket.OPEN) {
                 sendStopGenerationAndGracefulCleanup(150, warmPool.isPrimarySharedWs(slotId, ws));
               }
-              finalizeTurn(String(ev.thread_id || threadId), true);
+              // Pass `allowParkWs = false`: `sendStopGenerationAndGracefulCleanup` exclusively owns
+              // draining `turn_aborted` and reclaiming the Primary Shared WS (or closing a dedicated WS).
+              finalizeTurn(String(ev.thread_id || threadId), false);
               return;
             }
           }
@@ -1834,12 +1880,14 @@ export async function* runTurnStream(
           typeof payload.tool_name === "string" && payload.tool_name.trim()
             ? payload.tool_name
             : activeNativeToolName;
+        const wasSalvageCandidate = activeNativeToolWasSalvageCandidate;
         activeNativeToolId = undefined;
         activeNativeToolName = undefined;
+        activeNativeToolWasSalvageCandidate = false;
         if (
           !salvagedNativeToolCall &&
           !hasEmittedToolCall &&
-          isCloudLocalHijackTool(finishedToolName) &&
+          (isCloudLocalHijackTool(finishedToolName) || wasSalvageCandidate) &&
           (hijackGuardActive || (guardCloudToolStartEarlyStop && !hasEmittedText))
         ) {
           abortForCloudToolHijack(
@@ -1869,6 +1917,7 @@ export async function* runTurnStream(
         const delta = String(payload.delta || "");
         if (delta) {
           thinkingOnlyStartedAt = 0;
+          consecutiveEmptyContinuations = 0;
           cumulativeNoOutputStartedAt = 0;
           touchIdleTimer();
           const emitRoutedIfNeeded = () => {
@@ -1998,15 +2047,21 @@ export async function* runTurnStream(
           clearPostUsageTimer();
           const usageThreadId = String(ev.thread_id || threadId);
           postUsageTimer = setTimeout(() => finalizeTurn(usageThreadId, false), 20_000);
+          postUsageTimer.unref?.();
         }
       } else if (evType === "message_complete" || evType === "stream_ended") {
         if (evType === "message_complete" && payload.continuation_expected === true) {
-          touchIdleTimer();
-          clearPostUsageTimer();
-          const contThreadId = String(ev.thread_id || threadId);
-          postUsageTimer = setTimeout(() => finalizeTurn(contThreadId, false), 20_000);
-          postUsageTimer.unref?.();
-          continue;
+          consecutiveEmptyContinuations += 1;
+          if (consecutiveEmptyContinuations <= MAX_EMPTY_CONTINUATIONS_PER_TURN) {
+            touchIdleTimer();
+            clearPostUsageTimer();
+            const contThreadId = String(ev.thread_id || threadId);
+            postUsageTimer = setTimeout(() => finalizeTurn(contThreadId, false), 20_000);
+            postUsageTimer.unref?.();
+            continue;
+          }
+          finalizeTurn(String(ev.thread_id || threadId), false);
+          return;
         }
         finalizeTurn(String(ev.thread_id || threadId), evType === "message_complete");
         return;

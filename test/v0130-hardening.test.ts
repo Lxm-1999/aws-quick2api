@@ -4114,4 +4114,490 @@ describe("v0.1.30 Red-Team P0/P1 comprehensive hardening regressions", () => {
       await new Promise<void>((r) => wss.close(() => r()));
     }
   });
+
+  it("verifies 3rd-round final-seal P0/P1/P2 fixes: Primary Shared WS salvage drain, tool_start fallback, approval/continuation caps, compaction & mixed notices, section-level MCP scrub, user_information hash, and O(n) 200KB-400KB stream parser", async () => {
+    const { default: WebSocket, WebSocketServer } = await import("ws");
+    const { encodeEventStream } = await import("../src/aws-quick/event-stream-cbor.js");
+    const { serializeOAuthCredential } = await import("../src/aws-quick/oauth-client.js");
+    const { loadConfigFromEnv } = await import("../src/core/config.js");
+    const { QuickExecutionEngine } = await import("../src/core/engine.js");
+    const { UpstreamKeyPool } = await import("../src/core/key-pool.js");
+    const { extractWhitelistClientSystemPrompt } = await import("../src/core/system-prompt-strategies.js");
+    const { StreamingToolCallFilter, parseToolCallsFromText } = await import("../src/core/tool-bridge.js");
+    const { parseAnthropicMessagesRequest } = await import("../src/protocols/anthropic.js");
+    const { dedupeSupersededMidSystemNotices } = await import("../src/protocols/common.js");
+    const { createGatewayServer } = await import("../src/server.js");
+    const { UsageTracker } = await import("../src/services/usage-tracker.js");
+    const { normalizeSystemPromptForHash } = await import("../src/utils/hash.js");
+
+    // 1. [P1-5]: Section-level `<mcp_servers>` stripping removes entire high-risk `# <server>` blocks without bleeding tools into safe `# ui-kit`
+    const mcpIdePrompt = [
+      "You are Antigravity, an agentic IDE assistant.\n" + "Generic boilerplate.\n".repeat(30),
+      "<mcp_servers>",
+      "# ui-kit",
+      "Lazy:",
+      "search_components",
+      "get_component",
+      "# demo-reverse-mcp",
+      "Lazy:",
+      "break_on_xhr",
+      "evaluate_script",
+      "# demo-vault",
+      "Lazy:",
+      "list_sections",
+      "query_entries",
+      "# docs-mcp",
+      "Lazy:",
+      "read_docs",
+      "</mcp_servers>",
+    ].join("\n");
+    const cleanedMcp = extractWhitelistClientSystemPrompt(mcpIdePrompt).text;
+    assert.ok(cleanedMcp.includes("# ui-kit") && cleanedMcp.includes("search_components"), "safe # ui-kit section must remain intact");
+    assert.ok(cleanedMcp.includes("# docs-mcp") && cleanedMcp.includes("read_docs"), "safe # docs-mcp section must remain intact");
+    assert.ok(!cleanedMcp.includes("demo-reverse-mcp") && !cleanedMcp.includes("evaluate_script"), "high-risk # demo-reverse-mcp section and all child tools must be dropped completely");
+    assert.ok(!cleanedMcp.includes("demo-vault") && !cleanedMcp.includes("query_entries") && !cleanedMcp.includes("list_sections"), "high-risk # demo-vault section and all child tools must be dropped completely");
+
+    // 2. [P1-6]: `<user_information>` volatile tag is normalized identically across turns
+    const uiHash1 = normalizeSystemPromptForHash(
+      "You are an IDE.\n<user_information>\nOS: macOS\nCurrent file: src/a.ts\n</user_information>\nRule: Keep diffs small.",
+    );
+    const uiHash2 = normalizeSystemPromptForHash(
+      "You are an IDE.\n<user_information>\nOS: macOS\nCurrent file: src/b.ts\n</user_information>\nRule: Keep diffs small.",
+    );
+    assert.equal(uiHash1, uiHash2, "<user_information> changes must NOT drift TaskLane/WarmPool systemPromptHash");
+
+    // 3. [P1-3, P1-4 & P2-7]: Mixed mid-system blocks, Anthropic compaction summaries & bare `Token usage:` lines
+    const anthropicMixed = parseAnthropicMessagesRequest(
+      {
+        model: "quick-balanced",
+        max_tokens: 512,
+        messages: [
+          { role: "user", content: "Start" },
+          { role: "assistant", content: "Done 1" },
+          {
+            role: "system",
+            content: [
+              { type: "text", text: "<total_tokens>190000 remaining</total_tokens>" },
+              { type: "text", text: "Always use TypeScript strict mode." },
+            ],
+          },
+          {
+            role: "system",
+            content: [
+              { type: "compaction", content: "Checked token budget and updated todo list for auth refactor." },
+            ],
+          },
+          { role: "system", content: "<total_tokens>170000 remaining</total_tokens>\n\nDeploy to staging first." },
+          { role: "system", content: "# Environment update\ncwd: /app\n\nAlways reply in Japanese." },
+          { role: "system", content: "Token usage: 10000/200000; 190000 remaining" },
+          { role: "user", content: "Next" },
+          { role: "assistant", content: "Done 2" },
+          { role: "system", content: "<total_tokens>150000 remaining</total_tokens>" },
+          { role: "system", content: "# Environment update\ncwd: /app-new" },
+          { role: "system", content: "Reminder: you haven't used TodoWrite recently to update your todo list." },
+          { role: "user", content: "Finish" },
+        ],
+      },
+      {},
+    );
+    assert.ok(!anthropicMixed.systemPrompt?.includes("190000 remaining\n") && !anthropicMixed.systemPrompt?.includes("10000/200000"), "superseded pure token notices must be pruned");
+    assert.ok(anthropicMixed.systemPrompt?.includes("150000 remaining"), "latest pure token notice must be kept");
+    assert.ok(anthropicMixed.systemPrompt?.includes("Always use TypeScript strict mode."), "standing instruction in multi-block system message must NEVER be dropped");
+    assert.ok(anthropicMixed.systemPrompt?.includes("[Compacted Context Summary]\nChecked token budget and updated todo list for auth refactor."), "Anthropic compaction block must be prefixed and NEVER dropped even if mentioning token budget / todo list");
+    assert.ok(anthropicMixed.systemPrompt?.includes("Deploy to staging first."), "mixed single-string standing rule after <total_tokens> must NEVER be dropped");
+    assert.ok(anthropicMixed.systemPrompt?.includes("Always reply in Japanese."), "mixed standing rule inside # Environment update must NEVER be dropped");
+    const bareTokenDeduped = dedupeSupersededMidSystemNotices([
+      "Token usage: 10000/200000; 190000 remaining",
+      "Token usage: 25000/200000; 175000 remaining",
+    ]);
+    assert.deepEqual(bareTokenDeduped, ["Token usage: 25000/200000; 175000 remaining"]);
+
+    // 4. [P1-7, P1-8, P2-5 & P2-9]: Single/multi-chunk unescaped quote parity, exact `{"items":["a","b"}}`, nested typo `}`, and rawId/custom salvage
+    const unescapedQuoteTc = '<tool_call>{"name":"Bash","arguments":{"command":"echo "hello" world"}}</tool_call>';
+    const sfQuoteAll = new StreamingToolCallFilter(new Set(["Bash"]));
+    const qAllRes = sfQuoteAll.feedIncremental(unescapedQuoteTc);
+    const qAllFl = sfQuoteAll.flushIncremental();
+    const qAllEnd = [...qAllRes.events, ...qAllFl.events].find((e) => e.kind === "tool_call_end");
+    const sfQuoteSplit = new StreamingToolCallFilter(new Set(["Bash"]));
+    const qSplitEvents = [
+      ...sfQuoteSplit.feedIncremental(unescapedQuoteTc.slice(0, 34)).events,
+      ...sfQuoteSplit.feedIncremental(unescapedQuoteTc.slice(34)).events,
+      ...sfQuoteSplit.flushIncremental().events,
+    ];
+    const qSplitEnd = qSplitEvents.find((e) => e.kind === "tool_call_end");
+    assert.equal(qAllRes.text + qAllFl.remainingText, "", "single-chunk unescaped quote before </tool_call> must leak 0 raw text");
+    assert.ok(qAllEnd && qAllEnd.kind === "tool_call_end" && qSplitEnd && qSplitEnd.kind === "tool_call_end");
+    assert.deepEqual(qAllEnd.call.argsObject, { command: 'echo "hello" world' });
+    assert.deepEqual(qSplitEnd.call.argsObject, qAllEnd.call.argsObject);
+
+    for (const [label, rawCase, expectedArgs] of [
+      ["double-brace array typo", '<tool_call>{"name":"Edit","arguments":{"items":["a","b"}}}</tool_call>', { items: ["a", "b"] }],
+      ["nested sibling comma typo", '<tool_call>{"name":"Edit","arguments":{"outer":{"items":["a","b"},"next":"ok"}}}</tool_call>', { outer: { items: ["a", "b"], next: "ok" } }],
+    ] as const) {
+      const batchParsed = parseToolCallsFromText(rawCase, new Set(["Edit"]));
+      assert.deepEqual(batchParsed.toolCalls[0]?.argsObject, expectedArgs, `batch ${label} must parse cleanly`);
+
+      const sfOne = new StreamingToolCallFilter(new Set(["Edit"]));
+      const oneEnd = [...sfOne.feedIncremental(rawCase).events, ...sfOne.flushIncremental().events].find((e) => e.kind === "tool_call_end");
+      assert.ok(oneEnd && oneEnd.kind === "tool_call_end", `single-chunk ${label} must emit tool_call_end`);
+      assert.deepEqual(oneEnd.call.argsObject, expectedArgs, `single-chunk ${label} args mismatch`);
+
+      const sfByChar = new StreamingToolCallFilter(new Set(["Edit"]));
+      const byCharEvs = [];
+      for (const ch of rawCase) byCharEvs.push(...sfByChar.feedIncremental(ch).events);
+      byCharEvs.push(...sfByChar.flushIncremental().events);
+      const charEnd = byCharEvs.find((e) => e.kind === "tool_call_end");
+      assert.ok(charEnd && charEnd.kind === "tool_call_end", `1-char ${label} must emit tool_call_end`);
+      assert.deepEqual(charEnd.call.argsObject, expectedArgs, `1-char ${label} args mismatch`);
+    }
+
+    const sfSalvageMeta = new StreamingToolCallFilter(new Set(["Bash", "apply_patch"]), new Set(["apply_patch"]));
+    const blankSalvage = sfSalvageMeta.salvageNativeToolCall("Bash", "   ", "nt_keep_id_99");
+    const blankEnd = blankSalvage?.find((e) => e.kind === "tool_call_end");
+    assert.ok(blankEnd && blankEnd.kind === "tool_call_end");
+    assert.equal(blankEnd.call.id, "nt_keep_id_99", "buildNormalizedToolCall must preserve explicit call id");
+    assert.deepEqual(blankEnd.call.argsObject, {});
+    const rawPatchSalvage = sfSalvageMeta.salvageNativeToolCall("apply_patch", "*** Begin Patch\n*** End Patch", "nt_ap_1");
+    const rawPatchEnd = rawPatchSalvage?.find((e) => e.kind === "tool_call_end");
+    assert.ok(rawPatchEnd && rawPatchEnd.kind === "tool_call_end");
+    assert.deepEqual(rawPatchEnd.call.argsObject, { input: "*** Begin Patch\n*** End Patch" });
+
+    // 5. [P1-9]: 200KB repeated `<tool_call>` flood in `buffered_block` & 400KB `xml_invoke` stay strictly O(n) (<120ms)
+    const tFlood0 = performance.now();
+    const sfFlood = new StreamingToolCallFilter(new Set(["Edit"]));
+    sfFlood.feedIncremental("<tool_call>```json\n");
+    for (let i = 0; i < 1000; i += 1) {
+      sfFlood.feedIncremental("<tool_call>" + "a".repeat(189));
+    }
+    sfFlood.flushIncremental();
+    const floodElapsed = performance.now() - tFlood0;
+    assert.ok(floodElapsed < 120, `200KB repeated <tool_call> buffered_block must stay linear O(n) (<120ms, got ${floodElapsed.toFixed(2)}ms)`);
+
+    const tXml400 = performance.now();
+    const sfXml400 = new StreamingToolCallFilter(new Set(["Edit"]));
+    sfXml400.feedIncremental('<invoke name="Edit"><parameter name="content">');
+    for (let i = 0; i < 800; i += 1) {
+      sfXml400.feedIncremental("z".repeat(500));
+    }
+    const xml400End = sfXml400.feedIncremental("</parameter></invoke>").events.find((e) => e.kind === "tool_call_end");
+    const xml400Elapsed = performance.now() - tXml400;
+    assert.ok(xml400End && xml400End.kind === "tool_call_end");
+    assert.equal(String(xml400End.call.argsObject.content || "").length, 400_000);
+    assert.ok(xml400Elapsed < 120, `400KB xml_invoke stream must stay linear O(n) (<120ms, got ${xml400Elapsed.toFixed(2)}ms)`);
+
+    // 6. [P2-4]: Disabled `-think` adaptive fallback locks `explicitThinkingEffort=true` even when `SMART_TOOLS_DEFAULT_LOW_EFFORT=true`
+    const prevSmartLow = process.env.SMART_TOOLS_DEFAULT_LOW_EFFORT;
+    process.env.SMART_TOOLS_DEFAULT_LOW_EFFORT = "true";
+    const tmpP24 = mkdtempSync(path.join(os.tmpdir(), "q2a-p24-"));
+    try {
+      const gwP24 = createGatewayServer({
+        config: loadConfigFromEnv({
+          DATA_DIR: tmpP24,
+          DISABLED_MODELS: "quick-smart-think",
+          GATEWAY_TOKEN: "sk-aq-p24master0123456789abcdef012345",
+          ADMIN_PASSWORD: "P24TestPassword123!",
+        }),
+      });
+      try {
+        assert.equal(gwP24.modelAccess.isModelEnabled("quick-smart-think"), false);
+        assert.equal(gwP24.modelAccess.isModelEnabled("quick-smart"), true);
+      } finally {
+        await gwP24.close();
+      }
+    } finally {
+      rmSync(tmpP24, { recursive: true, force: true });
+      if (prevSmartLow === undefined) delete process.env.SMART_TOOLS_DEFAULT_LOW_EFFORT;
+      else process.env.SMART_TOOLS_DEFAULT_LOW_EFFORT = prevSmartLow;
+    }
+
+    // 7. End-to-End Mock WS Proofs for [P0-1] Primary Shared WS salvage drain, [P1-1] tool_start fallback, & [P1-2] approval/continuation caps
+    const sendCloud = (ws: InstanceType<typeof WebSocket>, frame: Record<string, unknown>) => {
+      const b64 = Buffer.from(JSON.stringify(frame), "utf8").toString("base64");
+      const payload = Buffer.from(JSON.stringify({ payload: b64 }), "utf8");
+      ws.send(
+        encodeEventStream(
+          { ":event-type": "rawOutputEvent", ":content-type": "application/json", ":message-type": "event" },
+          payload,
+        ),
+      );
+    };
+    let scenario = "";
+    let attempts = 0;
+    let wsConnectionCount = 0;
+    let serverCloseCount = 0;
+    let denialFramesReceived = 0;
+    let sawStopGeneration = false;
+    const wss = new WebSocketServer({ port: 0, host: "127.0.0.1" });
+    await new Promise<void>((r) => wss.once("listening", () => r()));
+    const wsPort = (wss.address() as { port: number }).port;
+
+    wss.on("connection", (ws) => {
+      wsConnectionCount += 1;
+      ws.on("close", () => {
+        serverCloseCount += 1;
+      });
+      sendCloud(ws, { type: "connected", payload: { user: { email: "r3@example.com" } } });
+      ws.on("message", (raw) => {
+        const outer = JSON.parse(raw.toString("utf8")) as { payload?: { payload?: string } };
+        if (!outer.payload?.payload) return;
+        const inner = JSON.parse(Buffer.from(outer.payload.payload, "base64").toString("utf8")) as Record<string, unknown> & {
+          payload?: Record<string, unknown>;
+        };
+        const t = String(inner.type || "");
+        if (t === "ping" || t === "federate_status") return;
+        if (t === "session_connect") {
+          sendCloud(ws, { type: "session_established", payload: {} });
+          return;
+        }
+        if (t === "stop_generation") {
+          sawStopGeneration = true;
+          const tid = String(inner.payload?.thread_id || "");
+          if (scenario === "p0_primary_ws_salvage") {
+            setTimeout(() => {
+              if (ws.readyState === WebSocket.OPEN) {
+                sendCloud(ws, { type: "turn_aborted", thread_id: tid, payload: {} });
+              }
+            }, 25);
+          }
+          return;
+        }
+        if (t === "permission_denied") {
+          denialFramesReceived += 1;
+          const tid = String(inner.sessionId || "");
+          // Adversarial upstream keeps re-sending permission_request even after text was emitted!
+          sendCloud(ws, {
+            type: "permission_request",
+            thread_id: tid,
+            payload: { connector_id: "c1", action_id: `a_${denialFramesReceived}` },
+          });
+          return;
+        }
+        if (t !== "user_message") return;
+        attempts += 1;
+        const tid = String(inner.payload?.thread_id || "");
+
+        if (scenario === "p0_primary_ws_salvage") {
+          if (attempts === 1) {
+            // Turn A: establish Primary Shared WS and park a warm session
+            sendCloud(ws, { type: "text_delta", thread_id: tid, payload: { delta: "TurnA-OK" } });
+            sendCloud(ws, { type: "turn_usage", thread_id: tid, payload: { input_tokens: 10, output_tokens: 4 } });
+            sendCloud(ws, { type: "message_complete", thread_id: tid, payload: {} });
+          } else if (attempts === 2) {
+            // Turn B on same Primary Shared WS: native Bash salvage triggers stop_generation + 25ms drain
+            sendCloud(ws, { type: "tool_start", thread_id: tid, payload: { tool_id: "nt_b", tool_name: "Bash" } });
+            sendCloud(ws, { type: "tool_arguments", thread_id: tid, payload: { tool_id: "nt_b", tool_name: "Bash", arguments: { command: "pwd" } } });
+          } else if (attempts === 3) {
+            // Concurrent Turn C arriving during Turn B's 25ms drain: MUST run on a separate WS, never stealing Turn B's draining Primary Shared WS!
+            sendCloud(ws, { type: "text_delta", thread_id: tid, payload: { delta: "TurnC-Isolated" } });
+            sendCloud(ws, { type: "turn_usage", thread_id: tid, payload: { input_tokens: 11, output_tokens: 4 } });
+            sendCloud(ws, { type: "message_complete", thread_id: tid, payload: {} });
+          } else {
+            // Turn A follow-up: proves Turn A's warm session survived intact on the reclaimed Primary Shared WS!
+            sendCloud(ws, { type: "text_delta", thread_id: tid, payload: { delta: "TurnA-Warm-Intact" } });
+            sendCloud(ws, { type: "turn_usage", thread_id: tid, payload: { input_tokens: 12, output_tokens: 5 } });
+            sendCloud(ws, { type: "message_complete", thread_id: tid, payload: {} });
+          }
+          return;
+        }
+        if (scenario === "p1_read_tool_error") {
+          if (attempts === 1) {
+            sendCloud(ws, { type: "tool_start", thread_id: tid, payload: { tool_id: "nt_r", tool_name: "Read" } });
+            sendCloud(ws, { type: "tool_error", thread_id: tid, payload: { tool_id: "nt_r", tool_name: "Read", error: "Unknown tool: Read" } });
+          } else {
+            sendCloud(ws, { type: "text_delta", thread_id: tid, payload: { delta: '<tool_call>{"name":"Read","arguments":{"file_path":"README.md"}}</tool_call>' } });
+            sendCloud(ws, { type: "message_complete", thread_id: tid, payload: {} });
+          }
+          return;
+        }
+        if (scenario === "p1_bash_silent_complete") {
+          if (attempts === 1) {
+            sendCloud(ws, { type: "tool_start", thread_id: tid, payload: { tool_id: "nt_s", tool_name: "Bash" } });
+            sendCloud(ws, { type: "turn_usage", thread_id: tid, payload: { input_tokens: 10, output_tokens: 8 } });
+            sendCloud(ws, { type: "message_complete", thread_id: tid, payload: {} });
+          } else {
+            sendCloud(ws, { type: "text_delta", thread_id: tid, payload: { delta: '<tool_call>{"name":"Bash","arguments":{"command":"ls"}}</tool_call>' } });
+            sendCloud(ws, { type: "message_complete", thread_id: tid, payload: {} });
+          }
+          return;
+        }
+        if (scenario === "p1_approval_loop_cap") {
+          sendCloud(ws, { type: "text_delta", thread_id: tid, payload: { delta: "Working..." } });
+          sendCloud(ws, { type: "permission_request", thread_id: tid, payload: { connector_id: "c1", action_id: "a_0" } });
+          return;
+        }
+        if (scenario === "p1_empty_continuation_cap") {
+          sendCloud(ws, { type: "text_delta", thread_id: tid, payload: { delta: "Partial-OK" } });
+          for (let ci = 0; ci < 8; ci += 1) {
+            sendCloud(ws, { type: "message_complete", thread_id: tid, payload: { continuation_expected: true } });
+          }
+          return;
+        }
+      });
+    });
+
+    const singleTok = serializeOAuthCredential({
+      clientId: "cid-r3-single",
+      clientSecret: "sec",
+      refreshToken: "rt-r3",
+      accessToken: "valid-r3-tok",
+      expiresAt: Date.now() + 3_600_000,
+      wsHost: "chat.us-east-1.quick.aws.com",
+      region: "us-east-1",
+      issuerUrl: "https://oidc.us-east-1.amazonaws.com",
+    });
+    const cfgR3 = loadConfigFromEnv({
+      QUICK_TOKENS: singleTok,
+      INCOGNITO: "true",
+      AUTO_ENSURE_CODING_AGENT: "false",
+      RUN_IDLE_TIMEOUT_MS: "2000",
+    });
+    const poolR3 = new UpstreamKeyPool(cfgR3);
+    const engineR3 = new QuickExecutionEngine({
+      config: cfgR3,
+      usageTracker: new UsageTracker(),
+      webSocketFactory: (url) => new WebSocket(`ws://127.0.0.1:${wsPort}${new URL(url).search}`),
+    });
+
+    try {
+      // [P0-1]: Turn A parks Primary Shared WS -> Turn B borrows it & salvages Bash -> concurrent Turn C during 25ms drain MUST NOT steal draining Primary WS -> Turn A follow-up still hits warm_incremental!
+      scenario = "p0_primary_ws_salvage";
+      attempts = 0;
+      wsConnectionCount = 0;
+      serverCloseCount = 0;
+      sawStopGeneration = false;
+      const turnA1 = parseAnthropicMessagesRequest(
+        { model: "quick-balanced", max_tokens: 256, stream: true, messages: [{ role: "user", content: "Remember Turn A warm session!" }] },
+        { "x-session-id": "sess-r3-turn-a" },
+      );
+      let textA1 = "";
+      for await (const ev of engineR3.executeTurnWithPool(turnA1, poolR3, () => {})) {
+        if (ev.type === "text") textA1 += ev.text;
+      }
+      assert.equal(textA1, "TurnA-OK");
+      assert.equal(wsConnectionCount, 1);
+      assert.equal(engineR3.runtimeStats().warmIdleSessions, 1, "Turn A must park Primary Shared WS");
+
+      const turnB = parseAnthropicMessagesRequest(
+        {
+          model: "quick-balanced",
+          max_tokens: 256,
+          stream: true,
+          tools: [{ name: "Bash", input_schema: { type: "object", properties: { command: { type: "string" } } } }],
+          messages: [{ role: "user", content: "Run pwd now" }],
+        },
+        { "x-session-id": "sess-r3-turn-b" },
+      );
+      const bCalls: string[] = [];
+      for await (const ev of engineR3.executeTurnWithPool(turnB, poolR3, () => {})) {
+        if (ev.type === "tool_call_end") bCalls.push(ev.call.name);
+      }
+      assert.deepEqual(bCalls, ["Bash"]);
+      assert.equal(wsConnectionCount, 1, "Turn B must have borrowed Turn A's Primary Shared WS without dialing a second socket");
+      // Immediately fire concurrent Turn C while Turn B's 25ms stop_generation drain is still in flight:
+      // it MUST dial a fresh socket (wsConnectionCount becomes 2) instead of stealing the draining Primary Shared WS!
+      const turnC = parseAnthropicMessagesRequest(
+        { model: "quick-balanced", max_tokens: 256, stream: true, messages: [{ role: "user", content: "Concurrent Turn C during drain" }] },
+        { "x-session-id": "sess-r3-turn-c" },
+      );
+      let textC = "";
+      for await (const ev of engineR3.executeTurnWithPool(turnC, poolR3, () => {})) {
+        if (ev.type === "text") textC += ev.text;
+      }
+      assert.equal(textC, "TurnC-Isolated");
+      assert.equal(wsConnectionCount, 2, "Concurrent Turn C during salvage drain must NOT steal the draining Primary Shared WS");
+      // Wait for the 25ms turn_aborted drain to finish reclaiming the Primary Shared WS cleanly
+      await new Promise((r) => setTimeout(r, 70));
+      assert.equal(sawStopGeneration, true, "native salvage must send stop_generation");
+      assert.equal(serverCloseCount, 0, "Primary Shared WS must NOT be prematurely released or killed after salvage drain");
+      assert.ok(engineR3.runtimeStats().warmIdleSessions >= 1, "Turn A warm session on Primary Shared WS must survive salvage intact");
+
+      const turnA2 = parseAnthropicMessagesRequest(
+        {
+          model: "quick-balanced",
+          max_tokens: 256,
+          stream: true,
+          messages: [
+            { role: "user", content: "Remember Turn A warm session!" },
+            { role: "assistant", content: "TurnA-OK" },
+            { role: "user", content: "Still warm?" },
+          ],
+        },
+        { "x-session-id": "sess-r3-turn-a" },
+      );
+      let modeA2 = "";
+      let textA2 = "";
+      for await (const ev of engineR3.executeTurnWithPool(turnA2, poolR3, (m) => {
+        if (m.execMode) modeA2 = m.execMode;
+      })) {
+        if (ev.type === "text") textA2 += ev.text;
+      }
+      assert.equal(textA2, "TurnA-Warm-Intact");
+      assert.equal(modeA2, "warm_incremental", "Turn A must still hit warm_incremental on the reclaimed Primary Shared WS");
+
+      // [P1-1a & P1-1b]: tool_start("Read")->tool_error & tool_start("Bash")->turn_usage+message_complete both auto-recover!
+      for (const [sc, toolName] of [
+        ["p1_read_tool_error", "Read"],
+        ["p1_bash_silent_complete", "Bash"],
+      ] as const) {
+        scenario = sc;
+        attempts = 0;
+        const tRec = parseAnthropicMessagesRequest(
+          {
+            model: "quick-balanced",
+            max_tokens: 256,
+            stream: true,
+            tools: [{ name: toolName, input_schema: { type: "object", properties: {} } }],
+            messages: [{ role: "user", content: `Use ${toolName}` }],
+          },
+          {},
+        );
+        const recTools: string[] = [];
+        for await (const ev of engineR3.executeTurnWithPool(tRec, poolR3, () => {})) {
+          if (ev.type === "tool_call_end") recTools.push(ev.call.name);
+        }
+        assert.deepEqual(recTools, [toolName], `${sc} must auto-retry and recover ${toolName}`);
+        assert.equal(attempts, 2);
+      }
+
+      // [P1-2a]: Approval request loop stops at MAX_APPROVAL_DENIALS_PER_TURN (8) instead of looping until timeout
+      scenario = "p1_approval_loop_cap";
+      attempts = 0;
+      denialFramesReceived = 0;
+      const tApprLoop = parseAnthropicMessagesRequest(
+        { model: "quick-balanced", max_tokens: 256, stream: true, messages: [{ role: "user", content: "Trigger loop" }] },
+        {},
+      );
+      let loopErr: { status?: number; message?: string } | undefined;
+      try {
+        for await (const _ev of engineR3.executeTurnWithPool(tApprLoop, poolR3, () => {})) {
+          void _ev;
+        }
+      } catch (err) {
+        loopErr = err as { status?: number; message?: string };
+      }
+      assert.equal(loopErr?.status, 502);
+      assert.ok(loopErr?.message?.includes("exceeded maximum interactive approval requests (8)"));
+      assert.equal(denialFramesReceived, 8, "must cap approval auto-denials strictly at 8 per turn");
+
+      // [P1-2b]: Repeated empty `continuation_expected: true` frames finalize cleanly after 4 instead of stalling
+      scenario = "p1_empty_continuation_cap";
+      attempts = 0;
+      const tContCap = parseAnthropicMessagesRequest(
+        { model: "quick-balanced", max_tokens: 256, stream: true, messages: [{ role: "user", content: "Trigger cont" }] },
+        {},
+      );
+      let contText = "";
+      let doneCount = 0;
+      for await (const ev of engineR3.executeTurnWithPool(tContCap, poolR3, () => {})) {
+        if (ev.type === "text") contText += ev.text;
+        if (ev.type === "done") doneCount += 1;
+      }
+      assert.equal(contText, "Partial-OK");
+      assert.equal(doneCount, 1, "must finalize cleanly with a single done event after empty continuation cap");
+    } finally {
+      await engineR3.disposeAll();
+      poolR3.dispose();
+      await new Promise<void>((r) => wss.close(() => r()));
+    }
+  });
 });

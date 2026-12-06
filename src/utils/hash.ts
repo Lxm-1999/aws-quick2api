@@ -101,7 +101,7 @@ export function computeConversationHash(parts: readonly string[]): string {
  * Used solely for conversation affinity & prefix-hash stability; never mutates outbound upstream prompts.
  */
 const VOLATILE_IDE_TAG_NAME_RE =
-  /^(?:system[-_]reminder|(?:user|ide|editor|workspace|cursor|client|session|environment|env|runtime|additional|git|tab|open_and_recently_viewed)[-_](?:info|context|details|metadata|status|files?|opened_file|state|reminder|commands?)|current_time|current_date|timestamp|datetime)$/;
+  /^(?:system[-_]reminder|(?:user|ide|editor|workspace|cursor|client|session|environment|env|runtime|additional|git|tab|open_and_recently_viewed)[-_](?:info(?:rmation)?|context|details|metadata|status|files?|opened_file|state|reminder|commands?)|current_time|current_date|timestamp|datetime)$/;
 
 const MAX_TAG_ATTR_LEN = 160;
 
