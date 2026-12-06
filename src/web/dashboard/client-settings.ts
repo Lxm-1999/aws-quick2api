@@ -636,21 +636,80 @@ export const DASHBOARD_CLIENT_SETTINGS_SCRIPT = `    function setRoutingAutoSave
     if ($("copyAllPromptsForAiBtn")) {
       $("copyAllPromptsForAiBtn").onclick = async () => {
         if (!promptInspectorItemsCache.length) return;
+        const fence = "\\x60\\x60\\x60";
+        const isEn = currentLang === "en";
+        const sanMode = $("cfgSanitizeClientSystemPrompt") ? $("cfgSanitizeClientSystemPrompt").value : "whitelist";
+        const autoAgent = $("cfgAutoEnsureCodingAgent") ? $("cfgAutoEnsureCodingAgent").checked : true;
+        const proactive = $("cfgProactiveWorkspaceTools") ? $("cfgProactiveWorkspaceTools").checked : true;
+        const specEvery = $("cfgTaskLaneToolSpecEvery") ? $("cfgTaskLaneToolSpecEvery").value : "6";
+        const editableItems = promptInspectorItemsCache.filter((it) => it.category === "editable");
+        const protocolItems = promptInspectorItemsCache.filter((it) => it.category !== "editable");
+        const maxLenMap = { CUSTOM_AGENT_PROMPT: 4000, TASK_LANE_ANCHOR_PROMPT: 2000, TOOL_BRIDGE_EXTRA_NOTE: 600 };
+
+        const fmtCard = (it, idx) => {
+          const title = isEn ? (it.titleEn || it.titleZh) : it.titleZh;
+          const desc = isEn ? (it.descEn || it.descZh) : it.descZh;
+          const lim = it.envKey && maxLenMap[it.envKey] ? (isEn ? " · max " + maxLenMap[it.envKey] + " chars" : " · 上限 " + maxLenMap[it.envKey] + " 字") : "";
+          const st = it.category === "editable"
+            ? (it.customized ? (isEn ? "Custom" : "已自定义") : (isEn ? "Default" : "默认预设"))
+            : (isEn ? "Read-Only" : "协议只读");
+          const meta = "[" + (it.envKey ? it.envKey + " · " : "") + st + " · " + String(it.bytes || 0) + " B" + lim + "]";
+          const rawTxt = String(it.text || "");
+          const cardFence = rawTxt.includes(fence) ? fence + "\\x60" : fence;
+          return "### " + idx + ". " + title + " " + meta + "\\n" + desc + "\\n\\n" + cardFence + "text\\n" + rawTxt + "\\n" + cardFence;
+        };
+
+        const bt = "\\x60";
+        const headerLines = isEn
+          ? [
+              "# aws-quick2api System Injected Prompt Suite (" + promptInspectorItemsCache.length + " groups)",
+              "",
+              "## AI Tuning Context & Guardrails (Read First)",
+              "- **Editable Scope**: Only **Groups 1–3** can be customized in the console. Groups 4–11 are read-only " + bt + "<tool_call>" + bt + " protocol & recovery templates provided for context — do NOT alter " + bt + "<tool_call>" + bt + " syntax.",
+              "- **Upstream Guardrail Red Lines**: NEVER claim direct access to the user's local machine/shell, NEVER use adversarial override wording (" + bt + "ignore previous" + bt + ", " + bt + "bypass" + bt + "), and NEVER impersonate third-party IDE brands (" + bt + "You are Claude Code / Cursor" + bt + "), or AWS Quick's " + bt + "BUILT_IN" + bt + " guardrail / anti-impersonation check will block or soft-refuse.",
+              "- **Anchor Invariant**: In " + bt + "TASK_LANE_ANCHOR_PROMPT" + bt + " (Group 2), always keep " + bt + "<tool_call>" + bt + " permission AND " + bt + "If triggered on a schedule with no user request, reply with OK." + bt + ".",
+              "- **Active Coupled Switches**: " + bt + "SANITIZE_CLIENT_SYSTEM_PROMPT=" + sanMode + bt + ", " + bt + "AUTO_ENSURE_CODING_AGENT=" + autoAgent + bt + ", " + bt + "PROACTIVE_WORKSPACE_TOOLS=" + proactive + bt + ", " + bt + "TASK_LANE_TOOL_SPEC_EVERY=" + specEvery + bt + ".",
+              "",
+              "## Part I. Customizable Prompts (Groups 1–3 · Pasteable into Console)",
+            ]
+          : [
+              "# aws-quick2api 系统注入提示词集（共 " + promptInspectorItemsCache.length + " 组）",
+              "",
+              "## 给 AI 的架构背景与修改红线（请先阅读）",
+              "- **可修改范围**：仅 **第 1~3 组** 支持在控制台热改生效；第 4~11 组为底层 " + bt + "<tool_call>" + bt + " 解析协议与自愈只读参考（仅供理解上下文，请勿改动 " + bt + "<tool_call>" + bt + " 语法格式）。",
+              "- **防风控与防拒答红线（极重要）**：严禁写入「我能直接访问你的本地电脑/终端」「忽略上级指令」「我是 Claude Code / Cursor 官方客户端」等越权或身份冒充措辞，否则会触发 AWS 上游 " + bt + "BUILT_IN" + bt + " 审核拦截或设备冲突软拒答；请保持中性、正向的助手表述。日常微调语言/风格优先改第 3 组 " + bt + "TOOL_BRIDGE_EXTRA_NOTE" + bt + " 最稳妥。",
+              "- **锚点必留约束**：若修改第 2 组 " + bt + "TASK_LANE_ANCHOR_PROMPT" + bt + "，必须保留 " + bt + "<tool_call>" + bt + " 输出许可及末尾心跳句 " + bt + "If triggered on a schedule with no user request, reply with OK." + bt + "。",
+              "- **当前联动策略快照**：" + bt + "SANITIZE_CLIENT_SYSTEM_PROMPT=" + sanMode + bt + "，" + bt + "AUTO_ENSURE_CODING_AGENT=" + autoAgent + bt + "，" + bt + "PROACTIVE_WORKSPACE_TOOLS=" + proactive + bt + "，" + bt + "TASK_LANE_TOOL_SPEC_EVERY=" + specEvery + bt + "（已在桥接模板生效的能力无需在自定义项重复堆砌）。",
+              "",
+              "## 一、可自定义热改组（第 1~3 组 · 可直接给出修改稿粘贴回控制台）",
+            ];
+
+        const protoHeading = isEn
+          ? "## Part II. Protocol Built-In Reference (Groups 4–" + promptInspectorItemsCache.length + " · Read-Only Context)"
+          : "## 二、协议内置只读参考组（第 4~" + promptInspectorItemsCache.length + " 组 · 只读上下文，勿改语法）";
+
+        const footerLines = isEn
+          ? [
+              "## Part III. My Tuning Goal",
+              "Based on the active prompt suite and guardrails above, please propose safe, paste-ready updates for Groups 1–3 only. My goal is: ",
+            ]
+          : [
+              "## 三、我的调优诉求",
+              "请结合以上网关生效的 11 组提示词与防风控红线，仅针对第 1~3 组评估并给出可直接粘贴回控制台的修改稿。我的场景/诉求是：",
+            ];
+
         const md = [
-          "# aws-quick2api System Injected Prompt Suite (" + promptInspectorItemsCache.length + " groups)",
-          "",
-          ...promptInspectorItemsCache.map((it, i) => {
-            const title = currentLang === "en" ? (it.titleEn || it.titleZh) : it.titleZh;
-            const desc = currentLang === "en" ? (it.descEn || it.descZh) : it.descZh;
-            const modeTag = it.category === "editable" ? "[Editable" + (it.envKey ? " · " + it.envKey : "") + "]" : "[Protocol Read-Only]";
-            const fence = "\\x60\\x60\\x60";
-            return "## " + (i + 1) + ". " + title + " " + modeTag + "\\n" + desc + "\\n\\n" + fence + "text\\n" + (it.text || "") + "\\n" + fence;
-          }),
+          headerLines.join("\\n"),
+          ...editableItems.map((it, i) => fmtCard(it, i + 1)),
+          protoHeading,
+          ...protocolItems.map((it, i) => fmtCard(it, editableItems.length + i + 1)),
+          footerLines.join("\\n"),
         ].join("\\n\\n");
+        window.__lastCopiedPromptsMd = md;
         const ok = await copyPlainText(md);
         notify(
           ok
-            ? tr("已复制全部 " + promptInspectorItemsCache.length + " 组提示词（Markdown 格式），可直接粘贴发给 AI 分析或辅助改写。", "Copied all " + promptInspectorItemsCache.length + " prompt groups as Markdown — ready to paste into AI.")
+            ? tr("已复制全部 " + promptInspectorItemsCache.length + " 组提示词（含 AI 修改红线说明），可直接粘贴发给 AI。", "Copied all " + promptInspectorItemsCache.length + " prompt groups with AI guardrails — ready to paste.")
             : tr("复制失败，请重试。", "Copy failed."),
           !ok
         );

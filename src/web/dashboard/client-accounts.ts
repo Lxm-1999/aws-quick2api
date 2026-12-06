@@ -719,24 +719,39 @@ export const DASHBOARD_CLIENT_ACCOUNTS_SCRIPT = `    // ==================== COR
       setOAuthWizardStep(1);
       void refreshOAuthDiscoveryUrl();
     }
+    function execCopyFallback(text) {
+      try {
+        const prevFocus = document.activeElement;
+        const ta = document.createElement("textarea");
+        ta.value = text;
+        ta.setAttribute("readonly", "");
+        ta.style.position = "fixed";
+        ta.style.top = "0";
+        ta.style.left = "-9999px";
+        ta.style.opacity = "0";
+        document.body.appendChild(ta);
+        ta.focus({ preventScroll: true });
+        ta.select();
+        ta.setSelectionRange(0, text.length);
+        const ok = document.execCommand("copy");
+        document.body.removeChild(ta);
+        if (prevFocus && typeof prevFocus.focus === "function") {
+          try { prevFocus.focus({ preventScroll: true }); } catch {}
+        }
+        return ok;
+      } catch {
+        return false;
+      }
+    }
     async function copyPlainText(text) {
+      if (!window.isSecureContext || !navigator.clipboard || typeof navigator.clipboard.writeText !== "function") {
+        return execCopyFallback(text);
+      }
       try {
         await navigator.clipboard.writeText(text);
         return true;
       } catch {
-        try {
-          const ta = document.createElement("textarea");
-          ta.value = text;
-          ta.style.position = "fixed";
-          ta.style.opacity = "0";
-          document.body.appendChild(ta);
-          ta.select();
-          const ok = document.execCommand("copy");
-          document.body.removeChild(ta);
-          return ok;
-        } catch {
-          return false;
-        }
+        return execCopyFallback(text);
       }
     }
     async function refreshOAuthDiscoveryUrl() {
