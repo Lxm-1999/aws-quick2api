@@ -1543,7 +1543,7 @@ export async function uploadOAuthBinaryAttachment(
         ...(signal ? { signal } : {}),
       },
       proxyUrl,
-      { maxRetries: attempt === 0 ? 1 : 0 },
+      { maxRetries: attempt === 0 ? 1 : 0, timeoutMs: 60_000 },
     );
     if (upRes.status === 401 && !refreshedOnUpload401) {
       await upRes.text().catch(() => "");

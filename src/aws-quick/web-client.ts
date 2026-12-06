@@ -365,7 +365,7 @@ export async function uploadWebBinaryAttachment(
         ...(signal ? { signal } : {}),
       },
       proxyUrl,
-      { maxRetries: attempt === 0 ? 1 : 0 },
+      { maxRetries: attempt === 0 ? 1 : 0, timeoutMs: 60_000 },
     );
     if (
       attempt === 0 &&

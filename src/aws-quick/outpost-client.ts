@@ -1,6 +1,7 @@
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { QUICK_APP_VERSION, QUICK_DESKTOP_USER_AGENT } from './oauth-client.js';
 import { assertSafeWsHost } from './outpost-singleton.js';
@@ -74,19 +75,46 @@ export class OutpostHandle {
     const instanceToken = crypto.randomBytes(32).toString('hex');
     const resourcesPath = path.resolve(path.dirname(agentPath), '..');
 
+    const rawPath = process.env.PATH || process.env.Path || '';
+    const childPath =
+      process.platform === 'win32'
+        ? rawPath
+        : [rawPath, '/usr/bin', '/bin'].filter(Boolean).join(path.delimiter);
+    const childTmp = process.env.TMPDIR || process.env.TEMP || process.env.TMP || os.tmpdir();
+    const winEnv: Record<string, string> = {};
+    if (process.platform === 'win32') {
+      for (const k of [
+        'USERPROFILE',
+        'USERNAME',
+        'SystemRoot',
+        'SYSTEMROOT',
+        'WINDIR',
+        'COMSPEC',
+        'PATHEXT',
+        'TEMP',
+        'TMP',
+        'APPDATA',
+        'LOCALAPPDATA',
+      ]) {
+        const v = process.env[k];
+        if (typeof v === 'string' && v) winEnv[k] = v;
+      }
+    }
+
     const child = spawn(agentPath, ['--outpost-only', '--manifest', 'desktop', '--port', String(port)], {
       stdio: ['pipe', 'pipe', 'pipe'],
       env: {
-        HOME: process.env.HOME || '',
-        PATH: `${process.env.PATH || ''}:/usr/bin:/bin`,
-        USER: process.env.USER || '',
-        TMPDIR: process.env.TMPDIR || '/tmp',
+        HOME: process.env.HOME || process.env.USERPROFILE || os.homedir(),
+        PATH: childPath,
+        USER: process.env.USER || process.env.USERNAME || '',
+        TMPDIR: childTmp,
         LANG: process.env.LANG || 'en_US.UTF-8',
         PYTHONUTF8: '1',
         QUICKWORK_BUILD_STAGE: 'prod',
         QUICKWORK_CLOUD_MODE: '1',
         QUICKWORK_OUTPOST_PORT: String(port),
         QUICKWORK_RESOURCES_PATH: fs.existsSync(resourcesPath) ? resourcesPath : DEFAULT_RESOURCES_PATH,
+        ...winEnv,
         ...(process.env.HTTPS_PROXY ? { HTTPS_PROXY: process.env.HTTPS_PROXY } : {}),
         ...(process.env.HTTP_PROXY ? { HTTP_PROXY: process.env.HTTP_PROXY } : {}),
       },

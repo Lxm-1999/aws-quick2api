@@ -4217,7 +4217,7 @@ describe("Security hardening regressions (SSRF, CBOR/EventStream, wsHost, redact
       fs.mkdirSync(roDir, { recursive: true });
       fs.chmodSync(roDir, 0o555);
       const isRoot = typeof process.getuid === "function" && process.getuid() === 0;
-      if (!isRoot) {
+      if (!isRoot && process.platform !== "win32") {
         assert.throws(
           () => assertDataDirWritable(roDir),
           (err: unknown) => (err as NodeJS.ErrnoException)?.code === "EACCES",

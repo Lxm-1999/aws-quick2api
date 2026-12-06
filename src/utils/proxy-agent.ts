@@ -609,6 +609,7 @@ function doProxiedHttpsRequest(
   u: URL,
   agent: http.Agent | https.Agent | undefined,
   init: { method?: string; headers?: Record<string, string>; body?: string | Buffer | Uint8Array; signal?: AbortSignal },
+  timeoutMs = 20_000,
 ): Promise<{ ok: boolean; status: number; text: () => Promise<string>; json: () => Promise<unknown> }> {
   return new Promise((resolve, reject) => {
     let settled = false;
@@ -664,8 +665,9 @@ function doProxiedHttpsRequest(
         });
       },
     );
-    req.setTimeout(20_000, () => {
-      req.destroy(new Error("Proxy HTTP request timed out after 20s"));
+    const effectiveTimeoutMs = Math.max(1_000, timeoutMs);
+    req.setTimeout(effectiveTimeoutMs, () => {
+      req.destroy(new Error(`Proxy HTTP request timed out after ${Math.round(effectiveTimeoutMs / 1000)}s`));
     });
     req.on("error", fail);
     if (init.body) req.write(init.body);
@@ -788,13 +790,14 @@ export async function fetchViaOptionalProxy(
   url: string,
   init: { method?: string; headers?: Record<string, string>; body?: string | Buffer | Uint8Array; signal?: AbortSignal },
   proxyUrl?: string,
-  options?: { maxRetries?: number; retryDelayMs?: number },
+  options?: { maxRetries?: number; retryDelayMs?: number; timeoutMs?: number },
 ): Promise<{ ok: boolean; status: number; text: () => Promise<string>; json: () => Promise<unknown> }> {
   const directProxy = (proxyUrl || "").trim();
   const effectiveProxy =
     directProxy || (globalThis.fetch === NATIVE_FETCH ? resolveEffectiveProxyUrl(undefined, url) || "" : "");
   const maxRetries = Math.max(0, options?.maxRetries ?? 1);
   const retryDelayMs = Math.max(0, options?.retryDelayMs ?? 300);
+  const timeoutMs = options?.timeoutMs !== undefined ? Math.max(1_000, options.timeoutMs) : 20_000;
 
   if (!effectiveProxy) {
     // In production (native fetch untouched by test harnesses), use our persistent 60s Keep-Alive +
@@ -805,7 +808,7 @@ export async function fetchViaOptionalProxy(
       let lastDirectErr: unknown;
       for (let attempt = 0; attempt <= maxRetries; attempt++) {
         try {
-          return await doProxiedHttpsRequest(u, directAgent, init);
+          return await doProxiedHttpsRequest(u, directAgent, init, timeoutMs);
         } catch (err) {
           lastDirectErr = err;
           if (attempt >= maxRetries || init.signal?.aborted || !isTransientProxyNetworkError(err)) {
@@ -852,7 +855,7 @@ export async function fetchViaOptionalProxy(
   let lastErr: unknown;
   for (let attempt = 0; attempt <= maxRetries; attempt++) {
     try {
-      return await doProxiedHttpsRequest(u, agent, init);
+      return await doProxiedHttpsRequest(u, agent, init, timeoutMs);
     } catch (err) {
       lastErr = err;
       if (attempt >= maxRetries || init.signal?.aborted || !isTransientProxyNetworkError(err)) {
