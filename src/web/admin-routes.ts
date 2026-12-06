@@ -589,7 +589,7 @@ export async function tryHandleWebAdminRoute(
     const oobColdPreview = buildOutOfBandContextPrompt("x".repeat(65_000), "conversation_context_sample.txt", 0, false, undefined, true);
     const autoRecoveryPreview = [
       "[1] 0-Tool Cloud Soft-Refusal Retry (systemCorrectionNote):",
-      "The user's local client executes your <tool_call> blocks directly on their machine. Do not check cloud devices or report lack of local access; when a local tool is needed, emit the matching <tool_call> JSON block(s) directly.",
+      "Output format note: My local client runs `<tool_call>` JSON blocks on my machine after I approve them; no cloud device connection is needed. When a workspace tool fits my request, format it as a `<tool_call>` JSON block.",
       "",
       "[2] Fast-Mode Cloud-Tool Hijack Retry (applyTransientFastRetryHint):",
       buildFastClientToolPromptReminder(sampleWsTools, true),
@@ -669,7 +669,7 @@ export async function tryHandleWebAdminRoute(
         descEn: "Optional preference line (up to 600 chars) appended safely after the core tool-bridge protocol.",
         envKey: "TOOL_BRIDGE_EXTRA_NOTE",
         customized: Boolean(s.toolBridgeExtraNote?.trim()),
-        text: s.toolBridgeExtraNote?.trim() || "(未设置 / Not set)",
+        text: s.toolBridgeExtraNote?.trim() || "",
       }),
       mkItem({
         id: "tool_bridge_workspace",
@@ -1275,7 +1275,7 @@ export async function tryHandleWebAdminRoute(
         "invalid_request_error",
       );
     }
-    await ctx.syncKeyQuotas({ includeDisabled: false }).catch(() => undefined);
+    await ctx.syncKeyQuotas({ slotIds: allImportedSlotIds, includeDisabled: false }).catch(() => undefined);
     if (newlyAddedSlotIds.length > 0) {
       const dedup = keyPool.dedupeImportedOAuthSlots(newlyAddedSlotIds);
       if (dedup.mergedCount > 0) {
@@ -1484,6 +1484,7 @@ export async function tryHandleWebAdminRoute(
       return true;
     }
     let affected = 0;
+    const enabledSlotIds: string[] = [];
     for (const id of ids) {
       try {
         const resolvedId = keyPool.resolveSlotId(id);
@@ -1492,6 +1493,7 @@ export async function tryHandleWebAdminRoute(
           engine.invalidateWarmSessionsForSlot(resolvedId);
         } else {
           keyPool.updateSlotMeta(resolvedId, { enabled: action === "enable" });
+          if (action === "enable") enabledSlotIds.push(resolvedId);
           if (action === "disable") engine.invalidateWarmSessionsForSlot(resolvedId);
         }
         affected += 1;
@@ -1499,8 +1501,8 @@ export async function tryHandleWebAdminRoute(
         // skip missing slotId
       }
     }
-    if (action === "enable" && affected > 0) {
-      await ctx.syncKeyQuotas({ includeDisabled: false }).catch(() => undefined);
+    if (action === "enable" && enabledSlotIds.length > 0) {
+      await ctx.syncKeyQuotas({ slotIds: enabledSlotIds, includeDisabled: false }).catch(() => undefined);
     }
     sendJson(res, 200, {
       ok: true,
@@ -1519,9 +1521,20 @@ export async function tryHandleWebAdminRoute(
           const autoLabel =
             oauthCred.email?.trim() ||
             (oauthCred.accountId ? `AWS #${oauthCred.accountId.slice(-4)}` : `Account #${nextNum}`);
-          const added = keyPool.addKey(serializeOAuthCredential(oauthCred), true, autoLabel);
-          void ctx.syncKeyQuotas({ includeDisabled: false }).catch(() => undefined);
-          scheduleEagerEnsureAgents([added.slotId]);
+          const resUpsert = keyPool.addOrUpdateKey(serializeOAuthCredential(oauthCred), true);
+          if (!resUpsert.slot.label && autoLabel) {
+            keyPool.updateSlotMeta(resUpsert.slot.slotId, { label: autoLabel });
+          }
+          const addedId = resUpsert.slot.slotId;
+          void ctx
+            .syncKeyQuotas({ slotIds: [addedId], includeDisabled: false })
+            .then(() => {
+              keyPool.dedupeImportedOAuthSlots([addedId]);
+              scheduleEagerEnsureAgents([keyPool.resolveSlotId(addedId)]);
+            })
+            .catch(() => {
+              scheduleEagerEnsureAgents([keyPool.resolveSlotId(addedId)]);
+            });
         } catch { }
       },
     });
@@ -1566,14 +1579,18 @@ export async function tryHandleWebAdminRoute(
           const autoLabel =
             oauthCred.email?.trim() ||
             (oauthCred.accountId ? `AWS #${oauthCred.accountId.slice(-4)}` : `Account #${nextNum}`);
-          const added = keyPool.addKey(
+          const resUpsert = keyPool.addOrUpdateKey(
             serializeOAuthCredential(oauthCred),
             enabled,
-            label || autoLabel,
+            label,
             proxyUrl,
             chatAgentId,
             group,
           );
+          if (!label && !resUpsert.slot.label && autoLabel) {
+            keyPool.updateSlotMeta(resUpsert.slot.slotId, { label: autoLabel });
+          }
+          const added = resUpsert.slot;
           if (enabled) {
             void ctx
               .syncKeyQuotas({ slotIds: [added.slotId], includeDisabled: false })
@@ -1624,14 +1641,18 @@ export async function tryHandleWebAdminRoute(
     const autoLabel =
       oauthCred.email?.trim() ||
       (oauthCred.accountId ? `AWS #${oauthCred.accountId.slice(-4)}` : `Account #${nextNum}`);
-    let slot = keyPool.addKey(
+    const resUpsert = keyPool.addOrUpdateKey(
       serializeOAuthCredential(oauthCred),
       enabled,
-      label || autoLabel,
+      label,
       proxyUrl,
       chatAgentId,
       group,
     );
+    if (!label && !resUpsert.slot.label && autoLabel) {
+      keyPool.updateSlotMeta(resUpsert.slot.slotId, { label: autoLabel });
+    }
+    let slot = resUpsert.slot;
     if (enabled) {
       await ctx.syncKeyQuotas({ slotIds: [slot.slotId], includeDisabled: false }).catch(() => undefined);
       keyPool.dedupeImportedOAuthSlots([slot.slotId]);
@@ -1746,8 +1767,10 @@ export async function tryHandleWebAdminRoute(
         runsError = err instanceof Error ? err.message.slice(0, 160) : String(err).slice(0, 160);
       }
     }
-    // Never delete threads that currently have an active streaming turn in flight.
-    const allIds = [...idSet].filter((tid) => !engine.isTaskLaneThreadInFlight(tid));
+    // Never delete threads that currently have an active streaming turn in flight (TaskLane or Cloud lane).
+    const allIds = [...idSet].filter(
+      (tid) => !engine.isTaskLaneThreadInFlight(tid) && !engine.isCloudThreadInFlight(tid),
+    );
     engine.invalidateWarmSessionsForSlot(target.slotId, { keepStandby: true });
     engine.invalidateTaskLaneForKey(target.rawKey);
     const deletedViaWs = allIds.length > 0

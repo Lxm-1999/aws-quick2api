@@ -1297,12 +1297,12 @@ export const DASHBOARD_CLIENT_CREDS_SCRIPT = `    const selectedCredIds = new Se
         if (!text) return;
         const orig = btn.dataset.origLabel || btn.textContent;
         btn.dataset.origLabel = orig;
-        try {
-          await navigator.clipboard.writeText(text);
+        const ok = await copyPlainText(text);
+        if (ok) {
           btn.textContent = tr("✓ 已复制", "✓ Copied");
           notify(tr("已复制接入配置到剪贴板。", "Snippet copied."));
           setTimeout(() => { btn.textContent = orig; }, 2000);
-        } catch {
+        } else {
           notify(tr("复制失败，请手动选中复制。", "Copy failed."), true);
         }
       };

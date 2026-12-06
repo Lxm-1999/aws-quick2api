@@ -444,6 +444,10 @@ export const DASHBOARD_CLIENT_SETTINGS_SCRIPT = `    function setRoutingAutoSave
       $("promptEditorModal").classList.remove("open");
     }
     async function syncAllExistingCloudAgentsFromPromptRow(skipConfirm = false) {
+      if (activeCredBatch) {
+        notify(tr("提示词已保存；当前正在执行批量任务，请结束后再同步智能体。", "Prompt saved; wait for the active batch task to finish before syncing agents."), true);
+        return;
+      }
       if (typeof window.executeBatchAgentSync === "function") {
         await window.executeBatchAgentSync({
           mode: "upgrade",
@@ -453,10 +457,6 @@ export const DASHBOARD_CLIENT_SETTINGS_SCRIPT = `    function setRoutingAutoSave
         });
       }
     }
-    if ($("editAgentPromptBtn")) $("editAgentPromptBtn").onclick = () => openPromptEditor("agent");
-    if ($("syncAgentPromptAllBtn")) $("syncAgentPromptAllBtn").onclick = () => void syncAllExistingCloudAgentsFromPromptRow(false);
-    if ($("editAnchorPromptBtn")) $("editAnchorPromptBtn").onclick = () => openPromptEditor("anchor");
-    if ($("editExtraNoteBtn")) $("editExtraNoteBtn").onclick = () => openPromptEditor("extra");
     if ($("promptEditorCloseBtn")) $("promptEditorCloseBtn").onclick = closePromptEditor;
     if ($("promptEditorCancelBtn")) $("promptEditorCancelBtn").onclick = closePromptEditor;
     if ($("promptEditorModal")) {
@@ -568,6 +568,10 @@ export const DASHBOARD_CLIENT_SETTINGS_SCRIPT = `    function setRoutingAutoSave
         const editBtn = it.category === "editable" && it.editorMode
           ? '<button type="button" class="btn-xs" data-pinsp-edit="' + esc(it.editorMode) + '">' + esc(tr("编辑", "Edit")) + '</button>'
           : '';
+        const hasText = Boolean(it.text && String(it.text).trim());
+        const displayPre = hasText
+          ? '<pre class="prompt-insp-pre mono">' + esc(it.text) + '</pre>'
+          : '<pre class="prompt-insp-pre mono" style="color:var(--fg-muted);font-style:italic;">' + esc(tr("（未设置）", "(Not set)")) + '</pre>';
         return '<div class="prompt-insp-card">' +
           '<div class="prompt-insp-hdr">' +
             '<div style="min-width:0;flex:1;">' +
@@ -578,10 +582,10 @@ export const DASHBOARD_CLIENT_SETTINGS_SCRIPT = `    function setRoutingAutoSave
               catTag +
               '<span class="tag mono">' + esc(String(it.bytes || 0)) + ' B</span>' +
               editBtn +
-              '<button type="button" class="btn-xs" data-pinsp-copy="' + idx + '">' + esc(tr("复制", "Copy")) + '</button>' +
+              '<button type="button" class="btn-xs" data-pinsp-copy="' + idx + '"' + (hasText ? '' : ' disabled') + '>' + esc(tr("复制", "Copy")) + '</button>' +
             '</div>' +
           '</div>' +
-          '<pre class="prompt-insp-pre mono">' + esc(it.text || "") + '</pre>' +
+          displayPre +
         '</div>';
       }).join("");
       listEl.querySelectorAll("[data-pinsp-edit]").forEach((btn) => {
@@ -654,8 +658,13 @@ export const DASHBOARD_CLIENT_SETTINGS_SCRIPT = `    function setRoutingAutoSave
             ? (it.customized ? (isEn ? "Custom" : "已自定义") : (isEn ? "Default" : "默认预设"))
             : (isEn ? "Read-Only" : "协议只读");
           const meta = "[" + (it.envKey ? it.envKey + " · " : "") + st + " · " + String(it.bytes || 0) + " B" + lim + "]";
-          const rawTxt = String(it.text || "");
-          const cardFence = rawTxt.includes(fence) ? fence + "\\x60" : fence;
+          const rawTxt = it.text && String(it.text).trim() ? String(it.text) : (isEn ? "(Not set)" : "(未设置)");
+          const tickRuns = rawTxt.match(/\\x60+/g) || [];
+          let maxTicks = 2;
+          for (let ti = 0; ti < tickRuns.length; ti++) {
+            if (tickRuns[ti].length > maxTicks) maxTicks = tickRuns[ti].length;
+          }
+          const cardFence = "\\x60".repeat(maxTicks + 1);
           return "### " + idx + ". " + title + " " + meta + "\\n" + desc + "\\n\\n" + cardFence + "text\\n" + rawTxt + "\\n" + cardFence;
         };
 
@@ -1064,15 +1073,15 @@ export const DASHBOARD_CLIENT_SETTINGS_SCRIPT = `    function setRoutingAutoSave
       }
 
       const copyCmd = async (btnEl, cmd, label) => {
-        try {
-          await navigator.clipboard.writeText(cmd);
+        const ok = await copyPlainText(cmd);
+        if (ok) {
           if (btnEl) {
             const orig = btnEl.textContent;
             btnEl.textContent = tr("已复制", "Copied");
             setTimeout(() => { if (btnEl) btnEl.textContent = orig; }, 1600);
           }
           notify(tr("已复制 " + label + " 升级命令，在服务器终端执行即可完成升级。", "Copied " + label + " upgrade command."));
-        } catch {
+        } else {
           notify(tr("复制失败，请手动复制下方命令。", "Copy failed, please copy manually."), true);
         }
       };

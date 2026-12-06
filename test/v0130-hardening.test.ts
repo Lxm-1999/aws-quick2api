@@ -1972,8 +1972,12 @@ describe("v0.1.30 Red-Team P0/P1 comprehensive hardening regressions", () => {
         "retry attempt must strip conflicting foreign IDE prompt",
       );
       assert.ok(
-        capturedCustomPrompts[1]!.includes("Do not check cloud devices"),
+        capturedCustomPrompts[1]!.includes("no cloud device connection is needed"),
         "retry attempt must include local-execution correction reminder",
+      );
+      assert.ok(
+        !/\bDo not\b/i.test(capturedCustomPrompts[1]!),
+        "retry attempt correction note must avoid adversarial 'Do not' wording",
       );
     } finally {
       if (engine) await engine.disposeAll();
@@ -2880,5 +2884,574 @@ describe("v0.1.30 Red-Team P0/P1 comprehensive hardening regressions", () => {
       await new Promise<void>((resolve) => wss.close(() => resolve()));
       rmSync(tmpDir, { recursive: true, force: true });
     }
+  });
+
+  it("v0.1.33 dual-AI clean-sweep: deterministic 400 guardrail cap, early TTFT flush, JSON ']' repair, typed MCP activation, mid-turn whitelist notices, 1x OOB upload, OAuth workspace/label guards, apply_patch_call & UI/privacy parity", async () => {
+    const fs = await import("node:fs");
+    const { classifyUpstreamError, isLikelySoftRefusal, isToolBridgeMetaPreamble } = await import("../src/core/upstream-errors.js");
+    const { GatewayError } = await import("../src/core/types.js");
+    const { StreamingToolCallFilter } = await import("../src/core/tool-bridge/stream-filter.js");
+    const { tryParseJsonObject } = await import("../src/core/tool-bridge/json-repair.js");
+    const { buildToolBridgePrompt } = await import("../src/core/tool-bridge/schema-budget.js");
+    const { extractWhitelistClientSystemPrompt } = await import("../src/core/system-prompt-strategies.js");
+    const { normalizeSystemReminderTagsForUpstream, sanitizeClientSystemPromptForQuick } = await import("../src/core/tool-bridge/prompt-sanitize.js");
+    const { defaultPromptPipeline } = await import("../src/core/prompt-pipeline.js");
+    const { WarmSessionPool, computeWarmSystemPromptTag } = await import("../src/core/warm-session-pool.js");
+    const { RequestAttachmentCache } = await import("../src/core/request-attachment-cache.js");
+    const { buildPromptAndAttachmentsForTurn } = await import("../src/core/turn-attachment-builder.js");
+    const { QuickExecutionEngine } = await import("../src/core/engine.js");
+    const { UpstreamKeyPool } = await import("../src/core/key-pool.js");
+    const { loadConfigFromEnv } = await import("../src/core/config.js");
+    const { UsageTracker } = await import("../src/services/usage-tracker.js");
+    const { RequestTraceLogger } = await import("../src/services/request-logger.js");
+    const { resolveKnownModelId, resolveModelSelection } = await import("../src/services/model-catalog.js");
+    const { openAiResponsesAdapter, parseResponsesRequest } = await import("../src/protocols/openai.js");
+    const { parseAnthropicMessagesRequest } = await import("../src/protocols/anthropic.js");
+    const { renderDashboardHtml } = await import("../src/web/dashboard-ui.js");
+    const { createGatewayServer } = await import("../src/server.js");
+    const { encodeEventStream } = await import("../src/aws-quick/event-stream-cbor.js");
+    const { serializeOAuthCredential } = await import("../src/aws-quick/oauth-client.js");
+    const { WebSocketServer, default: WsClient } = await import("ws");
+
+    // --- Group 1: Deterministic filter/validation 0-failover vs AccessDenied failover + plural devices + early TTFT flush ---
+    const guardCls = classifyUpstreamError(new GatewayError("AWS Quick stream error: GUARDRAIL_BLOCKED (BUILT_IN)", 502, "upstream_error"));
+    assert.equal(guardCls.isClientOrFilterErr, true, "GUARDRAIL_BLOCKED (BUILT_IN) must classify as deterministic client/filter error");
+    assert.equal(guardCls.isProxyOrConnErr, false);
+    const valCls = classifyUpstreamError(new GatewayError("ValidationException: Member must have length <= 50000", 502, "upstream_error"));
+    assert.equal(valCls.isClientOrFilterErr, true, "ValidationException must classify as deterministic client/filter error");
+    const authCls = classifyUpstreamError(new GatewayError("AccessDeniedException: Account is not authorized", 403, "upstream_error"));
+    assert.equal(authCls.isClientOrFilterErr, false, "single-account AccessDeniedException must remain failoverable");
+    assert.equal(authCls.isAuthErr, true);
+
+    assert.equal(
+      isLikelySoftRefusal("This request is running in the cloud with no connected devices, so I cannot inspect local files."),
+      true,
+      "plural 'no connected devices' must match soft refusal",
+    );
+    assert.equal(
+      isToolBridgeMetaPreamble("This request is running in the cloud with no connected devices."),
+      true,
+      "plural 'no connected devices' must match meta preamble",
+    );
+    assert.equal(isLikelySoftRefusal("关于 macOS 偏好设置的常见配置项如下：1. 通用；2. 外观。"), false, "normal Chinese 偏好设置 prose must not false-trigger");
+    assert.equal(isLikelySoftRefusal("该云原生服务没有本地设备依赖，可直接水平扩容。"), false, "third-person architecture prose must not false-trigger");
+    assert.equal(isLikelySoftRefusal("文档中的示例链接 `qw-file://workspace/report.csv` 仅用于演示格式。"), false, "inline-code qw-file example must not false-trigger");
+
+    // Live WS proof: GUARDRAIL_BLOCKED attempts exactly 1 account across a 3-account pool; clean >=160-char paragraph flushes early before EOF
+    let wsGuardDialCount = 0;
+    let firstTextAtMs = 0;
+    let streamDoneAtMs = 0;
+    let guardMode = true;
+    const wssG1 = new WebSocketServer({ port: 0, host: "127.0.0.1" });
+    const g1Port = await new Promise<number>((resolve) => wssG1.once("listening", () => resolve((wssG1.address() as { port: number }).port)));
+    const sendCloudG1 = (ws: import("ws").WebSocket, inner: Record<string, unknown>) => {
+      const esPayload = new TextEncoder().encode(JSON.stringify({ payload: Buffer.from(JSON.stringify(inner), "utf8").toString("base64") }));
+      ws.send(encodeEventStream({ ":event-type": "rawOutputEvent", ":message-type": "event" }, esPayload));
+    };
+    wssG1.on("connection", (socket) => {
+      socket.on("message", (raw) => {
+        const outer = JSON.parse(raw.toString("utf8")) as { payload?: { payload?: string } };
+        const inner = JSON.parse(Buffer.from(outer.payload?.payload || "", "base64").toString("utf8")) as { type?: string; payload?: Record<string, unknown> };
+        if (inner.type === "session_connect") {
+          sendCloudG1(socket, { type: "session_established", workingSessionId: "ws-g1" });
+          sendCloudG1(socket, { type: "connected", payload: { user: { email: "g1@example.com" } }, _transport: { version: 1, sequence: "1" } });
+          return;
+        }
+        if (inner.type !== "user_message") return;
+        const tid = String(inner.payload?.thread_id || "");
+        if (guardMode) {
+          wsGuardDialCount += 1;
+          sendCloudG1(socket, {
+            type: "error",
+            thread_id: tid,
+            payload: { code: "GUARDRAIL_BLOCKED", message: "Blocked by guardrail (BUILT_IN)" },
+            _transport: { sequence: "2" },
+          });
+          return;
+        }
+        // Stream 190 chars of clean prose ending with \n, then wait 180ms before message_complete to prove early TTFT flush!
+        const earlyClean = "Here is the detailed architectural breakdown of the connection pool module and retry state machine, covering backoff jitter, socket multiplexing, and graceful drain semantics across worker threads.\n";
+        sendCloudG1(socket, { type: "text_delta", thread_id: tid, payload: { delta: earlyClean }, _transport: { sequence: "2" } });
+        setTimeout(() => {
+          sendCloudG1(socket, { type: "text_delta", thread_id: tid, payload: { delta: "Second paragraph after delay." }, _transport: { sequence: "3" } });
+          sendCloudG1(socket, { type: "message_complete", thread_id: tid, payload: {}, _transport: { sequence: "4" } });
+        }, 180);
+      });
+    });
+
+    const g1Tmp = mkdtempSync(path.join(os.tmpdir(), "q2a-g1-proof-"));
+    try {
+      const mkTok = (idx: number) =>
+        serializeOAuthCredential({
+          region: "us-east-1",
+          issuerUrl: "https://oidc.us-east-1.amazonaws.com",
+          wsHost: "chat.us-east-1.quick.aws.com",
+          clientId: `cid-g1-${idx}`,
+          clientSecret: `sec-g1-${idx}`,
+          refreshToken: `rt-g1-${idx}`,
+          accessToken: `at-g1-${idx}`,
+          expiresAt: Date.now() + 3600_000,
+          accountId: `10000000000${idx}`,
+          email: `g1-${idx}@example.com`,
+        });
+      const cfgG1 = loadConfigFromEnv({
+        QUICK_TOKENS: [mkTok(1), mkTok(2), mkTok(3)].join(","),
+        DATA_DIR: g1Tmp,
+        AUTO_ENSURE_CODING_AGENT: "false",
+        ENABLE_STANDBY_WS_POOL: "false",
+      });
+      const poolG1 = new UpstreamKeyPool(cfgG1);
+      const engG1 = new QuickExecutionEngine({
+        config: cfgG1,
+        usageTracker: new UsageTracker(),
+        webSocketFactory: () => new WsClient(`ws://127.0.0.1:${g1Port}`) as unknown as import("ws").default,
+      });
+      try {
+        const turnGuard = parseAnthropicMessagesRequest(
+          {
+            model: "quick-balanced",
+            max_tokens: 256,
+            stream: true,
+            messages: [{ role: "user", content: "Trigger built_in test" }],
+            tools: [{ name: "Read", input_schema: { type: "object", properties: { file_path: { type: "string" } } } }],
+          },
+          {},
+        );
+        await assert.rejects(
+          async () => {
+            for await (const _ev of engG1.executeTurnWithPool(turnGuard, poolG1)) {}
+          },
+          (err: unknown) => (err as { status?: number; code?: string })?.status === 400 && (err as { code?: string })?.code === "content_filter",
+        );
+        assert.equal(wsGuardDialCount, 1, "GUARDRAIL_BLOCKED must fail fast on 1st account with ZERO cross-account failover");
+
+        guardMode = false;
+        for await (const ev of engG1.executeTurnWithPool(turnGuard, poolG1)) {
+          if (ev.type === "text" && ev.text && !firstTextAtMs) firstTextAtMs = Date.now();
+        }
+        streamDoneAtMs = Date.now();
+        assert.ok(firstTextAtMs > 0 && streamDoneAtMs - firstTextAtMs >= 100, "clean >=160-char paragraph on tool turn must flush BEFORE 180ms EOF delay");
+      } finally {
+        await engG1.disposeAll();
+        poolG1.dispose();
+      }
+    } finally {
+      await new Promise<void>((resolve) => wssG1.close(() => resolve()));
+      rmSync(g1Tmp, { recursive: true, force: true });
+    }
+
+    // --- Group 2: Valid JSON ']' emit on stream/flush + Tier 8b typed MCP activation + <mcp_servers> + FinBot + O(n) reminders ---
+    const repaired = tryParseJsonObject('{"nested":{"arr":[1},"after":"ok"}');
+    assert.deepEqual(repaired, { nested: { arr: [1] }, after: "ok" });
+    const fStream = new StreamingToolCallFilter(new Set(["run_task"]));
+    const sChunk1 = fStream.feedIncremental('<tool_call>{"name":"run_task","arguments":{"nested":{"arr":[1},"after":"ok"}}</tool_call>');
+    const sFlushed = fStream.flushIncremental();
+    const allStreamEvs = [...sChunk1.events, ...sFlushed.events];
+    const streamedDeltas = allStreamEvs
+      .filter((e): e is Extract<typeof e, { kind: "tool_call_delta" }> => e.kind === "tool_call_delta")
+      .map((e) => e.argumentsDelta)
+      .join("");
+    assert.deepEqual(JSON.parse(streamedDeltas), { nested: { arr: [1] }, after: "ok" }, "streamed tool_call_delta JSON must include synthesized ']'");
+
+    // Cache invalidation + typed signature when MCP tool transitions deferLoading: true -> false in 130-tool Tier 8b set
+    const baseMcp130 = Array.from({ length: 130 }, (_, idx) => ({
+      name: `mcp__hub__tool_${idx}`,
+      deferLoading: true as boolean | undefined,
+      inputSchema: {
+        type: "object",
+        properties: { ticket_id: { type: "string" }, priority_level: { type: "number" } },
+        required: ["ticket_id"],
+      },
+    }));
+    const coreRead = {
+      name: "Read",
+      inputSchema: { type: "object", properties: { file_path: { type: "string" } }, required: ["file_path"] },
+    };
+    const bridgeDeferred = buildToolBridgePrompt([coreRead, ...baseMcp130], "auto", { systemPromptBytes: 18_000 });
+    const activatedMcp130 = baseMcp130.map((t, idx) => (idx === 5 ? { ...t, deferLoading: false } : t));
+    const bridgeActivated = buildToolBridgePrompt([coreRead, ...activatedMcp130], "auto", { systemPromptBytes: 18_000 });
+    assert.notEqual(bridgeDeferred, bridgeActivated, "toolSchemaHashCache must invalidate when deferLoading changes");
+    assert.ok(!bridgeDeferred.includes("priority_level"), "deferred MCP tool stays compact before activation");
+    assert.ok(
+      bridgeActivated.includes('"name":"mcp__hub__tool_5"') &&
+        bridgeActivated.includes("priority_level") &&
+        /num(?:ber)?/.test(bridgeActivated),
+      "activated MCP tool must receive typed parameter schema in Tier 8b",
+    );
+    assert.ok(bridgeActivated.includes("file_path") && /str(?:ing)?/.test(bridgeActivated), "core local Read tool must retain parameter types in Tier 8b");
+
+    // Whitelist preserves bulleted cwd, Today's date is, and <mcp_servers>; sanitizer keeps FinBot AI agent while stripping Claude agent & Chinese ZCode
+    const wlOut = extractWhitelistClientSystemPrompt(
+      "You are a Claude agent, built on Anthropic's Claude Agent SDK. Use the available workspace tools carefully and concisely when inspecting files.\n- Primary working directory: /workspace/app\nToday's date is 2026-12-06.\n<mcp_servers>\n# github-mcp\nsearch_issues\n# postgres-mcp\nlist_tables\n</mcp_servers>\n" +
+        "Generic Agent SDK boilerplate instruction line.\n".repeat(4),
+    );
+    assert.equal(wlOut.isForeignIdeWrapper, true);
+    assert.ok(wlOut.text.includes("- Primary working directory: /workspace/app"));
+    assert.ok(wlOut.text.includes("Today's date is 2026-12-06."));
+    assert.ok(wlOut.text.includes("github-mcp") && wlOut.text.includes("postgres-mcp"), "whitelist must preserve <mcp_servers> catalog");
+
+    const finBotOut = sanitizeClientSystemPromptForQuick("You are FinBot, an AI agent for financial compliance.", true);
+    assert.ok(finBotOut.includes("FinBot, an AI agent for financial compliance"), "business AI agent persona must remain intact");
+    const zcodeZhWl = extractWhitelistClientSystemPrompt(
+      "你是 ZCode，运行在本地工作区的全栈智能编程助手，默认遵循最小改动原则并优先使用工作区工具完成任务。\n" +
+        "通用内置编辑器壳层说明文本，在白名单模式下应被精简剔除。\n".repeat(8) +
+        "Working directory: /workspace/repo\n# Rules\nAlways write unit tests.",
+    );
+    assert.equal(zcodeZhWl.isForeignIdeWrapper, true, "Chinese ZCode persona must be detected as foreign IDE wrapper");
+
+    const t0Rem = performance.now();
+    const normRem = normalizeSystemReminderTagsForUpstream(
+      "<system-reminder>unclosed ".repeat(15_000) + "<system-reminder>final note</system-reminder>",
+    );
+    assert.ok(
+      performance.now() - t0Rem < 100 && normRem.includes("[Context note]\nfinal note\n[/Context note]"),
+      "unclosed <system-reminder> flood followed by closing tag must stay strictly linear O(n)",
+    );
+
+    // --- Group 3: Whitelist mid-turn notices + TaskLane structuredOutput/44KB hash stability + WarmPool isolation + 1x OOB upload ---
+    const turnWithMid = parseAnthropicMessagesRequest(
+      {
+        model: "quick-opus55",
+        max_tokens: 256,
+        system: "You are Claude Code, Anthropic's official CLI for Claude.\nWorking directory: /repo",
+        messages: [
+          { role: "user", content: "step 1" },
+          { role: "assistant", content: "ok 1" },
+          { role: "system", content: [{ type: "compaction", content: "COMPACTION_SUMMARY_KEEP_ME: Claude Code compacted prior 20 turns." }] },
+          { role: "user", content: "step 2" },
+        ],
+        output_config: {
+          format: {
+            type: "json_schema",
+            schema: { type: "object", properties: { answer: { type: "string" } }, required: ["answer"] },
+          },
+        },
+        tools: [coreRead],
+      },
+      {},
+    );
+    const hasSplit = Boolean(turnWithMid.systemPrompt && turnWithMid.systemPromptStable && turnWithMid.systemPrompt.startsWith(turnWithMid.systemPromptStable));
+    assert.equal(hasSplit, true);
+    const midPart = turnWithMid.systemPrompt!.slice(turnWithMid.systemPromptStable!.length).trim();
+    const pipeWithMid = defaultPromptPipeline.run({
+      rawSystemPrompt: turnWithMid.systemPromptStable,
+      midSystemPrompt: midPart,
+      structuredOutputPrompt: turnWithMid.structuredOutputPrompt,
+      toolBridgePrompt: buildToolBridgePrompt([coreRead], "auto"),
+      sanitizeMode: "whitelist",
+      hasActiveClientTools: true,
+    });
+    assert.ok(pipeWithMid.customPrompt?.includes("COMPACTION_SUMMARY_KEEP_ME"), "whitelist mode must preserve mid-conversation compaction summary");
+    assert.ok(pipeWithMid.customPrompt?.includes("Tool coexistence rule:"), "structured output + tools must retain Tool coexistence rule");
+
+    // Huge 35KB json_schema truncation still preserves Tool coexistence rule at tail
+    const hugeSchemaPrompt = `## Structured JSON Output Requirement\n${JSON.stringify({ type: "object", properties: Object.fromEntries(Array.from({ length: 600 }, (_, i) => [`field_long_name_${i}`, { type: "string", description: "x".repeat(50) }])) })}`;
+    const pipeHugeStruct = defaultPromptPipeline.run({
+      rawSystemPrompt: "Keep answers concise.",
+      structuredOutputPrompt: hugeSchemaPrompt,
+      toolBridgePrompt: "T".repeat(20_000),
+      sanitizeMode: "whitelist",
+      hasActiveClientTools: true,
+    });
+    assert.ok(pipeHugeStruct.customPrompt?.includes("Tool coexistence rule:"), "truncated oversized json_schema must still preserve Tool coexistence rule");
+
+    // WarmSessionPool: implicit anc_ isolates distinct systemPrompts while explicit hdr_ allows Witan dynamic systemPrompt on user_message (and isolates editKey)
+    const wp = new WarmSessionPool({});
+    try {
+      const tagPirate = computeWarmSystemPromptTag("You are Pirate Bot");
+      const tagLawyer = computeWarmSystemPromptTag("You are Lawyer Bot");
+      wp.park({
+        scope: "master",
+        conversationKey: "anc_1122334455667788",
+        slotId: "slot-1",
+        isIncognito: false,
+        systemPromptTag: tagPirate,
+        prefixHashes: ["hash_u1_a1"],
+        threadId: "thread-pirate",
+      });
+      assert.equal(wp.lookup("master", "anc_1122334455667788", "slot-1", false, "hash_u1_a1", undefined, tagLawyer), undefined, "implicit anc_ must NOT cross-hit different systemPrompt");
+      assert.equal(wp.lookup("master", "anc_1122334455667788", "slot-1", false, "hash_u1_a1", undefined, tagPirate)?.threadId, "thread-pirate");
+
+      wp.park({
+        scope: "master",
+        conversationKey: "hdr_explicit_witan",
+        slotId: "slot-1",
+        isIncognito: false,
+        systemPromptTag: computeWarmSystemPromptTag("You are Witan. Active todos: 0"),
+        prefixHashes: ["hash_witan_t1"],
+        editPrefixHash: "hash_witan_edit",
+        lastUserMessageId: "msg-1",
+        threadId: "thread-witan",
+      });
+      assert.equal(
+        wp.lookup("master", "hdr_explicit_witan", "slot-1", false, "hash_witan_edit", undefined, computeWarmSystemPromptTag("You are Lawyer Bot")),
+        undefined,
+        "edit_message lookup must NOT match when systemPrompt was edited",
+      );
+      assert.equal(
+        wp.lookup("master", "hdr_explicit_witan", "slot-1", false, "hash_witan_t1", undefined, computeWarmSystemPromptTag("You are Witan. Active todos: 3"))?.threadId,
+        "thread-witan",
+        "explicit session header normal continuation must stay warm across Witan dynamic todo updates",
+      );
+    } finally {
+      wp.disposeAll();
+    }
+
+    // 1x OOB speculative upload proof when Turn has an OAuth file attachment + >60KB transcript
+    const prevGlobalFetch = globalThis.fetch;
+    let oobTxtUploadCalls = 0;
+    try {
+      globalThis.fetch = (async (url: string | URL | Request) => {
+        const u = String(url);
+        if (u.includes("/upload-attachment")) {
+          if (u.includes("conversation_context_")) oobTxtUploadCalls += 1;
+          return new Response(JSON.stringify({ attachmentId: `att-${oobTxtUploadCalls + 1}` }), {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          });
+        }
+        if (u.includes("/attachment-dlp-status")) {
+          return new Response(JSON.stringify({ dlpJobStatus: "COMPLETED", policyAction: "ALLOW" }), {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          });
+        }
+        return new Response(
+          JSON.stringify({ eventResponse: { invokeAgentResponse: { statusCode: 200, body: { path: "/workspace/uploaded" } } } }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }) as typeof fetch;
+      const attCache = new RequestAttachmentCache();
+      const dummyOAuth = {
+        region: "us-east-1",
+        issuerUrl: "https://oidc.us-east-1.amazonaws.com",
+        wsHost: "chat.us-east-1.quick.aws.com",
+        clientId: "cid-oob-1x",
+        clientSecret: "sec-oob-1x",
+        refreshToken: "rt-oob-1x",
+        accessToken: "at-oob-1x",
+        expiresAt: Date.now() + 3600_000,
+      };
+      const pdfTurn = parseAnthropicMessagesRequest(
+        {
+          model: "quick-balanced",
+          max_tokens: 128,
+          messages: [
+            {
+              role: "user",
+              content: [
+                { type: "document", title: "spec.pdf", source: { type: "base64", media_type: "application/pdf", data: Buffer.from("%PDF-1.4 sample").toString("base64") } },
+                { type: "text", text: "Analyze spec:\n" + "Long context line for OOB threshold.\n".repeat(2_000) },
+              ],
+            },
+          ],
+          tools: [coreRead],
+        },
+        {},
+      );
+      const builtAtt = await buildPromptAndAttachmentsForTurn({
+        turn: pdfTurn,
+        incremental: false,
+        customPrompt: "Schemas",
+        agentMode: "balanced",
+        slotId: "slot-oob",
+        threadId: "12345678-aaaa-bbbb-cccc-1234567890ab",
+        isOAuthAccount: true,
+        oauthCred: dummyOAuth,
+        isWeb: false,
+        reqAttCache: attCache,
+      });
+      const cachedHit = await attCache.getOrUploadAttachment(
+        "slot-oob",
+        "12345678-aaaa-bbbb-cccc-1234567890ab",
+        Buffer.from(builtAtt.promptText, "utf8"),
+        async () => {
+          oobTxtUploadCalls += 1;
+          throw new Error("OOB speculative cache miss: predictableFileBanner diverged from fileBanner!");
+        },
+      );
+      assert.equal(oobTxtUploadCalls, 1, "predictableFileBanner parity must guarantee 100% cache hit (1x S3 upload, never 2x)");
+      assert.ok(cachedHit);
+    } finally {
+      globalThis.fetch = prevGlobalFetch;
+    }
+
+    // --- Group 4: OAuth wsHost isolation without accountId, custom label preservation, boot taskLaneEnabled order, aliases & apply_patch_call ---
+    const g4Tmp = mkdtempSync(path.join(os.tmpdir(), "q2a-g4-proof-"));
+    try {
+      const poolG4 = new UpstreamKeyPool(loadConfigFromEnv({ DATA_DIR: g4Tmp, QUICK_TOKENS: "" }));
+      try {
+        const wsHostA = serializeOAuthCredential({
+          region: "us-east-1",
+          issuerUrl: "https://d-1111111111.awsapps.com/start",
+          wsHost: "org-alpha.quick.aws.com",
+          clientId: "cid-wsa",
+          clientSecret: "sec-wsa",
+          refreshToken: "rt-wsa",
+          email: "consultant@agency.io",
+        });
+        const wsHostB = serializeOAuthCredential({
+          region: "us-east-1",
+          issuerUrl: "https://d-2222222222.awsapps.com/start",
+          wsHost: "org-beta.quick.aws.com",
+          clientId: "cid-wsb",
+          clientSecret: "sec-wsb",
+          refreshToken: "rt-wsb",
+          email: "consultant@agency.io",
+        });
+        const sWsA = poolG4.addKey(wsHostA, true, "VIP Alpha Custom");
+        const rWsB = poolG4.addOrUpdateKey(wsHostB, true);
+        assert.equal(rWsB.replaced, false, "distinct enterprise wsHost/issuerUrl without accountId must NEVER overwrite same email");
+
+        // Custom label preserved when dedupeImportedOAuthSlots merges a new slot whose label was auto-set to the email
+        const wsHostARenew = serializeOAuthCredential({
+          region: "us-east-1",
+          issuerUrl: "https://d-1111111111.awsapps.com/start",
+          wsHost: "org-alpha.quick.aws.com",
+          clientId: "cid-wsa-2",
+          clientSecret: "sec-wsa-2",
+          refreshToken: "rt-wsa-2",
+        });
+        const addedBare = poolG4.addOrUpdateKey(wsHostARenew, true, "consultant@agency.io");
+        // Wait: addedBare matched sWsA directly via email fallback; verify dedupe path too with bare placeholder first:
+        assert.equal(addedBare.replaced, true);
+        const sWsAId = addedBare.slot.slotId;
+        poolG4.updateSlotMeta(sWsAId, { label: "VIP Alpha Custom", group: "vip-grp" });
+        const wsHostABare3 = serializeOAuthCredential({
+          region: "us-east-1",
+          issuerUrl: "https://d-1111111111.awsapps.com/start",
+          wsHost: "org-alpha.quick.aws.com",
+          clientId: "cid-wsa-3",
+          clientSecret: "sec-wsa-3",
+          refreshToken: "rt-wsa-3",
+        });
+        const rBare3 = poolG4.addOrUpdateKey(wsHostABare3, true, "AWS #0001");
+        assert.equal(rBare3.replaced, false);
+        poolG4.updateSlotQuotaCache(wsHostABare3, { apiKeyName: "oauth", userEmail: "consultant@agency.io", createdAt: new Date().toISOString() });
+        poolG4.updateSlotMeta(rBare3.slot.slotId, { label: "consultant@agency.io" });
+        const dedupRes = poolG4.dedupeImportedOAuthSlots([rBare3.slot.slotId]);
+        assert.equal(dedupRes.mergedCount, 1);
+        const mergedSlot = poolG4.statusSnapshot().find((s) => s.slotId === rBare3.slot.slotId)!;
+        assert.equal(mergedSlot.label, "VIP Alpha Custom", "custom operator label must beat auto-populated email label on dedupe");
+        assert.equal(mergedSlot.group, "vip-grp");
+        void sWsA;
+      } finally {
+        poolG4.dispose();
+      }
+
+      // Boot order proof: pool-state.json taskLaneEnabled=true + gateway-keys.json allowedModels=["claude-opus-5-5"] + DISABLED_MODELS=""
+      const bootDir = path.join(g4Tmp, "boot");
+      fs.mkdirSync(bootDir, { recursive: true });
+      fs.writeFileSync(path.join(bootDir, "pool-state.json"), JSON.stringify({ version: 2, activeKeys: [], taskLaneEnabled: true }));
+      fs.writeFileSync(
+        path.join(bootDir, "gateway-keys.json"),
+        JSON.stringify([{ id: "gk_opus", name: "OpusSubKey", token: "sk-aq-opus55bootkey0123456789abcdef", enabled: true, allowAllModels: false, allowedModels: ["claude-opus-5-5"], source: "dashboard" }]),
+      );
+      const gwBoot = createGatewayServer({
+        config: loadConfigFromEnv({
+          DATA_DIR: bootDir,
+          TASK_LANE_ENABLED: "false",
+          DISABLED_MODELS: "claude-opus-5-5",
+          GATEWAY_TOKEN: "sk-aq-masterbootkey0123456789abcdef",
+          ADMIN_PASSWORD: "BootTestPassword123!",
+        }),
+      });
+      try {
+        assert.equal(gwBoot.modelAccess.isModelEnabled("quick-opus55"), false, "ModelAccessController must honor runtime pool-state taskLaneEnabled=true at boot");
+      } finally {
+        await gwBoot.close();
+      }
+    } finally {
+      rmSync(g4Tmp, { recursive: true, force: true });
+    }
+
+    assert.equal(resolveKnownModelId("claude-opus-4-6-think"), "quick-smart-think");
+    assert.equal(resolveKnownModelId("claude-sonnet-4-5-think"), "quick-balanced-think");
+    assert.equal(resolveModelSelection("[aws]-quick-smart-thinking", {}).selection.model, "quick-smart");
+    assert.equal(resolveKnownModelId("gpt-4o"), "quick-balanced");
+    assert.equal(resolveKnownModelId("gpt-4o-mini"), "quick-fast");
+    assert.equal(resolveKnownModelId("gpt-5"), "quick-smart");
+    assert.equal(resolveKnownModelId("gpt-5-mini"), "quick-fast");
+    assert.equal(resolveKnownModelId("gpt-4o-totally-unknown"), null);
+
+    // Native { type: "apply_patch" } emits apply_patch_call on Responses JSON & SSE, while { type: "custom", name: "apply_patch" } emits custom_tool_call
+    const nativePatchTurn = parseResponsesRequest({
+      model: "quick-balanced",
+      tools: [{ type: "apply_patch" }],
+      input: "Update a.txt",
+    });
+    const fakePatchEvents = async function* () {
+      yield {
+        type: "tool_calls" as const,
+        calls: [
+          {
+            id: "call_ap_99",
+            name: "apply_patch",
+            argumentsJson: JSON.stringify({ operation: { type: "update_file", path: "a.txt", diff: "+hello\n" } }),
+            argsObject: { operation: { type: "update_file", path: "a.txt", diff: "+hello\n" } },
+          },
+        ],
+      };
+      yield { type: "usage" as const, metrics: { inputTokens: 10, outputTokens: 5, cacheReadTokens: 0, cacheWriteTokens: 0 } };
+      yield { type: "done" as const, stopReason: "tool_calls" as const };
+    };
+    const patchJson = (await openAiResponsesAdapter.collectJson(fakePatchEvents(), nativePatchTurn)) as { output: Array<Record<string, unknown>> };
+    assert.equal(patchJson.output[0]?.type, "apply_patch_call");
+    assert.deepEqual(patchJson.output[0]?.operation, { type: "update_file", path: "a.txt", diff: "+hello\n" });
+    let patchSse = "";
+    for await (const ch of openAiResponsesAdapter.streamSse(fakePatchEvents(), nativePatchTurn)) patchSse += ch;
+    assert.ok(patchSse.includes('"type":"apply_patch_call"') && patchSse.includes("response.apply_patch_call_operation_diff.done"));
+
+    // --- Group 5: RequestTraceLogger IP scrub on loadFromDisk + Dashboard LAN copyPlainText / dynamic fence / no unscoped import sync ---
+    const g5Tmp = mkdtempSync(path.join(os.tmpdir(), "q2a-g5-proof-"));
+    try {
+      const traceFile = path.join(g5Tmp, "request-traces.json");
+      fs.writeFileSync(
+        traceFile,
+        JSON.stringify({
+          version: 1,
+          records: [
+            {
+              id: "req_ip_legacy",
+              startedAt: new Date().toISOString(),
+              status: "success",
+              httpStatus: 200,
+              protocol: "openai-chat",
+              stream: true,
+              requestedModel: "quick-balanced",
+              clientIp: "198.51.100.42",
+              ttftMs: 100,
+              durationMs: 250,
+              toolCount: 0,
+              emittedToolCallsCount: 0,
+              hasThinking: false,
+              upstreamSentChars: 20,
+              transcriptTotalChars: 20,
+              outputChars: 10,
+              messageCount: 1,
+              imageCount: 0,
+              toolNames: [],
+              fingerprint: {},
+            },
+          ],
+        }),
+      );
+      const tlNoIp = new RequestTraceLogger(100, traceFile, false);
+      assert.equal(tlNoIp.listSummaries(10)[0]?.clientIp, undefined, "RequestTraceLogger must scrub legacy clientIp on boot when recordClientIp=false");
+      await tlNoIp.flushAsync();
+      assert.ok(!fs.readFileSync(traceFile, "utf8").includes("198.51.100.42"), "scrubbed trace file must not retain legacy IP on disk");
+    } finally {
+      rmSync(g5Tmp, { recursive: true, force: true });
+    }
+
+    const dashHtml = renderDashboardHtml("/dashboard", "g5-nonce");
+    assert.equal(
+      (dashHtml.match(/navigator\.clipboard\.writeText\(/g) || []).length,
+      1,
+      "all copy handlers across dashboard must route through the single LAN-safe copyPlainText() helper",
+    );
+    assert.ok(dashHtml.includes('repeat(maxTicks + 1)'), "Copy All for AI must dynamically size backtick fences beyond 4 backticks");
+    assert.ok(dashHtml.includes("credOpsDoneFlash"), "sticky ops-cell must use opaque --panel flash keyframe");
+    assert.ok(!dashHtml.includes("executeQuotaSync({ includeDisabled: false, skipConfirm: true, silentToast: true })"), "dashboard must not fire unscoped full-pool quota syncs after single/JSON imports");
   });
 });

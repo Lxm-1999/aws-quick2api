@@ -446,7 +446,9 @@ async function pipeSseStream(
 export function createGatewayServer(options: GatewayServerOptions): GatewayServerInstance {
   const { config } = options;
   const adminAuth = new AdminAuthManager(config);
-  const clientKeys = new ClientGatewayKeyManager(config);
+  const keyPool = new UpstreamKeyPool(config);
+  const getRuntimeTaskLaneEnabled = () => keyPool.getSettings().taskLaneEnabled;
+  const clientKeys = new ClientGatewayKeyManager(config, { getTaskLaneEnabled: getRuntimeTaskLaneEnabled });
   const protocolAuthThrottle = new AuthFailureThrottle();
   const authenticateProtocolClient = (req: http.IncomingMessage, opts: { checkQuotaCap?: boolean } = {}) => {
     const ip = clientIpOf(req, config.trustProxy);
@@ -467,14 +469,11 @@ export function createGatewayServer(options: GatewayServerOptions): GatewayServe
       throw err;
     }
   };
-  const keyPool = new UpstreamKeyPool(config);
-  const getRuntimeTaskLaneEnabled = () => keyPool.getSettings().taskLaneEnabled;
-  clientKeys.setTaskLaneEnabledResolver(getRuntimeTaskLaneEnabled);
   const modelAccess = new ModelAccessController(config, { getTaskLaneEnabled: getRuntimeTaskLaneEnabled });
   const usageTracker = new UsageTracker();
   const usageLedger = new UsageLedger(config.usageLedgerFile, config.recordClientIp !== false);
   const traceFilePath = config.dataDir ? path.join(config.dataDir, "request-traces.json") : undefined;
-  const traceLogger = new RequestTraceLogger(100, traceFilePath);
+  const traceLogger = new RequestTraceLogger(100, traceFilePath, config.recordClientIp !== false);
   const engine = new QuickExecutionEngine({
     config,
     usageTracker,

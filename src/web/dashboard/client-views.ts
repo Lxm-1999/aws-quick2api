@@ -657,10 +657,10 @@ export const DASHBOARD_CLIENT_VIEWS_SCRIPT = `    // ==================== REQUES
       try {
         const res = await api("/v1/admin/client-keys/" + id + "/reveal");
         const found = clientKeysCache.find((k) => k.id === id);
-        try {
-          await navigator.clipboard.writeText(res.token);
+        const copied = await copyPlainText(res.token);
+        if (copied) {
           notify(tr("已复制网关密钥 「", "Copied token for '") + (found ? found.name : id) + tr("」 的完整 Token！", "'!"));
-        } catch {
+        } else {
           await uiPrompt({
             title: tr("复制完整网关密钥", "Copy Gateway Key"),
             desc: tr("浏览器剪贴板受限，请直接复制下方完整密钥：", "Clipboard restricted. Copy the full token below:"),

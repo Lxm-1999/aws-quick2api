@@ -323,6 +323,10 @@ export const DASHBOARD_CLIENT_ACCOUNTS_SCRIPT = `    // ==================== COR
 
     window.syncOneQuota = async (slotId) => {
       if (!slotId || busySyncIds.has(slotId)) return;
+      if (activeCredBatch) {
+        notify(tr("当前正在执行批量任务，请等待完成或先点击停止。", "A batch task is running; wait or click Stop first."), true);
+        return;
+      }
       busySyncIds.add(slotId);
       setCredPanelLoading();
       renderCredTable();
@@ -366,7 +370,7 @@ export const DASHBOARD_CLIENT_ACCOUNTS_SCRIPT = `    // ==================== COR
       try {
         const r = await api("/v1/admin/keys/" + slotId + "/recheck", { method: "POST", body: "{}" });
         notify(r.recovered ? tr("重新检测通过，已恢复调度。", "Recheck passed; scheduling resumed.") : (tr("重新检测后仍不可用：", "Still unavailable: ") + ((r.slot && r.slot.autoDisabledReason) || tr("请查看状态说明", "Check status"))), !r.recovered);
-        await loadConsoleData("?force=1");
+        await loadConsoleData("");
       } catch (e) { notify(e.message, true); }
     };
 
@@ -971,7 +975,7 @@ export const DASHBOARD_CLIENT_ACCOUNTS_SCRIPT = `    // ==================== COR
                 closeAddModal();
                 notify(tr("OAuth 90天自动续期凭证已成功入池。", "OAuth 90-day credential added."));
                 await loadConsoleData("");
-                void executeQuotaSync({ includeDisabled: false, skipConfirm: true, silentToast: true });
+                setTimeout(() => void loadConsoleData(""), 1800);
               } else if (st.status === "error") {
                 stopOAuthPoll();
                 if ($("oauthStatusText")) $("oauthStatusText").textContent = st.error || "Error";
@@ -1010,7 +1014,6 @@ export const DASHBOARD_CLIENT_ACCOUNTS_SCRIPT = `    // ==================== COR
           closeAddModal();
           notify(tr("OAuth 90天自动续期凭证已成功入池。", "OAuth 90-day credential added."));
           await loadConsoleData("");
-          void executeQuotaSync({ includeDisabled: false, skipConfirm: true, silentToast: true });
         } catch (e) {
           notify(e.message, true);
         } finally {
@@ -1155,7 +1158,6 @@ export const DASHBOARD_CLIENT_ACCOUNTS_SCRIPT = `    // ==================== COR
               : tr("已从 JSON 成功导入 " + addN + " 条凭证并同步额度。", "Imported " + addN + " credential(s) from JSON.");
           notify(importMsg);
           await loadConsoleData("");
-          void executeQuotaSync({ includeDisabled: false, skipConfirm: true, silentToast: true });
         } catch (e) {
           notify(tr("JSON 导入失败: ", "JSON import failed: ") + e.message, true);
         } finally {
@@ -1177,7 +1179,6 @@ export const DASHBOARD_CLIENT_ACCOUNTS_SCRIPT = `    // ==================== COR
           closeAddModal();
           notify(tr("已从 JSON 备份成功恢复 " + (r.imported || 0) + " 条凭证。", "Restored " + (r.imported || 0) + " credential(s) from JSON."));
           await loadConsoleData("");
-          void executeQuotaSync({ includeDisabled: false, skipConfirm: true, silentToast: true });
         } catch (e) {
           notify(tr("JSON 备份导入失败: ", "JSON import failed: ") + e.message, true);
         } finally {
@@ -1206,7 +1207,8 @@ export const DASHBOARD_CLIENT_ACCOUNTS_SCRIPT = `    // ==================== COR
             method: "POST",
             body: JSON.stringify({ apiKey: lines[i], enabled, label: itemLabel, proxyUrl: proxyUrl || undefined, chatAgentId: chatAgentId || undefined, group: group || undefined })
           });
-          if (addedRes && addedRes.slotId) addedSlotIds.push(addedRes.slotId);
+          const addedId = addedRes && (addedRes.slot && addedRes.slot.slotId ? addedRes.slot.slotId : addedRes.slotId);
+          if (addedId) addedSlotIds.push(addedId);
         }
         $("modalKeysInput").value = "";
         $("modalLabelInput").value = "";
@@ -1215,13 +1217,6 @@ export const DASHBOARD_CLIENT_ACCOUNTS_SCRIPT = `    // ==================== COR
         closeAddModal();
         notify(tr("成功导入 " + lines.length + " 把凭证。", "Imported " + lines.length + " key(s)."));
         await loadConsoleData("");
-        if (enabled) {
-          void executeQuotaSync({
-            ...(addedSlotIds.length > 0 ? { explicitIds: addedSlotIds } : { includeDisabled: false }),
-            skipConfirm: true,
-            silentToast: true,
-          });
-        }
       } catch (e) {
         notify(e.message, true);
       } finally {
@@ -1583,7 +1578,10 @@ export const DASHBOARD_CLIENT_ACCOUNTS_SCRIPT = `    // ==================== COR
 
     if ($("syncAgentConfirmBtn")) {
       $("syncAgentConfirmBtn").onclick = async () => {
-        if (activeCredBatch) return;
+        if (activeCredBatch) {
+          notify(tr("当前正在执行批量任务，请等待完成或先点击停止。", "A batch task is running; wait or click Stop first."), true);
+          return;
+        }
         const name = $("syncAgentNameInput") ? $("syncAgentNameInput").value.trim() : "";
         const description = $("syncAgentDescInput") ? $("syncAgentDescInput").value.trim() : "";
         const mode = $("syncAgentModeSelect") ? $("syncAgentModeSelect").value : "create";

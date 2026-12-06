@@ -510,8 +510,15 @@ export const DASHBOARD_STYLES = `    :root[data-theme="dark"] {
       0% { background-color: color-mix(in srgb, var(--ok) 14%, var(--panel)); }
       100% { background-color: transparent; }
     }
+    @keyframes credOpsDoneFlash {
+      0% { background-color: color-mix(in srgb, var(--ok) 14%, var(--panel)); }
+      100% { background-color: var(--panel); }
+    }
     tbody tr.row-just-synced td {
       animation: credRowDoneFlash 0.85s cubic-bezier(0.22, 1, 0.36, 1);
+    }
+    tbody tr.row-just-synced td.ops-cell {
+      animation: credOpsDoneFlash 0.85s cubic-bezier(0.22, 1, 0.36, 1);
     }
     .quota-queued-dim { opacity: 0.68; transition: opacity 0.2s cubic-bezier(0.22, 1, 0.36, 1); }
     .cred-queue-tag {

@@ -98,6 +98,7 @@ const TRACE_PERSIST_DEBOUNCE_MS = 1_000;
 export class RequestTraceLogger {
   private readonly maxEntries: number;
   private readonly filePath?: string;
+  private readonly recordClientIp: boolean;
   private readonly records = new Map<string, MutableTraceRecord>();
   private dirty = false;
   private flushTimer: NodeJS.Timeout | null = null;
@@ -105,9 +106,10 @@ export class RequestTraceLogger {
   private tmpSeq = 0;
   private writeEpoch = 0;
 
-  constructor(maxEntries = 100, storageFilePath?: string) {
+  constructor(maxEntries = 100, storageFilePath?: string, recordClientIp = true) {
     this.maxEntries = maxEntries;
     this.filePath = storageFilePath;
+    this.recordClientIp = recordClientIp !== false;
     this.loadFromDisk();
   }
 
@@ -149,7 +151,7 @@ export class RequestTraceLogger {
       ...(clientKeyMeta?.keyId ? { clientKeyId: clientKeyMeta.keyId } : {}),
       ...(clientKeyMeta?.keyName ? { clientKeyName: clientKeyMeta.keyName } : {}),
       ...(clientKeyMeta?.accountGroup ? { accountGroup: clientKeyMeta.accountGroup } : {}),
-      ...(clientKeyMeta?.clientIp ? { clientIp: clientKeyMeta.clientIp } : {}),
+      ...(this.recordClientIp && clientKeyMeta?.clientIp ? { clientIp: clientKeyMeta.clientIp } : {}),
       ...(clientKeyMeta?.userAgent ? { userAgent: clientKeyMeta.userAgent, client: classifyClient(clientKeyMeta.userAgent) } : {}),
       ttftMs: null,
       durationMs: null,
@@ -428,6 +430,7 @@ export class RequestTraceLogger {
     try {
       const raw = JSON.parse(readFileSync(this.filePath, "utf8")) as { records?: unknown };
       const list = Array.isArray(raw?.records) ? raw.records : Array.isArray(raw) ? raw : [];
+      let scrubbedLegacyIp = false;
       for (const item of list.slice(-this.maxEntries)) {
         if (!item || typeof item !== "object") continue;
         const r = item as Partial<RequestTraceDetail>;
@@ -450,7 +453,7 @@ export class RequestTraceLogger {
           requestedModel: typeof r.requestedModel === "string" ? r.requestedModel : "auto",
           ...(typeof r.clientKeyId === "string" ? { clientKeyId: r.clientKeyId } : {}),
           ...(typeof r.clientKeyName === "string" ? { clientKeyName: r.clientKeyName } : {}),
-          ...(typeof r.clientIp === "string" ? { clientIp: r.clientIp } : {}),
+          ...(this.recordClientIp && typeof r.clientIp === "string" ? { clientIp: r.clientIp } : {}),
           ...(typeof r.userAgent === "string" ? { userAgent: r.userAgent } : {}),
           ...(typeof r.client === "string" ? { client: r.client } : {}),
           ...(typeof r.slotId === "string" ? { slotId: r.slotId } : {}),
@@ -492,7 +495,13 @@ export class RequestTraceLogger {
           incrementalDeltaChars: 0,
           toolResumeDeltaChars: 0,
         };
+        if (!this.recordClientIp && typeof r.clientIp === "string" && r.clientIp) {
+          scrubbedLegacyIp = true;
+        }
         this.records.set(rec.id, rec);
+      }
+      if (scrubbedLegacyIp) {
+        this.schedulePersist();
       }
     } catch {
       // Corrupt or unreadable trace cache: start clean without affecting gateway boot

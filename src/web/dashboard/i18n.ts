@@ -288,6 +288,28 @@ export function renderDashboardI18nScript(serializedDashPath: string): string {
       "最后一步 · 获取 90 天授权": "Step 2 · Grant 90-Day Authorization",
       "复制授权链接（去点 Allow access）": "Copy Auth URL (Click Allow access)",
       "粘贴 127.0.0.1:18080/?code=... 地址（粘贴自动完成）": "Paste 127.0.0.1:18080/?code=... URL (auto-completes)",
+      "先识别你的账号所在区域：复制下方链接到已登录 AWS Quick 的浏览器打开，页面跳转报错后，把地址栏 URL 粘贴回来。": "Step 1 — Detect your account region: open the link below in a browser signed in to AWS Quick, then paste the redirected URL back here.",
+      "复制第 1 步链接（识别账号）": "Copy Step 1 URL (Detect Account)",
+      "粘贴 localhost:18080/callback?... 地址（粘贴自动进第 2 步）": "Paste localhost:18080/callback?... URL (auto-advances to Step 2)",
+      "下一步": "Next",
+      "第 1 步已完成": "Step 1 completed",
+      "← 返回上一步": "← Back",
+      "最后一步 · 获取 90 天授权": "Final Step · Grant 90-Day Access",
+      "账号已识别成功！复制下方": "Account detected! Copy the ",
+      "专属授权链接": "authorization link",
+      "到同一个浏览器打开并点「Allow access」，跳转报错后把地址栏粘回即完成绑定。": " into the same browser, click Allow access, and paste the redirected URL back here.",
+      "复制授权链接（去点 Allow access）": "Copy Auth URL (Click Allow access)",
+      "在已登录": "In a browser signed in to",
+      "的浏览器按 F12 → 打开「网络 (Network)」→ 右键任意请求选「复制为 cURL」粘贴到下方（也支持直接粘贴": ", press F12 -> Network -> right-click any request -> Copy as cURL and paste below (or paste raw",
+      "或": "or",
+      "凭证）。": "credentials directly).",
+      "JSON 凭证导入（单条 / 批量）": "JSON Credential Import (Single / Batch)",
+      "支持拖拽 · 自动覆写去重": "Drag & Drop · Auto Dedupe",
+      "拖入或点击上传 JSON 文件（支持多选）": "Drop or click to upload JSON file(s)",
+      "支持单条对象、备份数组或裸 OAuth JSON，自动还原备注、分组与独立代理": "Supports single objects, backup arrays, or raw OAuth JSON; restores labels, groups & proxies",
+      '或直接粘贴单个 JSON 对象或数组，例如 {"apiKey":"oauth:...","label":"主力 1号"} 或 [{"apiKey":"oauth:..."}]': 'Or paste a single JSON object or array, e.g. {"apiKey":"oauth:...","label":"Primary #1"}',
+      "点击「发送测试」查看实时返回结果与实际路由模型...": "Click Send Test to inspect live response and routed model...",
+      "开始同步并发布": "Sync & Publish",
       "完成授权": "Complete",
       "网页 Cookie / 凭证导入": "Web Cookie / Credential Import",
       "短期备用": "Short-term Fallback",
@@ -664,7 +686,7 @@ export function renderDashboardI18nScript(serializedDashPath: string): string {
       let node;
       while ((node = walk.nextNode())) {
         const p = node.parentElement;
-        if (!p || p.tagName === "SCRIPT" || p.tagName === "STYLE" || p.classList.contains("mono")) continue;
+        if (!p || p.tagName === "SCRIPT" || p.tagName === "STYLE" || (p.classList.contains("mono") && p.id !== "pgOutput")) continue;
         const raw = node.nodeValue || "";
         const trimmed = raw.trim();
         if (!trimmed) continue;
