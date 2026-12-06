@@ -2298,29 +2298,37 @@ export class UpstreamKeyPool {
       );
       if (byClient) return byClient;
     }
-    // 2. Exact AWS accountId match (re-authorized OAuth with new clientId for same AWS account)
-    const normAccountId = normalizeAccountIdForMatch(accountId);
-    if (normAccountId) {
-      const byAccount = this.slots.find(
-        (s) => s.authType === "oauth" && this.extractOAuthAccountIdentity(s).accountId === normAccountId,
-      );
-      if (byAccount) return byAccount;
-    }
-    // 3. Exact real email match (case-insensitive; ignores masked/region placeholders)
+    // 2. An AWS accountId identifies a workspace that can contain multiple distinct members.
+    // When clientId differs, require a verified member email match (scoped by workspace when known).
+    const candidates = this.findMatchingOAuthMembers(accountId, email);
+    if (candidates.length === 0) return undefined;
+    return (
+      candidates.find((s) => !s.enabled || Boolean(s.autoDisabledKind)) ||
+      [...candidates].sort((a, b) => b.addedAt - a.addedAt)[0]
+    );
+  }
+
+  private findMatchingOAuthMembers(accountId?: string, email?: string): InternalKeySlot[] {
     const normEmail = normalizeRealEmailForMatch(email);
-    if (normEmail) {
-      const candidates = this.slots.filter(
-        (s) => s.authType === "oauth" && this.extractOAuthAccountIdentity(s).email === normEmail,
-      );
-      if (candidates.length === 1) return candidates[0];
-      if (candidates.length > 1) {
-        return (
-          candidates.find((s) => !s.enabled || Boolean(s.autoDisabledKind)) ||
-          candidates.sort((a, b) => b.addedAt - a.addedAt)[0]
-        );
+    if (!normEmail) return [];
+    const normAccountId = normalizeAccountIdForMatch(accountId);
+    const matches = this.slots.flatMap((slot) => {
+      if (slot.authType !== "oauth") return [];
+      const identity = this.extractOAuthAccountIdentity(slot);
+      return identity.email === normEmail ? [{ slot, accountId: identity.accountId }] : [];
+    });
+    if (matches.length === 0) return [];
+    const knownAccounts = new Set(matches.flatMap((m) => (m.accountId ? [m.accountId] : [])));
+    if (normAccountId) {
+      if ([...knownAccounts].some((id) => id !== normAccountId)) {
+        // Same email exists in another known workspace; only match slots in this workspace.
+        return matches.filter((m) => m.accountId === normAccountId).map((m) => m.slot);
       }
+    } else if (knownAccounts.size > 1) {
+      // Unscoped email matches slots across multiple distinct workspaces — decline ambiguous guess.
+      return [];
     }
-    return undefined;
+    return matches.map((m) => m.slot);
   }
 
   addKey(
@@ -2526,22 +2534,16 @@ export class UpstreamKeyPool {
       const newSlot = this.slots.find((s) => s.slotId === this.resolveSlotId(candId));
       if (!newSlot || newSlot.authType !== "oauth" || !newSlot.enabled || newSlot.lastSyncError) continue;
       const newId = this.extractOAuthAccountIdentity(newSlot);
-      if (!newId.email && !newId.accountId) continue;
-
-      const duplicates = this.slots.filter((s) => {
-        if (s.slotId === newSlot.slotId || s.authType !== "oauth") return false;
-        if (s.activeInflight > 0) return false;
-        const otherId = this.extractOAuthAccountIdentity(s);
-        if (newId.accountId && otherId.accountId && newId.accountId === otherId.accountId) return true;
-        if (newId.email && otherId.email && newId.email === otherId.email) return true;
-        return false;
-      });
+      const duplicates = this.findMatchingOAuthMembers(newId.accountId, newId.email).filter(
+        (s) => s.slotId !== newSlot.slotId && s.activeInflight === 0,
+      );
 
       for (const oldSlot of duplicates) {
         if (!newSlot.group && oldSlot.group) newSlot.group = oldSlot.group;
         if (!newSlot.proxyUrl && oldSlot.proxyUrl) newSlot.proxyUrl = oldSlot.proxyUrl;
         if (!newSlot.chatAgentId && oldSlot.chatAgentId) newSlot.chatAgentId = oldSlot.chatAgentId;
-        if (!newSlot.label && oldSlot.label) newSlot.label = oldSlot.label;
+        const isAutoPlaceholder = !newSlot.label || /^(?:AWS #\d{4}|Account #\d+)$/i.test(newSlot.label.trim());
+        if (isAutoPlaceholder && oldSlot.label) newSlot.label = oldSlot.label;
 
         const idx = this.slots.findIndex((s) => s.slotId === oldSlot.slotId);
         if (idx >= 0) {

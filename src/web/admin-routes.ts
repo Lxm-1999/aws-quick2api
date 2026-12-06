@@ -1135,10 +1135,13 @@ export async function tryHandleWebAdminRoute(
     const proxyUrl = typeof body.proxyUrl === "string" ? body.proxyUrl : undefined;
     const chatAgentId = typeof body.chatAgentId === "string" ? body.chatAgentId : undefined;
     const group = body.group === null ? null : typeof body.group === "string" ? body.group : undefined;
-    const slot = keyPool.addKey(body.apiKey, enabled, label, proxyUrl, chatAgentId, group);
+    let slot = keyPool.addKey(body.apiKey, enabled, label, proxyUrl, chatAgentId, group);
     if (enabled) {
-      await ctx.syncKeyQuotas({ includeDisabled: false }).catch(() => undefined);
-      scheduleEagerEnsureAgents([keyPool.resolveSlotId(slot.slotId)]);
+      await ctx.syncKeyQuotas({ slotIds: [slot.slotId], includeDisabled: false }).catch(() => undefined);
+      keyPool.dedupeImportedOAuthSlots([slot.slotId]);
+      const resolvedId = keyPool.resolveSlotId(slot.slotId);
+      slot = keyPool.statusSnapshot().find((s) => s.slotId === resolvedId) ?? slot;
+      scheduleEagerEnsureAgents([resolvedId]);
     }
     sendJson(res, 200, {
       ok: true,
@@ -1571,8 +1574,19 @@ export async function tryHandleWebAdminRoute(
             chatAgentId,
             group,
           );
-          if (enabled) void ctx.syncKeyQuotas({ includeDisabled: false }).catch(() => undefined);
-          scheduleEagerEnsureAgents([added.slotId]);
+          if (enabled) {
+            void ctx
+              .syncKeyQuotas({ slotIds: [added.slotId], includeDisabled: false })
+              .then(() => {
+                keyPool.dedupeImportedOAuthSlots([added.slotId]);
+                scheduleEagerEnsureAgents([keyPool.resolveSlotId(added.slotId)]);
+              })
+              .catch(() => {
+                scheduleEagerEnsureAgents([keyPool.resolveSlotId(added.slotId)]);
+              });
+          } else {
+            scheduleEagerEnsureAgents([added.slotId]);
+          }
         } catch { }
       },
     });
@@ -1610,7 +1624,7 @@ export async function tryHandleWebAdminRoute(
     const autoLabel =
       oauthCred.email?.trim() ||
       (oauthCred.accountId ? `AWS #${oauthCred.accountId.slice(-4)}` : `Account #${nextNum}`);
-    const slot = keyPool.addKey(
+    let slot = keyPool.addKey(
       serializeOAuthCredential(oauthCred),
       enabled,
       label || autoLabel,
@@ -1618,9 +1632,15 @@ export async function tryHandleWebAdminRoute(
       chatAgentId,
       group,
     );
-    if (enabled) await ctx.syncKeyQuotas({ includeDisabled: false }).catch(() => undefined);
-    scheduleEagerEnsureAgents([keyPool.resolveSlotId(slot.slotId)]);
-    sendJson(res, 200, { ok: true, slot, keyPool: keyPool.statusSnapshot() });
+    if (enabled) {
+      await ctx.syncKeyQuotas({ slotIds: [slot.slotId], includeDisabled: false }).catch(() => undefined);
+      keyPool.dedupeImportedOAuthSlots([slot.slotId]);
+    }
+    const resolvedId = keyPool.resolveSlotId(slot.slotId);
+    const snapshot = keyPool.statusSnapshot();
+    slot = snapshot.find((s) => s.slotId === resolvedId) ?? slot;
+    scheduleEagerEnsureAgents([resolvedId]);
+    sendJson(res, 200, { ok: true, slot, keyPool: snapshot });
     return true;
   }
 
