@@ -227,8 +227,9 @@ export class TaskLaneRegistry {
     scope: string | undefined,
     conversationKey: string | undefined,
     systemPromptHash?: string,
+    toolSignature?: string,
   ): string {
-    return `${anchorAgentId}|${scope || "-"}|${conversationKey || "anon"}|${systemPromptHash || "-"}`;
+    return `${anchorAgentId}|${scope || "-"}|${conversationKey || "anon"}|${systemPromptHash || "-"}|${hashToolListForKey(toolSignature)}`;
   }
 
   private acquireInflight(key: string, threadId: string, trackKey: boolean): void {
@@ -283,7 +284,13 @@ export class TaskLaneRegistry {
    * - entry has not exceeded `idleTtlMs`
    */
   plan(params: TaskLanePlanParams): TaskLanePlan {
-    const key = this.keyOf(params.anchorAgentId, params.scope, params.conversationKey, params.systemPromptHash);
+    const key = this.keyOf(
+      params.anchorAgentId,
+      params.scope,
+      params.conversationKey,
+      params.systemPromptHash,
+      params.toolSignature,
+    );
     const priorTurns = Number.isFinite(params.priorAssistantTurns) ? Math.max(0, Math.trunc(params.priorAssistantTurns)) : 0;
     const now = params.now ?? Date.now();
     const idleTtlMs = params.idleTtlMs !== undefined ? params.idleTtlMs : getTaskLaneIdleTtlMs();
@@ -569,9 +576,35 @@ export function normalizeSystemPromptForHash(raw: string): string {
     .replace(/\b1[6-9]\d{8,11}\b/g, "<TS>");
 }
 
-function buildToolSignature(tools: readonly { name: string }[]): string {
+function buildToolSignature(tools: readonly { name: string; deferLoading?: boolean }[]): string {
   if (!tools.length) return "";
-  return tools.map((t) => t.name.trim()).sort().join(",");
+  return tools
+    .map((t) => {
+      const n = t.name.trim();
+      return n ? (t.deferLoading ? `${n}:d` : n) : "";
+    })
+    .filter(Boolean)
+    .sort()
+    .join(",");
+}
+
+/**
+ * Hashes the declared active tool-name set (stripping `:d` defer flags) so:
+ * - tool-less side requests (`tools: []` title/summary/completion checks) get `"none"` and never evict the main warm thread;
+ * - sub-agents with distinct declared tool sets get their own isolated thread;
+ * - `ToolSearch` activations (`deferLoading: true -> false` on the same declared tool list) keep the SAME thread key and trigger `needsToolSpecRefresh = true`.
+ */
+function hashToolListForKey(toolSignature?: string): string {
+  const trimmed = (toolSignature || "").trim();
+  if (!trimmed) return "none";
+  const canonicalNames = trimmed
+    .split(",")
+    .map((entry) => entry.trim().replace(/:d$/, ""))
+    .filter(Boolean)
+    .sort()
+    .join(",");
+  if (!canonicalNames) return "none";
+  return crypto.createHash("sha256").update(canonicalNames).digest("hex").slice(0, 16);
 }
 
 /**
@@ -720,17 +753,24 @@ export class TaskLaneStrategy implements ExecutionLaneStrategy {
       let laneCustomPrompt: string | null = null;
       let inlineCustomPromptMode: "caller_context" | "raw" | undefined;
       let sentFullToolSpec = false;
-      if (input.customPrompt) {
-        if (!plan.incremental || (input.hasActiveClientTools && plan.needsToolSpecRefresh)) {
-          laneCustomPrompt = input.customPrompt;
+      const perTurnNotice = input.perTurnSystemPrompt?.trim() || "";
+      if (input.customPrompt && (!plan.incremental || (input.hasActiveClientTools && plan.needsToolSpecRefresh))) {
+        laneCustomPrompt = input.customPrompt;
+        inlineCustomPromptMode = "caller_context";
+        sentFullToolSpec = true;
+      } else if (plan.incremental) {
+        const compactReminder = input.hasActiveClientTools
+          ? buildWarmTaskToolIndexReminder(input.turn.tools)
+          : "";
+        if (perTurnNotice && compactReminder) {
+          laneCustomPrompt = `<caller_context>\n${perTurnNotice}\n</caller_context>\n\n${compactReminder}`;
+          inlineCustomPromptMode = "raw";
+        } else if (perTurnNotice) {
+          laneCustomPrompt = perTurnNotice;
           inlineCustomPromptMode = "caller_context";
-          sentFullToolSpec = true;
-        } else if (input.hasActiveClientTools) {
-          const compactReminder = buildWarmTaskToolIndexReminder(input.turn.tools);
-          if (compactReminder) {
-            laneCustomPrompt = compactReminder;
-            inlineCustomPromptMode = "raw";
-          }
+        } else if (compactReminder) {
+          laneCustomPrompt = compactReminder;
+          inlineCustomPromptMode = "raw";
         }
       }
 

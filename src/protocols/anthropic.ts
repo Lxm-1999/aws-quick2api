@@ -9,7 +9,12 @@ import {
   type ToolChoiceMode,
   type TurnTokenMetrics
 } from "../core/types.js";
-import { computeDialogPrefixHashes, extractFirstUserTurnText, type HashableDialogItem } from "../utils/hash.js";
+import {
+  buildToolNamesSignature,
+  computeDialogPrefixHashes,
+  extractFirstUserTurnText,
+  type HashableDialogItem,
+} from "../utils/hash.js";
 import { deriveConversationAffinityKey } from "../core/session-affinity.js";
 import { parseStopSequences } from "../core/stop-sequence-matcher.js";
 import { formatHistoryToolCall } from "../core/tool-bridge.js";
@@ -383,7 +388,11 @@ export function parseAnthropicMessagesRequest(
 
   const requestedModel = requireModelField(body);
   const rawSystemPrompt = flattenAnthropicSystem(body.system);
+  const leadingSystemParts: string[] = rawSystemPrompt ? [rawSystemPrompt] : [];
   const midConversationSystemParts: string[] = [];
+  const perTurnSystemParts: string[] = [];
+  let sawNonSystemTurn = false;
+  let sawAssistantTurn = false;
   const { customTools: tools, nativeSdkTools } = parseAnthropicTools(body.tools);
   const takenToolLowerNames = new Set(tools.map((t) => t.name.trim().toLowerCase()));
   const toolChoice = parseAnthropicToolChoice(body.tool_choice);
@@ -411,9 +420,9 @@ export function parseAnthropicMessagesRequest(
     // deferred tools, available agents/skills). Route them into `systemPrompt` instead of
     // coercing them into `[USER]:` after the user's real request.
     if (rawMsg.role === "system") {
+      let extractedSys = "";
       if (typeof rawMsg.content === "string") {
-        const s = rawMsg.content.trim();
-        if (s) midConversationSystemParts.push(s);
+        extractedSys = rawMsg.content.trim();
       } else if (Array.isArray(rawMsg.content)) {
         const parts: string[] = [];
         for (const block of rawMsg.content) {
@@ -427,11 +436,24 @@ export function parseAnthropicMessagesRequest(
             }
           }
         }
-        if (parts.length > 0) midConversationSystemParts.push(parts.join("\n\n"));
+        if (parts.length > 0) extractedSys = parts.join("\n\n");
+      }
+      if (extractedSys) {
+        midConversationSystemParts.push(extractedSys);
+        if (!sawNonSystemTurn) {
+          leadingSystemParts.push(extractedSys);
+        } else if (sawAssistantTurn) {
+          perTurnSystemParts.push(extractedSys);
+        }
       }
       return;
     }
+    sawNonSystemTurn = true;
     const role: "user" | "assistant" = rawMsg.role === "assistant" ? "assistant" : "user";
+    if (role === "assistant") {
+      sawAssistantTurn = true;
+      perTurnSystemParts.length = 0;
+    }
     const isLastMessage = msgIndex === lastNonSystemIndex;
 
     if (typeof rawMsg.content === "string") {
@@ -562,6 +584,8 @@ export function parseAnthropicMessagesRequest(
 
   const combinedSystemParts = [rawSystemPrompt, ...midConversationSystemParts].filter((s): s is string => Boolean(s));
   const systemPrompt = combinedSystemParts.length > 0 ? combinedSystemParts.join("\n\n") : undefined;
+  const systemPromptStable = leadingSystemParts.join("\n\n");
+  const systemPromptPerTurn = perTurnSystemParts.length > 0 ? perTurnSystemParts.join("\n\n") : undefined;
 
   const lastItem = items[items.length - 1];
   const hasAssistantPrefill = Boolean(
@@ -576,7 +600,7 @@ export function parseAnthropicMessagesRequest(
     ? `${baseTranscriptText}\n\n[CONTINUE_ASSISTANT_PREFILL]: Continue seamlessly immediately after the exact assistant prefix above without repeating the prefix or adding preamble.`
     : baseTranscriptText;
 
-  const toolSig = (toolChoice === "none" ? [] : tools).map((t) => t.name).join(",");
+  const toolSig = buildToolNamesSignature(toolChoice === "none" ? [] : tools);
   const prefixHashes = computeDialogPrefixHashes({
     systemPrompt: systemPrompt || "",
     toolNamesSignature: toolSig,
@@ -586,7 +610,7 @@ export function parseAnthropicMessagesRequest(
   const conversationKey = deriveConversationAffinityKey({
     headers,
     rawBody,
-    systemPrompt,
+    systemPrompt: systemPromptStable || systemPrompt,
     firstUserText: extractFirstUserTurnText(items)
   });
 
@@ -595,6 +619,8 @@ export function parseAnthropicMessagesRequest(
     rawBody,
     ...(conversationKey ? { conversationKey } : {}),
     ...(systemPrompt ? { systemPrompt } : {}),
+    systemPromptStable,
+    ...(systemPromptPerTurn ? { systemPromptPerTurn } : {}),
     ...(structuredOutputPrompt ? { structuredOutputPrompt } : {}),
     fullTranscriptText,
     ...prefixHashes,

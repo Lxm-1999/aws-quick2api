@@ -371,6 +371,19 @@ type LogicalDialogGroup =
   | { kind: "input"; items: HashableDialogItem[] };
 
 /**
+ * Deterministic sorted tool-name signature used by both protocol prefix-hash seeding
+ * and Task Lane thread-key isolation so nondeterministic MCP tool ordering never breaks warm reuse.
+ */
+export function buildToolNamesSignature(tools: readonly { name: string }[]): string {
+  if (!tools.length) return "";
+  return tools
+    .map((t) => t.name.trim())
+    .filter(Boolean)
+    .sort()
+    .join(",");
+}
+
+/**
  * Unified incremental prefix hash calculator shared across OpenAI Chat, OpenAI Responses,
  * and Anthropic Messages protocols.
  *

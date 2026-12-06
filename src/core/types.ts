@@ -100,6 +100,10 @@ export interface ParsedProtocolTurn {
   /** Deterministic or header-derived conversation key for sticky session affinity. */
   conversationKey?: string;
   systemPrompt?: string;
+  /** Leading/top-level system instructions before the first user/assistant message (excludes mid-conversation notices for stable Task Lane thread keys). */
+  systemPromptStable?: string;
+  /** New mid-conversation `system`/`developer` notices appended after the last assistant turn (delivered incrementally on stateful Task Lane continuations). */
+  systemPromptPerTurn?: string;
   /** Gateway-generated JSON/JSON-Schema constraint bridged from `response_format` / `text.format` / `output_config.format` (preserved even when `SANITIZE_CLIENT_SYSTEM_PROMPT=strip`). */
   structuredOutputPrompt?: string;
   fullTranscriptText: string;

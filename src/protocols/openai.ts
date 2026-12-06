@@ -9,7 +9,12 @@ import {
   type ToolChoiceMode,
   type TurnTokenMetrics
 } from "../core/types.js";
-import { computeDialogPrefixHashes, extractFirstUserTurnText, type HashableDialogItem } from "../utils/hash.js";
+import {
+  buildToolNamesSignature,
+  computeDialogPrefixHashes,
+  extractFirstUserTurnText,
+  type HashableDialogItem,
+} from "../utils/hash.js";
 import { deriveConversationAffinityKey } from "../core/session-affinity.js";
 import { isTextOrCodeFilename } from "../core/media-utils.js";
 import { parseStopSequences } from "../core/stop-sequence-matcher.js";
@@ -432,6 +437,10 @@ export function parseChatCompletionsRequest(
   const takenToolLowerNames = new Set(parsedCustomTools.map((t) => t.name.trim().toLowerCase()));
 
   const systemParts: string[] = [];
+  const leadingSystemParts: string[] = [];
+  const perTurnSystemParts: string[] = [];
+  let sawNonSystemTurn = false;
+  let sawAssistantTurn = false;
   const items: ChatTurnLine[] = [];
   const allImages: NormalizedImage[] = [];
   const allFiles: NormalizedFile[] = [];
@@ -444,8 +453,22 @@ export function parseChatCompletionsRequest(
     allFiles.push(...files);
 
     if (role === "system" || role === "developer") {
-      if (text.trim()) systemParts.push(text.trim());
+      const trimmedSys = text.trim();
+      if (trimmedSys) {
+        systemParts.push(trimmedSys);
+        if (!sawNonSystemTurn) {
+          leadingSystemParts.push(trimmedSys);
+        } else if (sawAssistantTurn) {
+          perTurnSystemParts.push(trimmedSys);
+        }
+      }
       continue;
+    }
+
+    sawNonSystemTurn = true;
+    if (role === "assistant") {
+      sawAssistantTurn = true;
+      perTurnSystemParts.length = 0;
     }
 
     if (role === "tool") {
@@ -517,6 +540,9 @@ export function parseChatCompletionsRequest(
 
   if (items.length === 0 && systemParts.length > 0) {
     const lastSys = systemParts.pop()!;
+    if (leadingSystemParts[leadingSystemParts.length - 1] === lastSys) {
+      leadingSystemParts.pop();
+    }
     items.push({ role: "user", text: lastSys, images: [], hasTools: false, formattedLine: lastSys });
   }
 
@@ -525,7 +551,9 @@ export function parseChatCompletionsRequest(
     : items.map((it) => it.formattedLine).join("\n\n");
 
   const systemJoined = systemParts.join("\n\n");
-  const toolSig = (toolChoice === "none" ? [] : tools).map((t) => t.name).join(",");
+  const systemPromptStable = leadingSystemParts.join("\n\n");
+  const systemPromptPerTurn = perTurnSystemParts.length > 0 ? perTurnSystemParts.join("\n\n") : undefined;
+  const toolSig = buildToolNamesSignature(toolChoice === "none" ? [] : tools);
   const prefixHashes = computeDialogPrefixHashes({
     systemPrompt: systemJoined,
     toolNamesSignature: toolSig,
@@ -567,7 +595,7 @@ export function parseChatCompletionsRequest(
   const conversationKey = deriveConversationAffinityKey({
     headers,
     rawBody: body,
-    systemPrompt: systemJoined,
+    systemPrompt: systemPromptStable || systemJoined,
     firstUserText: extractFirstUserTurnText(items)
   });
 
@@ -576,6 +604,8 @@ export function parseChatCompletionsRequest(
     rawBody: body,
     ...(conversationKey ? { conversationKey } : {}),
     ...(systemJoined ? { systemPrompt: systemJoined } : {}),
+    systemPromptStable,
+    ...(systemPromptPerTurn ? { systemPromptPerTurn } : {}),
     ...(structuredPrompt ? { structuredOutputPrompt: structuredPrompt } : {}),
     fullTranscriptText,
     ...prefixHashes,
@@ -625,8 +655,14 @@ export function parseResponsesRequest(
   const tools = filterOpenAiToolsByAllowedTools(parsedCustomTools, body.tool_choice);
   const takenToolLowerNames = new Set(parsedCustomTools.map((t) => t.name.trim().toLowerCase()));
   const systemParts: string[] = [];
+  const leadingSystemParts: string[] = [];
+  const perTurnSystemParts: string[] = [];
+  let sawNonSystemTurn = false;
+  let sawAssistantTurn = false;
   if (typeof body.instructions === "string" && body.instructions.trim()) {
-    systemParts.push(body.instructions.trim());
+    const instr = body.instructions.trim();
+    systemParts.push(instr);
+    leadingSystemParts.push(instr);
   }
 
   const transcriptLines: string[] = [];
@@ -652,6 +688,7 @@ export function parseResponsesRequest(
         itemType === "shell_call_output" ||
         itemType === "apply_patch_call_output"
       ) {
+        sawNonSystemTurn = true;
         hasToolResults = true;
         const callId = typeof item.call_id === "string" ? item.call_id.trim() : "";
         let outStr = "";
@@ -714,6 +751,9 @@ export function parseResponsesRequest(
         itemType === "shell_call" ||
         itemType === "apply_patch_call"
       ) {
+        sawNonSystemTurn = true;
+        sawAssistantTurn = true;
+        perTurnSystemParts.length = 0;
         trailingToolResults.length = 0;
         trailingUserText = undefined;
         trailingImages.length = 0;
@@ -763,6 +803,7 @@ export function parseResponsesRequest(
               ? ""
               : "";
         if (summary) {
+          sawNonSystemTurn = true;
           const line = `[USER]:\n[Compacted Context Summary]\n${summary}`;
           transcriptLines.push(line);
           items.push({ role: "user", text: summary, images: [], hasTools: false, formattedLine: line });
@@ -798,14 +839,26 @@ export function parseResponsesRequest(
       allImages.push(...images);
       allFiles.push(...files);
       if (role === "system" || role === "developer") {
-        if (text.trim()) systemParts.push(text.trim());
+        const trimmedSys = text.trim();
+        if (trimmedSys) {
+          systemParts.push(trimmedSys);
+          if (!sawNonSystemTurn) {
+            leadingSystemParts.push(trimmedSys);
+          } else if (sawAssistantTurn) {
+            perTurnSystemParts.push(trimmedSys);
+          }
+        }
       } else if (role === "assistant") {
+        sawNonSystemTurn = true;
+        sawAssistantTurn = true;
+        perTurnSystemParts.length = 0;
         trailingToolResults.length = 0;
         trailingUserText = undefined;
         trailingImages.length = 0;
         if (text.trim()) transcriptLines.push(`[ASSISTANT]:\n${text}`);
         items.push({ role: "assistant", text, images, hasTools: false });
       } else {
+        sawNonSystemTurn = true;
         const placeholder = images.length ? "[Image]" : files.length ? `[File: ${files.map((f) => f.filename).join(", ")}]` : "[empty]";
         const userLine = `[USER]:\n${text || placeholder}`;
         transcriptLines.push(userLine);
@@ -827,16 +880,21 @@ export function parseResponsesRequest(
 
   if (items.length === 0 && systemParts.length > 0) {
     const lastSys = systemParts.pop()!;
+    if (leadingSystemParts[leadingSystemParts.length - 1] === lastSys) {
+      leadingSystemParts.pop();
+    }
     items.push({ role: "user", text: lastSys, images: [], hasTools: false, formattedLine: lastSys });
     transcriptLines.push(lastSys);
   }
 
   const systemJoined = systemParts.join("\n\n");
+  const systemPromptStable = leadingSystemParts.join("\n\n");
+  const systemPromptPerTurn = perTurnSystemParts.length > 0 ? perTurnSystemParts.join("\n\n") : undefined;
   const fullTranscriptText =
     items.length === 1 && items[0].role === "user"
       ? (items[0].text || (items[0].images.length ? "[Image]" : allFiles.length ? `[File: ${allFiles.map((f) => f.filename).join(", ")}]` : ""))
       : transcriptLines.join("\n\n");
-  const toolSig = (toolChoice === "none" ? [] : tools).map((t) => t.name).join(",");
+  const toolSig = buildToolNamesSignature(toolChoice === "none" ? [] : tools);
   const prefixHashes = computeDialogPrefixHashes({
     systemPrompt: systemJoined,
     toolNamesSignature: toolSig,
@@ -845,7 +903,7 @@ export function parseResponsesRequest(
   const conversationKey = deriveConversationAffinityKey({
     headers,
     rawBody: body,
-    systemPrompt: systemJoined,
+    systemPrompt: systemPromptStable || systemJoined,
     firstUserText: extractFirstUserTurnText(items)
   });
   return {
@@ -853,6 +911,8 @@ export function parseResponsesRequest(
     rawBody: body,
     ...(conversationKey ? { conversationKey } : {}),
     ...(systemJoined ? { systemPrompt: systemJoined } : {}),
+    systemPromptStable,
+    ...(systemPromptPerTurn ? { systemPromptPerTurn } : {}),
     ...(structuredPrompt ? { structuredOutputPrompt: structuredPrompt } : {}),
     fullTranscriptText,
     ...prefixHashes,

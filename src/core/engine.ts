@@ -59,6 +59,7 @@ import { applyTransientFastRetryHint, defaultPromptPipeline, PromptPipeline } fr
 import { RequestAttachmentCache } from "./request-attachment-cache.js";
 import {
   buildToolBridgePrompt,
+  compactOverflowingSystemPromptForCustomSlot,
   deepSanitizeClientSystemPrompt,
   extractWhitelistClientSystemPrompt,
   hasLocalWorkspaceTools,
@@ -1929,6 +1930,38 @@ export class QuickExecutionEngine {
           taskLaneToolSpecEvery: this.config.taskLaneToolSpecEvery,
         };
     let effectiveOverridePromptText = turnOpts?.overridePromptText;
+    const stableSystemPromptForHash =
+      selection.lane === "task" &&
+      turn.systemPromptStable !== undefined &&
+      turn.systemPromptStable !== (turn.systemPrompt ?? "")
+        ? defaultPromptPipeline.run({
+            rawSystemPrompt: turn.systemPromptStable,
+            structuredOutputPrompt: turn.structuredOutputPrompt,
+            toolBridgePrompt: "",
+            sanitizeMode,
+            hasActiveClientTools,
+            forceStripSystemPrompt: Boolean(turnOpts?.forceStripSystemPrompt),
+            slotId: lease.slotId,
+          }).systemPromptText
+        : pipelineOut.systemPromptText;
+    const sanitizedPerTurnSystemPrompt =
+      selection.lane === "task" && turn.systemPromptPerTurn
+        ? (() => {
+            const perTurnOut = defaultPromptPipeline.run({
+              rawSystemPrompt: turn.systemPromptPerTurn,
+              structuredOutputPrompt: "",
+              toolBridgePrompt: "",
+              sanitizeMode,
+              hasActiveClientTools,
+              forceStripSystemPrompt: Boolean(turnOpts?.forceStripSystemPrompt),
+              slotId: lease.slotId,
+            }).systemPromptText;
+            if (!perTurnOut) return "";
+            return jsonStringUtf8Bytes(perTurnOut) > 8_192
+              ? compactOverflowingSystemPromptForCustomSlot(perTurnOut, 8_192)
+              : perTurnOut;
+          })()
+        : undefined;
     const laneHandle = await this.laneRegistry.prepareTurn(selection.lane, {
       selection,
       isOAuthAccount,
@@ -1936,7 +1969,8 @@ export class QuickExecutionEngine {
       effectiveProxy,
       turn,
       customPrompt,
-      systemPromptForHash: pipelineOut.systemPromptText,
+      systemPromptForHash: stableSystemPromptForHash,
+      ...(sanitizedPerTurnSystemPrompt ? { perTurnSystemPrompt: sanitizedPerTurnSystemPrompt } : {}),
       hasActiveClientTools,
       overridePromptText: effectiveOverridePromptText,
       forceColdReplay: Boolean(turnOpts?.forceColdReplay),

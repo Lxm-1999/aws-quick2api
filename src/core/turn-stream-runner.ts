@@ -517,6 +517,8 @@ export async function* runTurnStream(
   const SOFT_REFUSAL_GUARD_MAX_BUFFER_CHARS = 560;
   const stopMatcher =
     turn.stopSequences && turn.stopSequences.length > 0 ? new StopSequenceMatcher(turn.stopSequences) : null;
+  const assistantTextSegments: string[] = [];
+  let currentTextSegment = "";
 
   const finalizeStopSequenceMatch = (matched: string): void => {
     if (ended) return;
@@ -564,6 +566,7 @@ export async function* runTurnStream(
     if (!stopMatcher) {
       hasEmittedText = true;
       assistantOutputText += chunk;
+      currentTextSegment += chunk;
       push({ type: "text", text: chunk });
       return false;
     }
@@ -571,6 +574,7 @@ export async function* runTurnStream(
     if (res.emit) {
       hasEmittedText = true;
       assistantOutputText += res.emit;
+      currentTextSegment += res.emit;
       push({ type: "text", text: res.emit });
     }
     if (res.matched !== undefined) {
@@ -586,6 +590,7 @@ export async function* runTurnStream(
     if (tail) {
       hasEmittedText = true;
       assistantOutputText += tail;
+      currentTextSegment += tail;
       push({ type: "text", text: tail });
     }
     const matchedAtEof = stopMatcher.getMatched();
@@ -806,6 +811,10 @@ export async function* runTurnStream(
         allowedStreamToolIndices.add(te.index);
         onBeforeToolStart?.();
         if (flushBufferedTextBeforeToolCall()) return;
+        if (currentTextSegment.length > 0) {
+          assistantTextSegments.push(currentTextSegment);
+          currentTextSegment = "";
+        }
         hasEmittedToolCall = true;
         push({ type: "tool_call_start", index: te.index, id: te.id, name: te.name });
       } else if (te.kind === "tool_call_delta") {
@@ -992,17 +1001,37 @@ export async function* runTurnStream(
       intermediateChunkChars <= 96 &&
       !intermediateChunkCloudToolUsed
     ) {
-      const nextHashes: string[] = [];
+      const rawNextHashes: string[] = [];
       if (stopReason === "stop" && assistantOutputText.trim().length > 0) {
-        nextHashes.push(extendHashWithAssistantTurn(turn.currentInputPrefixHash, assistantOutputText));
+        rawNextHashes.push(extendHashWithAssistantTurn(turn.currentInputPrefixHash, assistantOutputText));
       } else if (stopReason === "tool_calls" && emittedToolCalls.length > 0) {
-        nextHashes.push(
+        rawNextHashes.push(
           extendHashWithAssistantTurn(turn.currentInputPrefixHash, assistantOutputText, emittedToolCalls),
         );
+        const finalSegments =
+          currentTextSegment.length > 0
+            ? [...assistantTextSegments, currentTextSegment]
+            : assistantTextSegments;
+        if (finalSegments.length >= 2) {
+          // Anthropic joins multiple text blocks around tool_use with `\n`; OpenAI Responses trims each item then joins with `\n`.
+          rawNextHashes.push(
+            extendHashWithAssistantTurn(turn.currentInputPrefixHash, finalSegments.join("\n"), emittedToolCalls),
+          );
+          const trimmedJoined = finalSegments
+            .map((s) => s.trim())
+            .filter(Boolean)
+            .join("\n");
+          if (trimmedJoined) {
+            rawNextHashes.push(
+              extendHashWithAssistantTurn(turn.currentInputPrefixHash, trimmedJoined, emittedToolCalls),
+            );
+          }
+        }
         if (assistantOutputText.trim().length > 0) {
-          nextHashes.push(extendHashWithAssistantTurn(turn.currentInputPrefixHash, "", emittedToolCalls));
+          rawNextHashes.push(extendHashWithAssistantTurn(turn.currentInputPrefixHash, "", emittedToolCalls));
         }
       }
+      const nextHashes = [...new Set(rawNextHashes)];
       if (nextHashes.length > 0) {
         params.onTurnCompleted?.(nextHashes, {
           emittedToolCallsCount: emittedToolCalls.length,

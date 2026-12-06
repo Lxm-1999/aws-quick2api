@@ -21,6 +21,8 @@ export interface ExecutionLanePrepareInput {
   customPrompt: string | null;
   /** Client system prompt + structured-output rule WITHOUT `toolBridgePrompt` so dynamic tool changes reuse the warm thread via `needsToolSpecRefresh`. */
   systemPromptForHash?: string;
+  /** Sanitized new mid-conversation `system`/`developer` notices from the current turn (delivered on incremental Task Lane continuations). */
+  perTurnSystemPrompt?: string;
   hasActiveClientTools: boolean;
   overridePromptText?: string;
   forceColdReplay?: boolean;

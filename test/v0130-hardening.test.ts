@@ -1016,16 +1016,34 @@ describe("v0.1.30 Red-Team P0/P1 comprehensive hardening regressions", () => {
     );
     try {
 
-    // Level 2 (accountId): re-authorized OAuth with brand-new clientId overwrites in place & preserves metadata
+    // Level 2 (workspace member isolation + same-member renewal): AWS accountId identifies a workspace, NOT a single user
     const oldAccKey = mkOAuth({ clientId: "cid-acc-old", refreshToken: "rt-1", accountId: "123456789012" });
     const s1 = pool.addKey(oldAccKey, true, "acct-one@example.com", "socks5://127.0.0.1:1080", "51995f34-1111-4444-8888-aaaaaaaa4dce", "prod");
     pool.reportAuthFailure(oldAccKey, "OIDC refresh_token failed (400): invalid_grant", { permanent: true });
     assert.equal(pool.statusSnapshot().find((s) => s.slotId === s1.slotId)!.enabled, false);
 
-    const newAccKey = mkOAuth({ clientId: "cid-acc-new", refreshToken: "rt-2", accountId: "123456789012" });
+    const secondMember = pool.addOrUpdateKey(
+      mkOAuth({
+        clientId: "cid-second-member",
+        refreshToken: "rt-member-2",
+        accountId: "123456789012",
+        email: "member-two@example.com",
+      }),
+      true,
+    );
+    assert.equal(secondMember.replaced, false, "distinct member in the same AWS workspace must NOT overwrite existing member");
+    assert.equal(pool.dedupeImportedOAuthSlots([secondMember.slot.slotId]).mergedCount, 0);
+    assert.equal(pool.statusSnapshot().find((s) => s.slotId === s1.slotId)!.enabled, false);
+
+    const newAccKey = mkOAuth({
+      clientId: "cid-acc-new",
+      refreshToken: "rt-2",
+      accountId: "123456789012",
+      email: "Acct-One@example.com",
+    });
     const rAcc = pool.addOrUpdateKey(newAccKey, true);
-    assert.equal(rAcc.replaced, true, "same accountId with new clientId must overwrite in place");
-    assert.equal(pool.statusSnapshot().filter((s) => s.authType === "oauth").length, 1);
+    assert.equal(rAcc.replaced, true, "same workspace member with new clientId must overwrite in place");
+    assert.equal(pool.statusSnapshot().filter((s) => s.authType === "oauth").length, 2);
     assert.equal(rAcc.slot.enabled, true, "re-imported OAuth must revive revoked slot");
     assert.equal(rAcc.slot.group, "prod", "existing group must be preserved");
     assert.equal(rAcc.slot.chatAgentId, "51995f34-1111-4444-8888-aaaaaaaa4dce", "existing chatAgentId must be preserved");
@@ -1038,7 +1056,7 @@ describe("v0.1.30 Red-Team P0/P1 comprehensive hardening regressions", () => {
     const newEmailKey = mkOAuth({ clientId: "cid-em-new", refreshToken: "rt-em-2" });
     const rEmail = pool.addOrUpdateKey(newEmailKey, true, "alice.dev@icloud.com");
     assert.equal(rEmail.replaced, true, "case-insensitive email match must overwrite existing OAuth slot");
-    assert.equal(pool.statusSnapshot().filter((s) => s.authType === "oauth").length, 2);
+    assert.equal(pool.statusSnapshot().filter((s) => s.authType === "oauth").length, 3);
     assert.equal(rEmail.slot.enabled, true);
     assert.equal(rEmail.slot.group, "team-a");
     assert.equal(rEmail.slot.chatAgentId, "cc0dbd44-1111-4444-8888-aaaaaaaa03bb");
@@ -1052,27 +1070,42 @@ describe("v0.1.30 Red-Team P0/P1 comprehensive hardening regressions", () => {
     const rMask = pool.addOrUpdateKey(mkOAuth({ clientId: "cid-mask-2", refreshToken: "rt-m2" }), true, "a***@icloud.com");
     assert.equal(rMask.replaced, false, "masked email containing '*' must NOT trigger overwrite");
 
-    // Level 4 (post-sync bare-key dedupe): bare import discovers email after sync -> merges old idle slot & inherits metadata
-    const oldBareKey = mkOAuth({ clientId: "cid-bare-old", refreshToken: "rt-b1" });
-    const sOldBare = pool.addKey(oldBareKey, false, undefined, "socks5://127.0.0.1:1099", "9cb09375-1111-4444-8888-aaaaaaaa0f2b", "backup");
+    // Level 4 (post-sync bare-key dedupe): bare PKCE/JSON import discovers email after sync -> merges old idle slot & inherits metadata + custom label
+    const oldBareKey = mkOAuth({ clientId: "cid-bare-old", refreshToken: "rt-b1", accountId: "123456789012" });
+    const sOldBare = pool.addKey(oldBareKey, false, "Bob 主力号", "socks5://127.0.0.1:1099", "9cb09375-1111-4444-8888-aaaaaaaa0f2b", "backup");
     pool.updateSlotQuotaCache(oldBareKey, { apiKeyName: "oauth", userEmail: "bob@example.com", createdAt: new Date().toISOString() });
 
-    const newBareKey = mkOAuth({ clientId: "cid-bare-new", refreshToken: "rt-b2" });
-    const rBareNew = pool.addOrUpdateKey(newBareKey, true);
-    assert.equal(rBareNew.replaced, false, "bare OAuth without email/label starts as new slot before sync");
+    const newBareKey = mkOAuth({ clientId: "cid-bare-new", refreshToken: "rt-b2", accountId: "123456789012" });
+    const rBareNew = pool.addOrUpdateKey(newBareKey, true, "AWS #9012");
+    assert.equal(rBareNew.replaced, false, "bare OAuth without email starts as new slot before sync");
+    assert.equal(pool.dedupeImportedOAuthSlots([rBareNew.slot.slotId]).mergedCount, 0, "workspace accountId alone must NOT merge before member email is known");
     // Simulate broken new slot first: must NOT merge/delete old slot while lastSyncError is set
     pool.updateSlotQuotaCache(newBareKey, { apiKeyName: "oauth", userEmail: "bob@example.com", createdAt: new Date().toISOString() }, undefined, undefined, { syncError: "OIDC 400 invalid_grant" });
     const blockedDedup = pool.dedupeImportedOAuthSlots([rBareNew.slot.slotId]);
     assert.equal(blockedDedup.mergedCount, 0, "broken newly imported slot must never delete existing slot");
-    // Now simulate successful sync on newBareKey -> merges oldBareKey and inherits group/proxy/agent
+    // Now simulate successful sync on newBareKey -> merges oldBareKey and inherits group/proxy/agent/custom label
     pool.updateSlotQuotaCache(newBareKey, { apiKeyName: "oauth", userEmail: "bob@example.com", createdAt: new Date().toISOString() }, undefined, undefined, { syncError: null });
     const okDedup = pool.dedupeImportedOAuthSlots([rBareNew.slot.slotId]);
     assert.equal(okDedup.mergedCount, 1, "healthy bare import must merge older idle duplicate with same email");
     const survivingBob = pool.statusSnapshot().find((s) => s.slotId === rBareNew.slot.slotId)!;
     assert.equal(survivingBob.group, "backup", "post-sync dedupe must inherit old slot group");
+    assert.equal(survivingBob.label, "Bob 主力号", "post-sync dedupe must replace auto AWS #9012 placeholder with custom label");
     assert.equal(survivingBob.chatAgentId, "9cb09375-1111-4444-8888-aaaaaaaa0f2b", "post-sync dedupe must inherit old slot chatAgentId");
     assert.ok(survivingBob.maskedProxy?.includes("127.0.0.1:1099"), "post-sync dedupe must inherit old slot proxy");
     assert.equal(pool.resolveSlotId(sOldBare.slotId), rBareNew.slot.slotId, "merged old slotId must alias to new slotId");
+
+    // Multi-workspace same-email guard: distinct accountId workspaces keep separate slots, and unscoped email declines ambiguous match
+    const otherWorkspace = pool.addOrUpdateKey(
+      mkOAuth({ clientId: "cid-other-ws", refreshToken: "rt-other-ws", accountId: "987654321098", email: "bob@example.com" }),
+      true,
+    );
+    assert.equal(otherWorkspace.replaced, false, "same email in a distinct AWS workspace must NOT overwrite");
+    const ambiguousUnscoped = pool.addOrUpdateKey(
+      mkOAuth({ clientId: "cid-ambig-ws", refreshToken: "rt-ambig-ws", email: "bob@example.com" }),
+      true,
+    );
+    assert.equal(ambiguousUnscoped.replaced, false, "unscoped email across 2 workspaces must decline ambiguous overwrite");
+    assert.equal(pool.dedupeImportedOAuthSlots([otherWorkspace.slot.slotId, ambiguousUnscoped.slot.slotId]).mergedCount, 0);
 
     // HTTP POST /v1/admin/keys/import-json returns accurate { imported, added, updated } and ignores empty "" fields
     const tmpDir = mkdtempSync(path.join(os.tmpdir(), "v0130-oauth-import-"));
@@ -1880,6 +1913,7 @@ describe("v0.1.30 Red-Team P0/P1 comprehensive hardening regressions", () => {
     const { serializeOAuthCredential } = await import("../src/aws-quick/oauth-client.js");
     const tmpDir = mkdtempSync(path.join(os.tmpdir(), "q2a-soft-refusal-retry-"));
     let engine: InstanceType<typeof QuickExecutionEngine> | null = null;
+    let keyPool: InstanceType<typeof UpstreamKeyPool> | null = null;
     try {
       const fakeOAuth = serializeOAuthCredential({
         region: "us-east-1",
@@ -1898,7 +1932,7 @@ describe("v0.1.30 Red-Team P0/P1 comprehensive hardening regressions", () => {
         SANITIZE_CLIENT_SYSTEM_PROMPT: "false",
         SESSION_AFFINITY_ENABLED: "false",
       });
-      const keyPool = new UpstreamKeyPool(cfg);
+      keyPool = new UpstreamKeyPool(cfg);
       engine = new QuickExecutionEngine({
         config: cfg,
         usageTracker: new UsageTracker(),
@@ -2421,5 +2455,430 @@ describe("v0.1.30 Red-Team P0/P1 comprehensive hardening regressions", () => {
     assert.ok(html.includes("grid-template-rows: auto 1fr") && html.includes(".modal-card > .panel-hdr { flex-wrap: nowrap;"), "responsive 768px header height and modal close button right-pinning must be enforced");
     assert.equal(resolveKnownModelId("opus-5-5", { taskLaneEnabled: true }), "quick-opus55");
     assert.equal(resolveKnownModelId("claude-opus-5-5-think", { taskLaneEnabled: true }), "quick-opus55");
+  });
+
+  it("v0.1.33 clean-room polish: gpt-max alias, stream-filter bracketStack sync, 60s upload timeout, and live multi-turn TaskLane hot-cache proof", async () => {
+    const http = await import("node:http");
+    const { resolveKnownModelId, resolveModelSelection } = await import("../src/services/model-catalog.js");
+    const { StreamingToolCallFilter } = await import("../src/core/tool-bridge/stream-filter.js");
+    const { fetchViaOptionalProxy } = await import("../src/utils/proxy-agent.js");
+    const { QuickExecutionEngine } = await import("../src/core/engine.js");
+    const { UpstreamKeyPool } = await import("../src/core/key-pool.js");
+    const { loadConfigFromEnv } = await import("../src/core/config.js");
+    const { UsageTracker } = await import("../src/services/usage-tracker.js");
+    const { TASK_LANE_ANCHOR_PROMPT } = await import("../src/aws-quick/scheduled-anchor.js");
+    const { encodeEventStream } = await import("../src/aws-quick/event-stream-cbor.js");
+    const { serializeOAuthCredential } = await import("../src/aws-quick/oauth-client.js");
+    const { parseAnthropicMessagesRequest } = await import("../src/protocols/anthropic.js");
+    const { parseChatCompletionsRequest, parseResponsesRequest } = await import("../src/protocols/openai.js");
+    const { WebSocketServer, default: WsClient } = await import("ws");
+
+    // 1. Item 2: gpt-max resolves to quick-advanced without stripping -max into baseId="gpt"
+    assert.equal(resolveKnownModelId("gpt-max"), "quick-advanced");
+    assert.equal(resolveKnownModelId("openai/gpt-max"), "quick-advanced");
+    assert.equal(resolveKnownModelId("custom-gpt-max"), "quick-advanced");
+    const gptMaxLow = resolveModelSelection("gpt-max-low", {});
+    assert.equal(gptMaxLow.canonicalId, "quick-advanced");
+    assert.equal(gptMaxLow.selection.thinkingEffort, "low");
+    const opusMax = resolveModelSelection("claude-opus-5-5-max", {}, undefined, { taskLaneEnabled: true });
+    assert.equal(opusMax.canonicalId, "quick-opus55");
+    assert.equal(opusMax.selection.thinkingEffort, "max");
+
+    // 2. Item 3: StreamingToolCallFilter pops unclosed '[' on '}' close in stream_args mode so trailing quotes & </tool_call> never get swallowed
+    const filter = new StreamingToolCallFilter(new Set(["run_task"]));
+    const inc1 = filter.feedIncremental('<tool_call>{"name":"run_task","arguments":{');
+    const inc2 = filter.feedIncremental('"nested":{"arr":[1},"after":"ok"}}</tool_call>Trailing summary!');
+    const flushed = filter.flushIncremental();
+    const allEvs = [...inc1.events, ...inc2.events, ...flushed.events];
+    const endEv = allEvs.find((e) => e.kind === "tool_call_end");
+    const textAfter = inc1.text + inc2.text + flushed.remainingText;
+    assert.ok(endEv && endEv.kind === "tool_call_end", "tool_call_end must fire cleanly despite unclosed '[' inside nested object");
+    assert.equal(textAfter, "Trailing summary!", "trailing prose after </tool_call> must not be swallowed into arguments");
+
+    // 3. Item 4: fetchViaOptionalProxy propagates custom timeoutMs to underlying HTTP socket
+    const slowSrv = http.createServer((_req, res) => {
+      setTimeout(() => {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ attachmentId: "att-ok" }));
+      }, 1_250);
+    });
+    await new Promise<void>((resolve) => slowSrv.listen(0, "127.0.0.1", resolve));
+    const slowPort = (slowSrv.address() as { port: number }).port;
+    try {
+      await assert.rejects(
+        () => fetchViaOptionalProxy(`http://127.0.0.1:${slowPort}/upload`, { method: "POST", body: "abc" }, undefined, { maxRetries: 0, timeoutMs: 1_000 }),
+        /timed out after 1s/i,
+        "1s socket timeout must abort 1.25s request",
+      );
+      const okSlow = await fetchViaOptionalProxy(
+        `http://127.0.0.1:${slowPort}/upload`,
+        { method: "POST", body: "abc" },
+        undefined,
+        { maxRetries: 0, timeoutMs: 5_000 },
+      );
+      assert.equal(okSlow.status, 200, "raised timeoutMs must allow slow upload to succeed");
+    } finally {
+      await new Promise<void>((resolve) => slowSrv.close(() => resolve()));
+    }
+
+    // 4. Item 5a: OpenAI Chat & Responses parsers also split systemPromptStable vs systemPromptPerTurn and sort tool names
+    const chatTurnA = parseChatCompletionsRequest(
+      {
+        model: "quick-opus55",
+        messages: [
+          { role: "system", content: "Core coding rules." },
+          { role: "user", content: "hi" },
+          { role: "assistant", content: "hello" },
+          { role: "system", content: "Per-turn budget: 90%" },
+          { role: "user", content: "next" },
+        ],
+        tools: [
+          { type: "function", function: { name: "Read", parameters: { type: "object" } } },
+          { type: "function", function: { name: "Bash", parameters: { type: "object" } } },
+        ],
+      },
+      {},
+    );
+    const chatTurnB = parseChatCompletionsRequest(
+      {
+        model: "quick-opus55",
+        messages: [
+          { role: "system", content: "Core coding rules." },
+          { role: "user", content: "hi" },
+          { role: "assistant", content: "hello" },
+          { role: "system", content: "Per-turn budget: 41%" },
+          { role: "user", content: "next" },
+        ],
+        tools: [
+          { type: "function", function: { name: "Bash", parameters: { type: "object" } } },
+          { type: "function", function: { name: "Read", parameters: { type: "object" } } },
+        ],
+      },
+      {},
+    );
+    assert.equal(chatTurnA.systemPromptStable, "Core coding rules.");
+    assert.equal(chatTurnA.systemPromptPerTurn, "Per-turn budget: 90%");
+    assert.equal(chatTurnA.priorPrefixHash, chatTurnB.priorPrefixHash, "reordered tools must produce identical priorPrefixHash");
+    assert.equal(chatTurnA.conversationKey, chatTurnB.conversationKey, "mid-chat system notice must not shift short-prompt conversationKey");
+
+    const respTurn = parseResponsesRequest(
+      {
+        model: "quick-opus55",
+        instructions: "Top-level Responses instructions.",
+        input: [
+          { role: "user", content: "step 1" },
+          { role: "assistant", content: "done 1" },
+          { role: "developer", content: "Live cwd: /repo/sub" },
+          { role: "user", content: "step 2" },
+        ],
+      },
+      {},
+    );
+    assert.equal(respTurn.systemPromptStable, "Top-level Responses instructions.");
+    assert.equal(respTurn.systemPromptPerTurn, "Live cwd: /repo/sub");
+
+    // 5. Item 5b: End-to-end live EventStream WS proof for multi-turn Opus 5.5 TaskLane hot-cache continuity
+    const sendCloud = (ws: import("ws").WebSocket, inner: Record<string, unknown>) => {
+      const esPayload = new TextEncoder().encode(
+        JSON.stringify({ payload: Buffer.from(JSON.stringify(inner), "utf8").toString("base64") }),
+      );
+      ws.send(encodeEventStream({ ":event-type": "rawOutputEvent", ":message-type": "event" }, esPayload));
+    };
+
+    const capturedTurns: Array<{ threadId: string; text: string }> = [];
+    const wss = new WebSocketServer({ port: 0, host: "127.0.0.1" });
+    const wsPort = await new Promise<number>((resolve) => {
+      wss.once("listening", () => resolve((wss.address() as { port: number }).port));
+    });
+    wss.on("connection", (socket) => {
+      socket.on("message", (raw) => {
+        const outer = JSON.parse(raw.toString("utf8")) as { payload?: { payload?: string } };
+        const inner = JSON.parse(Buffer.from(outer.payload?.payload || "", "base64").toString("utf8")) as {
+          type?: string;
+          payload?: Record<string, unknown>;
+        };
+        if (inner.type === "session_connect") {
+          sendCloud(socket, { type: "session_established", workingSessionId: "ws-tl-proof" });
+          sendCloud(socket, { type: "connected", payload: { user: { email: "tl-proof@example.com" } }, _transport: { version: 1, sequence: "1" } });
+          return;
+        }
+        if (inner.type !== "user_message") return;
+        const threadId = String(inner.payload?.thread_id || "");
+        const msgText = String(inner.payload?.text || "");
+        capturedTurns.push({ threadId, text: msgText });
+        const turnIdx = capturedTurns.length;
+        if (turnIdx === 1) {
+          // Stream prose BEFORE and AFTER <tool_call> (without newline at split) to exercise \n prefix-hash survival!
+          sendCloud(socket, {
+            type: "text_delta",
+            thread_id: threadId,
+            payload: { delta: 'Checking package.json.<tool_call>{"name":"Read","arguments":{"file_path":"package.json"}}</tool_call>Checked manifest.' },
+            _transport: { sequence: "2" },
+          });
+        } else {
+          sendCloud(socket, {
+            type: "text_delta",
+            thread_id: threadId,
+            payload: { delta: `Reply #${turnIdx} OK.` },
+            _transport: { sequence: "2" },
+          });
+        }
+        sendCloud(socket, {
+          type: "turn_usage",
+          thread_id: threadId,
+          payload: { model: "us.anthropic.claude-opus-5-5", input_tokens: 120, cache_read_input_tokens: 100, output_tokens: 16 },
+          _transport: { sequence: "3" },
+        });
+        sendCloud(socket, { type: "message_complete", thread_id: threadId, payload: {}, _transport: { sequence: "4" } });
+      });
+    });
+
+    const tmpDir = mkdtempSync(path.join(os.tmpdir(), "q2a-tl-hotcache-proof-"));
+    const prevFetch = globalThis.fetch;
+    let engine: InstanceType<typeof QuickExecutionEngine> | null = null;
+    let keyPool: InstanceType<typeof UpstreamKeyPool> | null = null;
+    try {
+      globalThis.fetch = (async () =>
+        new Response(
+          JSON.stringify({
+            eventResponse: {
+              invokeAgentResponse: {
+                statusCode: 200,
+                body: {
+                  frames: [
+                    {
+                      type: "agent_configs",
+                      payload: {
+                        agents: [
+                          {
+                            id: "task-anchor99",
+                            name: "q2a-opus-anchor",
+                            type: "scheduled",
+                            model: "smart",
+                            visible: true,
+                            enabled: true,
+                            prompt_override: TASK_LANE_ANCHOR_PROMPT,
+                          },
+                        ],
+                        has_more: false,
+                      },
+                    },
+                  ],
+                },
+              },
+            },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        )) as typeof fetch;
+
+      const fakeOAuth = serializeOAuthCredential({
+        region: "us-east-1",
+        issuerUrl: "https://oidc.us-east-1.amazonaws.com",
+        wsHost: "chat.us-east-1.quick.aws.com",
+        clientId: "cid-tl-proof",
+        clientSecret: "sec-tl-proof",
+        refreshToken: "rt-tl-proof",
+        accessToken: "at-tl-proof",
+        expiresAt: Date.now() + 3600_000,
+        accountId: "123456789012",
+        email: "tl-proof@example.com",
+      });
+      const cfg = loadConfigFromEnv({
+        QUICK_TOKENS: fakeOAuth,
+        DATA_DIR: tmpDir,
+        AUTO_ENSURE_CODING_AGENT: "false",
+        TASK_LANE_ENABLED: "true",
+        TASK_LANE_STATEFUL: "true",
+        ENABLE_STANDBY_WS_POOL: "false",
+      });
+      keyPool = new UpstreamKeyPool(cfg);
+      engine = new QuickExecutionEngine({
+        config: cfg,
+        usageTracker: new UsageTracker(),
+        webSocketFactory: () => new WsClient(`ws://127.0.0.1:${wsPort}`) as unknown as import("ws").default,
+      });
+
+      const toolRead = { name: "Read", description: "Read file", input_schema: { type: "object", properties: { file_path: { type: "string" } }, required: ["file_path"] } };
+      const toolBash = { name: "Bash", description: "Run cmd", input_schema: { type: "object", properties: { command: { type: "string" } }, required: ["command"] } };
+      const toolMcpDeferred = { name: "mcp__jira__create", description: "Create Jira ticket", defer_loading: true, input_schema: { type: "object", properties: { title: { type: "string" } }, required: ["title"] } };
+      const toolMcpActive = { ...toolMcpDeferred, defer_loading: false };
+      const meta = { user_id: "user_claude_code_sess_1" };
+
+      // Turn 1 (cold): emits prose + tool_use(Read) + prose
+      const t1Req = parseAnthropicMessagesRequest(
+        {
+          model: "quick-opus55",
+          max_tokens: 512,
+          stream: true,
+          metadata: meta,
+          system: "Follow repository rules strictly.",
+          messages: [{ role: "user", content: "Inspect package.json and summarize." }],
+          tools: [toolRead, toolBash, toolMcpDeferred],
+        },
+        {},
+      );
+      let t1ToolId = "";
+      const t1TextBlocks: string[] = [];
+      for await (const ev of engine.executeTurnWithPool(t1Req, keyPool)) {
+        if (ev.type === "text") t1TextBlocks.push(ev.text);
+        if (ev.type === "tool_call_end") t1ToolId = ev.call.id;
+      }
+      assert.ok(t1ToolId, "Turn 1 must emit Read tool_use");
+      const mainThreadId = capturedTurns[0]!.threadId;
+      assert.ok(mainThreadId.startsWith("scheduled-task-anchor99--"));
+
+      // Turn 2 (warm incremental): client echoes TWO text blocks around tool_use + reorders tools + appends mid-chat role:"system" notice!
+      const historyAfterT1 = [
+        { role: "user", content: "Inspect package.json and summarize." },
+        {
+          role: "assistant",
+          content: [
+            { type: "text", text: "Checking package.json." },
+            { type: "tool_use", id: t1ToolId, name: "Read", input: { file_path: "package.json" } },
+            { type: "text", text: "Checked manifest." },
+          ],
+        },
+        { role: "system", content: "x-anthropic-billing-header: cc_secret=1\n[Turn 2 notice: active branch is feat/cache]" },
+        {
+          role: "user",
+          content: [{ type: "tool_result", tool_use_id: t1ToolId, content: '{"name":"demo"}' }],
+        },
+      ];
+      const t2Req = parseAnthropicMessagesRequest(
+        {
+          model: "quick-opus55",
+          max_tokens: 512,
+          stream: true,
+          metadata: meta,
+          system: "Follow repository rules strictly.",
+          messages: historyAfterT1,
+          tools: [toolMcpDeferred, toolBash, toolRead], // intentionally reordered!
+        },
+        {},
+      );
+      for await (const _ev of engine.executeTurnWithPool(t2Req, keyPool)) {
+        // drain
+      }
+      assert.equal(capturedTurns[1]!.threadId, mainThreadId, "Turn 2 MUST stay incremental on the exact same scheduled thread despite prose split, tool reorder, and mid-chat system notice");
+      assert.ok(capturedTurns[1]!.text.includes("[Turn 2 notice: active branch is feat/cache]"), "incremental Turn 2 must deliver sanitized new per-turn system notice");
+      assert.ok(!capturedTurns[1]!.text.includes("x-anthropic-billing-header"), "PromptPipeline must sanitize per-turn system notices before upstream injection");
+      assert.ok(!capturedTurns[1]!.text.includes("Follow repository rules strictly."), "incremental Turn 2 must NOT cold-resend leading system prompt");
+
+      // Step 3: Tool-less side request (`tools: []`) sharing metadata + history MUST take its own thread and NOT evict mainThreadId!
+      const sideReq = parseAnthropicMessagesRequest(
+        {
+          model: "quick-opus55",
+          max_tokens: 128,
+          stream: true,
+          metadata: meta,
+          system: "Follow repository rules strictly.",
+          messages: [
+            ...historyAfterT1,
+            { role: "assistant", content: "Reply #2 OK." },
+            { role: "user", content: "Generate a 3-word title for this chat." },
+          ],
+          tools: [],
+        },
+        {},
+      );
+      for await (const _ev of engine.executeTurnWithPool(sideReq, keyPool)) {
+        // drain
+      }
+      assert.notEqual(capturedTurns[2]!.threadId, mainThreadId, "tool-less side request must get its own isolated thread");
+
+      // Step 4: Turn 3 on main conversation + ToolSearch activates mcp__jira__create (defer_loading: false) -> STILL reuses mainThreadId AND refreshes schemas!
+      const t3Req = parseAnthropicMessagesRequest(
+        {
+          model: "quick-opus55",
+          max_tokens: 512,
+          stream: true,
+          metadata: meta,
+          system: "Follow repository rules strictly.",
+          messages: [
+            ...historyAfterT1,
+            { role: "assistant", content: "Reply #2 OK." },
+            { role: "system", content: "[Turn 3 notice: Jira MCP activated]" },
+            { role: "user", content: "Now create the Jira ticket." },
+          ],
+          tools: [toolRead, toolBash, toolMcpActive],
+        },
+        {},
+      );
+      for await (const _ev of engine.executeTurnWithPool(t3Req, keyPool)) {
+        // drain
+      }
+      assert.equal(capturedTurns[3]!.threadId, mainThreadId, "main conversation Turn 3 must STILL reuse mainThreadId after side request and ToolSearch activation");
+      assert.ok(capturedTurns[3]!.text.includes('"mcp__jira__create"'), "ToolSearch defer_loading flip must trigger full tool schema refresh on the warm thread");
+
+      // Step 4b: Turn 4 (normal warm continuation without spec refresh): sends ONLY Turn 4's new notice, NOT Turn 2/Turn 3 notices!
+      const t4Req = parseAnthropicMessagesRequest(
+        {
+          model: "quick-opus55",
+          max_tokens: 512,
+          stream: true,
+          metadata: meta,
+          system: "Follow repository rules strictly.",
+          messages: [
+            ...historyAfterT1,
+            { role: "assistant", content: "Reply #2 OK." },
+            { role: "system", content: "[Turn 3 notice: Jira MCP activated]" },
+            { role: "user", content: "Now create the Jira ticket." },
+            { role: "assistant", content: "Reply #4 OK." },
+            { role: "system", content: "[Turn 4 notice: all checks green]" },
+            { role: "user", content: "Ship final summary." },
+          ],
+          tools: [toolRead, toolBash, toolMcpActive],
+        },
+        {},
+      );
+      for await (const _ev of engine.executeTurnWithPool(t4Req, keyPool)) {}
+      assert.equal(capturedTurns[4]!.threadId, mainThreadId, "Turn 4 must stay incremental on mainThreadId");
+      assert.ok(capturedTurns[4]!.text.includes("[Turn 4 notice: all checks green]"), "Turn 4 must deliver Turn 4's new notice");
+      assert.ok(!capturedTurns[4]!.text.includes("[Turn 2 notice:") && !capturedTurns[4]!.text.includes("[Turn 3 notice:"), "normal incremental turn must NOT resend earlier turns' notices");
+
+      // Step 5: Under SANITIZE_CLIENT_SYSTEM_PROMPT=strip, per-turn notices are strictly stripped on incremental turns
+      keyPool.updateSettings({ sanitizeClientSystemPrompt: "strip" });
+      // New conversation with strip mode
+      const stripT1 = parseAnthropicMessagesRequest(
+        {
+          model: "quick-opus55",
+          max_tokens: 256,
+          stream: true,
+          metadata: { user_id: "strip_sess" },
+          system: "Strip me.",
+          messages: [{ role: "user", content: "Start strip test." }],
+          tools: [toolRead],
+        },
+        {},
+      );
+      for await (const _ev of engine.executeTurnWithPool(stripT1, keyPool)) {}
+      const stripThreadId = capturedTurns[5]!.threadId;
+      const stripT2 = parseAnthropicMessagesRequest(
+        {
+          model: "quick-opus55",
+          max_tokens: 256,
+          stream: true,
+          metadata: { user_id: "strip_sess" },
+          system: "Strip me.",
+          messages: [
+            { role: "user", content: "Start strip test." },
+            { role: "assistant", content: "Reply #6 OK." },
+            { role: "system", content: "SECRET_MID_NOTICE_MUST_BE_STRIPPED" },
+            { role: "user", content: "Continue strip test." },
+          ],
+          tools: [toolRead],
+        },
+        {},
+      );
+      for await (const _ev of engine.executeTurnWithPool(stripT2, keyPool)) {}
+      assert.equal(capturedTurns[6]!.threadId, stripThreadId, "strip mode Turn 2 must stay incremental");
+      assert.ok(!capturedTurns[6]!.text.includes("SECRET_MID_NOTICE_MUST_BE_STRIPPED"), "strip mode must never leak mid-conversation system notice on incremental turn");
+    } finally {
+      globalThis.fetch = prevFetch;
+      if (engine) await engine.disposeAll();
+      keyPool?.dispose();
+      await new Promise<void>((resolve) => wss.close(() => resolve()));
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
   });
 });
