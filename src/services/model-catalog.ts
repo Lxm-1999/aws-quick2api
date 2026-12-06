@@ -166,7 +166,8 @@ function matchKnownModel(
   let baseId = baseRaw;
 
   // Extract optional hyphenated effort suffix e.g. `claude-opus-5-5-high`, `quick-smart-low`, `quick-balanced-thinking`
-  if (!AWS_QUICK_MODELS.some((m) => m.id === baseId)) {
+  // Guard `gpt-max` / `gpt_max` so its `-max` model name token is never mis-stripped into `baseId = "gpt"`.
+  if (!AWS_QUICK_MODELS.some((m) => m.id === baseId) && !/\bgpt[-_ ]?max$/i.test(baseId)) {
     const hypMatch = /^(.+?)-(off|none|disabled|low|medium|mid|high|xhigh|max|thinking|think)$/i.exec(baseId);
     if (hypMatch) {
       const suf = hypMatch[2]!.toLowerCase();
