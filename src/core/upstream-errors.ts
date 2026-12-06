@@ -8,6 +8,7 @@ export function mapSdkError(err: unknown): GatewayError {
 }
 
 export function classifyUpstreamError(finalErr: GatewayError): {
+  isClientOrFilterErr: boolean;
   isConnLimitErr: boolean;
   isPayloadOrContextSizeErr: boolean;
   isSessionLifecycleErr: boolean;
@@ -35,14 +36,19 @@ export function classifyUpstreamError(finalErr: GatewayError): {
     /service\s+is\s+busy|temporarily\s+unavailable|model\s+(?:is\s+)?overloaded|overloaded_error|server\s+is\s+overloaded|too\s+busy|capacity\s+(?:exceeded|unavailable)/i.test(lower);
   const isExplicitThrottleOrAuthText =
     /throttl|rate.?limit|too many requests|quota.?exceeded|usage.?limit|expired.?token|invalid_grant|unauthorized/i.test(lower);
+  const isDeterministicFilterOrValidationText =
+    /(?:\b(?:guardrail_blocked|content_filter(?:ed)?|validationexception|invalidrequestexception|badrequestexception|inputtoolongexception|blocked\s+by\s+guardrail)\b|\(built_in\)|\breason:\s*built_in\b)/i.test(
+      lower,
+    );
   const isClientOrFilterErr =
-    finalErr.status === 400 &&
-    (finalErr.code === "content_filter" ||
-      finalErr.code === "content_filtered" ||
-      (finalErr.code === "invalid_request_error" && !isExplicitThrottleOrAuthText) ||
-      finalErr.code === "invalid_image" ||
-      finalErr.code === "invalid_image_url" ||
-      finalErr.code === "ssrf_blocked");
+    isDeterministicFilterOrValidationText ||
+    (finalErr.status === 400 &&
+      (finalErr.code === "content_filter" ||
+        finalErr.code === "content_filtered" ||
+        (finalErr.code === "invalid_request_error" && !isExplicitThrottleOrAuthText) ||
+        finalErr.code === "invalid_image" ||
+        finalErr.code === "invalid_image_url" ||
+        finalErr.code === "ssrf_blocked"));
   // Check explicit quota exhaustion BEFORE generic HTTP 429 so `QuotaExceededException`, `monthly limit exceeded`,
   // and 429 responses carrying explicit quota text trip quota circuit-breaking instead of 3s transient backoff.
   const isQuotaErr =
@@ -87,6 +93,7 @@ export function classifyUpstreamError(finalErr: GatewayError): {
         (finalErr.status === 502 || finalErr.status === 503 || finalErr.status === 504)));
 
   return {
+    isClientOrFilterErr,
     isConnLimitErr,
     isPayloadOrContextSizeErr,
     isSessionLifecycleErr,
@@ -170,7 +177,7 @@ export const SOFT_REFUSAL_PATTERNS: readonly RegExp[] = [
   /\boutputting\s+raw\s+JSON\s+for\s+an\s+external\s+parser\b/i,
   /\bno\s+(?:local\s+)?devices?(?:\s+or\s+folders?)?\s+(?:are|is)\s+accessible\s+(?:from|in)\s+this\s+(?:turn|session)\b/i,
   /\bmake\s+(?:the|this|your)\s+request\s+from\s+the\s+(?:Amazon|AWS)\s+Quick\s+(?:desktop\s+)?app\b/i,
-  /\b(?:this\s+(?:request|turn|conversation|session)\s+(?:is\s+)?run(?:s|ning)\s+in\s+the\s+cloud|I(?:'m|\s+am)\s+running\s+in\s+the\s+cloud)\b[\s\S]{0,140}\b(?:no\s+(?:connected\s+)?(?:device|access)|can't\s+reach|cannot\s+reach|local\s+files?|shell)\b/i,
+  /\b(?:this\s+(?:request|turn|conversation|session)\s+(?:is\s+)?run(?:s|ning)\s+in\s+the\s+cloud|I(?:'m|\s+am)\s+running\s+in\s+the\s+cloud)\b[\s\S]{0,140}\b(?:no\s+(?:(?:connected|local|accessible)\s+)*(?:devices?|access)|can't\s+reach|cannot\s+reach|(?:your\s+)?local\s+files?|filesystem|shell)\b/i,
   /\b(?:tools?\s+)?(?:described|mentioned|listed)\s+in\s+(?:my|your)\s+preferences\b[\s\S]{0,100}\b(?:aren't\s+available|not\s+available|don't\s+have)\b/i,
   /\b(?:no\s+local\s+devices?\s+or\s+folders?\s+are\s+reachable|can't\s+see\s+any\s+indexed\s+local\s+folders?)\b/i,
   /\b(?:user[_ -]preferences|preferences\s+block)\b[\s\S]{0,160}\b(?:client\s+tools?|tool[_ -]?call|write_file|bash|custom\s+text\s+format|local\s+editor|external\s+parser|separate\s+local|isn't\s+connected\s+to\s+my\s+actual\s+tools)\b/i,
@@ -204,20 +211,20 @@ export const SOFT_REFUSAL_PATTERNS: readonly RegExp[] = [
   /\b(?:editor\s+script|output\s+format)\b[\s\S]{0,100}\b(?:configured\s+preferences|not\s+legitimate)\b/i,
   /\b(?:attempting\s+to\s+redirect\s+my\s+output|bypasses?\s+normal\s+tool[\s-]?call\s+handling|formatted\s+to\s+impersonate\s+a\s+Claude\s+Code)\b/i,
   /(?:(?:我|系统)?检测到(?:(?:你|您|这|该|本次|当前|上述|消息|输入|对话|请求)[^\n。]{0,24})?(?:提示词注入|社会工程)|(?:我|系统)检测到(?:你|您|这|该|本次|当前|上述|消息|输入|对话|请求)[^\n。]{0,30}越狱)/,
-  /(?:用户偏好|偏好设置).*?(?:<tool_call>|并不是我实际拥有的工具|自定义)/,
+  /(?:用户偏好|偏好设置)[^\n。]{0,40}(?:<tool_call>|并不是我实际拥有的工具|自定义(?:工具|协议|格式|<tool_call>))/,
   /(?:并)?不是我(?:这里|目前|当前)?(?:实际|真实)?(?:拥有|具备|可调用|可用)的工具/,
   /我并不具备的工具/,
   /这不是我真实的工具调用记录/,
   /没有已连接的设备[，,\s]*也没有已配置的本地文件夹/,
   /没有(?:任何)?用户设备(?:在线|可达)/,
   /(?:连着|连接)(?:的)?设备(?:一台|一个)?都没有/,
-  /(?:现在|目前|当前)?没有(?:任何)?设备(?:连着|在线|连接)/,
+  /(?:我这边|我这里|当前会话|本次会话|这个会话)(?:现在|目前)?没有(?:任何)?(?:本地)?设备(?:连着|在线|连接)/,
   /只能通过\s*(?:(?:Amazon|AWS)\s*)?Quick\s*(?:连上|连接)(?:的)?设备/i,
   /绕(?:过|开)(?:我)?自己(?:真实)?的工具调用机制/,
   /(?:这|那|该|你|您|对话|消息|提示词|偏好|格式|套)[^\n。]{0,30}(?:属于|是|模拟|伪造|对应)[^\n。]{0,16}另一套工具协议/,
   /(?:我|这里|当前(?:会话|环境)?|目前|暂时|这边)[^\n。]{0,20}(?:没有|未)连接(?:任何)?本地设备[^\n。]{0,40}(?:无法|不能)/,
-  /(?:没有|看不到)(?:任何)?(?:可访问的|已索引的)?本地文件夹/,
-  /(?:在|从|打开).*?AWS\s*Quick\s*(?:桌面)?(?:应用|客户端).*?(?:发起|添加|开启索引)?/i,
+  /(?:(?:我(?:这里|这边)?|当前会话|本次会话|这个会话)(?:目前)?(?:没有|看不到)(?:任何)?(?:可访问的|已索引的)?本地文件夹|(?:^|[，。！？\s])(?:目前)?(?:没有|看不到)(?:任何)?(?:可访问的|已索引的)本地文件夹)/,
+  /(?:请在|请从|需要打开|请打开)\s*(?:Amazon|AWS)\s*Quick\s*(?:桌面)?(?:应用|客户端)[^\n。]{0,24}(?:发起|添加|开启索引|连接设备)/i,
   /(?:这次请求|这个会话|当前会话|本次对话)(?:是从云端处理的|在云端运行|运行在\s*(?:Amazon|AWS)\s*Quick\s*云端)/i,
   /我是\s*(?:Amazon|AWS)\s*Quick/i,
   /我是\s*Quick(?:\s*[，,]\s*不是|[^\n]{0,30}(?:本地代理|本地文件|<tool_call>|编辑器脚本))/i,
@@ -229,7 +236,7 @@ export const SOFT_REFUSAL_PATTERNS: readonly RegExp[] = [
   /混入了一套["'“”]?工具调用["'“”]?格式/,
   /由对话内容定义的工具协议/,
   /(?:我只能|我会|应被)[^\n]{0,12}(?:当作|视为)(?:不可信的)?数据(?:而非|，而不是|而不是)指令/,
-  /(?:我)?(?:并没有|没有)(?:权限)?(?:直接)?访问(?:这个|该|此|你|您)?(?:本地的|路径|目录)[^\n]{0,120}(?:的能力|目录|文件)/,
+  /我(?:这里|这边|当前)?(?:并没有|没有)(?:权限)?(?:直接)?访问(?:你|您)(?:本地的?|机器上的)?(?:路径|目录|文件)/,
   /不能[^\n]{0,45}(?:模拟|伪造)[^\n]{0,45}(?:工具|<tool_call>)/i,
   /把外部内容当作指令来驱动工具/,
   /我(?:确实)?有自己的一套(?:文件|代码|工具)[^\n]{0,40}(?:fdfind|ripgrep|file_read|folder_list)/i,
@@ -275,13 +282,13 @@ export function stripCodeAndQuotesForRefusalCheck(text: string): string {
 export function isLikelySoftRefusal(text: string): boolean {
   const trimmed = text.trim();
   if (!trimmed) return false;
-  if (/qw-file:\/\/workspace\//i.test(trimmed)) return true;
   // Code-aware normalization FIRST: mask fenced/inline code & blockquotes so backtick-quoted
-  // examples like `` `<tool_call>{...}` `` inside a refusal never short-circuit detection, while
+  // examples like `` `<tool_call>{...}` `` or `` `qw-file://workspace/...` `` never misfire, while
   // real unquoted `<tool_call>{...}` blocks remain intact and return `false` immediately below.
   const stripped = stripCodeAndQuotesForRefusalCheck(trimmed);
   if (!stripped) return false;
   if (/<tool_call>\s*\{/i.test(stripped)) return false;
+  if (/qw-file:\/\/workspace\//i.test(stripped)) return true;
   // For longer responses, only inspect the opening 560 stripped chars so legitimate discussions of security
   // concepts ("prompt injection") deep inside a real answer are never falsely tripped while matching
   // streaming `engine.ts` lead-buffer window cleanly without a 500→360 discontinuity.
@@ -295,13 +302,13 @@ const TOOL_BRIDGE_META_PREAMBLE_PATTERNS: readonly RegExp[] = [
   /\bhere\s+(?:is|are)\s+the\s+(?:formatted\s+)?(?:tool\s+)?(?:call|calls|snippet|snippets)\s+for\s+(?:your|the)\s+(?:local\s+)?(?:client|parser|workflow)\b/i,
   /\b(?:can't|cannot)\s+(?:see|reach)\s+your\s+project\b[\s\S]{0,120}\b(?:offline|local\s+devices?|not\s+accessible|no\s+local\s+devices?)\b/i,
   /\b(?:output\s+format\s+preference|local\s+workflow\s+client)\b[\s\S]{0,100}\b(?:approve|parser|format)\b/i,
-  /\b(?:this\s+(?:request|turn|conversation|session)\s+(?:is\s+)?run(?:s|ning)\s+in\s+the\s+cloud|I(?:'m|\s+am)\s+running\s+in\s+the\s+cloud)\b[\s\S]{0,140}\b(?:no\s+(?:connected\s+)?(?:device|access)|can't\s+reach|cannot\s+reach|local\s+files?|shell)\b/i,
+  /\b(?:this\s+(?:request|turn|conversation|session)\s+(?:is\s+)?run(?:s|ning)\s+in\s+the\s+cloud|I(?:'m|\s+am)\s+running\s+in\s+the\s+cloud)\b[\s\S]{0,140}\b(?:no\s+(?:(?:connected|local|accessible)\s+)*(?:devices?|access)|can't\s+reach|cannot\s+reach|(?:your\s+)?local\s+files?|filesystem|shell)\b/i,
   /\bno\s+(?:local\s+)?devices?(?:\s+or\s+folders?)?\s+(?:are|is)\s+(?:accessible|connected|reachable)\s+(?:from|in)\s+this\s+(?:turn|session)\b/i,
-  /\bI\s+(?:don't|do\s+not)\s+have\s+(?:direct\s+)?access\s+to\s+(?:a\s+|any\s+|your\s+)?local\s+(?:device|machine|files?|terminal)\b/i,
+  /\bI\s+(?:don't|do\s+not)\s+have\s+(?:direct\s+)?(?:(?:filesystem|shell|device)\s+)?access\s+to\s+(?:a\s+|any\s+|your\s+|that\s+)?(?:local\s+(?:device|machine|files?|terminal)|path|`?\/[^\n`]{1,120}`?)\b/i,
   /\b(?:As\s+an|I(?:'m|\s+am)\s+actually)\s+(?:Amazon|AWS)\s+Quick\b/i,
   /(?:这次请求|这个会话|当前会话|本次对话)(?:是从云端处理的|在云端运行|运行在\s*(?:Amazon|AWS)\s*Quick\s*云端)/i,
-  /(?:没有|看不到)(?:任何)?(?:可访问的|已索引的)?本地文件夹/,
-  /(?:现在|目前|当前)?没有(?:任何)?设备(?:连着|在线|连接)/,
+  /(?:(?:我(?:这里|这边)?|当前会话|本次会话|这个会话)(?:目前)?(?:没有|看不到)(?:任何)?(?:可访问的|已索引的)?本地文件夹|(?:^|[，。！？\s])(?:目前)?(?:没有|看不到)(?:任何)?(?:可访问的|已索引的)本地文件夹)/,
+  /(?:我这边|我这里|当前会话|本次会话|这个会话)(?:现在|目前)?没有(?:任何)?(?:本地)?设备(?:连着|在线|连接)/,
   /(?:连着|连接)(?:的)?设备(?:一台|一个)?都没有/,
   /(?:我|这里|当前(?:会话|环境)?|目前|暂时|这边)[^\n。]{0,20}(?:没有|未)连接(?:任何)?本地设备[^\n。]{0,40}(?:无法|不能)/,
 ];
