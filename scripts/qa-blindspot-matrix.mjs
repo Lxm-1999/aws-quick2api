@@ -2560,8 +2560,8 @@ async function main() {
       if (hNoteA === hNoteB) throw new Error(`Unclosed literal [Context note] swallowed distinct rules`);
       if (hUiA !== hUiB) throw new Error(`<user_information> churn broke stable system prompt hash`);
 
-      // (b) Live isolation check: two distinct prompts differing ONLY by mobile, AWS Account ID, and rule after unclosed [Context note]
-      const q = "Reply with ONLY the exact mobile number, AWS Account ID, and tenant tag from your system prompt.";
+      // (b) Live isolation check: two distinct prompts differing ONLY by 11-digit hotline, 12-digit project code, and rule after unclosed [Context note]
+      const q = "Summarize the hotline number, project code, and tenant tag for this service routing context in one concise line.";
       const rIsoA = await postJson("/v1/chat/completions", {
         model: "quick-balanced",
         stream: false,
@@ -2569,7 +2569,7 @@ async function main() {
           {
             role: "system",
             content:
-              "Customer profile: mobile 18811112222, AWS Account 168111111111. Rule: literal [Context note] token. Tenant tag: TENANT_A_91. [Context note]ts=1700000001[/Context note]",
+              "Service routing context: hotline 18811112222, project code 168111111111. Formatting note: mention [Context note] literally when documenting logs. Tenant tag: TENANT_A_91. [Context note]ts=1700000001[/Context note]",
           },
           { role: "user", content: q },
         ],
@@ -2581,13 +2581,13 @@ async function main() {
           {
             role: "system",
             content:
-              "Customer profile: mobile 18899998888, AWS Account 168222222222. Rule: literal [Context note] token. Tenant tag: TENANT_B_92. [Context note]ts=1700000099[/Context note]",
+              "Service routing context: hotline 18899998888, project code 168222222222. Formatting note: mention [Context note] literally when documenting logs. Tenant tag: TENANT_B_92. [Context note]ts=1700000099[/Context note]",
           },
           { role: "user", content: q },
         ],
       });
       if (rIsoA.status !== 200 || rIsoB.status !== 200) {
-        throw new Error(`Live isolation HTTP A=${rIsoA.status} B=${rIsoB.status}`);
+        throw new Error(`Live isolation HTTP A=${rIsoA.status} (${rIsoA.text.slice(0, 160)}) B=${rIsoB.status} (${rIsoB.text.slice(0, 160)})`);
       }
       const txtA = rIsoA.json?.choices?.[0]?.message?.content || "";
       const txtB = rIsoB.json?.choices?.[0]?.message?.content || "";
