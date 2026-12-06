@@ -610,7 +610,7 @@ export function parseAnthropicMessagesRequest(
   const conversationKey = deriveConversationAffinityKey({
     headers,
     rawBody,
-    systemPrompt: systemPromptStable || systemPrompt,
+    systemPrompt: sawNonSystemTurn ? systemPromptStable : (systemPromptStable || systemPrompt),
     firstUserText: extractFirstUserTurnText(items)
   });
 

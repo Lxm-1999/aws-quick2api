@@ -19,6 +19,9 @@ import type {
 } from "./execution-lanes.js";
 import { buildWarmTaskToolIndexReminder } from "./tool-bridge.js";
 import { isLikelySoftRefusal, stripCodeAndQuotesForRefusalCheck } from "./upstream-errors.js";
+import { normalizeSystemPromptForHash } from "../utils/hash.js";
+
+export { normalizeSystemPromptForHash };
 
 /**
  * Task-lane thread derivation (`quick-opus55` over the existing WebSocket transport).
@@ -560,20 +563,6 @@ export class TaskLaneRegistry {
       overflow -= 1;
     }
   }
-}
-
-/**
- * Strips volatile wall-clock dates/times/timestamps before hashing `systemPrompt` so clients
- * (Witan, Cline, Roo, Cherry Studio, Claude Code) that inject current time into their system
- * prompt still keep a stable `systemPromptHash` for warm incremental reuse across minutes,
- * while semantically distinct system prompts remain strictly isolated.
- */
-export function normalizeSystemPromptForHash(raw: string): string {
-  return raw
-    .replace(/\b20\d{2}[-/.]\d{1,2}[-/.]\d{1,2}\b/g, "<DATE>")
-    .replace(/\b\d{1,2}:\d{2}(?::\d{2}(?:\.\d+)?)?\b/g, "<TIME>")
-    .replace(/\b(?:UTC|GMT)[+-]\d{1,2}(?::?\d{2})?\b/gi, "<TZ>")
-    .replace(/\b1[6-9]\d{8,11}\b/g, "<TS>");
 }
 
 function buildToolSignature(tools: readonly { name: string; deferLoading?: boolean }[]): string {

@@ -341,7 +341,7 @@ export async function buildPromptAndAttachmentsForTurn(
         )
         : await resolveNormalizedFiles(sourceFiles, turn.signal);
       if (preResolvedOAuthFiles.length > 0) {
-        predictableFileBanner = `[Attached file(s) in workspace: ${preResolvedOAuthFiles.map((f) => `\`${f.filename}\``).join(", ")}. Read the attached file(s) to answer the user's request.]`;
+        predictableFileBanner = `[Attached file(s) included with this message: ${preResolvedOAuthFiles.map((f) => `\`${f.filename}\``).join(", ")} (attached directly to this turn, not a path on the user's local machine). Read the attached file(s) directly to answer the user's request.]`;
       }
       promptPredictable = true;
     }

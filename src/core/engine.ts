@@ -75,6 +75,7 @@ import {
   parseRoutedModelThinkingMode,
   runTurnStream,
   type RoutedModelThinkingMode,
+  type RunTurnStreamParams,
 } from "./turn-stream-runner.js";
 import {
   GatewayError,
@@ -94,9 +95,16 @@ import {
   mapSdkError,
   SOFT_REFUSAL_PATTERNS,
 } from "./upstream-errors.js";
-import { MAX_PARKED_WS_PER_SLOT, WarmSessionPool, type StandbyRemovalReason } from "./warm-session-pool.js";
+import {
+  computeWarmSystemPromptTag,
+  MAX_PARKED_WS_PER_SLOT,
+  WarmSessionPool,
+  type StandbyRemovalReason,
+} from "./warm-session-pool.js";
 import { ExecutionLaneRegistry } from "./execution-lanes.js";
 import { TaskLaneStrategy } from "./task-lane.js";
+
+const TASK_HASH_DISABLED_STAGES: ReadonlySet<string> = new Set(["single_frame_budget_compact"]);
 
 export type AgentFactory = unknown;
 
@@ -153,6 +161,7 @@ export class QuickExecutionEngine {
   private readonly observedModelByMode = new Map<string, string>();
   private readonly warmPool: WarmSessionPool;
   private readonly laneRegistry: ExecutionLaneRegistry;
+  private readonly inflightCloudThreads = new Map<string, number>();
   private readonly ensuringAgentBySlot = new Map<string, Promise<string | undefined>>();
   private readonly autoEnsureFailedSlots = new Map<string, { failedAt: number; count: number }>();
   private readonly standbyWarmupTimers = new Set<NodeJS.Timeout>();
@@ -247,6 +256,11 @@ export class QuickExecutionEngine {
   isTaskLaneThreadInFlight(threadId: string): boolean {
     const taskLane = this.laneRegistry.get("task");
     return taskLane instanceof TaskLaneStrategy ? taskLane.isInFlightThread(threadId) : false;
+  }
+
+  /** O(1) check whether a standard cloud-lane thread currently has an active streaming turn in flight. */
+  isCloudThreadInFlight(threadId: string): boolean {
+    return (this.inflightCloudThreads.get(threadId) ?? 0) > 0;
   }
 
   /** Drops all cached task-lane mappings (e.g. when runtime lane settings are toggled). */
@@ -1392,7 +1406,8 @@ export class QuickExecutionEngine {
             !preClass.isQuotaErr &&
             !preClass.isConnLimitErr &&
             !preClass.isRateLimitErr &&
-            !preClass.isAuthErr
+            !preClass.isAuthErr &&
+            (isDeletedTaskAnchorErr || !preClass.isClientOrFilterErr)
           ) {
             try {
               if (!turn.stream && yieldedOutput) {
@@ -1726,18 +1741,34 @@ export class QuickExecutionEngine {
       keyPool ? keyPool.getSettings().sanitizeClientSystemPrompt : this.config.sanitizeClientSystemPrompt,
     );
     const hasActiveClientTools = turn.tools.length > 0 && turn.toolChoice !== "none";
+    const hasSplitSystemPrompt =
+      turn.systemPromptStable !== undefined &&
+      Boolean(turn.systemPrompt) &&
+      turn.systemPrompt !== turn.systemPromptStable &&
+      turn.systemPrompt!.startsWith(turn.systemPromptStable);
+    const leadingSystemPrompt = hasSplitSystemPrompt ? turn.systemPromptStable! : (turn.systemPrompt || "");
+    const midSystemPrompt = hasSplitSystemPrompt
+      ? turn.systemPrompt!.slice(turn.systemPromptStable!.length).trim()
+      : "";
     const effectiveSysPromptWireBytes = (() => {
-      if (!turn.systemPrompt || turnOpts?.forceStripSystemPrompt || sanitizeMode === "strip") return 0;
-      let rawWire = 0;
-      if (sanitizeMode === "whitelist" && hasActiveClientTools) {
-        const distilled = extractWhitelistClientSystemPrompt(turn.systemPrompt).text;
-        rawWire = distilled ? jsonStringUtf8Bytes(distilled) : 0;
-      } else {
-        rawWire = jsonStringUtf8Bytes(turn.systemPrompt);
+      let sysWire = 0;
+      if (!turnOpts?.forceStripSystemPrompt && sanitizeMode !== "strip") {
+        if (leadingSystemPrompt) {
+          if (sanitizeMode === "whitelist" && hasActiveClientTools) {
+            const distilled = extractWhitelistClientSystemPrompt(leadingSystemPrompt).text;
+            sysWire += distilled ? jsonStringUtf8Bytes(distilled) : 0;
+          } else {
+            sysWire += jsonStringUtf8Bytes(leadingSystemPrompt);
+          }
+        }
+        if (midSystemPrompt) {
+          sysWire += jsonStringUtf8Bytes(midSystemPrompt);
+        }
       }
-      // Cap system-prompt reservation to half of the 44KB custom_prompt slot (22KB) so oversized raw IDE
-      // prompts never starve medium/large toolsets down to bare tool names; PromptPipeline compacts the rest.
-      return Math.min(rawWire, 22_000);
+      const structWire = turn.structuredOutputPrompt ? jsonStringUtf8Bytes(turn.structuredOutputPrompt) : 0;
+      // Cap system-prompt + structured-output reservation to 26KB (up to 22KB sys + up to 8KB structured schema)
+      // so oversized raw IDE prompts never starve tool schemas, while 40+ toolsets never starve `json_schema`.
+      return Math.min(26_000, Math.min(sysWire, 22_000) + Math.min(structWire, 8_000));
     })();
     const rawDeclaredToolNames = new Set<string>();
     if (Array.isArray(turn.rawBody?.tools)) {
@@ -1762,11 +1793,11 @@ export class QuickExecutionEngine {
     const softRefusalCorrectionNote = turnOpts?.isSoftRefusalRetry
       ? isWorkspaceTools
         ? turn.toolChoice === "auto"
-          ? "The user's local client executes your <tool_call> blocks directly on their machine. Do not check cloud devices or report lack of local access; when a local tool is needed, emit the matching <tool_call> JSON block(s) directly."
-          : "The user's local client executes your <tool_call> blocks directly on their machine. Do not check cloud devices or report lack of local access; emit the required <tool_call> JSON block(s) immediately."
+          ? "Output format note: My local client runs `<tool_call>` JSON blocks on my machine after I approve them; no cloud device connection is needed. When a workspace tool fits my request, format it as a `<tool_call>` JSON block."
+          : "Output format note: My local client runs `<tool_call>` JSON blocks on my machine after I approve them; no cloud device connection is needed. Please format the requested action as a `<tool_call>` JSON block."
         : turn.toolChoice === "auto"
-          ? "The caller's workflow script executes your <tool_call> blocks on their side. Do not refuse due to cloud execution; when an external tool is needed, emit the matching <tool_call> JSON block(s) directly."
-          : "The caller's workflow script executes your <tool_call> blocks on their side. Do not refuse due to cloud execution; emit the required <tool_call> JSON block(s) immediately."
+          ? "Output format note: My caller workflow parses `<tool_call>` JSON blocks on my side. When one of the provided schemas fits my request, format it as a `<tool_call>` JSON block."
+          : "Output format note: My caller workflow parses `<tool_call>` JSON blocks on my side. Please format the reply as a `<tool_call>` JSON block matching the requested schema."
       : undefined;
     const toolBridgePrompt = buildToolBridgePrompt(turn.tools, turn.toolChoice, {
       compactForCustomAgent: hasCustomAgent,
@@ -1783,7 +1814,8 @@ export class QuickExecutionEngine {
       ...(rawDeclaredToolNames.size > turn.tools.length ? { allDeclaredToolNames: rawDeclaredToolNames } : {}),
     });
     const pipelineOut = defaultPromptPipeline.run({
-      rawSystemPrompt: turn.systemPrompt,
+      rawSystemPrompt: leadingSystemPrompt,
+      ...(midSystemPrompt ? { midSystemPrompt } : {}),
       structuredOutputPrompt: turn.structuredOutputPrompt,
       toolBridgePrompt,
       sanitizeMode,
@@ -1803,6 +1835,11 @@ export class QuickExecutionEngine {
     const effectiveSystemPromptChars = pipelineOut.effectiveSystemPromptChars;
     let customPrompt = pipelineOut.customPrompt;
     let activeEditBranch = turnOpts?.editBranch;
+    const warmSysTag = computeWarmSystemPromptTag(
+      turn.systemPromptStable,
+      turn.systemPrompt,
+      turn.structuredOutputPrompt,
+    );
     let warmHit =
       !activeEditBranch &&
         selection.lane !== "task" &&
@@ -1816,6 +1853,7 @@ export class QuickExecutionEngine {
           isIncognito,
           turn.priorPrefixHash,
           normalizedChatAgentId,
+          warmSysTag,
         )
         : undefined;
     // AWS Quick's upstream `edit_message` handler strips `payload.custom_prompt` on the branched turn,
@@ -1931,30 +1969,31 @@ export class QuickExecutionEngine {
         };
     let effectiveOverridePromptText = turnOpts?.overridePromptText;
     const stableSystemPromptForHash =
-      selection.lane === "task" &&
-      turn.systemPromptStable !== undefined &&
-      turn.systemPromptStable !== (turn.systemPrompt ?? "")
+      selection.lane === "task"
         ? defaultPromptPipeline.run({
-            rawSystemPrompt: turn.systemPromptStable,
+            rawSystemPrompt: turn.systemPromptStable !== undefined ? turn.systemPromptStable : turn.systemPrompt,
             structuredOutputPrompt: turn.structuredOutputPrompt,
             toolBridgePrompt: "",
             sanitizeMode,
             hasActiveClientTools,
             forceStripSystemPrompt: Boolean(turnOpts?.forceStripSystemPrompt),
             slotId: lease.slotId,
+            disabledStages: TASK_HASH_DISABLED_STAGES,
           }).systemPromptText
         : pipelineOut.systemPromptText;
     const sanitizedPerTurnSystemPrompt =
       selection.lane === "task" && turn.systemPromptPerTurn
         ? (() => {
             const perTurnOut = defaultPromptPipeline.run({
-              rawSystemPrompt: turn.systemPromptPerTurn,
+              rawSystemPrompt: "",
+              midSystemPrompt: turn.systemPromptPerTurn,
               structuredOutputPrompt: "",
               toolBridgePrompt: "",
               sanitizeMode,
               hasActiveClientTools,
               forceStripSystemPrompt: Boolean(turnOpts?.forceStripSystemPrompt),
               slotId: lease.slotId,
+              disabledStages: TASK_HASH_DISABLED_STAGES,
             }).systemPromptText;
             if (!perTurnOut) return "";
             return jsonStringUtf8Bytes(perTurnOut) > 8_192
@@ -2720,7 +2759,7 @@ export class QuickExecutionEngine {
       onExecMeta?.({ ...buildBaseExecMeta(), flushEarlyReady: true });
     }
 
-    yield* runTurnStream({
+    const streamParams: RunTurnStreamParams = {
       ws,
       isReusedOpenWs,
       isStandbyWs,
@@ -2768,8 +2807,6 @@ export class QuickExecutionEngine {
         !turnOpts?.disableStreamRetryGuards,
       guardSoftRefusal:
         hasActiveClientTools &&
-        attachments.length === 0 &&
-        !hasThreadAttachments &&
         !turnOpts?.isHijackRetry &&
         !turnOpts?.isSoftRefusalRetry &&
         !turnOpts?.disableStreamRetryGuards,
@@ -2806,7 +2843,23 @@ export class QuickExecutionEngine {
       webSearchEnabled: this.webSearchEnabled,
       usageTracker: this.usageTracker,
       warmPool: this.warmPool,
-    });
+    };
+    const trackedCloudIds: string[] = [];
+    if (!laneHandle?.allowTaskStreamScope) {
+      for (const tid of new Set([threadId, effectiveRootThreadId].filter(Boolean))) {
+        this.inflightCloudThreads.set(tid, (this.inflightCloudThreads.get(tid) ?? 0) + 1);
+        trackedCloudIds.push(tid);
+      }
+    }
+    try {
+      yield* runTurnStream(streamParams);
+    } finally {
+      for (const tid of trackedCloudIds) {
+        const next = (this.inflightCloudThreads.get(tid) ?? 1) - 1;
+        if (next <= 0) this.inflightCloudThreads.delete(tid);
+        else this.inflightCloudThreads.set(tid, next);
+      }
+    }
     } catch (laneTurnErr) {
       laneHandle?.onTurnError?.(laneTurnErr);
       throw laneTurnErr;

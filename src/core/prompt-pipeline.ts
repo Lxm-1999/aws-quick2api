@@ -46,8 +46,14 @@ function compactStructuredOutputPromptToBudget(structRule: string, maxBytes: num
   if (!structRule || maxBytes <= 0) return "";
   if (jsonStringUtf8Bytes(structRule) <= maxBytes) return structRule;
 
+  // Separate any trailing `Tool coexistence rule: ...` directive so schema truncation never chops it off.
+  const coexistMarker = "\nTool coexistence rule:";
+  const coexistIdx = structRule.lastIndexOf(coexistMarker);
+  const coexistTail = coexistIdx !== -1 ? structRule.slice(coexistIdx) : "";
+  const baseStruct = coexistIdx !== -1 ? structRule.slice(0, coexistIdx) : structRule;
+
   // Step 1: Minify any embedded pretty-printed JSON schema object and strip redundant indentation/blank lines.
-  let minified = structRule;
+  let minified = baseStruct;
   const firstBrace = minified.indexOf("{");
   const lastBrace = minified.lastIndexOf("}");
   if (firstBrace !== -1 && lastBrace > firstBrace) {
@@ -66,15 +72,16 @@ function compactStructuredOutputPromptToBudget(structRule: string, maxBytes: num
     .replace(/\n{3,}/g, "\n\n")
     .trim();
 
-  if (jsonStringUtf8Bytes(minified) <= maxBytes) return minified;
+  const minifiedFull = `${minified}${coexistTail}`;
+  if (jsonStringUtf8Bytes(minifiedFull) <= maxBytes) return minifiedFull;
 
-  // Step 2: Still above budget — truncate safely while preserving a clear JSON-output directive.
+  // Step 2: Still above budget — truncate safely while preserving a clear JSON-output directive + coexistence rule.
   const suffix =
-    "\n[... JSON schema truncated to fit single-frame budget; output a single strictly valid JSON value matching the fields above ...]";
+    `\n[... JSON schema truncated to fit single-frame budget; output a single strictly valid JSON value matching the fields above ...]${coexistTail}`;
   const suffixBytes = jsonStringUtf8Bytes(suffix);
   const headBudget = maxBytes - suffixBytes - 32;
   if (headBudget <= 64) {
-    const fallbackNote = "Output ONLY a single strictly valid JSON value matching the requested schema.";
+    const fallbackNote = `Output ONLY a single strictly valid JSON value matching the requested schema.${coexistTail}`;
     return jsonStringUtf8Bytes(fallbackNote) <= maxBytes ? fallbackNote : fallbackNote.slice(0, Math.max(0, maxBytes));
   }
 
@@ -212,6 +219,8 @@ export class PromptPipeline {
 
   run(input: {
     rawSystemPrompt?: string;
+    /** Optional mid-conversation `system`/`developer`/`compaction` notices preserved across `whitelist` IDE wrapper distillation. */
+    midSystemPrompt?: string;
     structuredOutputPrompt?: string;
     toolBridgePrompt?: string;
     sanitizeMode: SanitizeClientSystemPromptMode;
@@ -278,6 +287,7 @@ export class PromptPipeline {
     }
 
     const rawSys = input.rawSystemPrompt?.trim() || "";
+    const rawMidSys = input.midSystemPrompt?.trim() || "";
     const ctx: PromptPipelineContext = {
       rawSystemPrompt: rawSys,
       structuredOutputPrompt: structRule,
@@ -290,8 +300,32 @@ export class PromptPipeline {
       appliedStages: [],
     };
 
-    if (ctx.sysText || ctx.structuredOutputPrompt || ctx.toolBridgePrompt) {
+    if (ctx.sysText || rawMidSys || ctx.structuredOutputPrompt || ctx.toolBridgePrompt) {
+      let midAppended = false;
+      const appendSanitizedMidIfNeeded = () => {
+        if (midAppended || !rawMidSys) return;
+        midAppended = true;
+        let cleanMid = stripHighRiskClientHeaders(rawMidSys);
+        if (input.sanitizeMode === "true" || input.hasActiveClientTools) {
+          const midStrategy = this.strategyRegistry.resolve(input.sanitizeMode === "true" ? "true" : "false");
+          cleanMid = midStrategy.transform({
+            sysText: cleanMid,
+            rawSystemPrompt: rawMidSys,
+            hasTools: input.hasActiveClientTools,
+          }).sysText;
+        } else {
+          cleanMid = normalizeSystemReminderTagsForUpstream(cleanMid);
+        }
+        cleanMid = cleanMid.trim();
+        if (cleanMid) {
+          ctx.sysText = ctx.sysText ? `${ctx.sysText}\n\n${cleanMid}` : cleanMid;
+        }
+      };
+
       for (const stage of this.stages) {
+        if (stage.phase === "budget") {
+          appendSanitizedMidIfNeeded();
+        }
         if (input.disabledStages?.has(stage.name)) continue;
         if (!stage.enabled(ctx)) continue;
         const beforeSys = ctx.sysText;
@@ -301,6 +335,7 @@ export class PromptPipeline {
           ctx.appliedStages.push(stage.name);
         }
       }
+      appendSanitizedMidIfNeeded();
     }
 
     const sysOnlyParts: string[] = [];

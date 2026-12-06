@@ -43,7 +43,7 @@ import {
   isPseudo200UsageLimitText,
   mapSdkError,
 } from "./upstream-errors.js";
-import type { WarmSessionPool } from "./warm-session-pool.js";
+import { computeWarmSystemPromptTag, type WarmSessionPool } from "./warm-session-pool.js";
 
 export { parseRoutedModelThinkingMode, type RoutedModelThinkingMode };
 
@@ -687,6 +687,18 @@ export async function* runTurnStream(
         }
         return flushSoftRefusalGuardBuffer();
       }
+      // Fast TTFT release for clean structured prose/code replies that contain zero refusal/cloud/device/meta cues:
+      // once >=160 chars end at a line break (or open a fenced code block) with no suspect keywords, stream immediately.
+      if (
+        softRefusalGuardBuf.length >= 160 &&
+        (softRefusalGuardBuf.endsWith("\n") || /```/.test(softRefusalGuardBuf)) &&
+        !isLikelySoftRefusal(softRefusalGuardBuf) &&
+        !/\b(?:cloud|devices?|quick|cannot|can't|won't|unable|sorry|access|session|turn|inject|untrusted|tool_call|preferences|harness|impersonat|pretend|reach|local)\b|无法|不能|抱歉|设备|云端|会话|工具|权限|注入|偏好|连接|本地/i.test(
+          softRefusalGuardBuf,
+        )
+      ) {
+        return flushSoftRefusalGuardBuffer();
+      }
       return false;
     }
     flushPendingRoutedThinking();
@@ -1047,6 +1059,11 @@ export async function* runTurnStream(
           // conversation already spans >= 2 completed prior assistant turns.
           const hasExplicitSessionKey = Boolean(turn.conversationKey) && !/(?:^|:)anc_/.test(turn.conversationKey!);
           const allowEditKey = hasExplicitSessionKey || (turn.priorAssistantTurns ?? 0) >= 2;
+          const systemPromptTag = computeWarmSystemPromptTag(
+            turn.systemPromptStable,
+            turn.systemPrompt,
+            turn.structuredOutputPrompt,
+          );
           parkedForReuse = warmPool.park({
             scope: turn.scope,
             conversationKey: turn.conversationKey,
@@ -1054,6 +1071,7 @@ export async function* runTurnStream(
             isIncognito,
             ...(chatAgentId ? { chatAgentId } : {}),
             ...(warmGeneration !== undefined ? { expectedGeneration: warmGeneration } : {}),
+            systemPromptTag,
             prefixHashes: nextHashes,
             ...(totalChunks === 1 && lastSentMessageId && turn.priorPrefixHash && !isInternalHelperCall && allowEditKey
               ? { editPrefixHash: turn.priorPrefixHash, lastUserMessageId: lastSentMessageId }
@@ -1762,7 +1780,8 @@ export async function* runTurnStream(
       } else if (evType === "error" || evType === "guardrail_blocked") {
         clearAllStreamTimers();
         ended = true;
-        const errCode = String(payload.error_code || "");
+        const errCode = String(payload.error_code || payload.code || "");
+        const errReason = typeof payload.reason === "string" ? payload.reason.trim() : "";
         const errText =
           typeof payload.error === "string" && payload.error.trim()
             ? payload.error
@@ -1770,11 +1789,26 @@ export async function* runTurnStream(
               ? payload.message
               : "";
         let gatewayErr: GatewayError;
-        if (evType === "guardrail_blocked" || errCode === "content_filtered") {
+        const isFilterErrFrame =
+          evType === "guardrail_blocked" ||
+          /^(?:content_filter(?:ed)?|guardrail(?:_blocked)?|built_in)$/i.test(errCode) ||
+          /^built_in$/i.test(errReason) ||
+          /(?:\b(?:guardrail_blocked|content_filter(?:ed)?|blocked\s+by\s+guardrail)\b|\(built_in\)|\breason:\s*built_in\b)/i.test(
+            errText,
+          );
+        const isValidationErrFrame =
+          !isFilterErrFrame &&
+          (/^(?:ValidationException|InvalidRequest(?:Exception)?|BadRequest(?:Exception)?|InputTooLong(?:Exception)?)$/i.test(
+            errCode,
+          ) ||
+            /\b(?:ValidationException|InvalidRequestException|BadRequestException|InputTooLongException|InvalidParameterValue)\b/i.test(
+              errText,
+            ));
+        if (isFilterErrFrame) {
           contentFilterPrefixBuf = "";
           pendingRoutedThinking = null;
           const rawDetail = [
-            errCode && errCode !== "content_filtered" ? errCode : "",
+            errCode && errCode !== "content_filtered" && errCode !== "content_filter" ? errCode : "",
             typeof payload.reason === "string" ? payload.reason.trim() : "",
             errText.trim(),
           ]
@@ -1782,6 +1816,12 @@ export async function* runTurnStream(
             .join(" | ")
             .slice(0, 180);
           gatewayErr = buildContentFilterError(rawDetail);
+        } else if (isValidationErrFrame) {
+          gatewayErr = new GatewayError(
+            `AWS Quick validation error${errCode ? ` (${errCode})` : ""}: ${errText || evType}`,
+            400,
+            "invalid_request_error",
+          );
         } else if (selection.agentMode === "advanced" && payload.turn_fatal === true) {
           gatewayErr = new GatewayError(
             "AWS Quick Advanced mode is not enabled on this account. Free-tier accounts should use quick-smart(Opus) or disable quick-advanced in Models.",
