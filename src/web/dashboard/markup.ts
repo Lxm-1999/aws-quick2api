@@ -591,7 +591,7 @@ export const DASHBOARD_MARKUP = `
             <div class="setting-row">
               <div class="setting-info">
                 <h3>Opus 5.5 任务通道 (<code>quick-opus55</code>) <code class="env-chip" title="对应 .env 配置项">TASK_LANE_ENABLED</code></h3>
-                <p>默认关闭。开启后可使用 <code>quick-opus55</code>（自带轻度思考，支持按需调高档位）；关闭后立即隐藏并拦截调用。</p>
+                <p>默认关闭。开启后可使用 <code>quick-opus55</code>（默认关闭思考，支持按需调高档位）；关闭后立即隐藏并拦截调用。</p>
               </div>
               <label class="switch"><input type="checkbox" id="cfgTaskLaneEnabled" aria-label="Opus 5.5 任务通道" /><span class="slider"></span></label>
             </div>
@@ -901,8 +901,8 @@ export const DASHBOARD_MARKUP = `
         <div>
           <label class="field-lbl" for="syncAgentModeSelect">同步方式</label>
           <select id="syncAgentModeSelect" style="width:100%;">
-            <option value="create">新增云端智能体（推荐 · 不覆盖已有个人智能体）</option>
-            <option value="upgrade">优先原地升级同名 / 旧版 Bridge（无则新增）</option>
+            <option value="upgrade">优先原地升级同名 / 旧版 Bridge（推荐 · 无则新增，不产生重复副本）</option>
+            <option value="create">强制新增云端智能体（不覆盖已有个人智能体）</option>
           </select>
         </div>
         <label style="display:flex;align-items:flex-start;gap:8px;cursor:pointer;font-size:12.5px;line-height:1.45;padding:9px 11px;background:var(--subtle);border:1px solid var(--border);border-radius:6px;">

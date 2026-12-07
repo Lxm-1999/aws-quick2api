@@ -1165,10 +1165,15 @@ export class WarmSessionPool {
           this.handlePrimaryDead(primary, "closed", true);
         } else if (primary.borrowed) {
           // Primary WS is momentarily borrowed by another concurrent turn on this slot.
-          // CRITICAL: Do NOT delete `hit.siblingKeys` — preserve the warm entry so the next
-          // non-colliding turn can still hit warm once the primary WS is returned!
           if (isIncognito) {
+            // Preserve the warm entry for incognito mode because we return `undefined` (no mutation).
             return undefined;
+          }
+          // Non-incognito callers will dial a separate WS and mutate `hit.threadId`; consume
+          // `hit.siblingKeys` atomically now so no second caller sharing this key can attach to
+          // the same cloud thread and leak/cross-contaminate turn history.
+          for (const k of hit.siblingKeys) {
+            if (this.warmThreads.get(k) === hit) this.warmThreads.delete(k);
           }
           return {
             threadId: hit.threadId,

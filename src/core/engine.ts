@@ -1083,6 +1083,7 @@ export class QuickExecutionEngine {
     };
 
     let retriedSoftRefusal = false;
+    let retriedCloudHijack = false;
     const recoveryEvents: TurnRecoveryEventTag[] = [];
     let lastExecMetaSnapshot: Parameters<NonNullable<typeof onExecMeta>>[0] | undefined;
     const recordRecoveryEvent = (tag: TurnRecoveryEventTag): void => {
@@ -1123,7 +1124,6 @@ export class QuickExecutionEngine {
           normalizeChatAgentShortId(lease.chatAgentId || poolSettings.chatAgentId || "") || undefined;
         let receivedUpstreamStreamDelta = false;
         let lastAttemptUsedOob = false;
-        let retriedCloudHijack = false;
         let lastExecMode: ExecutionModeTag | undefined;
         const wrappedMeta: typeof onExecMeta = (meta) => {
           lastExecMode = meta.execMode;
@@ -1216,13 +1216,17 @@ export class QuickExecutionEngine {
           // Immediately disarm any armed 15s `flushEarly` timer before OOB/hijack/warm-fallback/failover
           // so slow retries or next-account errors never prematurely commit HTTP 200 keepalive.
           const disarmFlushEarly = () => {
-            wrappedMeta({
-              slotId: lease.slotId,
-              maskedKey: lease.maskedKey,
-              accountLabel: lease.label,
-              execMode: lastExecMode || (isIncognito ? "incognito" : "cloud"),
-              flushEarlyReady: false,
-            });
+            if (lastExecMetaSnapshot) {
+              onExecMeta?.({ ...lastExecMetaSnapshot, flushEarlyReady: false });
+            } else {
+              wrappedMeta({
+                slotId: lease.slotId,
+                maskedKey: lease.maskedKey,
+                accountLabel: lease.label,
+                execMode: lastExecMode || (isIncognito ? "incognito" : "cloud"),
+                flushEarlyReady: false,
+              });
+            }
           };
           disarmFlushEarly();
           let gwErr = mapSdkError(err);
@@ -1236,6 +1240,7 @@ export class QuickExecutionEngine {
           const credMode = parseQuickCredential(lease.apiKey).mode;
           if (
             (gwErr.code === "content_filter" || gwErr.code === "content_filtered") &&
+            !(gwErr as GatewayError & { isHardGuardrail?: boolean }).isHardGuardrail &&
             !isDlpPolicyRejection &&
             (credMode === "oauth" || credMode === "web") &&
             !retriedContentFilterOobFallback &&

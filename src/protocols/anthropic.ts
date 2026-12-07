@@ -171,22 +171,24 @@ function assertSupportedBlockType(bType: string): void {
   );
 }
 
-function formatToolReferenceBlock(block: Record<string, unknown>): string {
-  const refName =
-    typeof block.tool_name === "string" && block.tool_name.trim()
-      ? block.tool_name.trim()
-      : typeof block.name === "string" && block.name.trim()
-        ? block.name.trim()
-        : "";
-  return refName ? `[TOOL_REFERENCE: ${refName}]` : "";
+function extractToolReferenceName(block: Record<string, unknown>): string {
+  return typeof block.tool_name === "string" && block.tool_name.trim()
+    ? block.tool_name.trim()
+    : typeof block.name === "string" && block.name.trim()
+      ? block.name.trim()
+      : "";
 }
 
-function flattenToolResultContent(content: unknown, fileOffset = 0): { text: string; images: NormalizedImage[]; files: NormalizedFile[] } {
-  if (typeof content === "string") return { text: content, images: [], files: [] };
-  if (!Array.isArray(content)) return { text: "", images: [], files: [] };
+function flattenToolResultContent(
+  content: unknown,
+  fileOffset = 0,
+): { text: string; images: NormalizedImage[]; files: NormalizedFile[]; toolReferences: string[] } {
+  if (typeof content === "string") return { text: content, images: [], files: [], toolReferences: [] };
+  if (!Array.isArray(content)) return { text: "", images: [], files: [], toolReferences: [] };
   const texts: string[] = [];
   const images: NormalizedImage[] = [];
   const files: NormalizedFile[] = [];
+  const toolReferences: string[] = [];
   for (const b of content) {
     if (typeof b === "string") {
       texts.push(b);
@@ -202,11 +204,14 @@ function flattenToolResultContent(content: unknown, fileOffset = 0): { text: str
       if (parsed.text) texts.push(parsed.text);
       if (parsed.file) files.push(parsed.file);
     } else if (b.type === "tool_reference") {
-      const refText = formatToolReferenceBlock(b);
-      if (refText) texts.push(refText);
+      const refName = extractToolReferenceName(b);
+      if (refName) {
+        toolReferences.push(refName);
+        texts.push(`[TOOL_REFERENCE: ${refName}]`);
+      }
     } else assertSupportedBlockType(typeof b.type === "string" ? b.type : "");
   }
-  return { text: texts.join("\n"), images, files };
+  return { text: texts.join("\n"), images, files, toolReferences };
 }
 
 export function parseAnthropicTools(rawTools: unknown): {
@@ -395,6 +400,7 @@ export function parseAnthropicMessagesRequest(
   let sawAssistantTurn = false;
   const { customTools: tools, nativeSdkTools } = parseAnthropicTools(body.tools);
   const takenToolLowerNames = new Set(tools.map((t) => t.name.trim().toLowerCase()));
+  const referencedToolLowerNames = new Set<string>();
   const toolChoice = parseAnthropicToolChoice(body.tool_choice);
 
   const items: AnthropicTurnLine[] = [];
@@ -501,7 +507,10 @@ export function parseAnthropicMessagesRequest(
       } else if (bType === "tool_result") {
         const toolUseId = typeof block.tool_use_id === "string" ? block.tool_use_id.trim() : "";
         const isError = block.is_error === true;
-        const { text, images, files } = flattenToolResultContent(block.content, allFiles.length);
+        const { text, images, files, toolReferences } = flattenToolResultContent(block.content, allFiles.length);
+        for (const refName of toolReferences) {
+          referencedToolLowerNames.add(refName.toLowerCase());
+        }
         msgImages.push(...images);
         allImages.push(...images);
         msgFiles.push(...files);
@@ -525,8 +534,11 @@ export function parseAnthropicMessagesRequest(
           allFiles.push(parsed.file);
         }
       } else if (bType === "tool_reference") {
-        const refText = formatToolReferenceBlock(block);
-        if (refText) textChunks.push(refText);
+        const refName = extractToolReferenceName(block);
+        if (refName) {
+          referencedToolLowerNames.add(refName.toLowerCase());
+          textChunks.push(`[TOOL_REFERENCE: ${refName}]`);
+        }
       } else if (bType === "compaction") {
         if (typeof block.content === "string" && block.content.trim()) {
           textChunks.push(block.content.trim());
@@ -584,6 +596,17 @@ export function parseAnthropicMessagesRequest(
       trailingImages = msgImages.filter((im) => !toolImgSet.has(im));
     }
   });
+
+  // Claude Code / Desktop ToolSearch returns `{ type: "tool_reference", tool_name }` in `tool_result`
+  // while leaving `defer_loading: true` on `body.tools`. Promote every referenced tool to active
+  // (`deferLoading = false`) so Tier 8b retains its typed parameter schema instead of dropping/stripping it.
+  if (referencedToolLowerNames.size > 0 && tools.length > 0) {
+    for (const t of tools) {
+      if (t.deferLoading === true && referencedToolLowerNames.has(t.name.trim().toLowerCase())) {
+        t.deferLoading = false;
+      }
+    }
+  }
 
   const rawCombinedSystemParts = [rawSystemPrompt, ...midConversationSystemParts].filter((s): s is string => Boolean(s));
   const combinedSystemParts = [

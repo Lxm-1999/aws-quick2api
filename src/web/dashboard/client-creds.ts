@@ -211,6 +211,7 @@ export const DASHBOARD_CLIENT_CREDS_SCRIPT = `    const selectedCredIds = new Se
     window.cancelActiveCredBatch = () => {
       if (!activeCredBatch || activeCredBatch.cancelled) return;
       activeCredBatch.cancelled = true;
+      try { activeCredBatch.abortController?.abort(); } catch {}
       queuedSyncIds.clear();
       queuedClearIds.clear();
       syncCredBatchHeaderUi();
@@ -1218,7 +1219,7 @@ export const DASHBOARD_CLIENT_CREDS_SCRIPT = `    const selectedCredIds = new Se
           okText: tr("开始重测", "Recheck Now")
         });
         if (!ok || activeCredBatch) return;
-        activeCredBatch = { kind: "recheck", total: ids.length, done: 0, cancelled: false };
+        activeCredBatch = { kind: "recheck", total: ids.length, done: 0, cancelled: false, abortController: new AbortController() };
         ids.forEach((id) => queuedSyncIds.add(id));
         syncCredBatchHeaderUi();
         setCredPanelLoading();
@@ -1242,7 +1243,8 @@ export const DASHBOARD_CLIENT_CREDS_SCRIPT = `    const selectedCredIds = new Se
             try {
               const r = await api("/v1/admin/keys/batch", {
                 method: "POST",
-                body: JSON.stringify({ action: "recheck", slotIds: chunk })
+                body: JSON.stringify({ action: "recheck", slotIds: chunk }),
+                signal: activeCredBatch && activeCredBatch.abortController ? activeCredBatch.abortController.signal : undefined,
               });
               totalOk += Number(r.okCount || 0);
               totalFailed += Number(r.failedCount || 0);
@@ -1262,6 +1264,7 @@ export const DASHBOARD_CLIENT_CREDS_SCRIPT = `    const selectedCredIds = new Se
               renderCredTable();
             } catch (chunkErr) {
               chunk.forEach((id) => busySyncIds.delete(id));
+              if ((chunkErr && chunkErr.name === "AbortError") || (activeCredBatch && activeCredBatch.cancelled)) break;
               hardErr = chunkErr && chunkErr.message ? chunkErr.message : String(chunkErr);
               break;
             }

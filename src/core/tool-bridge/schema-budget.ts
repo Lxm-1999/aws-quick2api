@@ -620,7 +620,7 @@ function serializeCompactedToolSchemas(
     // and pack MCP tools into ultra-dense `"name(req1,req2)"` signatures strictly under the live wire budget
     // (capped at the 22KB soft ceiling) to avoid repetitive JSON bloat that triggers Bedrock `BUILT_IN` HTTP 400.
     const hybridMaxWire = Math.max(4_096, Math.min(wireBudgetBytes, MASSIVE_MCP_WIRE_SOFT_CEILING));
-    if (isMassiveMcpHybrid) {
+    if (isMassiveMcpHybrid || hasAnyMcp) {
       const hybrid = serializeMassiveMcpHybrid(tools, wireNameOf, hybridMaxWire);
       serialized = hybrid.serialized;
       if (hybrid.truncated) {
@@ -836,9 +836,11 @@ export function buildToolBridgePrompt(
   }
 
   const isWorkspaceToolset = hasLocalWorkspaceTools(effectiveTools);
+  const effectiveTakenLowerNames =
+    overrideTakenLowerNames ?? new Set(effectiveTools.map((t) => t.name.trim().toLowerCase()));
   const aliasedWriteTool = effectiveTools.find((t) => /^write$/i.test(t.name.trim()));
   const aliasedWriteWire = aliasedWriteTool
-    ? aliasToolNameForUpstream(aliasedWriteTool.name, overrideTakenLowerNames)
+    ? aliasToolNameForUpstream(aliasedWriteTool.name, effectiveTakenLowerNames)
     : "";
   const localWriteNote =
     aliasedWriteTool && aliasedWriteWire && aliasedWriteWire !== aliasedWriteTool.name.trim()

@@ -32,6 +32,12 @@ export function aliasToolNameForUpstream(name: string, takenLowerNames?: Readonl
   return aliased;
 }
 
+function normalizeCollidingAliasKey(name: string): string | null {
+  const trimmed = name.trim();
+  if (/^web[_-]?search$/i.test(trimmed)) return "websearch";
+  return null;
+}
+
 export function unaliasToolNameFromUpstream(
   rawName: string,
   allowedToolNames?: ReadonlySet<string>,
@@ -113,6 +119,16 @@ export class ToolCallNormalizer {
         matched = allowed;
       }
     }
+    if (matched !== null) return matched;
+    const sepKey = normalizeCollidingAliasKey(candidate);
+    if (sepKey) {
+      for (const allowed of allowedToolNames) {
+        if (normalizeCollidingAliasKey(allowed) === sepKey) {
+          if (matched !== null) return null; // ambiguous separator collision (e.g. both WebSearch and web_search)
+          matched = allowed;
+        }
+      }
+    }
     return matched;
   }
 
@@ -124,11 +140,17 @@ export class ToolCallNormalizer {
     allDeclaredToolNames?: ReadonlySet<string>,
   ): ToolNameCanonicalizer {
     const lowerMap = new Map<string, string | null>();
+    const sepAliasMap = new Map<string, string | null>();
     if (allowedToolNames) {
       for (const toolName of allowedToolNames) {
         const lower = toolName.toLowerCase();
         if (lowerMap.has(lower)) lowerMap.set(lower, null);
         else lowerMap.set(lower, toolName);
+        const sepKey = normalizeCollidingAliasKey(toolName);
+        if (sepKey) {
+          if (sepAliasMap.has(sepKey)) sepAliasMap.set(sepKey, null);
+          else sepAliasMap.set(sepKey, toolName);
+        }
       }
     }
     return {
@@ -143,7 +165,11 @@ export class ToolCallNormalizer {
         }
         if (!allowedToolNames || allowedToolNames.size === 0) return candidate;
         if (allowedToolNames.has(candidate)) return candidate;
-        return lowerMap.get(candidate.toLowerCase()) ?? null;
+        const exactLower = lowerMap.get(candidate.toLowerCase());
+        if (exactLower !== undefined) return exactLower;
+        const sepKey = normalizeCollidingAliasKey(candidate);
+        if (sepKey) return sepAliasMap.get(sepKey) ?? null;
+        return null;
       },
     };
   }

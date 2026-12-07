@@ -568,14 +568,13 @@ export function getProxyAgent(proxyUrl: string | undefined): https.Agent | undef
   return agent;
 }
 
-function isTransientProxyNetworkError(err: unknown): boolean {
+export function isTransientProxyNetworkError(err: unknown): boolean {
   const rec = err as { code?: unknown; cause?: { code?: unknown; message?: unknown } } | null;
   const code = String(rec?.code || rec?.cause?.code || "").toUpperCase();
   if (
     code === "ECONNRESET" ||
     code === "ECONNABORTED" ||
     code === "EPIPE" ||
-    code === "ETIMEDOUT" ||
     code === "ECONNREFUSED" ||
     code === "UND_ERR_SOCKET" ||
     code === "UND_ERR_CONNECT_TIMEOUT"
@@ -587,17 +586,13 @@ function isTransientProxyNetworkError(err: unknown): boolean {
     msg.includes("econnreset") ||
     msg.includes("econnaborted") ||
     msg.includes("epipe") ||
-    msg.includes("etimedout") ||
     msg.includes("econnrefused") ||
     msg.includes("socket hang up") ||
     msg.includes("other side closed") ||
     msg.includes("und_err_socket") ||
     msg.includes("fetch failed") ||
     msg.includes("socks5 proxy closed connection during handshake") ||
-    msg.includes("socks5 proxy handshake timed out") ||
     msg.includes("socks5 connect failed") ||
-    msg.includes("proxy connect handshake timed out") ||
-    msg.includes("proxy http request timed out") ||
     /proxy connect failed \((?:429|5\d\d)\b/.test(msg) ||
     msg.includes("before secure tls connection was established")
   );

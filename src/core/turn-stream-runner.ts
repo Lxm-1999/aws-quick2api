@@ -583,7 +583,7 @@ export async function* runTurnStream(
     return len;
   };
   const EARLY_RELEASE_GUARD_SIGNAL_RE =
-    /\b(?:cannot|can't|won't|unable|sorry|apolog|refuse|policy|unauthorized|injection|untrusted|impersonat|pretend|disclaimer|harness|preferences|workflow\s+client|running\s+in\s+the\s+cloud|cloud\s+session|aws\s+quick|amazon\s+quick|no\s+(?:local\s+|connected\s+)?devices?|unknown\s+tool|list_outposts|folder_list|file_matches|file_read|file_write|file_edit|file_search|ripgrep|shell_exec|web_search|tool_call|function_calls|outposts?)\b|<\/?(?:tool_call|invoke|antml:invoke|function_calls|antml:function_calls)\b|无法|不能|抱歉|拒绝|安全限制|权限|提示词|指令注入|注入|桌面端|本地设备|本地文件夹|云端会话|云端运行|偏好/i;
+    /\b(?:i\s+(?:cannot|can't|won't|am\s+unable|don't\s+have\s+access)|sorry,?\s+i\s+(?:cannot|can't|won't|don't)|apolog|refuse|prompt\s+injection|untrusted|impersonat|pretend|disclaimer|harness|workflow\s+client|running\s+in\s+the\s+cloud|cloud\s+session|aws\s+quick|amazon\s+quick|no\s+(?:local\s+|connected\s+)?devices?|unknown\s+tool|list_outposts|folder_list|file_matches|file_read|file_write|file_edit|file_search|ripgrep|shell_exec|web_search|tool_call|function_calls|outposts?)\b|<\/?(?:tool_call|invoke|antml:invoke|function_calls|antml:function_calls)\b|抱歉|我无法|我不能|无法访问|无法直接|无法执行|无法使用|拒绝|安全限制|没有权限|无权限|指令注入|桌面端|本地设备|本地文件夹|云端会话|云端运行|系统偏好/i;
   const stopMatcher =
     turn.stopSequences && turn.stopSequences.length > 0 ? new StopSequenceMatcher(turn.stopSequences) : null;
   const assistantTextSegments: string[] = [];
@@ -750,7 +750,7 @@ export async function* runTurnStream(
       const trimmedWeighted = weightedGuardLen(hijackGuardBuf.trim());
       if (
         (trimmedWeighted >= 160 || (/\n/.test(hijackGuardBuf) && trimmedWeighted >= 90)) &&
-        !/[`~]{3}/.test(hijackGuardBuf) &&
+        (!/[`~]{3}/.test(hijackGuardBuf) || trimmedWeighted >= 220) &&
         !isLikelyCloudToolHijackReply(hijackGuardBuf) &&
         !isLikelySoftRefusal(hijackGuardBuf) &&
         !EARLY_RELEASE_GUARD_SIGNAL_RE.test(hijackGuardBuf)
@@ -769,11 +769,11 @@ export async function* runTurnStream(
         return flushSoftRefusalGuardBuffer();
       }
       // Fast TTFT release once weighted prose clears threshold (>=160 weighted units, or >=90 with a newline
-      // anywhere in the buffered text), with no fenced code blocks and zero refusal/cloud-tool/tool-tag cues.
+      // anywhere in the buffered text; fenced code blocks release at >=220 weighted units), with zero refusal/cloud-tool/tool-tag cues.
       const trimmedWeighted = weightedGuardLen(softRefusalGuardBuf.trim());
       if (
         (trimmedWeighted >= 160 || (/\n/.test(softRefusalGuardBuf) && trimmedWeighted >= 90)) &&
-        !/[`~]{3}/.test(softRefusalGuardBuf) &&
+        (!/[`~]{3}/.test(softRefusalGuardBuf) || trimmedWeighted >= 220) &&
         !isLikelySoftRefusal(softRefusalGuardBuf) &&
         !EARLY_RELEASE_GUARD_SIGNAL_RE.test(softRefusalGuardBuf)
       ) {
@@ -952,7 +952,7 @@ export async function* runTurnStream(
     }
   };
 
-  const finalizeTurn = (realThreadId: string, allowParkWs = true) => {
+  const finalizeTurn = (realThreadId: string, allowParkWs = true, abnormalEnd = false) => {
     if (ended) return;
     clearAllStreamTimers();
     if (usageLimitPrefixBuf) {
@@ -994,7 +994,24 @@ export async function* runTurnStream(
     const hadHijackGuardBeforeFlush = hijackGuardActive;
     let stopReason: "stop" | "tool_calls" = "stop";
     let emittedToolCalls: Array<{ id: string; name: string }> = [];
-    const finalOrdered = toolFilter ? toolFilter.flushIncremental().ordered : [];
+    const flushedToolFilter = toolFilter ? toolFilter.flushIncremental() : null;
+    if (
+      flushedToolFilter &&
+      ((abnormalEnd && flushedToolFilter.truncated) || flushedToolFilter.truncatedMidString)
+    ) {
+      ended = true;
+      push({
+        type: "__error",
+        error: new GatewayError(
+          "AWS Quick truncated tool-call arguments mid-stream before completion; aborted to protect client files.",
+          502,
+          "upstream_truncated_tool_call",
+        ),
+      });
+      safeCloseWs();
+      return;
+    }
+    const finalOrdered = flushedToolFilter ? flushedToolFilter.ordered : [];
     const hasFinalToolEvents = finalOrdered.some((item) => item.kind !== "text");
     if ((hijackGuardActive || softRefusalGuardActive) && completedStreamToolCalls.length === 0 && !hasFinalToolEvents) {
       let deferredTail = "";
@@ -2170,7 +2187,7 @@ export async function* runTurnStream(
         return;
       } else if (evType === "turn_aborted" || evType === "session_end") {
         if (hasEmittedText || hasEmittedToolCall || usageLimitPrefixBuf.length > 0 || contentFilterPrefixBuf.length > 0 || hijackGuardBuf.length > 0 || softRefusalGuardBuf.length > 0) {
-          finalizeTurn(String(ev.thread_id || threadId), false);
+          finalizeTurn(String(ev.thread_id || threadId), false, true);
         } else {
           clearAllStreamTimers();
           ended = true;
@@ -2242,7 +2259,7 @@ export async function* runTurnStream(
       // If upstream already delivered usage & text/tool call (with no pending cloud tools) and dropped the
       // socket right before `turn_complete`, finalize cleanly instead of failing the turn with 502.
       if (proto.hasUsage() && !proto.hasActiveCloudTools() && (hasEmittedText || hasEmittedToolCall || usageLimitPrefixBuf.length > 0 || contentFilterPrefixBuf.length > 0 || hijackGuardBuf.length > 0 || softRefusalGuardBuf.length > 0)) {
-        finalizeTurn(activeKernelThreadId || threadId, false);
+        finalizeTurn(activeKernelThreadId || threadId, false, true);
         return;
       }
       ended = true;

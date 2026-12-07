@@ -18,7 +18,7 @@ import {
 import { deriveConversationAffinityKey } from "../core/session-affinity.js";
 import { isTextOrCodeFilename } from "../core/media-utils.js";
 import { parseStopSequences } from "../core/stop-sequence-matcher.js";
-import { formatHistoryToolCall } from "../core/tool-bridge.js";
+import { aliasToolNameForUpstream, formatHistoryToolCall } from "../core/tool-bridge.js";
 import { buildStructuredOutputBridgePrompt, dedupeSupersededMidSystemNotices, officialErrorType, requireModelField, collectTurnEvents, toolRecoverySetsForTurn, estimateImageTokens, isRecord, parseDataUrlOrRemoteImage, type ProtocolAdapter } from "./common.js";
 
 function inferFileMimeFromName(filename: string): string {
@@ -482,7 +482,8 @@ export function parseChatCompletionsRequest(
 
     if (role === "tool") {
       const callId = typeof rawMsg.tool_call_id === "string" ? rawMsg.tool_call_id : "";
-      const name = typeof rawMsg.name === "string" ? rawMsg.name : "";
+      const rawName = typeof rawMsg.name === "string" ? rawMsg.name : "";
+      const name = rawName ? aliasToolNameForUpstream(rawName, takenToolLowerNames) : "";
       const meta = [name ? `name=${name}` : "", callId ? `id=${callId}` : ""].filter(Boolean).join(" ");
       const toolFallback = images.length ? "[Image]" : files.length ? `[File: ${files.map((f) => f.filename).join(", ")}]` : "[empty]";
       items.push({
@@ -1129,6 +1130,33 @@ export const openAiChatAdapter: ProtocolAdapter = {
   formatSseErrorFrame: (err) => `data: ${JSON.stringify(formatOpenAiError(err))}\n\ndata: [DONE]\n\n`
 };
 
+function buildApplyPatchOperation(argsObject: Record<string, unknown>, argumentsJson: string): Record<string, unknown> {
+  if (isRecord(argsObject.operation)) return argsObject.operation;
+  if (typeof argsObject.type === "string" && typeof argsObject.path === "string") return argsObject;
+  const rawDiff =
+    typeof argsObject.diff === "string"
+      ? argsObject.diff
+      : typeof argsObject.input === "string"
+        ? argsObject.input
+        : typeof argsObject.patch === "string"
+          ? argsObject.patch
+          : argumentsJson;
+  let opType: "create_file" | "update_file" | "delete_file" =
+    argsObject.type === "create_file" || argsObject.type === "delete_file" || argsObject.type === "update_file"
+      ? argsObject.type
+      : "update_file";
+  let path = typeof argsObject.path === "string" ? argsObject.path.trim() : "";
+  if (!path && typeof rawDiff === "string") {
+    const v4aMatch = /^\*{3}\s+(Add|Update|Delete)\s+File:\s*(.+?)\s*$/im.exec(rawDiff);
+    if (v4aMatch) {
+      const verb = v4aMatch[1].toLowerCase();
+      opType = verb === "add" ? "create_file" : verb === "delete" ? "delete_file" : "update_file";
+      path = v4aMatch[2].trim();
+    }
+  }
+  return opType === "delete_file" ? { type: opType, path } : { type: opType, path, diff: rawDiff };
+}
+
 export const openAiResponsesAdapter: ProtocolAdapter = {
   errorFormat: "openai",
   parse: (body, headers, signal) => parseResponsesRequest(body, headers, signal),
@@ -1169,20 +1197,7 @@ export const openAiResponsesAdapter: ProtocolAdapter = {
       const wireName = meta?.wireName ?? tc.name;
       const nsField = meta?.toolNamespace ? { namespace: meta.toolNamespace } : {};
       if (meta?.nativeApplyPatch) {
-        const op = isRecord(tc.argsObject.operation)
-          ? tc.argsObject.operation
-          : typeof tc.argsObject.type === "string" && typeof tc.argsObject.path === "string"
-            ? tc.argsObject
-            : {
-                type: "update_file",
-                path: typeof tc.argsObject.path === "string" ? tc.argsObject.path : "",
-                diff:
-                  typeof tc.argsObject.diff === "string"
-                    ? tc.argsObject.diff
-                    : typeof tc.argsObject.input === "string"
-                      ? tc.argsObject.input
-                      : tc.argumentsJson,
-              };
+        const op = buildApplyPatchOperation(tc.argsObject, tc.argumentsJson);
         output.push({
           id: `apc_${crypto.randomUUID().replace(/-/g, "")}`,
           type: "apply_patch_call",
@@ -1353,20 +1368,7 @@ export const openAiResponsesAdapter: ProtocolAdapter = {
       output.push({});
       if (meta?.nativeApplyPatch) {
         const id = newId("apc");
-        const op = isRecord(tc.argsObject.operation)
-          ? tc.argsObject.operation
-          : typeof tc.argsObject.type === "string" && typeof tc.argsObject.path === "string"
-            ? tc.argsObject
-            : {
-                type: "update_file",
-                path: typeof tc.argsObject.path === "string" ? tc.argsObject.path : "",
-                diff:
-                  typeof tc.argsObject.diff === "string"
-                    ? tc.argsObject.diff
-                    : typeof tc.argsObject.input === "string"
-                      ? tc.argsObject.input
-                      : tc.argumentsJson,
-              };
+        const op = buildApplyPatchOperation(tc.argsObject, tc.argumentsJson);
         const item = { id, type: "apply_patch_call", status: "completed", call_id: tc.id, operation: op };
         const addedOp = typeof op.diff === "string" ? { ...op, diff: "" } : op;
         yield sse("response.output_item.added", { output_index: index, item: { ...item, status: "in_progress", operation: addedOp } });

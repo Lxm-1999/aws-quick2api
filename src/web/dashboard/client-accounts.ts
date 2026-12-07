@@ -161,7 +161,7 @@ export const DASHBOARD_CLIENT_ACCOUNTS_SCRIPT = `    // ==================== COR
         if (!ok || activeCredBatch) return;
       }
 
-      activeCredBatch = { kind: "quota", total: targetIds.length, done: 0, cancelled: false };
+      activeCredBatch = { kind: "quota", total: targetIds.length, done: 0, cancelled: false, abortController: new AbortController() };
       targetIds.forEach((id) => queuedSyncIds.add(id));
       syncCredBatchHeaderUi();
       setCredPanelLoading();
@@ -187,7 +187,9 @@ export const DASHBOARD_CLIENT_ACCOUNTS_SCRIPT = `    // ==================== COR
           renderCredTable();
 
           try {
-            const data = await api("/v1/quota?force=1&slotIds=" + encodeURIComponent(chunk.join(",")));
+            const data = await api("/v1/quota?force=1&slotIds=" + encodeURIComponent(chunk.join(",")), {
+              signal: activeCredBatch && activeCredBatch.abortController ? activeCredBatch.abortController.signal : undefined,
+            });
             const accounts = Array.isArray(data && data.accounts) ? data.accounts : [];
             const okInChunk = accounts.filter((a) => a.status === "ok").length;
             const failedInChunk = accounts.filter((a) => a.status !== "ok");
@@ -204,6 +206,7 @@ export const DASHBOARD_CLIENT_ACCOUNTS_SCRIPT = `    // ==================== COR
             setCredPanelLoading();
           } catch (chunkErr) {
             chunk.forEach((id) => busySyncIds.delete(id));
+            if ((chunkErr && chunkErr.name === "AbortError") || (activeCredBatch && activeCredBatch.cancelled)) break;
             hardAbortErr = chunkErr && chunkErr.message ? chunkErr.message : String(chunkErr);
             break;
           }
@@ -863,7 +866,7 @@ export const DASHBOARD_CLIENT_ACCOUNTS_SCRIPT = `    // ==================== COR
     });
     if ($("ovViewAllLogsBtn")) $("ovViewAllLogsBtn").onclick = () => switchTab("logs");
     if ($("onboardToKeysBtn")) $("onboardToKeysBtn").onclick = () => switchTab("clientkeys");
-    window.closeAddModal = () => { $("addModal").classList.remove("open"); };
+    window.closeAddModal = () => { stopOAuthPoll(); $("addModal").classList.remove("open"); };
     let activeOAuthFlowId = "";
     let oauthPollTimer = null;
     function stopOAuthPoll() {
@@ -1268,7 +1271,7 @@ export const DASHBOARD_CLIENT_ACCOUNTS_SCRIPT = `    // ==================== COR
           danger: true
         });
         if (!ok || activeCredBatch) return;
-        activeCredBatch = { kind: "clear", total: totalCount, done: 0, cancelled: false };
+        activeCredBatch = { kind: "clear", total: totalCount, done: 0, cancelled: false, abortController: new AbortController() };
         targetIds.forEach((id) => queuedClearIds.add(id));
         syncCredBatchHeaderUi();
         setCredPanelLoading();
@@ -1299,7 +1302,8 @@ export const DASHBOARD_CLIENT_ACCOUNTS_SCRIPT = `    // ==================== COR
             try {
               const r = await api("/v1/admin/keys/clear-cloud-sessions", {
                 method: "POST",
-                body: JSON.stringify({ slotIds: chunk })
+                body: JSON.stringify({ slotIds: chunk }),
+                signal: activeCredBatch && activeCredBatch.abortController ? activeCredBatch.abortController.signal : undefined,
               });
               totalDeleted += Number(r.totalDeleted || 0);
               totalPurged += Number(r.totalPurged || 0);
@@ -1329,6 +1333,7 @@ export const DASHBOARD_CLIENT_ACCOUNTS_SCRIPT = `    // ==================== COR
               renderCredTable();
             } catch (chunkErr) {
               chunk.forEach((id) => busyClearIds.delete(id));
+              if ((chunkErr && chunkErr.name === "AbortError") || (activeCredBatch && activeCredBatch.cancelled)) break;
               hardErr = chunkErr && chunkErr.message ? chunkErr.message : String(chunkErr);
               break;
             }
@@ -1428,7 +1433,7 @@ export const DASHBOARD_CLIENT_ACCOUNTS_SCRIPT = `    // ==================== COR
       const instructions = typeof opts.instructions === "string" ? opts.instructions.trim() : "";
       const fromRouting = opts.source === "routing";
 
-      activeCredBatch = { kind: "agents", total: targetIds.length, done: 0, cancelled: false };
+      activeCredBatch = { kind: "agents", total: targetIds.length, done: 0, cancelled: false, abortController: new AbortController() };
       targetIds.forEach((id) => queuedSyncIds.add(id));
       syncCredBatchHeaderUi();
       setCredPanelLoading();
@@ -1467,6 +1472,7 @@ export const DASHBOARD_CLIENT_ACCOUNTS_SCRIPT = `    // ==================== COR
             const r = await api("/v1/admin/keys/sync-agents", {
               method: "POST",
               body: JSON.stringify(payload),
+              signal: activeCredBatch && activeCredBatch.abortController ? activeCredBatch.abortController.signal : undefined,
             });
             upgraded += Number(r.upgraded || 0);
             created += Number(r.created || 0);
@@ -1488,6 +1494,7 @@ export const DASHBOARD_CLIENT_ACCOUNTS_SCRIPT = `    // ==================== COR
             renderCredTable();
           } catch (chunkErr) {
             chunk.forEach((id) => busySyncIds.delete(id));
+            if ((chunkErr && chunkErr.name === "AbortError") || (activeCredBatch && activeCredBatch.cancelled)) break;
             hardErr = chunkErr && chunkErr.message ? chunkErr.message : String(chunkErr);
             break;
           }
@@ -1574,7 +1581,7 @@ export const DASHBOARD_CLIENT_ACCOUNTS_SCRIPT = `    // ==================== COR
         if ($("syncAgentNameInput")) $("syncAgentNameInput").value = "Coding Assistant";
         if ($("syncAgentDescInput")) $("syncAgentDescInput").value = "General-purpose precise assistant.";
         if ($("syncAgentModeSelect")) {
-          $("syncAgentModeSelect").value = "create";
+          $("syncAgentModeSelect").value = "upgrade";
           if (typeof syncSelectUi === "function") syncSelectUi($("syncAgentModeSelect"));
         }
         if ($("syncAgentSetDefaultCb")) $("syncAgentSetDefaultCb").checked = true;
@@ -1594,7 +1601,7 @@ export const DASHBOARD_CLIENT_ACCOUNTS_SCRIPT = `    // ==================== COR
         }
         const name = $("syncAgentNameInput") ? $("syncAgentNameInput").value.trim() : "";
         const description = $("syncAgentDescInput") ? $("syncAgentDescInput").value.trim() : "";
-        const mode = $("syncAgentModeSelect") ? $("syncAgentModeSelect").value : "create";
+        const mode = $("syncAgentModeSelect") ? $("syncAgentModeSelect").value : "upgrade";
         const setAsDefault = $("syncAgentSetDefaultCb") ? $("syncAgentSetDefaultCb").checked : true;
         const instructions = $("syncAgentPromptInput") ? $("syncAgentPromptInput").value.trim() : "";
         if (!name) {

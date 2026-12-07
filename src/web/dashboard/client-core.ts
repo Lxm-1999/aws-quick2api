@@ -749,7 +749,18 @@ export const DASHBOARD_CLIENT_CORE_SCRIPT = `    function applyTheme(t) {
       if (row.warmFallbackToCold) sigItems.push('<span class="pill pill-warn">' + esc(tr("热转冷", "Warm→Cold")) + '</span>');
       if (row.usedDefaultSystemAgent) sigItems.push('<span class="pill pill-warn">' + esc(tr("未绑Agent", "Default Agent")) + '</span>');
       if (Array.isArray(row.recoveryEvents) && row.recoveryEvents.length > 0) {
-        const recTip = tr("本轮触发自愈/重试：", "Recovery events: ") + row.recoveryEvents.join(", ");
+        const recLabels = {
+          oob_archive_retry: tr("长文本转附件重试", "Long-text OOB archive retry"),
+          stochastic_filter_retry: tr("概率风控重试", "Stochastic filter retry"),
+          cloud_hijack_retry: tr("云端抢工具自愈重试", "Cloud-tool hijack retry"),
+          soft_refusal_retry: tr("软拒答纠偏重试", "Soft-refusal correction retry"),
+          native_tool_salvage: tr("原生工具参数零延迟抢救", "Native tool args salvaged (0-retry)"),
+          approval_auto_denied: tr("自动拒绝云审批弹窗", "Cloud approval auto-denied"),
+          oauth_refresh_retry: tr("OAuth 过期原地刷新重试", "OAuth 401 refresh retry"),
+          conn_limit_retry: tr("单号并发上限清连重试", "Conn-limit eviction retry"),
+          single_slot_transient_retry: tr("单号瞬断自愈重试", "Single-slot transient retry"),
+        };
+        const recTip = tr("本轮触发自愈/重试：", "Recovery events: ") + row.recoveryEvents.map((ev) => recLabels[ev] || String(ev)).join(" · ");
         sigItems.push('<span class="pill pill-warn" title="' + esc(recTip) + '">' + esc(tr("自愈 ×", "Recovery ×") + row.recoveryEvents.length) + '</span>');
       }
 

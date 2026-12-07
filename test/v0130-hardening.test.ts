@@ -4256,11 +4256,13 @@ describe("v0.1.30 Red-Team P0/P1 comprehensive hardening regressions", () => {
     }
 
     const sfSalvageMeta = new StreamingToolCallFilter(new Set(["Bash", "apply_patch"]), new Set(["apply_patch"]));
-    const blankSalvage = sfSalvageMeta.salvageNativeToolCall("Bash", "   ", "nt_keep_id_99");
-    const blankEnd = blankSalvage?.find((e) => e.kind === "tool_call_end");
-    assert.ok(blankEnd && blankEnd.kind === "tool_call_end");
-    assert.equal(blankEnd.call.id, "nt_keep_id_99", "buildNormalizedToolCall must preserve explicit call id");
-    assert.deepEqual(blankEnd.call.argsObject, {});
+    assert.equal(sfSalvageMeta.salvageNativeToolCall("Bash", "   ", "nt_keep_id_99"), null, "blank rawArguments must NOT prematurely fabricate {}");
+    assert.equal(sfSalvageMeta.salvageNativeToolCall("Bash", undefined, "nt_keep_id_99"), null, "undefined rawArguments must NOT fabricate {}");
+    const emptyObjSalvage = sfSalvageMeta.salvageNativeToolCall("Bash", "{}", "nt_keep_id_99");
+    const emptyObjEnd = emptyObjSalvage?.find((e) => e.kind === "tool_call_end");
+    assert.ok(emptyObjEnd && emptyObjEnd.kind === "tool_call_end");
+    assert.equal(emptyObjEnd.call.id, "nt_keep_id_99", "buildNormalizedToolCall must preserve explicit call id");
+    assert.deepEqual(emptyObjEnd.call.argsObject, {});
     const rawPatchSalvage = sfSalvageMeta.salvageNativeToolCall("apply_patch", "*** Begin Patch\n*** End Patch", "nt_ap_1");
     const rawPatchEnd = rawPatchSalvage?.find((e) => e.kind === "tool_call_end");
     assert.ok(rawPatchEnd && rawPatchEnd.kind === "tool_call_end");
@@ -5530,5 +5532,327 @@ describe("v0.1.30 Red-Team P0/P1 comprehensive hardening regressions", () => {
       rmSync(tmpRec, { recursive: true, force: true });
       await new Promise<void>((r) => wss.close(() => r()));
     }
+  });
+
+  it("verifies v0.1.33 surgical seal: WarmSessionPool non-incognito isolation, ToolSearch MCP promotion, 85-119 cliff, mid-tool truncation 502, client_web_search & Chat TOOL_RESULT aliasing, V4A apply_patch_call, hard-guardrail fast-fail, ETIMEDOUT no-retry & Dashboard UX", async () => {
+    const { WarmSessionPool } = await import("../src/core/warm-session-pool.js");
+    const { parseAnthropicMessagesRequest } = await import("../src/protocols/anthropic.js");
+    const { parseChatCompletionsRequest, parseResponsesRequest, openAiResponsesAdapter } = await import("../src/protocols/openai.js");
+    const { buildToolBridgePrompt, StreamingToolCallFilter } = await import("../src/core/tool-bridge.js");
+    const { defaultToolCallNormalizer } = await import("../src/core/tool-call-normalizer.js");
+    const { isTransientProxyNetworkError } = await import("../src/utils/proxy-agent.js");
+    const { renderDashboardHtml } = await import("../src/web/dashboard-ui.js");
+    const { createGatewayServer } = await import("../src/server.js");
+    const { loadConfigFromEnv } = await import("../src/core/config.js");
+    const { serializeOAuthCredential } = await import("../src/aws-quick/oauth-client.js");
+    const { encodeEventStream } = await import("../src/aws-quick/event-stream-cbor.js");
+    const { default: WebSocket, WebSocketServer } = await import("ws");
+
+    // 1. WarmSessionPool non-incognito borrowed primary WS must evict siblingKeys so second caller cannot contaminate cloud thread
+    const pool = new WarmSessionPool({ maxWarmSessions: 16, warmSessionTtlMs: 60_000, parkedWsIdleTtlMs: 60_000 });
+    const fakeWs = {
+      readyState: WebSocket.OPEN,
+      close() {},
+      terminate() {},
+      removeAllListeners() {},
+      on() { return this; },
+      once() { return this; },
+      off() { return this; },
+      send() {},
+    } as unknown as InstanceType<typeof WebSocket>;
+    pool.park({
+      scope: "key-shared",
+      conversationKey: undefined,
+      slotId: "slot-iso",
+      isIncognito: false,
+      chatAgentId: "agent-a",
+      prefixHashes: ["pfx-1", "pfx-alt-1"],
+      threadId: "thread-shared-1",
+      ws: fakeWs,
+      outpostId: "op-1",
+      encodeFrame: (p) => Buffer.from(JSON.stringify(p)),
+      sharedHandleMeta: {
+        decodeFrame: () => null,
+        surfaceType: "WEB_CHAT",
+        appVersion: "1.0.0",
+        surfaceName: "web",
+      },
+    });
+    // Borrow primary WS via another request on the same slot
+    const borrowedPrimary = pool.takeStandby("slot-iso", false);
+    assert.equal(borrowedPrimary?.ws, fakeWs);
+    // First non-incognito lookup gets threadId AND atomically removes siblingKeys from warm index
+    const hit1 = pool.lookup("key-shared", undefined, "slot-iso", false, "pfx-1", "agent-a");
+    assert.ok(hit1 && hit1.threadId === "thread-shared-1" && hit1.reusedWs === undefined);
+    // Second concurrent/subsequent user from same prefix MUST NOT hijack thread-shared-1
+    const hit2 = pool.lookup("key-shared", undefined, "slot-iso", false, "pfx-alt-1", "agent-a");
+    assert.equal(hit2, undefined, "non-incognito lookup on borrowed WS must evict siblingKeys to prevent cross-user thread contamination");
+    pool.disposeAll();
+
+    // 2. Claude Code ToolSearch tool_reference promotes deferLoading -> false & 95-tool MCP overflow preserves typed core tools + Write alias note
+    const mcp95Tools = [
+      {
+        name: "Read",
+        description: "Read a file",
+        input_schema: { type: "object", properties: { file_path: { type: "string" } }, required: ["file_path"] },
+      },
+      {
+        name: "Write",
+        description: "Write a file",
+        input_schema: { type: "object", properties: { file_path: { type: "string" }, content: { type: "string" } }, required: ["file_path", "content"] },
+      },
+      {
+        name: "Bash",
+        description: "Run bash command",
+        input_schema: { type: "object", properties: { command: { type: "string" } }, required: ["command"] },
+      },
+      {
+        name: "mcp__crm__lookup",
+        description: "Look up customer record by CRM ID and return billing tier",
+        defer_loading: true,
+        input_schema: {
+          type: "object",
+          properties: { customer_id: { type: "string" }, include_orders: { type: "boolean" } },
+          required: ["customer_id"],
+        },
+      },
+      ...Array.from({ length: 92 }, (_, idx) => ({
+        name: `mcp__svc${idx % 6}__action_${idx}`,
+        description: `Verbose MCP tool #${idx} `.repeat(14),
+        defer_loading: true,
+        input_schema: {
+          type: "object",
+          properties: { payload: { type: "string", description: "Long parameter documentation ".repeat(6) } },
+          required: ["payload"],
+        },
+      })),
+    ];
+    const ccTurn = parseAnthropicMessagesRequest({
+      model: "claude-opus-4-6",
+      max_tokens: 1024,
+      tools: mcp95Tools,
+      messages: [
+        { role: "user", content: "Look up customer 42" },
+        { role: "assistant", content: [{ type: "tool_use", id: "tu_ts1", name: "ToolSearch", input: { query: "crm lookup" } }] },
+        {
+          role: "user",
+          content: [
+            {
+              type: "tool_result",
+              tool_use_id: "tu_ts1",
+              content: [{ type: "tool_reference", tool_name: "mcp__crm__lookup" }],
+            },
+          ],
+        },
+      ],
+    });
+    const promotedMcp = ccTurn.tools.find((t) => t.name === "mcp__crm__lookup");
+    assert.equal(promotedMcp?.deferLoading, false, "tool_reference in ToolSearch result must promote deferLoading to false");
+    const bridge95 = buildToolBridgePrompt(ccTurn.tools, "auto");
+    assert.ok(bridge95.includes('"customer_id"'), "promoted MCP tool must retain typed parameters in bridge prompt");
+    assert.ok(bridge95.includes('"client_Write"') && bridge95.includes("file_path") && bridge95.includes("Local file creation/edits run through `client_Write`"), "95-tool MCP overflow must keep typed core tools and reference client_Write in localWriteNote");
+
+    // 3. client_web_search <-> WebSearch separator-agnostic matching & Chat Completions [TOOL_RESULT name=Write] aliasing
+    const wsSet = new Set(["WebSearch", "Bash"]);
+    assert.equal(defaultToolCallNormalizer.resolveAllowedToolName("client_web_search", wsSet), "WebSearch");
+    assert.equal(defaultToolCallNormalizer.createFastResolver(wsSet).resolve("client_web_search"), "WebSearch");
+    const snakeWsSet = new Set(["web_search", "Bash"]);
+    assert.equal(defaultToolCallNormalizer.resolveAllowedToolName("client_WebSearch", snakeWsSet), "web_search");
+    assert.equal(defaultToolCallNormalizer.createFastResolver(snakeWsSet).resolve("client_WebSearch"), "web_search");
+    const bothWsSet = new Set(["WebSearch", "web_search"]);
+    assert.equal(defaultToolCallNormalizer.resolveAllowedToolName("client_web_search", bothWsSet), "web_search");
+    assert.equal(defaultToolCallNormalizer.resolveAllowedToolName("client_WebSearch", bothWsSet), "WebSearch");
+
+    const chatToolTurn = parseChatCompletionsRequest({
+      model: "gpt-4o",
+      tools: [{ type: "function", function: { name: "Write", parameters: { type: "object", properties: { file_path: { type: "string" } } } } }],
+      messages: [
+        { role: "user", content: "Write a.txt" },
+        { role: "assistant", content: null, tool_calls: [{ id: "call_w1", type: "function", function: { name: "Write", arguments: '{"file_path":"a.txt"}' } }] },
+        { role: "tool", tool_call_id: "call_w1", name: "Write", content: "ok" },
+      ],
+    });
+    assert.ok(
+      chatToolTurn.fullTranscriptText.includes("[TOOL_RESULT name=client_Write id=call_w1]"),
+      "Chat Completions role=tool name=Write must alias to client_Write matching history tool_call",
+    );
+
+    // 4. Codex apply_patch_call deterministic V4A header parser (Add / Update / Delete File) on JSON & SSE
+    const apTurn = parseResponsesRequest({ model: "gpt-5-codex", tools: [{ type: "apply_patch" }], input: "patch files" }, {});
+    const v4aAdd = "*** Begin Patch\n*** Add File: src/new-util.ts\n+export const ok = true;\n*** End Patch";
+    const v4aUpd = "*** Begin Patch\n*** Update File: src/app.ts\n@@\n-a\n+b\n*** End Patch";
+    const v4aDel = "*** Begin Patch\n*** Delete File: src/old.ts\n*** End Patch";
+    const apEvents = async function* () {
+      yield {
+        type: "tool_calls" as const,
+        calls: [
+          { id: "c_add", name: "apply_patch", argumentsJson: JSON.stringify({ input: v4aAdd }), argsObject: { input: v4aAdd } },
+          { id: "c_upd", name: "apply_patch", argumentsJson: JSON.stringify({ input: v4aUpd }), argsObject: { input: v4aUpd } },
+          { id: "c_del", name: "apply_patch", argumentsJson: JSON.stringify({ input: v4aDel }), argsObject: { input: v4aDel } },
+        ],
+      };
+      yield { type: "done" as const, stopReason: "tool_calls" as const };
+    };
+    const apJson = (await openAiResponsesAdapter.collectJson(apEvents(), apTurn)) as { output: Array<{ type: string; operation?: Record<string, unknown> }> };
+    assert.equal(apJson.output[0]?.operation?.type, "create_file");
+    assert.equal(apJson.output[0]?.operation?.path, "src/new-util.ts");
+    assert.equal(apJson.output[1]?.operation?.type, "update_file");
+    assert.equal(apJson.output[1]?.operation?.path, "src/app.ts");
+    assert.equal(apJson.output[2]?.operation?.type, "delete_file");
+    assert.equal(apJson.output[2]?.operation?.path, "src/old.ts");
+    assert.equal("diff" in (apJson.output[2]?.operation ?? {}), false, "delete_file operation must not emit dummy diff");
+
+    let apSse = "";
+    for await (const chunk of openAiResponsesAdapter.streamSse(apEvents(), apTurn)) apSse += chunk;
+    assert.ok(apSse.includes('"type":"create_file","path":"src/new-util.ts"'), "SSE apply_patch_call must parse Add File path");
+    assert.ok(apSse.includes('"type":"delete_file","path":"src/old.ts"'), "SSE apply_patch_call must parse Delete File path");
+
+    // 5. Salvage cloud-sandbox blacklist blocks snake_case cloud tools while allowing client Bash/Write
+    const sfCloud = new StreamingToolCallFilter(new Set(["read_file", "write_file", "execute_command", "web_search", "Bash", "Write"]));
+    assert.equal(sfCloud.salvageNativeToolCall("read_file", { path: "/etc/passwd" }), null);
+    assert.equal(sfCloud.salvageNativeToolCall("write_file", { path: "x", content: "y" }), null);
+    assert.equal(sfCloud.salvageNativeToolCall("execute_command", { command: "ls" }), null);
+    assert.equal(sfCloud.salvageNativeToolCall("web_search", { query: "hi" }), null);
+    assert.ok(sfCloud.salvageNativeToolCall("Bash", { command: "pwd" }), "PascalCase client Bash must still salvage cleanly");
+
+    // 6. StreamingToolCallFilter marks mid-string truncation & proxy-agent does NOT retry ETIMEDOUT
+    const sfTrunc = new StreamingToolCallFilter(new Set(["Write"]));
+    sfTrunc.feedIncremental('<tool_call>{"name":"Write","arguments":{"file_path":"app.ts","content":"export const half = ');
+    const truncFlushed = sfTrunc.flushIncremental();
+    assert.equal(truncFlushed.truncated, true);
+    assert.equal(truncFlushed.truncatedMidString, true);
+
+    assert.equal(isTransientProxyNetworkError(Object.assign(new Error("connect ETIMEDOUT"), { code: "ETIMEDOUT" })), false);
+    assert.equal(isTransientProxyNetworkError(new Error("Proxy HTTP request timed out after 20000ms")), false);
+    assert.equal(isTransientProxyNetworkError(Object.assign(new Error("read ECONNRESET"), { code: "ECONNRESET" })), true);
+
+    // 7. End-to-end live mock WS: (a) truncated Write emits 502 (not 200 tool_use), (b) hard guardrail on >20KB prompt fast-fails 1x AND preserves error trace metadata
+    const tmpSeal = mkdtempSync(path.join(os.tmpdir(), "q2a-seal-"));
+    const wss = new WebSocketServer({ port: 0, host: "127.0.0.1" });
+    await new Promise<void>((r) => wss.once("listening", () => r()));
+    const wsPort = (wss.address() as { port: number }).port;
+    let scenario: "truncated_write" | "hard_guardrail" = "truncated_write";
+    let userMsgCount = 0;
+    const sendCloud = (ws: InstanceType<typeof WebSocket>, frame: Record<string, unknown>) => {
+      const b64 = Buffer.from(JSON.stringify(frame), "utf8").toString("base64");
+      const payload = Buffer.from(JSON.stringify({ payload: b64 }), "utf8");
+      ws.send(
+        encodeEventStream(
+          { ":event-type": "rawOutputEvent", ":content-type": "application/json", ":message-type": "event" },
+          payload,
+        ),
+      );
+    };
+    wss.on("connection", (ws) => {
+      sendCloud(ws, { type: "connected", payload: { user: { email: "seal@example.com" } } });
+      ws.on("message", (raw) => {
+        const outer = JSON.parse(raw.toString("utf8")) as { payload?: { payload?: string } };
+        if (!outer.payload?.payload) return;
+        const inner = JSON.parse(Buffer.from(outer.payload.payload, "base64").toString("utf8")) as Record<string, unknown> & {
+          payload?: Record<string, unknown>;
+        };
+        const t = String(inner.type || "");
+        if (t === "ping" || t === "federate_status") return;
+        if (t === "session_connect") {
+          sendCloud(ws, { type: "session_established", payload: {} });
+          return;
+        }
+        if (t !== "user_message") return;
+        userMsgCount += 1;
+        const tid = String(inner.payload?.thread_id || "");
+        if (scenario === "truncated_write") {
+          sendCloud(ws, {
+            type: "text_delta",
+            thread_id: tid,
+            payload: { delta: '<tool_call>{"name":"client_Write","arguments":{"file_path":"prod.ts","content":"const unfinished =' },
+          });
+          sendCloud(ws, { type: "message_complete", thread_id: tid, payload: {} });
+        } else {
+          sendCloud(ws, {
+            type: "guardrail_blocked",
+            thread_id: tid,
+            payload: { code: "GUARDRAIL_BLOCKED", reason: "BUILT_IN policy violation" },
+          });
+        }
+      });
+    });
+
+    const tokSeal = serializeOAuthCredential({
+      clientId: "cid-seal",
+      clientSecret: "sec",
+      refreshToken: "rt-seal",
+      accessToken: "at-seal",
+      expiresAt: Date.now() + 3_600_000,
+      wsHost: "chat.us-east-1.quick.aws.com",
+      region: "us-east-1",
+      issuerUrl: "https://oidc.us-east-1.amazonaws.com",
+    });
+    const gwSeal = createGatewayServer({
+      config: loadConfigFromEnv({
+        DATA_DIR: tmpSeal,
+        QUICK_TOKENS: tokSeal,
+        INCOGNITO: "true",
+        AUTO_ENSURE_CODING_AGENT: "false",
+        GATEWAY_TOKEN: "sk-aq-sealmaster0123456789abcdef012",
+        ADMIN_PASSWORD: "SealTestPassword123!",
+      }),
+    });
+    (gwSeal.engine as unknown as { webSocketFactory?: (url: string) => InstanceType<typeof WebSocket> }).webSocketFactory =
+      (url) => new WebSocket(`ws://127.0.0.1:${wsPort}${new URL(url).search}`);
+    await new Promise<void>((r) => gwSeal.server.listen(0, "127.0.0.1", () => r()));
+    try {
+      const httpPort = (gwSeal.server.address() as net.AddressInfo).port;
+      // (a) Truncated Write mid-string MUST abort with 502 instead of emitting half-written tool_use
+      const rTrunc = await fetch(`http://127.0.0.1:${httpPort}/v1/messages`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "x-api-key": "sk-aq-sealmaster0123456789abcdef012",
+          "anthropic-version": "2023-06-01",
+        },
+        body: JSON.stringify({
+          model: "quick-balanced",
+          max_tokens: 256,
+          stream: false,
+          tools: [{ name: "Write", input_schema: { type: "object", properties: { file_path: { type: "string" }, content: { type: "string" } } } }],
+          messages: [{ role: "user", content: "Write prod.ts" }],
+        }),
+      });
+      assert.equal(rTrunc.status, 502, "mid-string truncated Write must fail with 502 to protect client files");
+
+      // (b) Hard BUILT_IN guardrail on >20KB prompt must NOT retry via OOB archive AND must preserve usedDefaultSystemAgent on trace
+      scenario = "hard_guardrail";
+      userMsgCount = 0;
+      const rGuard = await fetch(`http://127.0.0.1:${httpPort}/v1/messages`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "x-api-key": "sk-aq-sealmaster0123456789abcdef012",
+          "anthropic-version": "2023-06-01",
+        },
+        body: JSON.stringify({
+          model: "quick-balanced",
+          max_tokens: 256,
+          stream: false,
+          messages: [{ role: "user", content: "Analyze this log:\n" + "line of diagnostic context 1234567890\n".repeat(700) }],
+        }),
+      });
+      assert.equal(rGuard.status, 400, "hard BUILT_IN guardrail must return 400");
+      assert.equal(userMsgCount, 1, "hard BUILT_IN guardrail on >20KB prompt must NOT trigger oob_archive_retry");
+      const guardTrace = gwSeal.traceLogger.listSummaries(1)[0];
+      assert.equal(guardTrace?.usedDefaultSystemAgent, true, "disarmFlushEarly on failed turn must preserve usedDefaultSystemAgent metadata");
+    } finally {
+      await gwSeal.close();
+      rmSync(tmpSeal, { recursive: true, force: true });
+      await new Promise<void>((r) => wss.close(() => r()));
+    }
+
+    // 8. Dashboard UI parity: upgrade default, stopOAuthPoll on closeAddModal, AbortController cancel, opus55 off-by-default copy & readable recovery tooltip
+    const html = renderDashboardHtml("/dashboard", "seal-nonce");
+    assert.ok(html.includes('$("syncAgentModeSelect").value = "upgrade"'), "Sync Agent modal must default to upgrade");
+    assert.ok(html.includes("stopOAuthPoll();"), "closeAddModal must call stopOAuthPoll()");
+    assert.ok(html.includes("abortController: new AbortController()") && html.includes("activeCredBatch.abortController?.abort()"), "Batch cancel must abort in-flight HTTP request");
+    assert.ok(html.includes("默认关闭思考，支持按需调高档位") && html.includes("thinking off by default, raise effort on demand"), "quick-opus55 copy must match actual default effort=off in both ZH and EN");
+    assert.ok(html.includes("原生工具参数零延迟抢救") && !html.includes('row.recoveryEvents.join(", ")'), "Recovery pill tooltip must use readable bilingual labels");
   });
 });

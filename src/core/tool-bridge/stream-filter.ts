@@ -316,7 +316,7 @@ export class StreamingToolCallFilter {
     const trimmed = (rawName || "").trim();
     if (!trimmed || !this.allowedToolNames || this.allowedToolNames.size === 0) return false;
     if (
-      /^(?:folder_list|list_outposts|ripgrep|file_matches|file_read|file_write|file_edit|file_search|workspace_search|workspace_read|workspace_write|run_python|run_javascript|coding_agent)$/i.test(
+      /^(?:folder_list|list_outposts|ripgrep|file_matches|file_read|file_write|file_edit|file_search|workspace_search|workspace_read|workspace_write|run_python|run_javascript|coding_agent|read_file|write_file|edit_file|create_file|delete_file|search_files|list_files|list_directory|execute_command|run_command|run_shell|run_bash|shell_exec|grep_search|find_files|web_search|web_fetch)$/i.test(
         trimmed,
       )
     ) {
@@ -339,12 +339,13 @@ export class StreamingToolCallFilter {
     if (!this.canSalvageNativeTool(trimmedName)) return null;
     let argsObj: Record<string, unknown> | null = null;
     if (rawArguments === undefined || rawArguments === null) {
-      argsObj = {};
+      // Never synthesize empty `{}` from an empty/fragmented `tool_arguments` frame and prematurely abort upstream.
+      return null;
     } else if (typeof rawArguments === "object" && !Array.isArray(rawArguments)) {
       argsObj = rawArguments as Record<string, unknown>;
     } else if (typeof rawArguments === "string") {
       if (!rawArguments.trim()) {
-        argsObj = {};
+        return null;
       } else {
         argsObj = tryParseJsonObject(rawArguments);
         if (!argsObj) {
@@ -1373,7 +1374,13 @@ export class StreamingToolCallFilter {
    * Flushes any buffered tail at end-of-turn (closing truncated streaming arguments cleanly so
    * protocol adapters never leave an open `tool_use` / `function_call` block unclosed).
    */
-  flushIncremental(): { remainingText: string; events: StreamingToolCallEvent[]; ordered: StreamingToolCallOrderedItem[] } {
+  flushIncremental(): {
+    remainingText: string;
+    events: StreamingToolCallEvent[];
+    ordered: StreamingToolCallOrderedItem[];
+    truncated?: boolean;
+    truncatedMidString?: boolean;
+  } {
     const events: StreamingToolCallEvent[] = [];
     const ordered: StreamingToolCallOrderedItem[] = [];
     if (this.mode === "text") {
@@ -1507,6 +1514,8 @@ export class StreamingToolCallFilter {
           }
         }
       }
+      const wasTruncatedMidString = Boolean(call.inString);
+      const wasTruncated = Boolean(call.inString || call.bracketStack.length > 0 || call.argsDepth > 0);
       if (call.inString) {
         if (call.pendingUnicodeBuf !== null) {
           tail += `\\\\u${call.pendingUnicodeBuf}`;
@@ -1547,7 +1556,13 @@ export class StreamingToolCallFilter {
       this.blockBuf = "";
       this.resetInlineCodeState();
       this.mode = "text";
-      return { remainingText: "", events, ordered };
+      return {
+        remainingText: "",
+        events,
+        ordered,
+        ...(wasTruncated ? { truncated: true } : {}),
+        ...(wasTruncatedMidString ? { truncatedMidString: true } : {}),
+      };
     }
     if (this.mode === "post_args") {
       // Ignore trailing outer `}` + stray Claude XML closing tags (`</parameter></invoke></function_calls>`)
