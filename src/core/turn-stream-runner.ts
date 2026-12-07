@@ -1627,6 +1627,9 @@ export async function* runTurnStream(
       // Auto-decline interactive cloud connector / tool approval / skill auto-install / Graph consent prompts
       // (emitted either top-level or wrapped inside `evType === "status"`). Without an immediate denial reply,
       // upstream parks the turn waiting for UI approval and hangs until the idle timeout fires.
+      // Acknowledgment: Thanks to community protocol discussions and PR feedback for documenting these
+      // interactive approval frames, multi-step continuations (`continuation_expected` / `message_split`),
+      // and native `tool_arguments` events; implemented cleanly here with per-turn caps and shared-WS guards.
       const statusSubType = evType === "status" && typeof payload.type === "string" ? payload.type.toLowerCase() : "";
       if (evType === "permission_request" || statusSubType === "permission_request") {
         clearPostUsageTimer();

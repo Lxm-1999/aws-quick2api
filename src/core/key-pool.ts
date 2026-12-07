@@ -2314,6 +2314,8 @@ export class UpstreamKeyPool {
     }
     // 2. An AWS accountId / Quick instance identifies a workspace that can contain multiple distinct members.
     // When clientId differs, require a verified member email match scoped by workspace identity.
+    // Acknowledgment: Thanks to community PR #25 for surfacing multi-member AWS workspace OAuth isolation;
+    // implemented here with workspace-scoped email matching (accountId / wsHost / issuerUrl) and custom-label preservation.
     const candidates = this.findMatchingOAuthMembers(accountId, email, wsHost, issuerUrl);
     if (candidates.length === 0) return undefined;
     return (

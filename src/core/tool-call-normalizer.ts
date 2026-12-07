@@ -18,6 +18,9 @@ const HEX4_PREFIX_RE = /^[0-9a-fA-F]{4}/;
  * or `Write`/`write` tool. We transparently alias colliding names outbound as `client_<name>`
  * (unless the client already declared that aliased name) and restore the client's original
  * tool name on inbound calls in both streaming and non-streaming parsers.
+ *
+ * Acknowledgment: Thanks to the open-source Quick proxy community for highlighting the upstream
+ * `Write` cloud-workspace collision; extended cleanly here on top of our existing `client_*` alias pipeline.
  */
 export const UPSTREAM_COLLIDING_TOOL_NAME_RE = /^(?:web[_-]?search|write)$/i;
 const CLIENT_ALIASED_COLLIDING_TOOL_RE = /^client_(web[_-]?search|write)$/i;

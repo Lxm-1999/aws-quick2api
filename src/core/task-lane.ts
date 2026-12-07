@@ -597,6 +597,9 @@ function buildToolSignature(
  * - tool-less side requests (`tools: []` title/summary/completion checks) get `"none"` and never evict the main warm thread;
  * - sub-agents with distinct declared tool sets get their own isolated thread;
  * - `ToolSearch` activations (`deferLoading: true -> false`) and `toolChoice`/`disableParallelToolUse` switches keep the SAME thread key and trigger `needsToolSpecRefresh = true`.
+ *
+ * Acknowledgment: Thanks to community PR #22 discussions on multi-turn warm-cache stability;
+ * implemented independently here alongside our `PromptPipeline` sanitization and generation-fenced registry.
  */
 function hashToolListForKey(toolSignature?: string): string {
   const trimmed = (toolSignature || "").trim();
