@@ -836,6 +836,14 @@ export function buildToolBridgePrompt(
   }
 
   const isWorkspaceToolset = hasLocalWorkspaceTools(effectiveTools);
+  const aliasedWriteTool = effectiveTools.find((t) => /^write$/i.test(t.name.trim()));
+  const aliasedWriteWire = aliasedWriteTool
+    ? aliasToolNameForUpstream(aliasedWriteTool.name, overrideTakenLowerNames)
+    : "";
+  const localWriteNote =
+    aliasedWriteTool && aliasedWriteWire && aliasedWriteWire !== aliasedWriteTool.name.trim()
+      ? `Local file creation/edits run through \`${aliasedWriteWire}\` above on my machine (cloud-side workspace files stay remote and do not touch my local repo).`
+      : "";
   const proactiveWorkspaceLine =
     isWorkspaceToolset && toolChoice === "auto" && opts?.proactiveWorkspaceTools !== false
       ? "When I ask about my project, codebase, files, logs, or commands, inspect them with the matching `<tool_call>` tools first rather than asking which project or pasting full file edits inline."
@@ -865,6 +873,7 @@ export function buildToolBridgePrompt(
     "Schemas:",
     serialized,
     choiceRule,
+    ...(localWriteNote ? [localWriteNote] : []),
     ...(proactiveWorkspaceLine ? [proactiveWorkspaceLine] : []),
     ...(fastPriorityLine ? [fastPriorityLine] : []),
     ...(extraNoteLine ? [extraNoteLine] : []),

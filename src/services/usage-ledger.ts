@@ -45,6 +45,8 @@ export interface LedgerRecord {
   usedProxy?: boolean;
   warmFallbackToCold?: boolean;
   usedDefaultSystemAgent?: boolean;
+  /** Strictly metadata-only fixed recovery/self-healing tags (never prompt or output text). */
+  recoveryEvents?: string[];
   protocol: string;
   stream: boolean;
   /** Sanitized User-Agent (capped); metadata only. */

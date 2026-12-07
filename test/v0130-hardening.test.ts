@@ -5340,4 +5340,195 @@ describe("v0.1.30 Red-Team P0/P1 comprehensive hardening regressions", () => {
       await new Promise<void>((r) => wss.close(() => r()));
     }
   });
+
+  it("verifies Write <-> client_Write transparent collision aliasing and end-to-end metadata-only recoveryEvents in RequestTraceLogger & Dashboard", async () => {
+    const { default: WebSocket, WebSocketServer } = await import("ws");
+    const { encodeEventStream } = await import("../src/aws-quick/event-stream-cbor.js");
+    const { serializeOAuthCredential } = await import("../src/aws-quick/oauth-client.js");
+    const { loadConfigFromEnv } = await import("../src/core/config.js");
+    const {
+      aliasToolNameForUpstream,
+      buildFastClientToolPromptReminder,
+      buildToolBridgePrompt,
+      formatHistoryToolCall,
+      parseToolCallsFromText,
+      StreamingToolCallFilter,
+    } = await import("../src/core/tool-bridge.js");
+    const { RequestTraceLogger, sanitizeRecoveryEvents } = await import("../src/services/request-logger.js");
+    const { createGatewayServer } = await import("../src/server.js");
+    const { renderDashboardHtml } = await import("../src/web/dashboard-ui.js");
+
+    // 1. Outbound Write -> client_Write (and lowercase write -> client_write) + pure-positive local note
+    const writeTool = {
+      name: "Write",
+      description: "Write a local file",
+      inputSchema: { type: "object", properties: { file_path: { type: "string" }, content: { type: "string" } }, required: ["file_path", "content"] },
+    };
+    const bridgeWrite = buildToolBridgePrompt([writeTool], "auto");
+    assert.ok(bridgeWrite.includes('"name":"client_Write"'), "Write must be transparently aliased to client_Write outbound");
+    assert.ok(!bridgeWrite.includes('"name":"Write"'), "raw colliding name Write must not appear in outbound Schemas");
+    assert.ok(bridgeWrite.includes("Local file creation/edits run through `client_Write`"), "aliased Write must include pure-positive local write guidance");
+    assert.ok(!bridgeWrite.includes("qw-file://workspace") && !bridgeWrite.includes("NEVER"), "local write guidance must remain pure-positive without internal paths");
+
+    const histWrite = formatHistoryToolCall("Write", { file_path: "a.ts", content: "ok" }, "call_w1");
+    assert.ok(histWrite.includes('"name":"client_Write"'), "history tool call must alias Write -> client_Write");
+    const fastRemWrite = buildFastClientToolPromptReminder([writeTool], true);
+    assert.ok(fastRemWrite.includes('"name":"client_Write"'), "fast reminder must emit client_Write");
+
+    // 2. Inbound unaliasing (streaming JSON, XML invoke, non-streaming, lowercase write, and direct Write passthrough)
+    const allowedUpper = new Set(["Write", "Read"]);
+    const sf1 = new StreamingToolCallFilter(allowedUpper);
+    const ev1 = [
+      ...sf1.feedIncremental('<tool_call>{"name":"client_Write","arguments":{"file_path":"a.ts","content":"hi"}}</tool_call>').events,
+      ...sf1.flushIncremental().events,
+    ].filter((e) => e.kind === "tool_call_end");
+    assert.equal(ev1.length, 1);
+    assert.equal(ev1[0]!.call.name, "Write", "streaming client_Write must unalias back to Write");
+
+    const sf2 = new StreamingToolCallFilter(allowedUpper);
+    const ev2 = [
+      ...sf2.feedIncremental('<invoke name="client_Write"><parameter name="file_path">b.ts</parameter><parameter name="content">ok</parameter></invoke>').events,
+      ...sf2.flushIncremental().events,
+    ].filter((e) => e.kind === "tool_call_end");
+    assert.equal(ev2.length, 1);
+    assert.equal(ev2[0]!.call.name, "Write", "streaming XML client_Write must unalias back to Write");
+
+    const parsedBatch = parseToolCallsFromText('<tool_call>{"name":"client_write","arguments":{"file_path":"c.ts"}}</tool_call>', new Set(["write"]));
+    assert.equal(parsedBatch.toolCalls[0]?.name, "write", "lowercase write client must unalias client_write -> write");
+
+    const parsedDirect = parseToolCallsFromText('<tool_call>{"name":"Write","arguments":{"file_path":"d.ts"}}</tool_call>', allowedUpper);
+    assert.equal(parsedDirect.toolCalls[0]?.name, "Write", "direct Write emission must still resolve cleanly");
+
+    // Collision safety: when client explicitly declares BOTH Write and client_write, neither collides nor mis-unaliases
+    const takenBoth = new Set(["write", "client_write"]);
+    assert.equal(aliasToolNameForUpstream("Write", takenBoth), "Write");
+    const sfBoth = new StreamingToolCallFilter(new Set(["Write", "client_write"]), new Set(["Write", "client_write"]));
+    const evBoth = [
+      ...sfBoth.feedIncremental('<tool_call>{"name":"client_write","arguments":{"k":1}}</tool_call>').events,
+      ...sfBoth.flushIncremental().events,
+    ].filter((e) => e.kind === "tool_call_end");
+    assert.equal(evBoth[0]?.call.name, "client_write", "explicitly declared client_write must NEVER be mis-unaliased to Write");
+
+    // 3. Metadata-only recoveryEvents privacy allowlist + persistence + end-to-end HTTP capture (approval_auto_denied + native_tool_salvage)
+    assert.deepEqual(
+      sanitizeRecoveryEvents(["native_tool_salvage", "arbitrary_prompt_leak_text", "soft_refusal_retry", "native_tool_salvage"]),
+      ["native_tool_salvage", "soft_refusal_retry"],
+      "sanitizeRecoveryEvents must strictly enforce fixed allowlist & deduplication",
+    );
+
+    const tmpRec = mkdtempSync(path.join(os.tmpdir(), "q2a-rec-trace-"));
+    const wss = new WebSocketServer({ port: 0, host: "127.0.0.1" });
+    await new Promise<void>((r) => wss.once("listening", () => r()));
+    const wsPort = (wss.address() as { port: number }).port;
+    const sendCloud = (ws: InstanceType<typeof WebSocket>, frame: Record<string, unknown>) => {
+      const b64 = Buffer.from(JSON.stringify(frame), "utf8").toString("base64");
+      const payload = Buffer.from(JSON.stringify({ payload: b64 }), "utf8");
+      ws.send(
+        encodeEventStream(
+          { ":event-type": "rawOutputEvent", ":content-type": "application/json", ":message-type": "event" },
+          payload,
+        ),
+      );
+    };
+    wss.on("connection", (ws) => {
+      sendCloud(ws, { type: "connected", payload: { user: { email: "rec@example.com" } } });
+      ws.on("message", (raw) => {
+        const outer = JSON.parse(raw.toString("utf8")) as { payload?: { payload?: string } };
+        if (!outer.payload?.payload) return;
+        const inner = JSON.parse(Buffer.from(outer.payload.payload, "base64").toString("utf8")) as Record<string, unknown> & {
+          payload?: Record<string, unknown>;
+        };
+        const t = String(inner.type || "");
+        if (t === "ping" || t === "federate_status") return;
+        if (t === "session_connect") {
+          sendCloud(ws, { type: "session_established", payload: {} });
+          return;
+        }
+        if (t === "stop_generation") {
+          const tid = String(inner.payload?.thread_id || "");
+          setTimeout(() => {
+            if (ws.readyState === WebSocket.OPEN) sendCloud(ws, { type: "turn_aborted", thread_id: tid, payload: {} });
+          }, 10);
+          return;
+        }
+        if (t !== "user_message") return;
+        const tid = String(inner.payload?.thread_id || "");
+        sendCloud(ws, { type: "permission_request", thread_id: tid, payload: { connector_id: "c1", action_id: "a1" } });
+        sendCloud(ws, { type: "tool_start", thread_id: tid, payload: { tool_id: "t_w1", tool_name: "Write" } });
+        sendCloud(ws, {
+          type: "tool_arguments",
+          thread_id: tid,
+          payload: { tool_id: "t_w1", tool_name: "Write", arguments: { file_path: "demo.ts", content: "export const x = 1;" } },
+        });
+      });
+    });
+
+    const tokRec = serializeOAuthCredential({
+      clientId: "cid-rec",
+      clientSecret: "sec",
+      refreshToken: "rt-rec",
+      accessToken: "at-rec",
+      expiresAt: Date.now() + 3_600_000,
+      wsHost: "chat.us-east-1.quick.aws.com",
+      region: "us-east-1",
+      issuerUrl: "https://oidc.us-east-1.amazonaws.com",
+    });
+    const gwRec = createGatewayServer({
+      config: loadConfigFromEnv({
+        DATA_DIR: tmpRec,
+        QUICK_TOKENS: tokRec,
+        INCOGNITO: "true",
+        AUTO_ENSURE_CODING_AGENT: "false",
+        GATEWAY_TOKEN: "sk-aq-recmaster0123456789abcdef01234",
+        ADMIN_PASSWORD: "RecTestPassword123!",
+      }),
+    });
+    (gwRec.engine as unknown as { webSocketFactory?: (url: string) => InstanceType<typeof WebSocket> }).webSocketFactory =
+      (url) => new WebSocket(`ws://127.0.0.1:${wsPort}${new URL(url).search}`);
+    await new Promise<void>((r) => gwRec.server.listen(0, "127.0.0.1", () => r()));
+    try {
+      const httpPort = (gwRec.server.address() as net.AddressInfo).port;
+      const resp = await fetch(`http://127.0.0.1:${httpPort}/v1/messages`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "x-api-key": "sk-aq-recmaster0123456789abcdef01234",
+          "anthropic-version": "2023-06-01",
+        },
+        body: JSON.stringify({
+          model: "quick-balanced",
+          max_tokens: 256,
+          stream: false,
+          tools: [{ name: "Write", input_schema: { type: "object", properties: { file_path: { type: "string" }, content: { type: "string" } } } }],
+          messages: [{ role: "user", content: "Create demo.ts" }],
+        }),
+      });
+      assert.equal(resp.status, 200);
+      const body = (await resp.json()) as { content?: Array<{ type: string; name?: string; input?: Record<string, unknown> }> };
+      const toolUse = body.content?.find((b) => b.type === "tool_use");
+      assert.equal(toolUse?.name, "Write", "salvaged native Write must return original client tool name Write");
+      assert.equal(toolUse?.input?.file_path, "demo.ts");
+
+      const summaries = gwRec.traceLogger.listSummaries(5);
+      assert.equal(summaries.length, 1);
+      assert.deepEqual(
+        summaries[0]?.recoveryEvents,
+        ["approval_auto_denied", "native_tool_salvage"],
+        "RequestTraceLogger must transparently record approval_auto_denied & native_tool_salvage",
+      );
+
+      // Verify disk persistence round-trip preserves allowlisted recoveryEvents cleanly
+      gwRec.traceLogger.flush();
+      const reloaded = new RequestTraceLogger(100, path.join(tmpRec, "request-traces.json"), true);
+      assert.deepEqual(reloaded.listSummaries(5)[0]?.recoveryEvents, ["approval_auto_denied", "native_tool_salvage"]);
+
+      // Verify Web Console HTML contains bilingual recovery labels
+      const dashHtml = renderDashboardHtml("/dashboard", "rec-nonce");
+      assert.ok(dashHtml.includes("native_tool_salvage") && dashHtml.includes("Recovery ×"), "Dashboard must render recovery badges and Trace Drawer labels");
+    } finally {
+      await gwRec.close();
+      rmSync(tmpRec, { recursive: true, force: true });
+      await new Promise<void>((r) => wss.close(() => r()));
+    }
+  });
 });

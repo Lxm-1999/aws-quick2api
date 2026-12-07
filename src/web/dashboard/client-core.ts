@@ -748,6 +748,10 @@ export const DASHBOARD_CLIENT_CORE_SCRIPT = `    function applyTheme(t) {
       if (row.hasThinking) sigItems.push('<span class="pill">' + esc(tr("思考", "Think") + (row.thinkingEffort && row.thinkingEffort !== "off" ? " " + row.thinkingEffort : "")) + '</span>');
       if (row.warmFallbackToCold) sigItems.push('<span class="pill pill-warn">' + esc(tr("热转冷", "Warm→Cold")) + '</span>');
       if (row.usedDefaultSystemAgent) sigItems.push('<span class="pill pill-warn">' + esc(tr("未绑Agent", "Default Agent")) + '</span>');
+      if (Array.isArray(row.recoveryEvents) && row.recoveryEvents.length > 0) {
+        const recTip = tr("本轮触发自愈/重试：", "Recovery events: ") + row.recoveryEvents.join(", ");
+        sigItems.push('<span class="pill pill-warn" title="' + esc(recTip) + '">' + esc(tr("自愈 ×", "Recovery ×") + row.recoveryEvents.length) + '</span>');
+      }
 
       const ctxSubParts = [];
       if (row.outputChars > 0) ctxSubParts.push(esc(tr("输出 ", "Out ") + fmt(row.outputChars) + tr(" 字", " ch")));
@@ -860,6 +864,7 @@ export const DASHBOARD_CLIENT_CORE_SCRIPT = `    function applyTheme(t) {
           thinkingEffort: r.thinkingEffort,
           warmFallbackToCold: Boolean(r.warmFallbackToCold),
           usedDefaultSystemAgent: Boolean(r.usedDefaultSystemAgent),
+          recoveryEvents: Array.isArray(r.recoveryEvents) ? r.recoveryEvents : [],
           outputChars: Number(r.outputChars || 0),
           transcriptTotalChars: Number(r.transcriptTotalChars || 0),
           conversationHash: r.conversationHash || "",

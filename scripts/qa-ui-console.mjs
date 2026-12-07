@@ -221,6 +221,7 @@ const sampleLogs = [
       totalTokens: 12740,
       resolvedModel: "claude-sonnet-4-6",
     },
+    recoveryEvents: ["native_tool_salvage", "soft_refusal_retry"],
     traceAvailable: true,
   },
 ];

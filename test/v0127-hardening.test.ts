@@ -2110,7 +2110,7 @@ describe("v0.1.27 hardening, Issue #19 compaction, and PR #20 fast-mode hijack r
     });
     const tb115Bytes = jsonStringUtf8Bytes(tb115);
     assert.ok(tb115Bytes <= 32_000, `Expected 115-tool bridge <= 32KB (well below 44KB ceiling), got ${tb115Bytes}B`);
-    assert.ok(tb115.includes('"name":"Bash"') && tb115.includes('"name":"Write"') && tb115.includes('"name":"mcp__ccd_session_mgmt__action_114"'));
+    assert.ok(tb115.includes('"name":"Bash"') && tb115.includes('"name":"client_Write"') && tb115.includes('"name":"mcp__ccd_session_mgmt__action_114"'));
 
     const pipe115 = defaultPromptPipeline.run({
       rawSystemPrompt: `You are Claude Code, Anthropic's official CLI for Claude.\n\n# claudeMd\n全程用中文交流，项目锚点 BWDL_CCD_7788。\n\n${"Generic CLI instruction line.\n".repeat(500)}`,

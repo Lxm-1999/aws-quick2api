@@ -70,6 +70,7 @@ export const DASHBOARD_CLIENT_VIEWS_SCRIPT = `    // ==================== REQUES
           thinkingEffort: r.thinkingEffort,
           warmFallbackToCold: Boolean(r.warmFallbackToCold),
           usedDefaultSystemAgent: Boolean(r.usedDefaultSystemAgent),
+          recoveryEvents: Array.isArray(r.recoveryEvents) ? r.recoveryEvents : [],
           outputChars: Number(r.outputChars || 0),
           transcriptTotalChars: Number(r.transcriptTotalChars || 0),
           conversationHash: (r.fingerprint && r.fingerprint.conversation) ? String(r.fingerprint.conversation).trim() : "",
@@ -189,12 +190,29 @@ export const DASHBOARD_CLIENT_VIEWS_SCRIPT = `    // ==================== REQUES
           )
         : '';
 
+      const recoveryLabelMap = {
+        oob_archive_retry: tr('长文本转附件重试', 'Long-text OOB archive retry'),
+        stochastic_filter_retry: tr('概率风控重试', 'Stochastic filter retry'),
+        cloud_hijack_retry: tr('云端抢工具自愈重试', 'Cloud-tool hijack retry'),
+        soft_refusal_retry: tr('软拒答纠偏重试', 'Soft-refusal correction retry'),
+        native_tool_salvage: tr('原生工具参数零延迟抢救', 'Native tool args salvaged (0-retry)'),
+        approval_auto_denied: tr('自动拒绝云审批弹窗', 'Cloud approval auto-denied'),
+        oauth_refresh_retry: tr('OAuth 过期原地刷新重试', 'OAuth 401 refresh retry'),
+        conn_limit_retry: tr('单号并发上限清连重试', 'Conn-limit eviction retry'),
+        single_slot_transient_retry: tr('单号瞬断自愈重试', 'Single-slot transient retry'),
+      };
       const fallbackEvents = [];
       if (d.warmFallbackToCold) fallbackEvents.push(tr('热会话失效回退冷重放', 'Warm thread fell back to cold replay'));
       if (d.accountFailoverCount > 0) fallbackEvents.push(tr('跨号故障切换 ×' + d.accountFailoverCount, 'Account failover ×' + d.accountFailoverCount));
       if (d.usedDefaultSystemAgent) fallbackEvents.push(tr('未绑定 Custom Agent（回落默认助手）', 'No custom Agent (default SYSTEM assistant)'));
+      if (Array.isArray(d.recoveryEvents)) {
+        d.recoveryEvents.forEach((evKey) => {
+          const lbl = recoveryLabelMap[evKey] || String(evKey);
+          if (lbl && !fallbackEvents.includes(lbl)) fallbackEvents.push(lbl);
+        });
+      }
       const fallbackHtml = fallbackEvents.length
-        ? row(esc(tr('回退与异常处理', 'Fallbacks & Notices')), '<span style="color:var(--warn);">' + esc(fallbackEvents.join(' · ')) + '</span>')
+        ? row(esc(tr('回退与自愈轨迹', 'Fallbacks & Recoveries')), '<span style="color:var(--warn);">' + esc(fallbackEvents.join(' · ')) + '</span>')
         : '';
 
       const isClientAbort = Number(d.httpStatus) === 499 || /request aborted by client|client closed request/i.test(String(d.errorMessage || ""));

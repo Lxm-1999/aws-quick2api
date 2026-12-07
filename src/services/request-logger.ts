@@ -21,6 +21,42 @@ export type RequestProtocolTag =
   | "anthropic-messages"
   | "playground";
 
+/** Strictly allowlisted metadata-only tags describing automatic recovery/self-healing events during a turn. */
+export type TurnRecoveryEventTag =
+  | "oob_archive_retry"
+  | "stochastic_filter_retry"
+  | "cloud_hijack_retry"
+  | "soft_refusal_retry"
+  | "native_tool_salvage"
+  | "approval_auto_denied"
+  | "oauth_refresh_retry"
+  | "conn_limit_retry"
+  | "single_slot_transient_retry";
+
+export const VALID_RECOVERY_EVENT_TAGS: ReadonlySet<TurnRecoveryEventTag> = new Set([
+  "oob_archive_retry",
+  "stochastic_filter_retry",
+  "cloud_hijack_retry",
+  "soft_refusal_retry",
+  "native_tool_salvage",
+  "approval_auto_denied",
+  "oauth_refresh_retry",
+  "conn_limit_retry",
+  "single_slot_transient_retry",
+]);
+
+export function sanitizeRecoveryEvents(raw: unknown): TurnRecoveryEventTag[] | undefined {
+  if (!Array.isArray(raw) || raw.length === 0) return undefined;
+  const out: TurnRecoveryEventTag[] = [];
+  for (const item of raw) {
+    if (typeof item === "string" && VALID_RECOVERY_EVENT_TAGS.has(item as TurnRecoveryEventTag)) {
+      const tag = item as TurnRecoveryEventTag;
+      if (!out.includes(tag)) out.push(tag);
+    }
+  }
+  return out.length > 0 ? out : undefined;
+}
+
 export interface RequestTraceSummary {
   id: string;
   startedAt: string;
@@ -46,6 +82,8 @@ export interface RequestTraceSummary {
   accountFailoverCount?: number;
   /** Metadata-only boolean: true when the account had no custom Agent bound and ran on AWS Quick's default SYSTEM assistant. */
   usedDefaultSystemAgent?: boolean;
+  /** Strictly allowlisted metadata-only recovery/self-healing event tags observed during this turn. */
+  recoveryEvents?: TurnRecoveryEventTag[];
   /** Resolved upstream AWS Quick agent mode (`fast`, `balanced`, `smart`, `advanced`). */
   agentMode?: string;
   /** Resolved upstream thinking effort sent to AWS Quick (e.g. `off`, `low`, `medium`, `high`, `max`). */
@@ -188,6 +226,7 @@ export class RequestTraceLogger {
       warmFallbackToCold?: boolean;
       accountFailoverCount?: number;
       usedDefaultSystemAgent?: boolean;
+      recoveryEvents?: TurnRecoveryEventTag[];
       agentMode?: string;
       thinkingEffort?: string;
       effectiveSystemPromptChars?: number;
@@ -212,6 +251,14 @@ export class RequestTraceLogger {
     }
     if (meta.usedDefaultSystemAgent) rec.usedDefaultSystemAgent = true;
     else delete rec.usedDefaultSystemAgent;
+    const cleanRecoveries = sanitizeRecoveryEvents(meta.recoveryEvents);
+    if (cleanRecoveries) {
+      const merged = rec.recoveryEvents ? [...rec.recoveryEvents] : [];
+      for (const tag of cleanRecoveries) {
+        if (!merged.includes(tag)) merged.push(tag);
+      }
+      rec.recoveryEvents = merged;
+    }
     if (typeof meta.agentMode === "string" && meta.agentMode.trim()) {
       rec.agentMode = meta.agentMode.trim();
     }
@@ -467,6 +514,10 @@ export class RequestTraceLogger {
             ? { accountFailoverCount: r.accountFailoverCount }
             : {}),
           ...(r.usedDefaultSystemAgent ? { usedDefaultSystemAgent: true } : {}),
+          ...(() => {
+            const cleanRec = sanitizeRecoveryEvents(r.recoveryEvents);
+            return cleanRec ? { recoveryEvents: cleanRec } : {};
+          })(),
           ...(typeof r.agentMode === "string" && r.agentMode ? { agentMode: r.agentMode } : {}),
           ...(typeof r.thinkingEffort === "string" && r.thinkingEffort ? { thinkingEffort: r.thinkingEffort } : {}),
           ttftMs: typeof r.ttftMs === "number" ? r.ttftMs : null,

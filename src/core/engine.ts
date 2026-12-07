@@ -32,6 +32,7 @@ import {
 } from "../aws-quick/ws-transport.js";
 import { listLiveModels, resolveModelSelection } from "../services/model-catalog.js";
 import type { ExecutionModeTag, UsageTracker } from "../services/usage-tracker.js";
+import type { TurnRecoveryEventTag } from "../services/request-logger.js";
 import { normalizeSystemPromptForHash, redactSecrets } from "../utils/hash.js";
 import { resolveEffectiveProxyUrl } from "../utils/proxy-agent.js";
 import type { UpstreamKeyPool } from "./key-pool.js";
@@ -979,6 +980,7 @@ export class QuickExecutionEngine {
       warmFallbackToCold?: boolean;
       accountFailoverCount?: number;
       usedDefaultSystemAgent?: boolean;
+      recoveryEvents?: TurnRecoveryEventTag[];
       agentMode?: string;
       thinkingEffort?: string;
       resolvedModel?: string;
@@ -1081,6 +1083,19 @@ export class QuickExecutionEngine {
     };
 
     let retriedSoftRefusal = false;
+    const recoveryEvents: TurnRecoveryEventTag[] = [];
+    let lastExecMetaSnapshot: Parameters<NonNullable<typeof onExecMeta>>[0] | undefined;
+    const recordRecoveryEvent = (tag: TurnRecoveryEventTag): void => {
+      if (!recoveryEvents.includes(tag)) {
+        recoveryEvents.push(tag);
+        if (lastExecMetaSnapshot) {
+          onExecMeta?.({
+            ...lastExecMetaSnapshot,
+            recoveryEvents: [...recoveryEvents],
+          });
+        }
+      }
+    };
     try {
       for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
         const waitStartedAt = Date.now();
@@ -1112,10 +1127,13 @@ export class QuickExecutionEngine {
         let lastExecMode: ExecutionModeTag | undefined;
         const wrappedMeta: typeof onExecMeta = (meta) => {
           lastExecMode = meta.execMode;
-          onExecMeta?.({
+          const enriched = {
             ...meta,
             ...(attempt > 0 ? { accountFailoverCount: attempt } : {}),
-          });
+            ...(recoveryEvents.length > 0 ? { recoveryEvents: [...recoveryEvents] } : {}),
+          };
+          lastExecMetaSnapshot = enriched;
+          onExecMeta?.(enriched);
         };
 
         try {
@@ -1170,6 +1188,7 @@ export class QuickExecutionEngine {
             ...(retriedSoftRefusal ? { isSoftRefusalRetry: true, forceStripSystemPrompt: true } : {}),
             suppressRoutedHeader: routedHeaderState.emitted,
             prependThinkingRetrySeparator: Boolean(turn.stream && hasEmittedThinking),
+            onRecoveryEvent: recordRecoveryEvent,
             onOobArchiveUsed: () => {
               lastAttemptUsedOob = true;
             },
@@ -1227,6 +1246,7 @@ export class QuickExecutionEngine {
             fullTranscriptJsonBytes >= 24_000
           ) {
             retriedContentFilterOobFallback = true;
+            recordRecoveryEvent("oob_archive_retry");
             console.warn(
               JSON.stringify({
                 event: "content_filter_oob_archive_retry",
@@ -1252,6 +1272,7 @@ export class QuickExecutionEngine {
                   forceOobArchive: true,
                   suppressRoutedHeader: routedHeaderState.emitted,
                   prependThinkingRetrySeparator: Boolean(turn.stream && hasEmittedThinking),
+                  onRecoveryEvent: recordRecoveryEvent,
                   onOobArchiveUsed: () => {
                     lastAttemptUsedOob = true;
                   },
@@ -1288,6 +1309,7 @@ export class QuickExecutionEngine {
             !turn.signal?.aborted
           ) {
             retriedSameSlotStochasticFilter = true;
+            recordRecoveryEvent("stochastic_filter_retry");
             try {
               if (!turn.stream && (hasEmittedClientText || hasEmittedThinking)) {
                 yield resetBufferedNonStreamState();
@@ -1304,6 +1326,7 @@ export class QuickExecutionEngine {
                   expectedWarmGeneration,
                   suppressRoutedHeader: routedHeaderState.emitted,
                   prependThinkingRetrySeparator: Boolean(turn.stream && hasEmittedThinking),
+                  onRecoveryEvent: recordRecoveryEvent,
                   onOobArchiveUsed: () => {
                     lastAttemptUsedOob = true;
                   },
@@ -1336,6 +1359,7 @@ export class QuickExecutionEngine {
             !turn.signal?.aborted
           ) {
             retriedCloudHijack = true;
+            recordRecoveryEvent("cloud_hijack_retry");
             const fallbackBalanced =
               process.env.FAST_HIJACK_FALLBACK_BALANCED?.trim().toLowerCase() === "true";
             console.warn(
@@ -1364,6 +1388,7 @@ export class QuickExecutionEngine {
                   isHijackRetry: true,
                   suppressRoutedHeader: routedHeaderState.emitted,
                   prependThinkingRetrySeparator: Boolean(turn.stream && hasEmittedThinking),
+                  onRecoveryEvent: recordRecoveryEvent,
                   onOobArchiveUsed: () => {
                     lastAttemptUsedOob = true;
                   },
@@ -1399,6 +1424,7 @@ export class QuickExecutionEngine {
             !turn.signal?.aborted
           ) {
             retriedSoftRefusal = true;
+            recordRecoveryEvent("soft_refusal_retry");
             console.warn(
               JSON.stringify({
                 event: "tool_soft_refusal_retry",
@@ -1427,6 +1453,7 @@ export class QuickExecutionEngine {
                   overrideThinkingEffort: "low",
                   suppressRoutedHeader: routedHeaderState.emitted,
                   prependThinkingRetrySeparator: Boolean(turn.stream && hasEmittedThinking),
+                  onRecoveryEvent: recordRecoveryEvent,
                   onOobArchiveUsed: () => {
                     lastAttemptUsedOob = true;
                   },
@@ -1489,6 +1516,7 @@ export class QuickExecutionEngine {
                   disableStreamRetryGuards: true,
                   suppressRoutedHeader: routedHeaderState.emitted,
                   prependThinkingRetrySeparator: Boolean(turn.stream && hasEmittedThinking),
+                  onRecoveryEvent: recordRecoveryEvent,
                   onOobArchiveUsed: () => {
                     lastAttemptUsedOob = true;
                   },
@@ -1575,6 +1603,7 @@ export class QuickExecutionEngine {
             if (parsedCred.mode === "oauth" && parsedCred.oauth && !retriedAuthRefreshKeys.has(immutableAuthKey)) {
               retriedAuthRefreshKeys.add(immutableAuthKey);
               totalAuthRefreshRetries += 1;
+              recordRecoveryEvent("oauth_refresh_retry");
               try {
                 await resolveOAuthAccessToken(parsedCred.oauth, true, lease.proxyUrl);
                 if (!turn.stream && yieldedOutput) {
@@ -1627,6 +1656,7 @@ export class QuickExecutionEngine {
             !turn.signal?.aborted
           ) {
             retriedSameSlotConnLimit = true;
+            recordRecoveryEvent("conn_limit_retry");
             const waitMs = evictedParked > 0 ? 250 : 450 + Math.floor(Math.random() * 200);
             await new Promise<void>((resolve) => {
               const onAbort = () => {
@@ -1719,6 +1749,7 @@ export class QuickExecutionEngine {
 
           if (willRetrySingleSlotTransient) {
             retriedTransientSameSlot = true;
+            recordRecoveryEvent("single_slot_transient_retry");
             excluded.delete(lease.apiKey);
             const waitMs = 400 + Math.floor(Math.random() * 250);
             await new Promise<void>((resolve) => {
@@ -1789,6 +1820,7 @@ export class QuickExecutionEngine {
       warmFallbackToCold?: boolean;
       accountFailoverCount?: number;
       usedDefaultSystemAgent?: boolean;
+      recoveryEvents?: TurnRecoveryEventTag[];
       agentMode?: string;
       thinkingEffort?: string;
       resolvedModel?: string;
@@ -1815,6 +1847,7 @@ export class QuickExecutionEngine {
       suppressRoutedHeader?: boolean;
       prependThinkingRetrySeparator?: boolean;
       onOobArchiveUsed?: () => void;
+      onRecoveryEvent?: (tag: TurnRecoveryEventTag) => void;
       overrideAgentMode?: "balanced";
       overrideThinkingEffort?: "low";
       warmFallbackToCold?: boolean;
@@ -2994,6 +3027,7 @@ export class QuickExecutionEngine {
       onTurnCompleted: (nextPrefixHashes, meta) => {
         laneHandle?.onTurnCompleted?.(nextPrefixHashes, meta);
       },
+      onRecoveryEvent: turnOpts?.onRecoveryEvent,
       webSearchEnabled: this.webSearchEnabled,
       usageTracker: this.usageTracker,
       warmPool: this.warmPool,

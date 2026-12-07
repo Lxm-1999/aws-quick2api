@@ -12,14 +12,15 @@ const HEX4_PREFIX_RE = /^[0-9a-fA-F]{4}/;
 
 /**
  * AWS Quick's upstream system prompt explicitly forbids the built-in `web_search` tool
- * ("Do not attempt to use the web_search tool"), which can cause models to self-censor or
- * refuse when a client (Claude Code, Codex, MCP, etc.) declares its own `WebSearch` or
- * `web_search` tool. We transparently alias colliding names outbound as `client_<name>`
+ * ("Do not attempt to use the web_search tool") AND exposes a cloud-sandbox file writer
+ * (`Write` / workspace files), which can cause models to self-censor, refuse, or write to
+ * AWS's remote cloud workspace instead of calling a client's local `WebSearch`/`web_search`
+ * or `Write`/`write` tool. We transparently alias colliding names outbound as `client_<name>`
  * (unless the client already declared that aliased name) and restore the client's original
  * tool name on inbound calls in both streaming and non-streaming parsers.
  */
-export const UPSTREAM_COLLIDING_TOOL_NAME_RE = /^web[_-]?search$/i;
-const CLIENT_ALIASED_COLLIDING_TOOL_RE = /^client_(web[_-]?search)$/i;
+export const UPSTREAM_COLLIDING_TOOL_NAME_RE = /^(?:web[_-]?search|write)$/i;
+const CLIENT_ALIASED_COLLIDING_TOOL_RE = /^client_(web[_-]?search|write)$/i;
 
 export function aliasToolNameForUpstream(name: string, takenLowerNames?: ReadonlySet<string>): string {
   const trimmed = name.trim();

@@ -11,6 +11,7 @@ import {
   type QuickFrameEncoder,
 } from "../aws-quick/ws-transport.js";
 import type { ExecutionModeTag, UsageTracker } from "../services/usage-tracker.js";
+import type { TurnRecoveryEventTag } from "../services/request-logger.js";
 import { extendHashWithAssistantTurn } from "../utils/hash.js";
 import { appendWsRecvBuf, type QuickAttachment } from "./media-utils.js";
 import { StopSequenceMatcher } from "./stop-sequence-matcher.js";
@@ -115,6 +116,8 @@ export interface RunTurnStreamParams {
   observedModelHint?: string;
   onResolvedModel?: (modelId: string) => void;
   onTurnCompleted?: (nextPrefixHashes: string[], meta?: { emittedToolCallsCount?: number; responseText?: string }) => void;
+  /** Metadata-only callback fired when a transparent in-stream recovery occurs (e.g. native tool salvage or cloud approval auto-denial). */
+  onRecoveryEvent?: (tag: TurnRecoveryEventTag) => void;
   webSearchEnabled: boolean;
   usageTracker: UsageTracker;
   warmPool: WarmSessionPool;
@@ -175,6 +178,7 @@ export async function* runTurnStream(
     showRoutedModelInThinking,
     observedModelHint,
     onResolvedModel,
+    onRecoveryEvent,
     webSearchEnabled,
     usageTracker,
     warmPool,
@@ -835,6 +839,7 @@ export async function* runTurnStream(
   let consecutiveEmptyContinuations = 0;
 
   const consumeApprovalDenialBudget = (kind: string): boolean => {
+    onRecoveryEvent?.("approval_auto_denied");
     approvalDenialsCount += 1;
     if (approvalDenialsCount > MAX_APPROVAL_DENIALS_PER_TURN) {
       clearAllStreamTimers();
@@ -1918,6 +1923,7 @@ export async function* runTurnStream(
                 if (ended) return;
               }
               salvagedNativeToolCall = true;
+              onRecoveryEvent?.("native_tool_salvage");
               if (fallbackEntryKey) {
                 const entry = activeNativeTools.get(fallbackEntryKey);
                 if (entry) entry.salvageCandidate = false;

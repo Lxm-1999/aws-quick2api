@@ -702,6 +702,7 @@ export function createGatewayServer(options: GatewayServerOptions): GatewayServe
         ...(info.meta.usedProxy ? { usedProxy: true } : {}),
         ...(trace?.warmFallbackToCold ? { warmFallbackToCold: true } : {}),
         ...(trace?.usedDefaultSystemAgent ? { usedDefaultSystemAgent: true } : {}),
+        ...(trace?.recoveryEvents?.length ? { recoveryEvents: trace.recoveryEvents } : {}),
         ...(convHash ? { conversationHash: convHash } : {}),
         ...(tm?.contextWindow ? { contextWindow: tm.contextWindow } : {}),
         ...(typeof tm?.contextPercent === "number" && Number.isFinite(tm.contextPercent) && tm.contextPercent > 0
