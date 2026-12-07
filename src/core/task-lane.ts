@@ -304,6 +304,13 @@ export class TaskLaneRegistry {
     // Incognito OR concurrent collision on the same key: allocate a one-shot ephemeral thread
     // so two in-flight requests can never interleave or clobber each other's thread state.
     if (params.incognito || this.inflightKeys.has(key)) {
+      console.info(
+        JSON.stringify({
+          event: "task_lane_ephemeral",
+          reason: params.incognito ? "incognito" : "inflightCollision",
+          priorTurns,
+        }),
+      );
       const threadId = buildThreadId(params.anchorAgentId, randomSuffix());
       return {
         key,
@@ -362,6 +369,25 @@ export class TaskLaneRegistry {
       };
     }
 
+    console.info(
+      JSON.stringify({
+        event: "task_lane_cold_replay",
+        reasons: [
+          !state && "noState",
+          expired && "expired",
+          params.forceColdReplay && "forceColdReplay",
+          priorTurns <= 0 && "firstTurn",
+          state && state.expectedNextPriorTurns !== priorTurns && "turnCountMismatch",
+          priorTurns >= MAX_TURNS_PER_THREAD && "maxTurns",
+          state && !prefixHashMatched && "prefixHashMismatch",
+        ].filter(Boolean),
+        priorTurns,
+        expectedNextPriorTurns: state?.expectedNextPriorTurns,
+        hasExpectedHashes: Boolean(state?.expectedPrefixHashes),
+        hasPriorPrefixHash: Boolean(params.priorPrefixHash),
+        idleMs: state ? now - state.updatedAt : undefined,
+      }),
+    );
     let retiredThreadId: string | undefined;
     if (state) {
       retiredThreadId = state.threadId;

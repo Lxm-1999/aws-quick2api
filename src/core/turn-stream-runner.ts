@@ -1149,6 +1149,30 @@ export async function* runTurnStream(
       /(?:^|\n)[`~]{3,}[ \t]*\n[ \t]*<tool_call>[\s\S]*?<\/tool_call>[ \t]*\n[`~]{3,}[ \t]*$/i.test(
         assistantOutputText.trim(),
       );
+    const parkBlockedBy = [
+      !turn.currentInputPrefixHash && "noPrefixHash",
+      trimmedParallelToolCalls && "trimmedParallelToolCalls",
+      hasUnparsedNonStreamBareFence && "unparsedBareFence",
+      !(completedStreamToolCalls.length > 0 || !isLikelySoftRefusal(assistantOutputText)) && "softRefusal",
+      cloudWorkspaceHijacked && "cloudWorkspaceHijacked",
+      nearUpstreamContextLimit && "nearUpstreamContextLimit",
+      intermediateChunkChars > 96 && "intermediateChunkChars",
+      intermediateChunkCloudToolUsed && "intermediateChunkCloudToolUsed",
+    ].filter(Boolean);
+    if (parkBlockedBy.length > 0) {
+      console.info(
+        JSON.stringify({
+          event: "park_skipped",
+          slotId,
+          blockedBy: parkBlockedBy,
+          maxContextPercent: proto.getMaxContextPercent(),
+          maxTotalTokens: proto.getMaxTotalTokens(),
+          contextWindow: proto.getMaxContextWindow(),
+          intermediateChunkChars,
+          totalChunks,
+        }),
+      );
+    }
     // When `parallel_tool_calls: false` / `disable_parallel_tool_use: true` trimmed extra tool calls,
     // skip parking this thread so Turn 2 replays the exact single-tool history instead of diverging
     // from the upstream thread (which still remembers attempting the dropped parallel tool call).
