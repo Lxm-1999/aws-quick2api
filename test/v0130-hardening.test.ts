@@ -3805,6 +3805,7 @@ describe("v0.1.30 Red-Team P0/P1 comprehensive hardening regressions", () => {
     let scenario = "";
     let attempts = 0;
     const hitSlotTokens = new Set<string>();
+    const observedEfforts: string[] = [];
     const receivedClientFrames: Array<Record<string, unknown>> = [];
     const wss = new WebSocketServer({ port: 0, host: "127.0.0.1" });
     await new Promise<void>((r) => wss.once("listening", () => r()));
@@ -3844,6 +3845,7 @@ describe("v0.1.30 Red-Team P0/P1 comprehensive hardening regressions", () => {
         if (t !== "user_message" && t !== "edit_message") return;
         attempts += 1;
         hitSlotTokens.add(authHdr);
+        observedEfforts.push(String(inner.payload?.thinking_effort || ""));
         const tid = String(inner.payload?.thread_id || "");
 
         if (scenario === "es_validation_err") {
@@ -3931,6 +3933,25 @@ describe("v0.1.30 Red-Team P0/P1 comprehensive hardening regressions", () => {
             thread_id: tid,
             payload: { request_id: "ga1", auth_url: "https://example.com/oauth" },
           });
+          return;
+        }
+        if (scenario === "stochastic_cf_cap2" || scenario === "stochastic_cf_thinking_off") {
+          const stillBlocked =
+            scenario === "stochastic_cf_cap2" ? attempts <= 3 : String(inner.payload?.thinking_effort || "") !== "off";
+          if (stillBlocked) {
+            sendCloud(ws, {
+              type: "text_delta",
+              thread_id: tid,
+              payload: { delta: "That content did not pass our automated check. Try asking again - a small rephrase usually helps." },
+            });
+          } else {
+            sendCloud(ws, {
+              type: "text_delta",
+              thread_id: tid,
+              payload: { delta: scenario === "stochastic_cf_cap2" ? "Recovered-On-Slot3" : "Recovered-Thinking-Off" },
+            });
+          }
+          sendCloud(ws, { type: "message_complete", thread_id: tid, payload: {} });
           return;
         }
         if (scenario === "stochastic_cf_optin") {
@@ -4104,6 +4125,43 @@ describe("v0.1.30 Red-Team P0/P1 comprehensive hardening regressions", () => {
         assert.equal(stochText, "Recovered-On-Slot2");
         assert.equal(attempts, 3, "Slot1 initial + Slot1 replay + Slot2 replay = 3 attempts");
         assert.equal(hitSlotTokens.size, 2);
+
+        // Failover cap is 2: Slot1 initial + Slot1 replay + Slot2 + Slot3 = 4 attempts, recovered on the 3rd account.
+        scenario = "stochastic_cf_cap2";
+        attempts = 0;
+        hitSlotTokens.clear();
+        const tCap2 = parseChatCompletionsRequest(
+          { model: "quick-balanced", stream: true, messages: [{ role: "user", content: "Borderline check cap2" }] },
+          {},
+        );
+        let cap2Text = "";
+        for await (const ev of engine3.executeTurnWithPool(tCap2, pool3, () => {})) {
+          if (ev.type === "text") cap2Text += ev.text;
+        }
+        assert.equal(cap2Text, "Recovered-On-Slot3");
+        assert.equal(attempts, 4, "Slot1 initial + Slot1 replay + Slot2 + Slot3 = 4 attempts");
+        assert.equal(hitSlotTokens.size, 3);
+
+        // Last resort: every account keeps blocking while thinking is on -> one final replay with thinking_effort=off.
+        scenario = "stochastic_cf_thinking_off";
+        attempts = 0;
+        hitSlotTokens.clear();
+        observedEfforts.length = 0;
+        const tThinkOff = parseChatCompletionsRequest(
+          { model: "quick-balanced-think", stream: true, messages: [{ role: "user", content: "Borderline check thinking" }] },
+          {},
+        );
+        let thinkOffText = "";
+        for await (const ev of engine3.executeTurnWithPool(tThinkOff, pool3, () => {})) {
+          if (ev.type === "text") thinkOffText += ev.text;
+        }
+        assert.equal(thinkOffText, "Recovered-Thinking-Off");
+        assert.equal(attempts, 5, "Slot1 initial + Slot1 replay + Slot2 + Slot3 + thinking-off replay = 5 attempts");
+        assert.equal(observedEfforts[observedEfforts.length - 1], "off", "last-resort replay must send thinking_effort=off");
+        assert.ok(
+          observedEfforts.slice(0, -1).every((e) => e !== "off"),
+          "earlier attempts must keep thinking on",
+        );
       } finally {
         if (prevCfEnv === undefined) delete process.env.CONTENT_FILTER_RECOVERY;
         else process.env.CONTENT_FILTER_RECOVERY = prevCfEnv;

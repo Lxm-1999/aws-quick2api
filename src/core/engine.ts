@@ -1053,6 +1053,11 @@ export class QuickExecutionEngine {
     let retriedContentFilterOobFallback = false;
     let retriedSameSlotStochasticFilter = false;
     let stochasticFilterFailoverCount = 0;
+    /** Cap on how many other accounts a `content_filter`ed request may try (bounds worst-case latency). */
+    const STOCHASTIC_FILTER_MAX_FAILOVERS = 2;
+    let retriedStochasticThinkingOff = false;
+    /** Whether thinking was on for the last attempt, so the thinking-off last resort only fires when it can help. */
+    let stochasticThinkingOn = false;
     let yieldedOutput = false;
     let hasEmittedClientText = false;
     let hasEmittedThinking = false;
@@ -1128,6 +1133,9 @@ export class QuickExecutionEngine {
         let lastExecMode: ExecutionModeTag | undefined;
         const wrappedMeta: typeof onExecMeta = (meta) => {
           lastExecMode = meta.execMode;
+          if (typeof meta.thinkingEffort === "string") {
+            stochasticThinkingOn = meta.thinkingEffort !== "off" && meta.thinkingEffort !== "";
+          }
           const enriched = {
             ...meta,
             ...(attempt > 0 ? { accountFailoverCount: attempt } : {}),
@@ -1355,6 +1363,90 @@ export class QuickExecutionEngine {
             }
           }
 
+          // Last resort (local 7feed5b): still blocked after the same-slot replay and no other account is left
+          // to fail over to -> replay once with thinking disabled (observed ~0% filter rate at `off`).
+          // Only when thinking was actually on, so the replay is not just blocked again.
+          if (
+            stochasticFilterRecoveryEnabled &&
+            retriedSameSlotStochasticFilter &&
+            !retriedStochasticThinkingOff &&
+            stochasticThinkingOn &&
+            (gwErr.code === "content_filter" || gwErr.code === "content_filtered") &&
+            !(gwErr as GatewayError & { isHardGuardrail?: boolean }).isHardGuardrail &&
+            !/\b(?:guardrail|built_in)\b/i.test(gwErr.message) &&
+            !/\bdlp\s+policy\b/i.test(gwErr.message) &&
+            lastExecMode !== "warm_incremental" &&
+            (!hasEmittedClientText || !turn.stream) &&
+            !turn.signal?.aborted &&
+            !(
+              stochasticFilterFailoverCount < STOCHASTIC_FILTER_MAX_FAILOVERS &&
+              attempt + 1 < maxAttempts &&
+              keyPool
+                .allManagedKeys()
+                .some(
+                  (k) =>
+                    k.enabled &&
+                    (!requiredAccountGroup || k.group === requiredAccountGroup) &&
+                    !excluded.has(k.rawKey) &&
+                    k.rawKey !== lease.apiKey,
+                )
+            )
+          ) {
+            retriedStochasticThinkingOff = true;
+            recordRecoveryEvent("stochastic_filter_retry");
+            console.warn(
+              JSON.stringify({
+                event: "content_filter_retry",
+                slotId: lease.slotId,
+                step: "thinking_off",
+              }),
+            );
+            try {
+              if (!turn.stream && (hasEmittedClientText || hasEmittedThinking)) {
+                yield resetBufferedNonStreamState();
+              }
+              if (turn.stream) {
+                yield {
+                  type: "thinking",
+                  text: "\n[The content check kept blocking this reply; retrying once with thinking off.]\n",
+                };
+              }
+              for await (const ev of this.executeTurnWithLease(
+                turn,
+                lease,
+                isIncognito,
+                wrappedMeta,
+                effectiveChatAgentId,
+                keyPool,
+                {
+                  attachmentCache,
+                  expectedWarmGeneration,
+                  suppressRoutedHeader: routedHeaderState.emitted,
+                  prependThinkingRetrySeparator: Boolean(turn.stream && hasEmittedThinking),
+                  onRecoveryEvent: recordRecoveryEvent,
+                  onOobArchiveUsed: () => {
+                    lastAttemptUsedOob = true;
+                  },
+                  overrideThinkingEffort: "off",
+                  ...(lastAttemptUsedOob ? { forceColdReplay: true, forceOobArchive: true } : {}),
+                },
+              )) {
+                if (ev.type !== "done" && ev.type !== "reset") {
+                  receivedUpstreamStreamDelta = true;
+                }
+                trackYieldedStreamEvent(ev);
+                yield ev;
+              }
+              lease.markSuccess();
+              this.scheduleStandbyWarmup(keyPool, lease.slotId, 300, { ignoreBackoff: true });
+              return;
+            } catch (thinkingOffErr) {
+              disarmFlushEarly();
+              err = thinkingOffErr;
+              gwErr = mapSdkError(thinkingOffErr);
+            }
+          }
+
           // Auto-recover from cloud-tool hijack (e.g. `fast` Haiku invoking `folder_list`/`ripgrep`/`list_outposts`
           // or `smart`/`balanced` invoking cloud file tools) before any client text or `<tool_call>` was emitted.
           // Strictly preserves the caller's requested model and thinking effort (never silently downgrades).
@@ -1571,7 +1663,7 @@ export class QuickExecutionEngine {
             stochasticFilterRecoveryEnabled &&
             finalIsStochasticFilter &&
             lastExecMode !== "warm_incremental" &&
-            stochasticFilterFailoverCount < 1;
+            stochasticFilterFailoverCount < STOCHASTIC_FILTER_MAX_FAILOVERS;
           if (
             !canFailoverStochasticFilter &&
             isClientOrFilterErr &&
@@ -1855,7 +1947,7 @@ export class QuickExecutionEngine {
       onOobArchiveUsed?: () => void;
       onRecoveryEvent?: (tag: TurnRecoveryEventTag) => void;
       overrideAgentMode?: "balanced";
-      overrideThinkingEffort?: "low";
+      overrideThinkingEffort?: "low" | "off";
       warmFallbackToCold?: boolean;
       editBranch?: {
         ws?: WebSocket;
@@ -1877,7 +1969,12 @@ export class QuickExecutionEngine {
       turnOpts?.overrideAgentMode && resolvedSelection.agentMode === "fast"
         ? { ...resolvedSelection, agentMode: turnOpts.overrideAgentMode }
         : resolvedSelection;
-    if (
+    if (turnOpts?.overrideThinkingEffort === "off") {
+      // Last-resort `content_filter` recovery: replay once with thinking disabled (observed ~0% filter rate at `off`).
+      if (selection.agentMode !== "fast" && selection.thinkingEffort && selection.thinkingEffort !== "off") {
+        selection = { ...selection, thinkingEffort: "off" };
+      }
+    } else if (
       turnOpts?.overrideThinkingEffort &&
       selection.agentMode === "smart" &&
       !resolvedSelection.explicitThinkingEffort &&
