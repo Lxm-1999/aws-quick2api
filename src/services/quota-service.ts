@@ -369,7 +369,7 @@ export async function fetchAllAccountQuotas(
   const results = new Array<AccountQuotaReport>(apiKeys.length);
   const force = Boolean(options?.force || options?.forceRefresh);
   const bypassCooldown = Boolean(options?.bypassCooldown);
-  const concurrency = Math.min(4, Math.max(1, apiKeys.length));
+  const concurrency = Math.min(5, Math.max(1, apiKeys.length));
   let cursor = 0;
   const worker = async () => {
     while (cursor < apiKeys.length) {

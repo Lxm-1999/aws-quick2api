@@ -568,14 +568,13 @@ export function getProxyAgent(proxyUrl: string | undefined): https.Agent | undef
   return agent;
 }
 
-function isTransientProxyNetworkError(err: unknown): boolean {
+export function isTransientProxyNetworkError(err: unknown): boolean {
   const rec = err as { code?: unknown; cause?: { code?: unknown; message?: unknown } } | null;
   const code = String(rec?.code || rec?.cause?.code || "").toUpperCase();
   if (
     code === "ECONNRESET" ||
     code === "ECONNABORTED" ||
     code === "EPIPE" ||
-    code === "ETIMEDOUT" ||
     code === "ECONNREFUSED" ||
     code === "UND_ERR_SOCKET" ||
     code === "UND_ERR_CONNECT_TIMEOUT"
@@ -587,17 +586,13 @@ function isTransientProxyNetworkError(err: unknown): boolean {
     msg.includes("econnreset") ||
     msg.includes("econnaborted") ||
     msg.includes("epipe") ||
-    msg.includes("etimedout") ||
     msg.includes("econnrefused") ||
     msg.includes("socket hang up") ||
     msg.includes("other side closed") ||
     msg.includes("und_err_socket") ||
     msg.includes("fetch failed") ||
     msg.includes("socks5 proxy closed connection during handshake") ||
-    msg.includes("socks5 proxy handshake timed out") ||
     msg.includes("socks5 connect failed") ||
-    msg.includes("proxy connect handshake timed out") ||
-    msg.includes("proxy http request timed out") ||
     /proxy connect failed \((?:429|5\d\d)\b/.test(msg) ||
     msg.includes("before secure tls connection was established")
   );
@@ -608,14 +603,8 @@ const MAX_PROXY_RESPONSE_BYTES = 16 * 1024 * 1024;
 function doProxiedHttpsRequest(
   u: URL,
   agent: http.Agent | https.Agent | undefined,
-  init: {
-    method?: string;
-    headers?: Record<string, string>;
-    body?: string | Buffer | Uint8Array;
-    signal?: AbortSignal;
-    /** Socket idle timeout in ms (default 20s). Uploads pass a larger value. */
-    timeoutMs?: number;
-  },
+  init: { method?: string; headers?: Record<string, string>; body?: string | Buffer | Uint8Array; signal?: AbortSignal },
+  timeoutMs = 20_000,
 ): Promise<{ ok: boolean; status: number; text: () => Promise<string>; json: () => Promise<unknown> }> {
   return new Promise((resolve, reject) => {
     let settled = false;
@@ -671,9 +660,9 @@ function doProxiedHttpsRequest(
         });
       },
     );
-    const idleTimeoutMs = init.timeoutMs && init.timeoutMs > 0 ? init.timeoutMs : 20_000;
-    req.setTimeout(idleTimeoutMs, () => {
-      req.destroy(new Error(`Proxy HTTP request timed out after ${Math.round(idleTimeoutMs / 1000)}s`));
+    const effectiveTimeoutMs = Math.max(1_000, timeoutMs);
+    req.setTimeout(effectiveTimeoutMs, () => {
+      req.destroy(new Error(`Proxy HTTP request timed out after ${Math.round(effectiveTimeoutMs / 1000)}s`));
     });
     req.on("error", fail);
     if (init.body) req.write(init.body);
@@ -794,22 +783,16 @@ const NATIVE_FETCH = globalThis.fetch;
  */
 export async function fetchViaOptionalProxy(
   url: string,
-  init: {
-    method?: string;
-    headers?: Record<string, string>;
-    body?: string | Buffer | Uint8Array;
-    signal?: AbortSignal;
-    /** Socket idle timeout in ms for the proxied/direct request (default 20s). */
-    timeoutMs?: number;
-  },
+  init: { method?: string; headers?: Record<string, string>; body?: string | Buffer | Uint8Array; signal?: AbortSignal },
   proxyUrl?: string,
-  options?: { maxRetries?: number; retryDelayMs?: number },
+  options?: { maxRetries?: number; retryDelayMs?: number; timeoutMs?: number },
 ): Promise<{ ok: boolean; status: number; text: () => Promise<string>; json: () => Promise<unknown> }> {
   const directProxy = (proxyUrl || "").trim();
   const effectiveProxy =
     directProxy || (globalThis.fetch === NATIVE_FETCH ? resolveEffectiveProxyUrl(undefined, url) || "" : "");
   const maxRetries = Math.max(0, options?.maxRetries ?? 1);
   const retryDelayMs = Math.max(0, options?.retryDelayMs ?? 300);
+  const timeoutMs = options?.timeoutMs !== undefined ? Math.max(1_000, options.timeoutMs) : 20_000;
 
   if (!effectiveProxy) {
     // In production (native fetch untouched by test harnesses), use our persistent 60s Keep-Alive +
@@ -820,7 +803,7 @@ export async function fetchViaOptionalProxy(
       let lastDirectErr: unknown;
       for (let attempt = 0; attempt <= maxRetries; attempt++) {
         try {
-          return await doProxiedHttpsRequest(u, directAgent, init);
+          return await doProxiedHttpsRequest(u, directAgent, init, timeoutMs);
         } catch (err) {
           lastDirectErr = err;
           if (attempt >= maxRetries || init.signal?.aborted || !isTransientProxyNetworkError(err)) {
@@ -867,7 +850,7 @@ export async function fetchViaOptionalProxy(
   let lastErr: unknown;
   for (let attempt = 0; attempt <= maxRetries; attempt++) {
     try {
-      return await doProxiedHttpsRequest(u, agent, init);
+      return await doProxiedHttpsRequest(u, agent, init, timeoutMs);
     } catch (err) {
       lastErr = err;
       if (attempt >= maxRetries || init.signal?.aborted || !isTransientProxyNetworkError(err)) {

@@ -75,32 +75,46 @@ export class OutpostHandle {
     const instanceToken = crypto.randomBytes(32).toString('hex');
     const resourcesPath = path.resolve(path.dirname(agentPath), '..');
 
+    const rawPath = process.env.PATH || process.env.Path || '';
+    const childPath =
+      process.platform === 'win32'
+        ? rawPath
+        : [rawPath, '/usr/bin', '/bin'].filter(Boolean).join(path.delimiter);
+    const childTmp = process.env.TMPDIR || process.env.TEMP || process.env.TMP || os.tmpdir();
+    const winEnv: Record<string, string> = {};
+    if (process.platform === 'win32') {
+      for (const k of [
+        'USERPROFILE',
+        'USERNAME',
+        'SystemRoot',
+        'SYSTEMROOT',
+        'WINDIR',
+        'COMSPEC',
+        'PATHEXT',
+        'TEMP',
+        'TMP',
+        'APPDATA',
+        'LOCALAPPDATA',
+      ]) {
+        const v = process.env[k];
+        if (typeof v === 'string' && v) winEnv[k] = v;
+      }
+    }
+
     const child = spawn(agentPath, ['--outpost-only', '--manifest', 'desktop', '--port', String(port)], {
       stdio: ['pipe', 'pipe', 'pipe'],
       env: {
         HOME: process.env.HOME || process.env.USERPROFILE || os.homedir(),
-        PATH: process.platform === 'win32'
-          ? process.env.PATH || process.env.Path || ''
-          : `${process.env.PATH || ''}${path.delimiter}/usr/bin${path.delimiter}/bin`,
+        PATH: childPath,
         USER: process.env.USER || process.env.USERNAME || '',
-        TMPDIR: process.env.TMPDIR || os.tmpdir(),
-        ...(process.platform === 'win32'
-          ? {
-              USERPROFILE: process.env.USERPROFILE || os.homedir(),
-              USERNAME: process.env.USERNAME || '',
-              SystemRoot: process.env.SystemRoot || 'C:\\Windows',
-              TEMP: process.env.TEMP || os.tmpdir(),
-              TMP: process.env.TMP || os.tmpdir(),
-              ...(process.env.APPDATA ? { APPDATA: process.env.APPDATA } : {}),
-              ...(process.env.LOCALAPPDATA ? { LOCALAPPDATA: process.env.LOCALAPPDATA } : {}),
-            }
-          : {}),
+        TMPDIR: childTmp,
         LANG: process.env.LANG || 'en_US.UTF-8',
         PYTHONUTF8: '1',
         QUICKWORK_BUILD_STAGE: 'prod',
         QUICKWORK_CLOUD_MODE: '1',
         QUICKWORK_OUTPOST_PORT: String(port),
         QUICKWORK_RESOURCES_PATH: fs.existsSync(resourcesPath) ? resourcesPath : DEFAULT_RESOURCES_PATH,
+        ...winEnv,
         ...(process.env.HTTPS_PROXY ? { HTTPS_PROXY: process.env.HTTPS_PROXY } : {}),
         ...(process.env.HTTP_PROXY ? { HTTP_PROXY: process.env.HTTP_PROXY } : {}),
       },

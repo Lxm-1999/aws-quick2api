@@ -2,6 +2,7 @@ import crypto from "node:crypto";
 import type { OAuthCredential } from "../aws-quick/oauth-client.js";
 import { parseQuickCredential } from "../aws-quick/outpost-singleton.js";
 import {
+  TASK_LANE_ANCHOR_PROMPT,
   ensureScheduledAnchor,
   flushScheduledPurges,
   forgetScheduledAnchor,
@@ -13,10 +14,15 @@ import type {
   ExecutionLanePrepareInput,
   ExecutionLaneRuntimeConfig,
   ExecutionLaneStrategy,
+  ExecutionLaneTurnCompletedMeta,
   ExecutionLaneTurnHandle,
 } from "./execution-lanes.js";
-import { buildFastClientToolPromptReminder } from "./tool-bridge.js";
-import type { NormalizedTool } from "./types.js";
+import { buildWarmTaskToolIndexReminder } from "./tool-bridge.js";
+import type { ToolChoiceMode } from "./types.js";
+import { isLikelySoftRefusal, stripCodeAndQuotesForRefusalCheck } from "./upstream-errors.js";
+import { normalizeSystemPromptForHash } from "../utils/hash.js";
+
+export { normalizeSystemPromptForHash };
 
 /**
  * Task-lane thread derivation (`quick-opus55` over the existing WebSocket transport).
@@ -47,6 +53,7 @@ export const TASK_LANE_ANCHOR_PREFIX = "scheduled-";
 const MAX_TURNS_PER_THREAD = 200;
 const DEFAULT_MAX_ENTRIES = 4096;
 const DEFAULT_IDLE_TTL_MS = 30 * 60_000;
+const DEFAULT_TOOL_SPEC_EVERY = 6;
 
 export interface RetiredTaskThread {
   key: string;
@@ -67,6 +74,8 @@ export interface TaskLanePlan {
   ephemeral: boolean;
   /** True => active tool list matches the previous turn on this thread (skip resending full customPrompt). */
   toolSignatureUnchanged: boolean;
+  /** True => re-inject full `<caller_context>` tool spec on this turn (cold, signature changed, periodic cadence, or prior turn drifted). */
+  needsToolSpecRefresh: boolean;
   /** How many assistant turns the upstream thread is expected to hold after this turn. */
   expectedNextPriorTurns: number;
   /** Registry global generation captured at plan time (fences late `markCompleted` after global reset/retireAll). */
@@ -82,6 +91,8 @@ interface ThreadState {
   expectedNextPriorTurns: number;
   expectedPrefixHashes?: ReadonlySet<string>;
   toolSignature?: string;
+  turnsSinceToolSpec: number;
+  drifted?: boolean;
   updatedAt: number;
   accountKey?: string;
   retireMeta?: unknown;
@@ -97,11 +108,7 @@ export interface TaskLanePlanParams {
   priorAssistantTurns: number;
   /** Cryptographic hash of prior conversation history (must match `expectedPrefixHashes` for incremental). */
   priorPrefixHash?: string;
-  /**
-   * Hash identifying the client's own instructions (`turn.systemPromptStable`, without per-turn
-   * runtime notices). Part of the registry key, so two clients with different instructions never
-   * share an upstream thread even when their conversations open with the same message.
-   */
+  /** Hash of the effective `customPrompt` (since task_stream inlines system prompts into Turn 1). */
   systemPromptHash?: string;
   /** Sorted active client tool-name signature (detects mid-conversation tool list changes). */
   toolSignature?: string;
@@ -117,6 +124,18 @@ export interface TaskLanePlanParams {
   now?: number;
   /** Optional idle TTL override (ms). Defaults to `getTaskLaneIdleTtlMs()`. */
   idleTtlMs?: number;
+  /** Optional override for periodic full tool-spec refresh cadence (turns). Defaults to `getTaskLaneToolSpecEvery()`. */
+  toolSpecEvery?: number;
+}
+
+/** Re-inject full tool schemas on stateful task-lane threads every N turns (`0` disables periodic refresh). Default: 6. */
+export function getTaskLaneToolSpecEvery(): number {
+  const raw = process.env.TASK_LANE_TOOL_SPEC_EVERY;
+  if (!raw || !raw.trim()) return DEFAULT_TOOL_SPEC_EVERY;
+  const parsed = Number.parseInt(raw.trim(), 10);
+  if (!Number.isFinite(parsed)) return DEFAULT_TOOL_SPEC_EVERY;
+  if (parsed <= 0) return 0;
+  return Math.max(1, Math.min(50, parsed));
 }
 
 /** Whether the task lane reuses `scheduled-*` threads independently of global `INCOGNITO`. Default: true. */
@@ -214,14 +233,7 @@ export class TaskLaneRegistry {
     systemPromptHash?: string,
     toolSignature?: string,
   ): string {
-    // Requests for one conversation can declare different tool lists: the main turn's tools, a
-    // sub-agent's wider set, or none at all for completion checks, titles and summaries. They all
-    // arrive at the same conversation position with the same history, but the prefix hash chain is
-    // seeded by the tool signature, so their hashes never match a thread recorded under another
-    // signature. Sharing one key they would keep rotating each other onto a cold replay — measured
-    // on a 500-message session, where a single side request re-sent ~750K chars. Each tool list
-    // therefore keeps a thread of its own, keyed by the signature itself.
-    return `${anchorAgentId}|${scope || "-"}|${conversationKey || "anon"}|${systemPromptHash || "-"}|${toolSignature || "-"}`;
+    return `${anchorAgentId}|${scope || "-"}|${conversationKey || "anon"}|${systemPromptHash || "-"}|${hashToolListForKey(toolSignature)}`;
   }
 
   private acquireInflight(key: string, threadId: string, trackKey: boolean): void {
@@ -292,6 +304,13 @@ export class TaskLaneRegistry {
     // Incognito OR concurrent collision on the same key: allocate a one-shot ephemeral thread
     // so two in-flight requests can never interleave or clobber each other's thread state.
     if (params.incognito || this.inflightKeys.has(key)) {
+      console.info(
+        JSON.stringify({
+          event: "task_lane_ephemeral",
+          reason: params.incognito ? "incognito" : "inflightCollision",
+          priorTurns,
+        }),
+      );
       const threadId = buildThreadId(params.anchorAgentId, randomSuffix());
       return {
         key,
@@ -299,6 +318,7 @@ export class TaskLaneRegistry {
         incremental: false,
         ephemeral: true,
         toolSignatureUnchanged: false,
+        needsToolSpecRefresh: true,
         expectedNextPriorTurns: priorTurns + 1,
         generation: gen,
         accountGeneration: acctGen,
@@ -331,18 +351,43 @@ export class TaskLaneRegistry {
         params.toolSignature !== undefined &&
         state.toolSignature !== undefined &&
         params.toolSignature === state.toolSignature;
+      const specEvery = params.toolSpecEvery ?? getTaskLaneToolSpecEvery();
+      const needsToolSpecRefresh =
+        !toolSignatureUnchanged ||
+        Boolean(state.drifted) ||
+        (specEvery > 0 && state.turnsSinceToolSpec >= specEvery);
       return {
         key,
         threadId: state.threadId,
         incremental: true,
         ephemeral: false,
         toolSignatureUnchanged,
+        needsToolSpecRefresh,
         expectedNextPriorTurns: priorTurns + 1,
         generation: gen,
         accountGeneration: this.getAccountGeneration(state.accountKey),
       };
     }
 
+    console.info(
+      JSON.stringify({
+        event: "task_lane_cold_replay",
+        reasons: [
+          !state && "noState",
+          expired && "expired",
+          params.forceColdReplay && "forceColdReplay",
+          priorTurns <= 0 && "firstTurn",
+          state && state.expectedNextPriorTurns !== priorTurns && "turnCountMismatch",
+          priorTurns >= MAX_TURNS_PER_THREAD && "maxTurns",
+          state && !prefixHashMatched && "prefixHashMismatch",
+        ].filter(Boolean),
+        priorTurns,
+        expectedNextPriorTurns: state?.expectedNextPriorTurns,
+        hasExpectedHashes: Boolean(state?.expectedPrefixHashes),
+        hasPriorPrefixHash: Boolean(params.priorPrefixHash),
+        idleMs: state ? now - state.updatedAt : undefined,
+      }),
+    );
     let retiredThreadId: string | undefined;
     if (state) {
       retiredThreadId = state.threadId;
@@ -357,6 +402,8 @@ export class TaskLaneRegistry {
       threadId,
       expectedNextPriorTurns: priorTurns + 1,
       toolSignature: params.toolSignature,
+      turnsSinceToolSpec: 0,
+      drifted: false,
       updatedAt: now,
       accountKey: params.accountKey,
       retireMeta: params.retireMeta,
@@ -369,6 +416,7 @@ export class TaskLaneRegistry {
       incremental: false,
       ephemeral: false,
       toolSignatureUnchanged: false,
+      needsToolSpecRefresh: true,
       expectedNextPriorTurns: priorTurns + 1,
       generation: gen,
       accountGeneration: acctGen,
@@ -390,6 +438,7 @@ export class TaskLaneRegistry {
     toolSignature?: string,
     now = Date.now(),
     expectedAccountGeneration?: number,
+    toolSpecMeta?: { sentFullToolSpec?: boolean; drifted?: boolean },
   ): boolean {
     if (expectedGeneration !== this.generation) return false;
     if (!nextPrefixHashes.length) return false;
@@ -402,11 +451,16 @@ export class TaskLaneRegistry {
       return false;
     }
     const priorTurns = Number.isFinite(priorAssistantTurns) ? Math.max(0, Math.trunc(priorAssistantTurns)) : 0;
+    const nextTurnsSinceToolSpec = toolSpecMeta?.sentFullToolSpec
+      ? 1
+      : (prev.turnsSinceToolSpec ?? 0) + 1;
     const updated: ThreadState = {
       threadId,
       expectedNextPriorTurns: priorTurns + 1,
       expectedPrefixHashes: new Set(nextPrefixHashes),
       toolSignature: toolSignature ?? prev.toolSignature,
+      turnsSinceToolSpec: nextTurnsSinceToolSpec,
+      drifted: Boolean(toolSpecMeta?.drifted),
       updatedAt: now,
       accountKey: prev.accountKey,
       retireMeta: prev.retireMeta,
@@ -435,6 +489,10 @@ export class TaskLaneRegistry {
     for (const [key, state] of [...this.states.entries()]) {
       if (state.accountKey === accountKey) {
         this.deleteState(key);
+        if ((this.inflightThreads.get(state.threadId) ?? 0) > 0) {
+          // Thread was skipped by manual clear while streaming; schedule deferred cloud retirement on completion.
+          this.emitRetire(key, state, "invalidated");
+        }
         removed += 1;
       }
     }
@@ -515,6 +573,11 @@ export class TaskLaneRegistry {
     );
   }
 
+  /** O(1) check whether `threadId` currently has an active streaming turn in flight. */
+  isThreadInFlight(threadId: string): boolean {
+    return (this.inflightThreads.get(threadId) ?? 0) > 0;
+  }
+
   private prune(): void {
     if (this.states.size <= this.maxEntries) return;
     let overflow = this.states.size - this.maxEntries;
@@ -529,68 +592,55 @@ export class TaskLaneRegistry {
   }
 }
 
-/**
- * Strips volatile wall-clock dates/times/timestamps before hashing `systemPrompt` so clients
- * (Witan, Cline, Roo, Cherry Studio, Claude Code) that inject current time into their system
- * prompt still keep a stable `systemPromptHash` for warm incremental reuse across minutes,
- * while semantically distinct system prompts remain strictly isolated.
- */
-export function normalizeSystemPromptForHash(raw: string): string {
-  return raw
-    .replace(/\b20\d{2}[-/.]\d{1,2}[-/.]\d{1,2}\b/g, "<DATE>")
-    .replace(/\b\d{1,2}:\d{2}(?::\d{2}(?:\.\d+)?)?\b/g, "<TIME>")
-    .replace(/\b(?:UTC|GMT)[+-]\d{1,2}(?::?\d{2})?\b/gi, "<TZ>")
-    .replace(/\b1[6-9]\d{8,11}\b/g, "<TS>");
+function normalizeToolChoiceForSignature(toolChoice?: ToolChoiceMode): string {
+  if (!toolChoice || toolChoice === "auto") return "auto";
+  if (toolChoice === "none" || toolChoice === "required") return toolChoice;
+  return `tool:${toolChoice.name.trim()}`;
 }
 
-/**
- * Hash of the normalized prompt. The registry key hashes `turn.systemPromptStable` (the client's own
- * instructions), the re-send decision hashes the whole prompt; see `TaskLanePlanParams`.
- */
-export function hashSystemPromptForTaskLane(prompt: string): string {
-  return crypto
-    .createHash("sha256")
-    .update(normalizeSystemPromptForHash(prompt))
-    .digest("hex")
-    .slice(0, 16);
-}
-
-function buildToolSignature(tools: readonly { name: string }[]): string {
+function buildToolSignature(
+  tools: readonly { name: string; deferLoading?: boolean }[],
+  toolChoice?: ToolChoiceMode,
+  disableParallelToolUse?: boolean,
+): string {
   if (!tools.length) return "";
-  return tools.map((t) => t.name.trim()).sort().join(",");
+  const namesPart = tools
+    .map((t) => {
+      const n = t.name.trim();
+      return n ? (t.deferLoading ? `${n}:d` : n) : "";
+    })
+    .filter(Boolean)
+    .sort()
+    .join(",");
+  if (!namesPart) return "";
+  const choicePart = normalizeToolChoiceForSignature(toolChoice);
+  const parallelPart = disableParallelToolUse ? "single" : "multi";
+  return `${namesPart}|choice=${choicePart}|parallel=${parallelPart}`;
 }
 
 /**
- * Decides what the task lane sends as the prompt for one turn.
+ * Hashes the declared active tool-name set (stripping `:d` defer flags and trailing `|choice=...` metadata) so:
+ * - tool-less side requests (`tools: []` title/summary/completion checks) get `"none"` and never evict the main warm thread;
+ * - sub-agents with distinct declared tool sets get their own isolated thread;
+ * - `ToolSearch` activations (`deferLoading: true -> false`) and `toolChoice`/`disableParallelToolUse` switches keep the SAME thread key and trigger `needsToolSpecRefresh = true`.
  *
- * - Cold turn, or a tool list that changed since the thread was last used: the whole prompt, so the
- *   thread gets the client's instructions and the current schemas.
- * - Incremental turn with client tools: the thread already holds the instructions and schemas, so
- *   only the formatting reminder plus the `role: "system"` notices this turn brought (token budget,
- *   changed working directory, todo reminder). Re-sending the whole prompt would carry every earlier
- *   notice again and grow with the conversation.
- * - Incremental turn without tools: nothing, as before.
+ * Acknowledgment: Thanks to community PR #22 discussions on multi-turn warm-cache stability;
+ * implemented independently here alongside our `PromptPipeline` sanitization and generation-fenced registry.
  */
-export function resolveTaskLanePrompt(params: {
-  customPrompt: string | null;
-  incremental: boolean;
-  toolSignatureUnchanged: boolean;
-  hasActiveClientTools: boolean;
-  tools: readonly NormalizedTool[];
-  perTurnSystemNotice?: string;
-}): { customPrompt: string | null; inlineCustomPromptMode?: "caller_context" | "raw" } {
-  if (!params.customPrompt) return { customPrompt: null };
-  if (!params.incremental || (params.hasActiveClientTools && !params.toolSignatureUnchanged)) {
-    return { customPrompt: params.customPrompt, inlineCustomPromptMode: "caller_context" };
-  }
-  if (!params.hasActiveClientTools) return { customPrompt: null };
-  const compactReminder = buildFastClientToolPromptReminder(params.tools);
-  if (!compactReminder) return { customPrompt: null };
-  const notice = params.perTurnSystemNotice?.trim();
-  return {
-    customPrompt: notice ? `${compactReminder}\n\n${notice}` : compactReminder,
-    inlineCustomPromptMode: "raw",
-  };
+function hashToolListForKey(toolSignature?: string): string {
+  const trimmed = (toolSignature || "").trim();
+  if (!trimmed) return "none";
+  const metaIdx = trimmed.indexOf("|choice=");
+  const toolListPart = (metaIdx >= 0 ? trimmed.slice(0, metaIdx) : trimmed).trim();
+  if (!toolListPart) return "none";
+  const canonicalNames = toolListPart
+    .split(",")
+    .map((entry) => entry.trim().replace(/:d$/, ""))
+    .filter(Boolean)
+    .sort()
+    .join(",");
+  if (!canonicalNames) return "none";
+  return crypto.createHash("sha256").update(canonicalNames).digest("hex").slice(0, 16);
 }
 
 /**
@@ -690,17 +740,31 @@ export class TaskLaneStrategy implements ExecutionLaneStrategy {
     let plannedStateful: { key: string; threadId: string } | null = null;
     try {
       this.ensureSweepTimer();
-      const anchor = await ensureScheduledAnchor(oauthCred, input.effectiveProxy);
+      const anchor = await ensureScheduledAnchor(oauthCred, input.effectiveProxy, {
+        ...(input.runtimeConfig
+          ? { promptOverride: input.runtimeConfig.taskLaneAnchorPrompt?.trim() || TASK_LANE_ANCHOR_PROMPT }
+          : {}),
+      });
       const accountKey = `${oauthCred.wsHost}::${oauthCred.clientId}`;
       this.scheduleOrphanSweep(accountKey, oauthCred, anchor.agentId, input.effectiveProxy);
       const stateless = !this.resolveStateful(input.runtimeConfig);
-      const toolSignature = input.hasActiveClientTools ? buildToolSignature(input.turn.tools) : "";
-      // `TASK_LANE_KEY_SYSTEM_PROMPT=full` restores the upstream key, which hashed the whole prompt and so
-      // rotated the thread on every system-prompt change.
-      const promptKeyHash = input.customPrompt
-        ? process.env.TASK_LANE_KEY_SYSTEM_PROMPT === "full"
-          ? hashSystemPromptForTaskLane(input.customPrompt)
-          : hashSystemPromptForTaskLane(input.turn.systemPromptStable ?? input.customPrompt)
+      const rawTc =
+        input.turn.rawBody?.tool_choice && typeof input.turn.rawBody.tool_choice === "object"
+          ? (input.turn.rawBody.tool_choice as { disable_parallel_tool_use?: unknown })
+          : undefined;
+      const disableParallelToolUse =
+        input.turn.rawBody?.parallel_tool_calls === false || rawTc?.disable_parallel_tool_use === true;
+      const toolSignature = input.hasActiveClientTools
+        ? buildToolSignature(input.turn.tools, input.turn.toolChoice, disableParallelToolUse)
+        : "";
+      const hashSource =
+        input.systemPromptForHash !== undefined ? input.systemPromptForHash : (input.customPrompt || "");
+      const systemPromptHash = hashSource
+        ? crypto
+            .createHash("sha256")
+            .update(normalizeSystemPromptForHash(hashSource))
+            .digest("hex")
+            .slice(0, 16)
         : "";
       const plan = this.registry.plan({
         anchorAgentId: anchor.agentId,
@@ -708,12 +772,15 @@ export class TaskLaneStrategy implements ExecutionLaneStrategy {
         scope: input.turn.scope,
         priorAssistantTurns: input.turn.priorAssistantTurns ?? 0,
         priorPrefixHash: input.turn.priorPrefixHash,
-        systemPromptHash: promptKeyHash,
+        systemPromptHash,
         toolSignature,
         incognito: stateless,
         forceColdReplay: Boolean(input.forceColdReplay),
         accountKey: `${oauthCred.wsHost}::${oauthCred.clientId}`,
         retireMeta: { cred: oauthCred, proxyUrl: input.effectiveProxy },
+        ...(typeof input.runtimeConfig?.taskLaneToolSpecEvery === "number"
+          ? { toolSpecEvery: input.runtimeConfig.taskLaneToolSpecEvery }
+          : {}),
       });
       if (!plan.ephemeral) {
         plannedStateful = { key: plan.key, threadId: plan.threadId };
@@ -727,14 +794,29 @@ export class TaskLaneStrategy implements ExecutionLaneStrategy {
       // pass it as `customPrompt` with `inlineCustomPromptMode` so `finalizePromptChunksAndOutOfBandText`
       // reserves exact byte headroom and folds it directly into the FINAL WS message frame right
       // beside the user's latest turn.
-      const lanePrompt = resolveTaskLanePrompt({
-        customPrompt: input.customPrompt,
-        incremental: plan.incremental,
-        toolSignatureUnchanged: plan.toolSignatureUnchanged,
-        hasActiveClientTools: input.hasActiveClientTools,
-        tools: input.turn.tools,
-        perTurnSystemNotice: input.turn.systemPromptPerTurn,
-      });
+      let laneCustomPrompt: string | null = null;
+      let inlineCustomPromptMode: "caller_context" | "raw" | undefined;
+      let sentFullToolSpec = false;
+      const perTurnNotice = input.perTurnSystemPrompt?.trim() || "";
+      if (input.customPrompt && (!plan.incremental || (input.hasActiveClientTools && plan.needsToolSpecRefresh))) {
+        laneCustomPrompt = input.customPrompt;
+        inlineCustomPromptMode = "caller_context";
+        sentFullToolSpec = true;
+      } else if (plan.incremental) {
+        const compactReminder = input.hasActiveClientTools
+          ? buildWarmTaskToolIndexReminder(input.turn.tools)
+          : "";
+        if (perTurnNotice && compactReminder) {
+          laneCustomPrompt = `<caller_context>\n${perTurnNotice}\n</caller_context>\n\n${compactReminder}`;
+          inlineCustomPromptMode = "raw";
+        } else if (perTurnNotice) {
+          laneCustomPrompt = perTurnNotice;
+          inlineCustomPromptMode = "caller_context";
+        } else if (compactReminder) {
+          laneCustomPrompt = compactReminder;
+          inlineCustomPromptMode = "raw";
+        }
+      }
 
       let released = false;
       let completed = false;
@@ -743,13 +825,24 @@ export class TaskLaneStrategy implements ExecutionLaneStrategy {
         threadId: plan.threadId,
         incremental: plan.incremental,
         allowTaskStreamScope: true,
-        customPrompt: lanePrompt.customPrompt,
-        ...(lanePrompt.inlineCustomPromptMode ? { inlineCustomPromptMode: lanePrompt.inlineCustomPromptMode } : {}),
+        customPrompt: laneCustomPrompt,
+        ...(inlineCustomPromptMode ? { inlineCustomPromptMode } : {}),
         overridePromptText: input.overridePromptText,
-        onTurnCompleted: (nextPrefixHashes) => {
-          completed = true;
+        onTurnCompleted: (nextPrefixHashes, meta?: ExecutionLaneTurnCompletedMeta) => {
           if (!plan.ephemeral) {
-            this.registry.markCompleted(
+            const emittedCount = meta?.emittedToolCallsCount ?? 0;
+            const respText = meta?.responseText || "";
+            // Strip fenced code blocks (` ``` ` / `~~~`), blockquotes, AND inline backticks (`<tool_call>`)
+            // before checking raw `<tool_call>` mentions so technical explanations never falsely mark a turn as drifted.
+            const proseRespText = stripCodeAndQuotesForRefusalCheck(respText).replace(/`[^`\n]*`/g, " ");
+            // Only mark drifted on genuine tool-protocol breakdown (talking about `<tool_call>`
+            // without emitting one, or emitting a soft refusal). A normal final text answer after
+            // `[TOOL_RESULT]` is expected task completion, NOT drift.
+            const drifted =
+              input.hasActiveClientTools &&
+              emittedCount === 0 &&
+              (/<tool_call>|client_tool_call/i.test(proseRespText) || isLikelySoftRefusal(respText));
+            completed = this.registry.markCompleted(
               plan.key,
               plan.threadId,
               input.turn.priorAssistantTurns ?? 0,
@@ -758,7 +851,10 @@ export class TaskLaneStrategy implements ExecutionLaneStrategy {
               toolSignature,
               undefined,
               plan.accountGeneration,
+              { sentFullToolSpec, drifted },
             );
+          } else {
+            completed = true;
           }
         },
         onTurnError: (err) => {
@@ -774,9 +870,9 @@ export class TaskLaneStrategy implements ExecutionLaneStrategy {
           if (released) return;
           released = true;
           if (!plan.ephemeral) {
-            // N2: If an incremental continuation aborted/ended without completing, invalidate and
-            // retire the thread so a client retry doesn't append duplicate user messages into it.
-            if (plan.incremental && !completed) {
+            // N2: If ANY stateful run (cold or incremental) aborted/ended without completing, invalidate and
+            // retire the thread so it never lingers as a stuck active warm entry or orphan upstream run.
+            if (!completed) {
               this.registry.invalidate(plan.key, { emitRetire: true, expectedThreadId: plan.threadId });
             }
             this.registry.releaseInflight(plan.key, plan.threadId);
@@ -789,8 +885,9 @@ export class TaskLaneStrategy implements ExecutionLaneStrategy {
         },
       };
     } catch (err) {
-      // N3: Release inflight reservation if anything threw after `plan()` succeeded.
+      // N3: Invalidate & release inflight reservation if anything threw after `plan()` succeeded.
       if (plannedStateful) {
+        this.registry.invalidate(plannedStateful.key, { emitRetire: true, expectedThreadId: plannedStateful.threadId });
         this.registry.releaseInflight(plannedStateful.key, plannedStateful.threadId);
       }
       // Never fail the request because of the lane: degrade to the normal cloud lane.
@@ -810,6 +907,11 @@ export class TaskLaneStrategy implements ExecutionLaneStrategy {
       return this.registry.invalidateByAccountKey(`${cred.oauth.wsHost}::${cred.oauth.clientId}`);
     }
     return 0;
+  }
+
+  /** O(1) check whether a task-lane thread currently has an active streaming turn in flight. */
+  isInFlightThread(threadId: string): boolean {
+    return this.registry.isThreadInFlight(threadId) || this.activeEphemerals.has(threadId);
   }
 
   /** Retires all cached task-lane mappings (e.g. when runtime lane settings are toggled). */

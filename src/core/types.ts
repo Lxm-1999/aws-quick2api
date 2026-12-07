@@ -35,10 +35,11 @@ export function parseSanitizeClientSystemPromptMode(raw: unknown): SanitizeClien
   if (raw === true) return "true";
   if (raw === false) return "false";
   const val = typeof raw === "string" ? raw.trim().toLowerCase() : "";
+  if (val === "false" || val === "0" || val === "no" || val === "off" || val === "raw") return "false";
   if (val === "strip" || val === "drop") return "strip";
   if (val === "whitelist" || val === "slim") return "whitelist";
   if (val === "true" || val === "1" || val === "yes" || val === "sanitize") return "true";
-  return "false";
+  return "whitelist";
 }
 
 export interface NormalizedTool {
@@ -47,6 +48,8 @@ export interface NormalizedTool {
   inputSchema: Record<string, unknown>;
   /** OpenAI Responses API tool wire kind (defaults to `"function"`). */
   toolKind?: "function" | "custom" | "local_shell" | "shell";
+  /** True when declared via native OpenAI Responses `{ type: "apply_patch" }` (emits `apply_patch_call` instead of `custom_tool_call`). */
+  nativeApplyPatch?: boolean;
   /** OpenAI Responses API namespace (used by Codex CLI for MCP / grouped tools). */
   toolNamespace?: string;
   /** Original unqualified tool name when bridged under a namespace prefix. */
@@ -99,18 +102,9 @@ export interface ParsedProtocolTurn {
   /** Deterministic or header-derived conversation key for sticky session affinity. */
   conversationKey?: string;
   systemPrompt?: string;
-  /**
-   * The part of `systemPrompt` that identifies the client: the top-level system field plus any
-   * `role: "system"` messages placed before the first user/assistant message. Later system messages are
-   * per-turn runtime notices (token budget, working directory, todo reminders) and are excluded, so the
-   * task lane can hash this for thread isolation without rotating on every turn.
-   */
+  /** Leading/top-level system instructions before the first user/assistant message (excludes mid-conversation notices for stable Task Lane thread keys). */
   systemPromptStable?: string;
-  /**
-   * The `role: "system"` notices that arrived with this turn (those after the last user/assistant
-   * message), such as a token budget or a changed working directory. A warm thread already holds the
-   * stable instructions, so an incremental turn only needs to send these.
-   */
+  /** New mid-conversation `system`/`developer` notices appended after the last assistant turn (delivered incrementally on stateful Task Lane continuations). */
   systemPromptPerTurn?: string;
   /** Gateway-generated JSON/JSON-Schema constraint bridged from `response_format` / `text.format` / `output_config.format` (preserved even when `SANITIZE_CLIENT_SYSTEM_PROMPT=strip`). */
   structuredOutputPrompt?: string;
@@ -212,7 +206,15 @@ export interface GatewayConfig {
   autoEnsureCodingAgent?: boolean;
   /** Optional default instructions template used when auto-creating custom agents (`CUSTOM_AGENT_PROMPT`). */
   customAgentPrompt?: string;
-  /** Optional client `systemPrompt` handling (`SANITIZE_CLIENT_SYSTEM_PROMPT`, default `"false"`): `"false"` = verbatim passthrough on plain chat + minimal conflicting CLI/IDE identity removal on tool turns, `"true"` = soften IDE anti-bypass wrappers & fold high-risk skill descriptions while preserving rules, `"whitelist"` = extract ONLY workspace env (`cwd`/platform) + user project rules (`CLAUDE.md`/`AGENTS.md`/`.cursor/rules`) + `ToolSearch` index from heavy coding IDE/CLI wrappers while keeping custom business API prompts intact, `"strip"` = drop client system prompt keeping only tool schemas & JSON constraints. */
+  /** Optional Opus 5.5 scheduled-anchor `prompt_override` (`TASK_LANE_ANCHOR_PROMPT`; blank uses built-in default). */
+  taskLaneAnchorPrompt?: string;
+  /** Periodic full tool-schema refresh interval on stateful Opus 5.5 threads (`TASK_LANE_TOOL_SPEC_EVERY`, default 6, 0 disables). */
+  taskLaneToolSpecEvery?: number;
+  /** Proactive workspace project/file lookup nudge on workspace auto tool turns (`PROACTIVE_WORKSPACE_TOOLS`, default true). */
+  proactiveWorkspaceTools?: boolean;
+  /** Optional short extra preference note appended safely to `buildToolBridgePrompt` (`TOOL_BRIDGE_EXTRA_NOTE`, max 600 chars). */
+  toolBridgeExtraNote?: string;
+  /** Optional client `systemPrompt` handling (`SANITIZE_CLIENT_SYSTEM_PROMPT`, default `"whitelist"`): `"whitelist"` = extract ONLY workspace env (`cwd`/platform) + user project rules (`CLAUDE.md`/`AGENTS.md`/`.cursor/rules`) + `ToolSearch` index from heavy coding IDE/CLI wrappers while keeping plain chat & custom business API prompts intact, `"false"` = verbatim passthrough on plain chat + minimal conflicting CLI/IDE identity removal on tool turns, `"true"` = soften IDE anti-bypass wrappers & fold high-risk skill descriptions while preserving rules, `"strip"` = drop client system prompt keeping only tool schemas & JSON constraints. */
   sanitizeClientSystemPrompt?: SanitizeClientSystemPromptMode;
   /** Emit routed model & thinking effort header in thinking/reasoning block (`SHOW_ROUTED_MODEL_IN_THINKING`, default `"true"`: `"true"` | `"always"` | `"false"`). */
   showRoutedModelInThinking?: RoutedModelThinkingMode;

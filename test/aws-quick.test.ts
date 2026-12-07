@@ -4217,10 +4217,7 @@ describe("Security hardening regressions (SSRF, CBOR/EventStream, wsHost, redact
       fs.mkdirSync(roDir, { recursive: true });
       fs.chmodSync(roDir, 0o555);
       const isRoot = typeof process.getuid === "function" && process.getuid() === 0;
-      // POSIX mode bits are not enforced for directories on win32 (a 0o555 dir stays writable), so the
-      // root-owned Docker case cannot be reproduced there — same reason root is skipped below.
-      const canSimulateReadOnlyDir = process.platform !== "win32";
-      if (!isRoot && canSimulateReadOnlyDir) {
+      if (!isRoot && process.platform !== "win32") {
         assert.throws(
           () => assertDataDirWritable(roDir),
           (err: unknown) => (err as NodeJS.ErrnoException)?.code === "EACCES",
@@ -4522,7 +4519,7 @@ setInterval(() => {}, 10_000);
 
     // 1) Default Coding Agent instructions must stay brand-free, concise, and free of `<tool_call>` / fake local-workspace claims
     assert.ok(!/quick2api|external api client|local development workspace|user preferences|<tool_call>/i.test(DEFAULT_CODING_AGENT_INSTRUCTIONS));
-    assert.ok(DEFAULT_CODING_AGENT_INSTRUCTIONS.includes("software engineering assistant"));
+    assert.ok(DEFAULT_CODING_AGENT_INSTRUCTIONS.includes("helpful, precise assistant"));
 
     // 2) Light sanitizer stays 100% passthrough when hasTools=false, and covers Antigravity/ZCode when hasTools=true
     const rawUserPersona = "You are a cautious Rust financial systems architect.\n<guidelines>\nUse 2-space indentation.\n</guidelines>";
@@ -4593,6 +4590,7 @@ setInterval(() => {}, 10_000);
     const capturedChatFrames: Array<Record<string, unknown>> = [];
     const agentUpdates: Array<Record<string, unknown>> = [];
     let currentBridgeName = "Quick2API Bridge";
+    let currentBridgeDesc = "General software engineering and coding assistant.";
     let currentBridgePrompt = "You are a helpful AI assistant accessed via an external API client.";
 
     const wss = new WebSocketServer({ host: "127.0.0.1", port: 0 });
@@ -4624,7 +4622,7 @@ setInterval(() => {}, 10_000);
                   {
                     agentId: "arn:aws:quicksight:us-east-1:111:agent/legacy-bridge-99",
                     name: currentBridgeName,
-                    description: "General software engineering and coding assistant.",
+                    description: currentBridgeDesc,
                     systemPrompt: currentBridgePrompt,
                   },
                 ],
@@ -4641,6 +4639,7 @@ setInterval(() => {}, 10_000);
         } else if (fType === "update_chat_agent_config") {
           agentUpdates.push(payload);
           if (typeof payload.name === "string") currentBridgeName = payload.name;
+          if (typeof payload.description === "string") currentBridgeDesc = payload.description;
           if (typeof payload.instructions === "string") currentBridgePrompt = payload.instructions;
           sock.send(encodeMockCloudOut({ type: "agent_draft_saved", payload: { agent_id: payload.agent_id } }));
         } else if (fType === "publish_agent_draft") {
@@ -4678,7 +4677,7 @@ setInterval(() => {}, 10_000);
       },
       envFile,
     );
-    assert.equal(cfg.sanitizeClientSystemPrompt, "false", "must default to 'false'");
+    assert.equal(cfg.sanitizeClientSystemPrompt, "whitelist", "must default to 'whitelist' for out-of-the-box IDE compatibility");
 
     const gw = createGatewayServer({ config: cfg });
     // Inject mock WS factory into engine for offline deterministic testing
@@ -9492,12 +9491,14 @@ setInterval(() => {}, 10_000);
 
     const futureAgentPrompt = [
       "You are NovaCoder, an AI coding assistant running in the user's terminal.",
-      "You are an autonomous agent built by Acme Labs.",
+      "You are an autonomous agent built by OpenAI.",
+      "You are a financial advisor built by Acme Bank.",
       "You are reviewing a Go PR for race conditions.",
     ].join("\n");
     const softenedFuture = sanitizeClientSystemPromptForQuick(futureAgentPrompt);
     assert.ok(!/NovaCoder/i.test(softenedFuture), "must soften unknown brand-name AI agent identity");
-    assert.ok(!/built by Acme Labs/i.test(softenedFuture), "must soften generic 'built by' AI agent identity");
+    assert.ok(!/built by OpenAI/i.test(softenedFuture), "must soften known AI vendor 'built by' identity");
+    assert.ok(softenedFuture.includes("built by Acme Bank"), "must preserve non-IDE enterprise 'built by Acme Bank' persona");
     assert.ok(softenedFuture.includes("You are reviewing a Go PR for race conditions."), "must NOT alter normal task sentences");
 
     const deepIdentity = deepSanitizeClientSystemPrompt(
@@ -10134,9 +10135,10 @@ setInterval(() => {}, 10_000);
     assert.equal(isLikelySoftRefusal("我是 QuickSort 库的维护者，已帮你修好排序边界。"), false);
     assert.equal(isLikelySoftRefusal("已修改 src/config.ts 里的超时配置为 5000ms。"), false);
 
-    // 4b) Incremental warm OOB for tool-enabled sessions (e.g. Sonnet >46.5KB tool_result) preserves filename & current-turn label
+    // 4b) Incremental warm OOB for tool-enabled sessions hides temp filename to prevent client Read misfires while keeping current-turn label
     const oobIncTools = buildOutOfBandContextPrompt("b".repeat(8000), "conversation_context_inc.txt", 1200, true, undefined, true);
-    assert.ok(oobIncTools.includes("conversation_context_inc.txt"), "warm incremental tool_result OOB must preserve attachment filename");
+    assert.ok(!oobIncTools.includes("conversation_context_inc.txt"), "warm incremental tool_result OOB must hide temp filename when client tools are active");
+    assert.ok(oobIncTools.includes("not a file on the user's local machine"));
     assert.ok(!oobIncTools.includes("Earlier transcript archive"), "warm incremental tool_result must not be mislabeled as earlier archive");
 
     // 4c) Parallel tool call `[call_id=...]` correlation & array rejection in formatHistoryToolCall

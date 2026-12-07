@@ -13,6 +13,7 @@ pool-state.json
 model-access.json
 admin-password.json
 account-identities.json
+env-key-tombstones.json
 admin-session.key
 *-star
 *.key

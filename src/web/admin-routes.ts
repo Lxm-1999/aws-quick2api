@@ -8,6 +8,7 @@ import {
   isPermanentOAuthRevocationError,
   listOAuthCloudSessions,
   listOAuthRunThreadIds,
+  listOAuthStoreSessions,
   parseOAuthCredential,
   purgeDeletedOAuthSessions,
   serializeOAuthCredential,
@@ -15,7 +16,19 @@ import {
   startOAuthPkceFlow,
 } from "../aws-quick/oauth-client.js";
 import { parseQuickCredential, withSharedOutpostLock } from "../aws-quick/outpost-singleton.js";
-import { listScheduledAgents, TASK_LANE_ANCHOR_DEFAULT_NAME } from "../aws-quick/scheduled-anchor.js";
+import {
+  clearAllScheduledAnchorCaches,
+  listScheduledAgentsDetailed,
+  selectStoreSessionTaskIdsForManualClear,
+  TASK_LANE_ANCHOR_DEFAULT_NAME,
+  TASK_LANE_ANCHOR_PROMPT,
+} from "../aws-quick/scheduled-anchor.js";
+import {
+  buildFastClientToolPromptReminder,
+  buildToolBridgePrompt,
+  buildWarmTaskToolIndexReminder,
+} from "../core/tool-bridge.js";
+import { buildOutOfBandContextPrompt } from "../core/media-utils.js";
 import { listWebCloudSessions } from "../aws-quick/web-client.js";
 import type { SDKModel } from "../aws-quick/types.js";
 import {
@@ -263,9 +276,16 @@ export async function tryHandleWebAdminRoute(
     const r = new URL(req.url || "/", "http://localhost").searchParams.get("range");
     const range: LedgerRange = r === "7d" || r === "30d" ? r : "today";
     const persistenceError = keyPool.getPersistenceError();
+    const overview = ctx.usageLedger.overview(range);
+    const enrichedRecent = overview.recent.map((rec) =>
+      rec.traceId
+        ? { ...rec, traceAvailable: Boolean(ctx.traceLogger.getDetail(rec.traceId)) }
+        : rec,
+    );
     sendJson(res, 200, {
       object: "gateway.overview",
-      ...ctx.usageLedger.overview(range),
+      ...overview,
+      recent: enrichedRecent,
       runtime: engine.runtimeStats(),
       ipRecorded: config.recordClientIp !== false,
       ...(persistenceError ? { storageWarning: persistenceError } : {}),
@@ -284,6 +304,9 @@ export async function tryHandleWebAdminRoute(
       settings: {
         ...keyPool.getSettings(),
         defaultCustomAgentPrompt: DEFAULT_CODING_AGENT_INSTRUCTIONS,
+        defaultCustomAgentPromptHash: crypto.createHash("sha256").update(DEFAULT_CODING_AGENT_INSTRUCTIONS.trim()).digest("hex").slice(0, 8),
+        defaultTaskLaneAnchorPrompt: TASK_LANE_ANCHOR_PROMPT,
+        defaultTaskLaneAnchorPromptHash: crypto.createHash("sha256").update(TASK_LANE_ANCHOR_PROMPT.trim()).digest("hex").slice(0, 8),
       },
       runtime: engine.runtimeStats(),
       groups: keyPool.listGroupSummaries(clientKeys.countByAccountGroup()),
@@ -318,6 +341,9 @@ export async function tryHandleWebAdminRoute(
       settings: {
         ...keyPool.getSettings(),
         defaultCustomAgentPrompt: DEFAULT_CODING_AGENT_INSTRUCTIONS,
+        defaultCustomAgentPromptHash: crypto.createHash("sha256").update(DEFAULT_CODING_AGENT_INSTRUCTIONS.trim()).digest("hex").slice(0, 8),
+        defaultTaskLaneAnchorPrompt: TASK_LANE_ANCHOR_PROMPT,
+        defaultTaskLaneAnchorPromptHash: crypto.createHash("sha256").update(TASK_LANE_ANCHOR_PROMPT.trim()).digest("hex").slice(0, 8),
       },
       runtime: engine.runtimeStats(),
       groups: keyPool.listGroupSummaries(clientKeys.countByAccountGroup()),
@@ -358,8 +384,72 @@ export async function tryHandleWebAdminRoute(
     if (typeof body.autoEnsureCodingAgent === "boolean") {
       patch.autoEnsureCodingAgent = body.autoEnsureCodingAgent;
     }
+    const prevSettingsForPatch = keyPool.getSettings();
     if (typeof body.customAgentPrompt === "string") {
-      patch.customAgentPrompt = body.customAgentPrompt;
+      const clean = body.customAgentPrompt.trim().slice(0, 4000);
+      patch.customAgentPrompt = clean;
+      const prevClean = (prevSettingsForPatch.customAgentPrompt || "").trim();
+      const explicitHash =
+        typeof body.customAgentPromptBaseHash === "string" && body.customAgentPromptBaseHash.trim()
+          ? body.customAgentPromptBaseHash.trim().slice(0, 16)
+          : "";
+      if (clean && clean !== DEFAULT_CODING_AGENT_INSTRUCTIONS.trim()) {
+        if (explicitHash) {
+          patch.customAgentPromptBaseHash = explicitHash;
+        } else if (clean !== prevClean) {
+          patch.customAgentPromptBaseHash = crypto
+            .createHash("sha256")
+            .update(DEFAULT_CODING_AGENT_INSTRUCTIONS.trim())
+            .digest("hex")
+            .slice(0, 8);
+        }
+      } else {
+        patch.customAgentPromptBaseHash = "";
+      }
+    }
+    if (typeof body.taskLaneAnchorPrompt === "string") {
+      const clean = body.taskLaneAnchorPrompt.trim().slice(0, 2000);
+      patch.taskLaneAnchorPrompt = clean;
+      const prevClean = (prevSettingsForPatch.taskLaneAnchorPrompt || "").trim();
+      const explicitHash =
+        typeof body.taskLaneAnchorPromptBaseHash === "string" && body.taskLaneAnchorPromptBaseHash.trim()
+          ? body.taskLaneAnchorPromptBaseHash.trim().slice(0, 16)
+          : "";
+      if (clean && clean !== TASK_LANE_ANCHOR_PROMPT.trim()) {
+        if (explicitHash) {
+          patch.taskLaneAnchorPromptBaseHash = explicitHash;
+        } else if (clean !== prevClean) {
+          patch.taskLaneAnchorPromptBaseHash = crypto
+            .createHash("sha256")
+            .update(TASK_LANE_ANCHOR_PROMPT.trim())
+            .digest("hex")
+            .slice(0, 8);
+        }
+      } else {
+        patch.taskLaneAnchorPromptBaseHash = "";
+      }
+    }
+    if (body.acknowledgePromptUpdate === "agent") {
+      patch.customAgentPromptBaseHash = crypto
+        .createHash("sha256")
+        .update(DEFAULT_CODING_AGENT_INSTRUCTIONS.trim())
+        .digest("hex")
+        .slice(0, 8);
+    } else if (body.acknowledgePromptUpdate === "anchor") {
+      patch.taskLaneAnchorPromptBaseHash = crypto
+        .createHash("sha256")
+        .update(TASK_LANE_ANCHOR_PROMPT.trim())
+        .digest("hex")
+        .slice(0, 8);
+    }
+    if (typeof body.taskLaneToolSpecEvery === "number" && Number.isFinite(body.taskLaneToolSpecEvery)) {
+      patch.taskLaneToolSpecEvery = Math.max(0, Math.min(50, Math.trunc(body.taskLaneToolSpecEvery)));
+    }
+    if (typeof body.proactiveWorkspaceTools === "boolean") {
+      patch.proactiveWorkspaceTools = body.proactiveWorkspaceTools;
+    }
+    if (typeof body.toolBridgeExtraNote === "string") {
+      patch.toolBridgeExtraNote = body.toolBridgeExtraNote;
     }
     if (body.sanitizeClientSystemPrompt !== undefined) {
       if (typeof body.sanitizeClientSystemPrompt === "boolean") {
@@ -430,28 +520,246 @@ export async function tryHandleWebAdminRoute(
     config.autoEnsureCodingAgent = nextSettings.autoEnsureCodingAgent;
     config.chatAgentId = nextSettings.chatAgentId;
     config.customAgentPrompt = nextSettings.customAgentPrompt;
+    config.taskLaneAnchorPrompt = nextSettings.taskLaneAnchorPrompt;
+    config.taskLaneToolSpecEvery = nextSettings.taskLaneToolSpecEvery;
+    config.proactiveWorkspaceTools = nextSettings.proactiveWorkspaceTools;
+    config.toolBridgeExtraNote = nextSettings.toolBridgeExtraNote;
     config.sanitizeClientSystemPrompt = nextSettings.sanitizeClientSystemPrompt;
     config.showRoutedModelInThinking = nextSettings.showRoutedModelInThinking;
-    if (
+    if ((prevSettings.taskLaneAnchorPrompt || "") !== (nextSettings.taskLaneAnchorPrompt || "")) {
+      clearAllScheduledAnchorCaches();
+      engine.invalidateTaskLaneAll();
+    } else if (
       prevSettings.taskLaneEnabled !== nextSettings.taskLaneEnabled ||
-      prevSettings.taskLaneStateful !== nextSettings.taskLaneStateful
+      prevSettings.taskLaneStateful !== nextSettings.taskLaneStateful ||
+      prevSettings.taskLaneToolSpecEvery !== nextSettings.taskLaneToolSpecEvery
     ) {
       engine.invalidateTaskLaneAll();
     }
     if (prevSettings.incognitoMode !== nextSettings.incognitoMode) {
       engine.invalidateWarmSessionsAll();
-    } else if (
+    }
+    if (
       (prevSettings.chatAgentId || "") !== (nextSettings.chatAgentId || "") ||
-      prevSettings.sanitizeClientSystemPrompt !== nextSettings.sanitizeClientSystemPrompt
+      prevSettings.sanitizeClientSystemPrompt !== nextSettings.sanitizeClientSystemPrompt ||
+      prevSettings.proactiveWorkspaceTools !== nextSettings.proactiveWorkspaceTools ||
+      (prevSettings.toolBridgeExtraNote || "") !== (nextSettings.toolBridgeExtraNote || "")
     ) {
-      engine.invalidateWarmSessionsAll({ keepStandby: true });
+      if (prevSettings.incognitoMode === nextSettings.incognitoMode) {
+        engine.invalidateWarmSessionsAll({ keepStandby: true });
+      }
+      engine.invalidateTaskLaneAll();
     }
     sendJson(res, 200, {
       ok: true,
       settings: {
         ...keyPool.getSettings(),
         defaultCustomAgentPrompt: DEFAULT_CODING_AGENT_INSTRUCTIONS,
+        defaultCustomAgentPromptHash: crypto.createHash("sha256").update(DEFAULT_CODING_AGENT_INSTRUCTIONS.trim()).digest("hex").slice(0, 8),
+        defaultTaskLaneAnchorPrompt: TASK_LANE_ANCHOR_PROMPT,
+        defaultTaskLaneAnchorPromptHash: crypto.createHash("sha256").update(TASK_LANE_ANCHOR_PROMPT.trim()).digest("hex").slice(0, 8),
       },
+    });
+    return true;
+  }
+
+  // 5b. Read-only Built-in & Active Prompt Inspector (`GET /v1/admin/prompts`)
+  if (route === "/v1/admin/prompts" && req.method === "GET") {
+    const s = keyPool.getSettings();
+    const activeAgent = s.customAgentPrompt?.trim() || DEFAULT_CODING_AGENT_INSTRUCTIONS;
+    const activeAnchor = s.taskLaneAnchorPrompt?.trim() || TASK_LANE_ANCHOR_PROMPT;
+    const sampleWsTools = [
+      { name: "Bash", description: "Execute a shell command.", inputSchema: { type: "object", properties: { command: { type: "string" } }, required: ["command"] } },
+      { name: "Read", description: "Read a file.", inputSchema: { type: "object", properties: { file_path: { type: "string" } }, required: ["file_path"] } },
+    ];
+    const sampleBizTools = [
+      { name: "get_order_status", description: "Lookup an order.", inputSchema: { type: "object", properties: { order_id: { type: "string" } }, required: ["order_id"] } },
+    ];
+    const wsBridgePreview = buildToolBridgePrompt(sampleWsTools, "auto", {
+      preferLocalToolsStrictly: false,
+      proactiveWorkspaceTools: s.proactiveWorkspaceTools,
+      ...(s.toolBridgeExtraNote ? { extraNote: s.toolBridgeExtraNote } : {}),
+    });
+    const bizBridgePreview = buildToolBridgePrompt(sampleBizTools, "auto", {
+      preferLocalToolsStrictly: false,
+      proactiveWorkspaceTools: s.proactiveWorkspaceTools,
+      ...(s.toolBridgeExtraNote ? { extraNote: s.toolBridgeExtraNote } : {}),
+    });
+    const warmWsReminderPreview = buildWarmTaskToolIndexReminder(sampleWsTools);
+    const oobColdPreview = buildOutOfBandContextPrompt("x".repeat(65_000), "conversation_context_sample.txt", 0, false, undefined, true);
+    const autoRecoveryPreview = [
+      "[1] 0-Tool Cloud Soft-Refusal Retry (systemCorrectionNote):",
+      "Output format note: My local client runs `<tool_call>` JSON blocks on my machine after I approve them; no cloud device connection is needed. When a workspace tool fits my request, format it as a `<tool_call>` JSON block.",
+      "",
+      "[2] Fast-Mode Cloud-Tool Hijack Retry (applyTransientFastRetryHint):",
+      buildFastClientToolPromptReminder(sampleWsTools, true),
+    ].join("\n");
+    const fileBannerPreview =
+      "[Attached file(s) included with this message: `report.pdf` (attached directly to this turn, not a path on the user's local machine). Read the attached file(s) directly to answer the user's request.]";
+    const jsonCoexistPreview = [
+      "## Structured JSON Output Requirement",
+      "Output a single valid JSON object directly as plain text without markdown code fences or surrounding commentary.",
+      "Tool coexistence rule: When you need to invoke a client tool first, output only the matching `<tool_call>` block(s); once you have all needed information and are giving the final reply to the user, output only the single valid JSON value above.",
+    ].join("\n");
+    const sanitizerSummary = [
+      `Active mode: ${s.sanitizeClientSystemPrompt}`,
+      "- Strips billing headers (`x-anthropic-billing-header`) & `[structured-output-enforce]`",
+      "- Neutralizes `<system-reminder>` / `<environment_details>` -> `[Context note]`",
+      "- Softens override imperatives (`MUST ALWAYS FOLLOW` -> `Follow these workspace instructions`)",
+      "- Strips 22 bilingual CLI/IDE persona & model-ID self-claims on active tool turns",
+      "- In `whitelist` mode: distills heavy IDE shells to cwd + CLAUDE.md/AGENTS.md/.cursor/rules + ToolSearch",
+    ].join("\n");
+
+    const defAgentHash = crypto.createHash("sha256").update(DEFAULT_CODING_AGENT_INSTRUCTIONS.trim()).digest("hex").slice(0, 8);
+    const defAnchorHash = crypto.createHash("sha256").update(TASK_LANE_ANCHOR_PROMPT.trim()).digest("hex").slice(0, 8);
+    const customAgentActive = Boolean(s.customAgentPrompt?.trim() && s.customAgentPrompt.trim() !== DEFAULT_CODING_AGENT_INSTRUCTIONS.trim());
+    const customAnchorActive = Boolean(s.taskLaneAnchorPrompt?.trim() && s.taskLaneAnchorPrompt.trim() !== TASK_LANE_ANCHOR_PROMPT.trim());
+
+    const mkItem = (item: {
+      id: string;
+      category: "editable" | "protocol";
+      editorMode?: "agent" | "anchor" | "extra";
+      titleZh: string;
+      titleEn: string;
+      descZh: string;
+      descEn: string;
+      envKey?: string;
+      customized?: boolean;
+      hasDefaultUpdate?: boolean;
+      text: string;
+    }) => ({
+      ...item,
+      bytes: Buffer.byteLength(item.text, "utf8"),
+    });
+
+    const items = [
+      mkItem({
+        id: "cloud_agent",
+        category: "editable",
+        editorMode: "agent",
+        titleZh: "Cloud 默认智能体指令",
+        titleEn: "Cloud Default Agent Instructions",
+        descZh: "Cloud 通道自动创建/绑定 Coding Assistant 时写入 AWS 服务端的高信任指令。",
+        descEn: "High-trust instructions published to AWS Quick's Coding Assistant on the standard Cloud lane.",
+        envKey: "CUSTOM_AGENT_PROMPT",
+        customized: customAgentActive,
+        hasDefaultUpdate: Boolean(customAgentActive && s.customAgentPromptBaseHash && s.customAgentPromptBaseHash !== defAgentHash),
+        text: activeAgent,
+      }),
+      mkItem({
+        id: "task_anchor",
+        category: "editable",
+        editorMode: "anchor",
+        titleZh: "Opus 5.5 定时锚点指令",
+        titleEn: "Opus 5.5 Scheduled Anchor Prompt",
+        descZh: "Opus 5.5 task_stream 通道的高信任 prompt_override，修改后下次请求自动原地热升级。",
+        descEn: "High-trust prompt_override on the Opus 5.5 scheduled anchor; auto-upgrades in-place on next request.",
+        envKey: "TASK_LANE_ANCHOR_PROMPT",
+        customized: customAnchorActive,
+        hasDefaultUpdate: Boolean(customAnchorActive && s.taskLaneAnchorPromptBaseHash && s.taskLaneAnchorPromptBaseHash !== defAnchorHash),
+        text: activeAnchor,
+      }),
+      mkItem({
+        id: "tool_bridge_extra",
+        category: "editable",
+        editorMode: "extra",
+        titleZh: "工具桥接自定义追加偏好",
+        titleEn: "Tool Bridge Extra Preference Note",
+        descZh: "可选追加在工具桥接模板末尾的一句话偏好（最多 600 字），不破坏 `<tool_call>` 解析格式。",
+        descEn: "Optional preference line (up to 600 chars) appended safely after the core tool-bridge protocol.",
+        envKey: "TOOL_BRIDGE_EXTRA_NOTE",
+        customized: Boolean(s.toolBridgeExtraNote?.trim()),
+        text: s.toolBridgeExtraNote?.trim() || "",
+      }),
+      mkItem({
+        id: "tool_bridge_workspace",
+        category: "protocol",
+        titleZh: "工具桥接模板 · 编程/工作区工具（实时渲染）",
+        titleEn: "Tool Bridge · Workspace / IDE Tools (Live Render)",
+        descZh: "检测到 Bash/Read/Edit/Grep 等本地工作区工具时生成，已联动主动行动力开关与追加偏好。",
+        descEn: "Emitted for local workspace/code toolsets; reflects live proactive-lookup toggle and extra note.",
+        text: wsBridgePreview,
+      }),
+      mkItem({
+        id: "tool_bridge_external",
+        category: "protocol",
+        titleZh: "工具桥接模板 · 外部业务 API 工具（实时渲染）",
+        titleEn: "Tool Bridge · External Business API Tools (Live Render)",
+        descZh: "针对非编程 API 工具（订单/CRM/天气等）自动切换中性外部脚本措辞，不提及本地仓库。",
+        descEn: "Uses neutral external-script wording for non-coding API tools without mentioning local repositories.",
+        text: bizBridgePreview,
+      }),
+      mkItem({
+        id: "warm_task_reminder",
+        category: "protocol",
+        titleZh: "Opus 5.5 热续聊防漂移紧凑索引",
+        titleEn: "Opus 5.5 Warm-Turn Compact Tool Index",
+        descZh: s.taskLaneToolSpecEvery > 0
+          ? `热续聊中间轮发送的紧凑工具索引（每 ${s.taskLaneToolSpecEvery} 轮或漂移时自动重发完整 Schema）。`
+          : "热续聊中间轮发送的紧凑工具索引（已关闭定期重发，仅检测到漂移或拒答时重发完整 Schema）。",
+        descEn: s.taskLaneToolSpecEvery > 0
+          ? `Compact tool-name index sent on intermediate warm turns (full schema refreshes every ${s.taskLaneToolSpecEvery} turns or on drift).`
+          : "Compact tool-name index sent on intermediate warm turns (periodic refresh off; refreshes full schema on drift or refusal).",
+        envKey: "TASK_LANE_TOOL_SPEC_EVERY",
+        text: warmWsReminderPreview,
+      }),
+      mkItem({
+        id: "auto_recovery_corrections",
+        category: "protocol",
+        titleZh: "异常自愈纠偏提示（软拒答 & 云端工具劫持）",
+        titleEn: "Auto-Recovery Correction Notes (Soft Refusal & Hijack)",
+        descZh: "常规首轮零注入；仅当上游误判“无本地设备”软拒答或 fast 误调云端工具时自动触发单次重试纠偏。",
+        descEn: "Zero-mutation on Attempt 1; injected only during 1-shot transparent recovery from cloud soft-refusal or fast-mode hijack.",
+        text: autoRecoveryPreview,
+      }),
+      mkItem({
+        id: "attachment_file_banner",
+        category: "protocol",
+        titleZh: "随轮上传文件防误读横幅",
+        titleEn: "Per-Turn Uploaded File Disambiguation Banner",
+        descZh: "请求包含 PDF/文档附件时自动标注为云端随轮附件而非本地路径，避免误调本地文件工具。",
+        descEn: "Clarifies that per-turn document attachments are directly attached rather than paths on the caller's machine.",
+        text: fileBannerPreview,
+      }),
+      mkItem({
+        id: "oob_archive",
+        category: "protocol",
+        titleZh: "超大上下文 OOB 归档引导（带工具）",
+        titleEn: "Oversized Context OOB Archive Header (With Tools)",
+        descZh: "超限历史自动上传云端附件时的引导头；隐藏临时文件名防止模型误调本地 Read 工具。",
+        descEn: "Header used when oversized transcripts offload to cloud attachments; hides temp filename to prevent local Read misfires.",
+        text: oobColdPreview,
+      }),
+      mkItem({
+        id: "json_coexist",
+        category: "protocol",
+        titleZh: "JSON Schema 结构化输出 & 工具共存规则",
+        titleEn: "Structured JSON Output & Tool Coexistence Rule",
+        descZh: "同时传入 tools 与 response_format 时明确优先级：先调工具，最终回复再输出纯 JSON。",
+        descEn: "Disambiguates priority when tools and response_format are both active: emit tool calls first, raw JSON on final reply.",
+        text: jsonCoexistPreview,
+      }),
+      mkItem({
+        id: "sanitizer_rules",
+        category: "protocol",
+        titleZh: "系统提示词防风控清洗规则摘要",
+        titleEn: "System Prompt Anti-Block Sanitizer Summary",
+        descZh: "防 AWS BUILT_IN 审核与 CLI 身份冲突的清洗流水线摘要。",
+        descEn: "Summary of the anti-block and IDE-persona neutralization pipeline.",
+        envKey: "SANITIZE_CLIENT_SYSTEM_PROMPT",
+        text: sanitizerSummary,
+      }),
+    ];
+
+    sendJson(res, 200, {
+      ok: true,
+      totalCount: items.length,
+      settings: {
+        taskLaneToolSpecEvery: s.taskLaneToolSpecEvery,
+        proactiveWorkspaceTools: s.proactiveWorkspaceTools,
+        sanitizeClientSystemPrompt: s.sanitizeClientSystemPrompt,
+      },
+      items,
     });
     return true;
   }
@@ -827,10 +1135,13 @@ export async function tryHandleWebAdminRoute(
     const proxyUrl = typeof body.proxyUrl === "string" ? body.proxyUrl : undefined;
     const chatAgentId = typeof body.chatAgentId === "string" ? body.chatAgentId : undefined;
     const group = body.group === null ? null : typeof body.group === "string" ? body.group : undefined;
-    const slot = keyPool.addKey(body.apiKey, enabled, label, proxyUrl, chatAgentId, group);
+    let slot = keyPool.addKey(body.apiKey, enabled, label, proxyUrl, chatAgentId, group);
     if (enabled) {
-      await ctx.syncKeyQuotas({ includeDisabled: false }).catch(() => undefined);
-      scheduleEagerEnsureAgents([keyPool.resolveSlotId(slot.slotId)]);
+      await ctx.syncKeyQuotas({ slotIds: [slot.slotId], includeDisabled: false }).catch(() => undefined);
+      keyPool.dedupeImportedOAuthSlots([slot.slotId]);
+      const resolvedId = keyPool.resolveSlotId(slot.slotId);
+      slot = keyPool.statusSnapshot().find((s) => s.slotId === resolvedId) ?? slot;
+      scheduleEagerEnsureAgents([resolvedId]);
     }
     sendJson(res, 200, {
       ok: true,
@@ -964,7 +1275,7 @@ export async function tryHandleWebAdminRoute(
         "invalid_request_error",
       );
     }
-    await ctx.syncKeyQuotas({ includeDisabled: false }).catch(() => undefined);
+    await ctx.syncKeyQuotas({ slotIds: allImportedSlotIds, includeDisabled: false }).catch(() => undefined);
     if (newlyAddedSlotIds.length > 0) {
       const dedup = keyPool.dedupeImportedOAuthSlots(newlyAddedSlotIds);
       if (dedup.mergedCount > 0) {
@@ -1106,7 +1417,6 @@ export async function tryHandleWebAdminRoute(
     }
     if (action === "recheck") {
       const preSnapMap = new Map(keyPool.statusSnapshot().map((s) => [s.slotId, s] as const));
-      const validIds: string[] = [];
       const probeIds: string[] = [];
       const preMaskedByProbeId = new Map<string, string>();
       const seenIds = new Set<string>();
@@ -1116,7 +1426,6 @@ export async function tryHandleWebAdminRoute(
         const pre = preSnapMap.get(resolved);
         if (!pre) continue;
         seenIds.add(resolved);
-        validIds.push(resolved);
         // Never probe or re-enable manually disabled slots (`!pre.enabled && !pre.autoDisabledKind`).
         if (pre.enabled || pre.autoDisabledKind) {
           probeIds.push(resolved);
@@ -1157,13 +1466,13 @@ export async function tryHandleWebAdminRoute(
         }
       }
       const snap = keyPool.statusSnapshot();
-      const resolvedSet = new Set(validIds.map((id) => keyPool.resolveSlotId(id)));
+      const resolvedSet = new Set(probeIds.map((id) => keyPool.resolveSlotId(id)));
       const checked = snap.filter((s) => resolvedSet.has(s.slotId));
       const okCount = checked.filter((s) => s.enabled && !s.lastSyncError).length;
       const failedCount = checked.length - okCount;
       sendJson(res, 200, {
         ok: true,
-        affected: validIds.length,
+        affected: probeIds.length,
         okCount,
         failedCount,
         reports,
@@ -1188,9 +1497,6 @@ export async function tryHandleWebAdminRoute(
         // skip missing slotId
       }
     }
-    if (action === "enable" && affected > 0) {
-      await ctx.syncKeyQuotas({ includeDisabled: false }).catch(() => undefined);
-    }
     sendJson(res, 200, {
       ok: true,
       affected,
@@ -1208,9 +1514,20 @@ export async function tryHandleWebAdminRoute(
           const autoLabel =
             oauthCred.email?.trim() ||
             (oauthCred.accountId ? `AWS #${oauthCred.accountId.slice(-4)}` : `Account #${nextNum}`);
-          const added = keyPool.addKey(serializeOAuthCredential(oauthCred), true, autoLabel);
-          void ctx.syncKeyQuotas({ includeDisabled: false }).catch(() => undefined);
-          scheduleEagerEnsureAgents([added.slotId]);
+          const resUpsert = keyPool.addOrUpdateKey(serializeOAuthCredential(oauthCred), true);
+          if (!resUpsert.slot.label && autoLabel) {
+            keyPool.updateSlotMeta(resUpsert.slot.slotId, { label: autoLabel });
+          }
+          const addedId = resUpsert.slot.slotId;
+          void ctx
+            .syncKeyQuotas({ slotIds: [addedId], includeDisabled: false })
+            .then(() => {
+              keyPool.dedupeImportedOAuthSlots([addedId]);
+              scheduleEagerEnsureAgents([keyPool.resolveSlotId(addedId)]);
+            })
+            .catch(() => {
+              scheduleEagerEnsureAgents([keyPool.resolveSlotId(addedId)]);
+            });
         } catch { }
       },
     });
@@ -1255,16 +1572,31 @@ export async function tryHandleWebAdminRoute(
           const autoLabel =
             oauthCred.email?.trim() ||
             (oauthCred.accountId ? `AWS #${oauthCred.accountId.slice(-4)}` : `Account #${nextNum}`);
-          const added = keyPool.addKey(
+          const resUpsert = keyPool.addOrUpdateKey(
             serializeOAuthCredential(oauthCred),
             enabled,
-            label || autoLabel,
+            label,
             proxyUrl,
             chatAgentId,
             group,
           );
-          if (enabled) void ctx.syncKeyQuotas({ includeDisabled: false }).catch(() => undefined);
-          scheduleEagerEnsureAgents([added.slotId]);
+          if (!label && !resUpsert.slot.label && autoLabel) {
+            keyPool.updateSlotMeta(resUpsert.slot.slotId, { label: autoLabel });
+          }
+          const added = resUpsert.slot;
+          if (enabled) {
+            void ctx
+              .syncKeyQuotas({ slotIds: [added.slotId], includeDisabled: false })
+              .then(() => {
+                keyPool.dedupeImportedOAuthSlots([added.slotId]);
+                scheduleEagerEnsureAgents([keyPool.resolveSlotId(added.slotId)]);
+              })
+              .catch(() => {
+                scheduleEagerEnsureAgents([keyPool.resolveSlotId(added.slotId)]);
+              });
+          } else {
+            scheduleEagerEnsureAgents([added.slotId]);
+          }
         } catch { }
       },
     });
@@ -1302,17 +1634,27 @@ export async function tryHandleWebAdminRoute(
     const autoLabel =
       oauthCred.email?.trim() ||
       (oauthCred.accountId ? `AWS #${oauthCred.accountId.slice(-4)}` : `Account #${nextNum}`);
-    const slot = keyPool.addKey(
+    const resUpsert = keyPool.addOrUpdateKey(
       serializeOAuthCredential(oauthCred),
       enabled,
-      label || autoLabel,
+      label,
       proxyUrl,
       chatAgentId,
       group,
     );
-    if (enabled) await ctx.syncKeyQuotas({ includeDisabled: false }).catch(() => undefined);
-    scheduleEagerEnsureAgents([keyPool.resolveSlotId(slot.slotId)]);
-    sendJson(res, 200, { ok: true, slot, keyPool: keyPool.statusSnapshot() });
+    if (!label && !resUpsert.slot.label && autoLabel) {
+      keyPool.updateSlotMeta(resUpsert.slot.slotId, { label: autoLabel });
+    }
+    let slot = resUpsert.slot;
+    if (enabled) {
+      await ctx.syncKeyQuotas({ slotIds: [slot.slotId], includeDisabled: false }).catch(() => undefined);
+      keyPool.dedupeImportedOAuthSlots([slot.slotId]);
+    }
+    const resolvedId = keyPool.resolveSlotId(slot.slotId);
+    const snapshot = keyPool.statusSnapshot();
+    slot = snapshot.find((s) => s.slotId === resolvedId) ?? slot;
+    scheduleEagerEnsureAgents([resolvedId]);
+    sendJson(res, 200, { ok: true, slot, keyPool: snapshot });
     return true;
   }
 
@@ -1354,29 +1696,76 @@ export async function tryHandleWebAdminRoute(
     const idSet = new Set(list.map((s) => s.id));
     let runsOk = true;
     let runsError: string | undefined;
+    let storeMayHaveMore = false;
     if (cred.mode === "oauth" && cred.oauth) {
       try {
         const wantedAnchor =
           (process.env.TASK_LANE_ANCHOR_NAME || TASK_LANE_ANCHOR_DEFAULT_NAME).trim() ||
           TASK_LANE_ANCHOR_DEFAULT_NAME;
-        const scheduledAgents = await listScheduledAgents(cred.oauth, target.proxyUrl);
-        const gatewayAnchorPrefixes = scheduledAgents
-          .filter((a) => a.id && (a.name === wantedAnchor || a.name === "opus-proxy-slot0"))
-          .map((a) => `scheduled-${a.id}--`);
-        if (gatewayAnchorPrefixes.length > 0) {
-          const runThreadIds = await listOAuthRunThreadIds(cred.oauth, 200, target.proxyUrl);
-          for (const tid of runThreadIds) {
+        const { agents: scheduledAgents, truncated: agentsTruncated } = await listScheduledAgentsDetailed(
+          cred.oauth,
+          target.proxyUrl,
+        );
+        // Fail-closed: if `get_agent_configs` returned truncated OR an unexpectedly empty list `[]`,
+        // disable Class B dead-anchor sweeping so user-created Routines can never be misclassified.
+        const aliveScheduledAgentIds =
+          agentsTruncated || scheduledAgents.length === 0
+            ? undefined
+            : new Set(scheduledAgents.map((a) => a.id.trim()).filter(Boolean));
+        const gatewayAnchorIds = scheduledAgents
+          .filter((a) => {
+            const aName = (a.name || "").trim();
+            return a.id && (aName === wantedAnchor || aName === "opus-proxy-slot0");
+          })
+          .map((a) => a.id);
+        const gatewayAnchorPrefixes = gatewayAnchorIds.map((id) => `scheduled-${id}--`);
+
+        const [runsRes, storeRes] = await Promise.allSettled([
+          gatewayAnchorPrefixes.length > 0
+            ? listOAuthRunThreadIds(cred.oauth, 200, target.proxyUrl)
+            : Promise.resolve([] as string[]),
+          listOAuthStoreSessions(cred.oauth, 200, target.proxyUrl),
+        ]);
+
+        const scanErrors: string[] = [];
+        if (runsRes.status === "fulfilled") {
+          for (const tid of runsRes.value) {
             if (gatewayAnchorPrefixes.some((pfx) => tid.startsWith(pfx))) {
               idSet.add(tid);
             }
           }
+        } else {
+          scanErrors.push(`api/runs: ${runsRes.reason instanceof Error ? runsRes.reason.message.slice(0, 120) : String(runsRes.reason).slice(0, 120)}`);
+        }
+
+        if (storeRes.status === "fulfilled") {
+          if (storeRes.value.length >= 200) storeMayHaveMore = true;
+          const storeTaskIds = selectStoreSessionTaskIdsForManualClear(storeRes.value, {
+            gatewayAnchorIds,
+            ...(aliveScheduledAgentIds ? { aliveScheduledAgentIds } : {}),
+          });
+          for (const tid of storeTaskIds) {
+            idSet.add(tid);
+          }
+        } else {
+          scanErrors.push(`store/sessions: ${storeRes.reason instanceof Error ? storeRes.reason.message.slice(0, 120) : String(storeRes.reason).slice(0, 120)}`);
+        }
+
+        if (scanErrors.length > 0) {
+          runsOk = false;
+          runsError = scanErrors.join("; ");
         }
       } catch (err) {
         runsOk = false;
         runsError = err instanceof Error ? err.message.slice(0, 160) : String(err).slice(0, 160);
       }
     }
-    const allIds = [...idSet];
+    // Never delete threads that currently have an active streaming turn in flight (TaskLane or Cloud lane).
+    const allIds = [...idSet].filter(
+      (tid) => !engine.isTaskLaneThreadInFlight(tid) && !engine.isCloudThreadInFlight(tid),
+    );
+    engine.invalidateWarmSessionsForSlot(target.slotId, { keepStandby: true });
+    engine.invalidateTaskLaneForKey(target.rawKey);
     const deletedViaWs = allIds.length > 0
       ? await engine.deleteCloudSessionsForKey(target.rawKey, allIds, target.proxyUrl)
       : [];
@@ -1404,13 +1793,13 @@ export async function tryHandleWebAdminRoute(
         purgeError = err instanceof Error ? err.message.slice(0, 160) : String(err).slice(0, 160);
       }
     }
-    engine.invalidateTaskLaneForKey(target.rawKey);
     const softRemaining = Math.max(0, allIds.length - deletedSet.size);
     const remaining = purgeOk ? softRemaining : allIds.length;
-    const partial = !runsOk || !purgeOk || softRemaining > 0;
+    const partial = !runsOk || !purgeOk || softRemaining > 0 || storeMayHaveMore;
     const warning = [
-      !runsOk ? `api/runs failed: ${runsError}` : "",
+      !runsOk ? `cloud scan failed: ${runsError}` : "",
       !purgeOk ? `hard-purge failed: ${purgeError}` : "",
+      storeMayHaveMore ? "store/sessions reached 200-item page cap; run clear again if older sessions remain" : "",
     ]
       .filter(Boolean)
       .join("; ");
@@ -1452,7 +1841,7 @@ export async function tryHandleWebAdminRoute(
       }>
     > = new Array(targets.length);
     let cursor = 0;
-    const workers = Array.from({ length: Math.min(4, targets.length) }, async () => {
+    const workers = Array.from({ length: Math.min(5, targets.length) }, async () => {
       while (cursor < targets.length) {
         const idx = cursor++;
         const target = targets[idx]!;
@@ -1624,10 +2013,19 @@ export async function tryHandleWebAdminRoute(
     }
 
     const allKeys = keyPool.allManagedKeys();
+    const quotaPausedIds = new Set(
+      keyPool
+        .statusSnapshot()
+        .filter((s) => s.autoDisabledKind === "quota")
+        .map((s) => s.slotId),
+    );
     const targets =
       requestedSet.size > 0
         ? allKeys.filter((k) => requestedSet.has(k.slotId))
-        : allKeys.filter((k) => k.enabled);
+        : allKeys.filter((k) => {
+            if (parseQuickCredential(k.rawKey).mode !== "oauth") return false;
+            return k.enabled || quotaPausedIds.has(k.slotId);
+          });
 
     const settled: Array<
       PromiseSettledResult<{
@@ -1642,7 +2040,7 @@ export async function tryHandleWebAdminRoute(
     > = new Array(targets.length);
 
     let cursor = 0;
-    const workers = Array.from({ length: Math.min(3, targets.length) }, async () => {
+    const workers = Array.from({ length: Math.min(5, targets.length) }, async () => {
       while (cursor < targets.length) {
         const idx = cursor++;
         const target = targets[idx]!;

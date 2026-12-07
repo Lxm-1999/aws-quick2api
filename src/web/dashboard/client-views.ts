@@ -12,16 +12,6 @@ export const DASHBOARD_CLIENT_VIEWS_SCRIPT = `    // ==================== REQUES
       return "—";
     }
 
-    function convDotIdx(conv) {
-      let h = 2166136261;
-      const s = String(conv || "");
-      for (let i = 0; i < s.length; i++) {
-        h ^= s.charCodeAt(i);
-        h = Math.imul(h, 16777619);
-      }
-      return (h >>> 0) % 8;
-    }
-
     function renderLogsTable() {
       const accFilter = $("logAccountFilter").value;
       const typeFilter = $("logFilterSelect").value;
@@ -51,106 +41,49 @@ export const DASHBOARD_CLIENT_VIEWS_SCRIPT = `    // ==================== REQUES
       }
 
       $("logsTableBody").innerHTML = filtered.length ? filtered.map((r) => {
-        const stHtml = r.status === "running"
-          ? '<span class="status-line" style="color:var(--warn);"><span class="dot dot-pulse"></span>' + esc(tr("生成中", "Running")) + '</span>'
-          : r.status === "error"
-            ? (Number(r.httpStatus) === 499
-              ? '<span class="status-line" style="color:var(--fg-muted);" title="' + esc(tr("客户端主动断开连接（如测活探针首包断连或取消生成），非网关故障", "Client closed connection early (e.g. health probe or user cancelled), not a gateway error")) + '"><span class="dot dot-off"></span>499</span>'
-              : '<span class="status-line" style="color:var(--err);"><span class="dot dot-err"></span>' + r.httpStatus + '</span>')
-            : '<span class="status-line"><span class="dot dot-ok"></span>200</span>';
-
-        const modeBadge = renderModePillHtml(r.execMode);
-
         const m = r.metrics || {};
-        const ctxWin = Number(m.contextWindow || 0);
-        const ctxTot = Number(m.totalTokens || 0) || ((m.inputTokens || 0) + (m.outputTokens || 0) + (m.cacheReadTokens || 0) + (m.cacheWriteTokens || 0));
-        const ctxPct = typeof m.contextPercent === "number" && Number.isFinite(m.contextPercent) && m.contextPercent > 0
-          ? m.contextPercent
-          : (ctxWin > 0 && ctxTot > 0 ? Math.round((ctxTot / ctxWin) * 1000) / 10 : null);
-        const fmtCtxWinShort = (w) => {
-          const n = Number(w || 0);
-          if (!n) return "";
-          if (n >= 1000000 && n % 1000000 === 0) return (n / 1000000) + "M";
-          if (n >= 1000000) return (n / 1000000).toFixed(1) + "M";
-          if (n >= 1000) return Math.round(n / 1000) + "K";
-          return String(n);
-        };
-
-        const sigItems = [];
-        if (ctxPct != null && Number.isFinite(ctxPct) && (ctxWin > 0 || ctxTot > 0)) {
-          const displayPct = Math.min(100, Math.max(0, ctxPct));
-          const lvl = displayPct >= 80 ? " err" : displayPct >= 65 ? " warn" : "";
-          const ringCirc = 34.56;
-          const clampedPct = Math.min(100, Math.max(2, displayPct));
-          const ringOffset = (ringCirc * (1 - clampedPct / 100)).toFixed(2);
-          const ctxTitle = tr("上下文窗口占用 ", "Context Window ") + displayPct.toFixed(1) + '%' + (ctxWin > 0 ? (' / ' + fmtCtxWinShort(ctxWin)) : '') + (ctxTot > 0 ? (' (' + fmt(ctxTot) + ' tokens)') : '') + (displayPct >= 80 ? tr(" · 建议新开线程", " · Consider new thread") : "");
-          sigItems.push(
-            '<span class="ctx-meter mono' + lvl + '" title="' + esc(ctxTitle) + '">' +
-              '<svg class="ctx-ring" viewBox="0 0 16 16" aria-hidden="true">' +
-                '<circle class="ctx-ring-bg" cx="8" cy="8" r="5.5"/>' +
-                '<circle class="ctx-ring-fg" cx="8" cy="8" r="5.5" stroke-dasharray="34.56" stroke-dashoffset="' + ringOffset + '" transform="rotate(-90 8 8)"/>' +
-              '</svg>' +
-              '<span>' + displayPct.toFixed(1) + '%</span>' +
-            '</span>'
-          );
-        }
-        if (r.emittedToolCallsCount > 0) {
-          const callTip = tr("本轮实际调用 " + r.emittedToolCallsCount + " 次工具" + (r.toolCount > 0 ? ("（共挂载 " + r.toolCount + " 个）") : ""), "Invoked " + r.emittedToolCallsCount + " tool(s) this turn" + (r.toolCount > 0 ? (" (" + r.toolCount + " attached)") : ""));
-          sigItems.push('<span class="pill" title="' + esc(callTip) + '">' + esc(tr("调用 ×", "Calls ×")) + r.emittedToolCallsCount + '</span>');
-        }
-        if (r.hasThinking) sigItems.push('<span class="pill">' + esc(tr("思考", "Think") + (r.thinkingEffort && r.thinkingEffort !== "off" ? " " + r.thinkingEffort : "")) + '</span>');
-        if (r.warmFallbackToCold) sigItems.push('<span class="pill pill-warn">' + esc(tr("热转冷", "Warm→Cold")) + '</span>');
-        if (r.usedDefaultSystemAgent) sigItems.push('<span class="pill pill-warn">' + esc(tr("未绑Agent", "Default Agent")) + '</span>');
-
-        const acctMetaParts = [];
-        if (modeBadge) acctMetaParts.push(modeBadge);
-        if (r.usedProxy) acctMetaParts.push('<span>' + esc(tr("代理", "Proxy")) + '</span>');
-        if (r.accountGroup) acctMetaParts.push('<span>' + esc(tr("组:", "Grp:") + r.accountGroup) + '</span>');
-        if (r.accountFailoverCount > 0) acctMetaParts.push('<span style="color:var(--warn);">' + esc(tr("切号×", "Failover ×") + r.accountFailoverCount) + '</span>');
-
-        const ctxSubParts = [];
-        if (r.outputChars > 0) ctxSubParts.push(esc(tr("输出 ", "Out ") + fmt(r.outputChars) + tr(" 字", " ch")));
-        if (r.toolCount > 0 && r.emittedToolCallsCount === 0) ctxSubParts.push(esc(r.toolCount + tr(" 工具", " tools")));
-        if (ctxSubParts.length === 0) ctxSubParts.push(esc(tr("上下文 ", "Ctx ") + fmt(r.transcriptTotalChars || 0) + tr(" 字", " ch")));
-        const convRaw = (r.fingerprint && r.fingerprint.conversation) ? String(r.fingerprint.conversation).trim() : "";
-        if (convRaw) {
-          const convShort = convRaw.length > 8 ? convRaw.slice(0, 8) : convRaw;
-          const isConvActive = kw === ("#" + convRaw.toLowerCase()) || kw === convRaw.toLowerCase();
-          const convTip = isConvActive
-            ? tr("当前已按此会话筛选 · 点击取消筛选", "Filtering by this session · click to clear")
-            : tr("会话指纹 #" + convRaw + " · 点击一键筛选同会话请求", "Session #" + convRaw + " · click to filter same-session requests");
-          ctxSubParts.unshift(
-            '<button type="button" class="conv-hash-chip mono' + (isConvActive ? ' active' : '') + '" data-click="filterLogByConv" data-arg="' + esc(convRaw) + '" title="' + esc(convTip) + '"><span class="conv-dot conv-dot-' + convDotIdx(convRaw) + '" aria-hidden="true"></span>#' + esc(convShort) + '</button>'
-          );
-        }
-
-        const routedShort = m.resolvedModel ? String(m.resolvedModel).replace(/^us\\.anthropic\\./, "") : "";
-        const routedCls = routedShort.toLowerCase().includes("opus")
-          ? "routed-opus"
-          : routedShort.toLowerCase().includes("sonnet")
-            ? "routed-sonnet"
-            : routedShort.toLowerCase().includes("haiku")
-              ? "routed-haiku"
-              : "routed-other";
-        const routedPillHtml = routedShort ? '<span class="routed-pill ' + routedCls + '">→ ' + esc(routedShort) + '</span>' : '';
-        const acctTitle = r.accountLabel || r.maskedKey || "—";
-
-        return '<tr class="clickable-row" data-click="openTrace" data-arg="' + esc(r.id) + '">' +
-          '<td class="mono" style="white-space:nowrap;color:var(--fg-muted);">' + new Date(r.startedAt).toLocaleTimeString() + '</td>' +
-          '<td>' + stHtml + '</td>' +
-          '<td><div class="cell-stack"><div class="mono" style="font-weight:500;">' + esc(r.requestedModel) + routedPillHtml + '</div>' +
-            '<div style="font-size:11px;color:var(--fg-faint);">' + esc(r.protocol) + (r.stream ? ' · SSE' : ' · JSON') + (r.client ? (' · ' + esc(r.client)) : '') + (r.clientKeyName ? (' · ' + esc(r.clientKeyName)) : '') + (r.clientIp ? (' · ' + esc(r.clientIp)) : '') + '</div></div></td>' +
-          '<td><div class="cell-stack">' +
-            '<div class="acct-cell-name" title="' + esc(acctTitle) + '">' + esc(acctTitle) + '</div>' +
-            (acctMetaParts.length ? '<div class="cell-meta-line">' + acctMetaParts.join('<span class="meta-dot">·</span>') + '</div>' : '') +
-          '</div></td>' +
-          '<td style="max-width:260px;white-space:normal;"><div class="cell-stack">' +
-            (sigItems.length ? '<div class="sig-row">' + sigItems.join("") + '</div>' : '') +
-            '<div class="cell-meta-line">' + ctxSubParts.join('<span class="meta-dot">·</span>') + '</div>' +
-          '</div></td>' +
-          renderLatencyCellHtml(r.ttftMs, r.durationMs) +
-          renderTokenCellHtml(m.inputTokens, m.cacheReadTokens, m.cacheWriteTokens, m.outputTokens) +
-        '</tr>';
+        return buildRequestLogRowHtml({
+          traceId: r.id,
+          clickable: true,
+          ts: r.startedAt,
+          isRunning: r.status === "running",
+          isError: r.status === "error",
+          httpStatus: r.status === "error" ? r.httpStatus : 200,
+          requestedModel: r.requestedModel,
+          routedModel: m.resolvedModel,
+          protocol: r.protocol,
+          stream: Boolean(r.stream),
+          client: r.client,
+          clientKeyName: r.clientKeyName,
+          clientIp: r.clientIp,
+          userAgent: r.userAgent,
+          accountLabel: r.accountLabel || r.maskedKey || "—",
+          execMode: r.execMode,
+          usedProxy: Boolean(r.usedProxy),
+          accountGroup: r.accountGroup,
+          accountFailoverCount: Number(r.accountFailoverCount || 0),
+          contextWindow: Number(m.contextWindow || 0),
+          contextPercent: typeof m.contextPercent === "number" ? m.contextPercent : null,
+          emittedToolCallsCount: Number(r.emittedToolCallsCount || 0),
+          toolCount: Number(r.toolCount || 0),
+          hasThinking: Boolean(r.hasThinking),
+          thinkingEffort: r.thinkingEffort,
+          warmFallbackToCold: Boolean(r.warmFallbackToCold),
+          usedDefaultSystemAgent: Boolean(r.usedDefaultSystemAgent),
+          recoveryEvents: Array.isArray(r.recoveryEvents) ? r.recoveryEvents : [],
+          outputChars: Number(r.outputChars || 0),
+          transcriptTotalChars: Number(r.transcriptTotalChars || 0),
+          conversationHash: (r.fingerprint && r.fingerprint.conversation) ? String(r.fingerprint.conversation).trim() : "",
+          hasTraceMeta: true,
+          activeConvKw: kw,
+          ttftMs: r.ttftMs,
+          durationMs: r.durationMs,
+          inputTokens: Number(m.inputTokens || 0),
+          cacheReadTokens: Number(m.cacheReadTokens || 0),
+          cacheWriteTokens: Number(m.cacheWriteTokens || 0),
+          outputTokens: Number(m.outputTokens || 0),
+          totalTokens: Number(m.totalTokens || 0)
+        });
       }).join("") : '<tr><td colspan="7" style="text-align:center;color:var(--fg-muted);padding:32px;">' + esc(logsCache.length === 0 ? tr('当前暂无内存实时日志（服务重启会清空内存日志；历史累计与最近 10 条请求见「总览监控」）', 'No in-memory logs yet (restarts clear memory logs; historical stats & latest 10 requests remain in Overview)') : tr('当前筛选条件下无匹配日志', 'No matching request logs')) + '</td></tr>';
     }
 
@@ -161,6 +94,13 @@ export const DASHBOARD_CLIENT_VIEWS_SCRIPT = `    // ==================== REQUES
       if (!inp) return;
       const cur = inp.value.trim().toLowerCase();
       const token = "#" + target;
+      if (activeTab !== "logs") {
+        inp.value = token;
+        if (openTraceId) window.closeTraceDrawer();
+        switchTab("logs");
+        renderLogsTable();
+        return;
+      }
       if (cur === token.toLowerCase() || cur === target.toLowerCase()) {
         inp.value = "";
       } else {
@@ -250,12 +190,29 @@ export const DASHBOARD_CLIENT_VIEWS_SCRIPT = `    // ==================== REQUES
           )
         : '';
 
+      const recoveryLabelMap = {
+        oob_archive_retry: tr('长文本转附件重试', 'Long-text OOB archive retry'),
+        stochastic_filter_retry: tr('概率风控重试', 'Stochastic filter retry'),
+        cloud_hijack_retry: tr('云端抢工具自愈重试', 'Cloud-tool hijack retry'),
+        soft_refusal_retry: tr('软拒答纠偏重试', 'Soft-refusal correction retry'),
+        native_tool_salvage: tr('原生工具参数零延迟抢救', 'Native tool args salvaged (0-retry)'),
+        approval_auto_denied: tr('自动拒绝云审批弹窗', 'Cloud approval auto-denied'),
+        oauth_refresh_retry: tr('OAuth 过期原地刷新重试', 'OAuth 401 refresh retry'),
+        conn_limit_retry: tr('单号并发上限清连重试', 'Conn-limit eviction retry'),
+        single_slot_transient_retry: tr('单号瞬断自愈重试', 'Single-slot transient retry'),
+      };
       const fallbackEvents = [];
       if (d.warmFallbackToCold) fallbackEvents.push(tr('热会话失效回退冷重放', 'Warm thread fell back to cold replay'));
       if (d.accountFailoverCount > 0) fallbackEvents.push(tr('跨号故障切换 ×' + d.accountFailoverCount, 'Account failover ×' + d.accountFailoverCount));
       if (d.usedDefaultSystemAgent) fallbackEvents.push(tr('未绑定 Custom Agent（回落默认助手）', 'No custom Agent (default SYSTEM assistant)'));
+      if (Array.isArray(d.recoveryEvents)) {
+        d.recoveryEvents.forEach((evKey) => {
+          const lbl = recoveryLabelMap[evKey] || String(evKey);
+          if (lbl && !fallbackEvents.includes(lbl)) fallbackEvents.push(lbl);
+        });
+      }
       const fallbackHtml = fallbackEvents.length
-        ? row(esc(tr('回退与异常处理', 'Fallbacks & Notices')), '<span style="color:var(--warn);">' + esc(fallbackEvents.join(' · ')) + '</span>')
+        ? row(esc(tr('回退与自愈轨迹', 'Fallbacks & Recoveries')), '<span style="color:var(--warn);">' + esc(fallbackEvents.join(' · ')) + '</span>')
         : '';
 
       const isClientAbort = Number(d.httpStatus) === 499 || /request aborted by client|client closed request/i.test(String(d.errorMessage || ""));
@@ -504,6 +461,12 @@ export const DASHBOARD_CLIENT_VIEWS_SCRIPT = `    // ==================== REQUES
         modelsCatalogCache = res.models || [];
         renderModelsTable();
         syncPgModelOptions();
+        if (selectedCkConnectId) {
+          const activeCk = clientKeysCache.find((k) => k.id === selectedCkConnectId);
+          if (activeCk) renderCkConnectSnippets(activeCk, ckRevealedCache[selectedCkConnectId] || "");
+        } else {
+          renderCkConnectSnippets(null, "");
+        }
         if (showToast) {
           notify(tr("已刷新上游模型目录（共 " + modelsCatalogCache.length + " 个模型）。", "Refreshed model catalog (" + modelsCatalogCache.length + " models)."));
         }
@@ -616,10 +579,19 @@ export const DASHBOARD_CLIENT_VIEWS_SCRIPT = `    // ==================== REQUES
     function renderCkConnectSnippets(ck, rawToken) {
       const originBase = location.origin + basePath;
       const keyStr = rawToken || tr("<请先创建或选择一把子密钥>", "<SELECT_OR_CREATE_SUB_KEY>");
+      const taskLaneOn = Boolean(lastConsoleData && lastConsoleData.settings && lastConsoleData.settings.taskLaneEnabled);
+      const liveEnabledModels = Array.isArray(modelsCatalogCache) && modelsCatalogCache.length
+        ? modelsCatalogCache.filter((m) => m.enabled).map((m) => m.id)
+        : (
+            taskLaneOn
+              ? ["quick-fast", "quick-balanced", "quick-balanced-think", "quick-smart", "quick-smart-think", "quick-opus55"]
+              : ["quick-fast", "quick-balanced", "quick-balanced-think", "quick-smart", "quick-smart-think"]
+          );
+      const liveEnabledSet = new Set(liveEnabledModels);
       const allowedList = ck && !ck.allowAllModels && (ck.allowedModels || []).length
-        ? ck.allowedModels
-        : ["quick-fast", "quick-balanced", "quick-balanced-think", "quick-smart", "quick-smart-think"];
-      const sampleModel = allowedList[0] || "quick-balanced";
+        ? ck.allowedModels.filter((m) => liveEnabledSet.has(m) && (taskLaneOn || m !== "quick-opus55"))
+        : liveEnabledModels;
+      const sampleModel = allowedList[0] || (ck && !ck.allowAllModels ? "<NO_ENABLED_MODEL>" : "quick-balanced");
       if ($("ckConnectTitle")) {
         $("ckConnectTitle").textContent = ck
           ? tr("快捷接入与在线测试 · 当前密钥：", "Quick Connect & Test · ") + ck.name
@@ -629,7 +601,7 @@ export const DASHBOARD_CLIENT_VIEWS_SCRIPT = `    // ==================== REQUES
         $("snippetShare").textContent =
           tr("接口地址 (Base URL): ", "Base URL: ") + originBase + "/v1\\n" +
           "API Key: " + keyStr + "\\n" +
-          tr("可用模型: ", "Models: ") + allowedList.join(" | ");
+          tr("可用模型: ", "Models: ") + (allowedList.length ? allowedList.join(" | ") : tr("（当前无可用模型，请检查模型权限或白名单）", "(No enabled models available; check Model Access or allowlist)"));
       }
       if ($("snippetOpenai")) {
         $("snippetOpenai").textContent =
@@ -703,10 +675,10 @@ export const DASHBOARD_CLIENT_VIEWS_SCRIPT = `    // ==================== REQUES
       try {
         const res = await api("/v1/admin/client-keys/" + id + "/reveal");
         const found = clientKeysCache.find((k) => k.id === id);
-        try {
-          await navigator.clipboard.writeText(res.token);
+        const copied = await copyPlainText(res.token);
+        if (copied) {
           notify(tr("已复制网关密钥 「", "Copied token for '") + (found ? found.name : id) + tr("」 的完整 Token！", "'!"));
-        } catch {
+        } else {
           await uiPrompt({
             title: tr("复制完整网关密钥", "Copy Gateway Key"),
             desc: tr("浏览器剪贴板受限，请直接复制下方完整密钥：", "Clipboard restricted. Copy the full token below:"),
@@ -864,6 +836,12 @@ export const DASHBOARD_CLIENT_VIEWS_SCRIPT = `    // ==================== REQUES
           '<div style="font-size:11px;color:' + (k.isExpired ? 'var(--err)' : 'var(--fg-muted)') + ';">' + esc(expStr) + '</div>' +
         '</div>';
 
+        const ckIn = Number(st.inputTokens || 0);
+        const ckOut = Number(st.outputTokens || 0);
+        const ckTot = ckIn + ckOut;
+        const ckTokTip = ckTot > 0
+          ? tr("输入: ", "Input: ") + fmt(ckIn) + " · " + tr("输出: ", "Output: ") + fmt(ckOut) + " · " + tr("总计: ", "Total: ") + fmt(ckTot)
+          : tr("累计 Token：0", "Total tokens: 0");
         const lastTime = st.lastUsedAt ? new Date(st.lastUsedAt).toLocaleString() : tr("尚未使用", "Never used");
         const isPicked = k.id === selectedCkConnectId;
         const rowCls = [(!k.enabled || k.isExpired || k.isQuotaExhausted) ? 'row-disabled' : '', isPicked ? 'row-picked' : ''].filter(Boolean).join(' ');
@@ -873,7 +851,10 @@ export const DASHBOARD_CLIENT_VIEWS_SCRIPT = `    // ==================== REQUES
           '<td><span class="mono" style="cursor:pointer;text-decoration:underline dotted;text-underline-offset:3px;" title="' + esc(tr('点击在下方回显真实接入示例', 'Click to load real connect snippets below')) + '" data-click="selectCkForConnect" data-arg="' + esc(k.id) + '">' + esc(k.maskedToken) + '</span> <button class="btn-xs" style="margin-left:6px;" data-click="copyCkToken" data-arg="' + esc(k.id) + '">' + esc(tr('复制', 'Copy')) + '</button></td>' +
           '<td>' + scopeHtml + '</td>' +
           '<td>' + limitHtml + '</td>' +
-          '<td class="mono" style="font-size:11.5px;"><div>' + esc(tr('入 ', 'In ')) + fmtTok(st.inputTokens) + esc(tr(' / 出 ', ' / Out ')) + fmtTok(st.outputTokens) + '</div><div style="color:var(--fg-muted);">' + esc(lastTime) + '</div></td>' +
+          '<td class="num-col mono" title="' + esc(ckTokTip) + '"><div class="cell-stack align-right">' +
+            '<div class="tok-main"><span class="tok-in">' + fmtTokCompact(ckIn) + '</span><span class="tok-arrow">→</span><span class="tok-out">' + fmtTokCompact(ckOut) + '</span></div>' +
+            '<div class="tok-sub-muted">' + esc(lastTime) + '</div>' +
+          '</div></td>' +
           '<td class="ops-cell"><div class="ops-stack">' +
             '<button class="btn-xs" data-click="selectCkForConnect" data-arg="' + esc(k.id) + '">' + esc(tr('接入', 'Connect')) + '</button>' +
             '<button class="btn-xs" data-click="openEditCkModal" data-arg="' + esc(k.id) + '">' + esc(tr('编辑', 'Edit')) + '</button>' +
@@ -1017,7 +998,11 @@ export const DASHBOARD_CLIENT_VIEWS_SCRIPT = `    // ==================== REQUES
         renderCkGroupWarn();
       }
       ckPickedModels.clear();
-      (found.allowedModels || []).forEach((m) => ckPickedModels.add(m));
+      // Preserve every existing allowedModel (including temporarily hidden conditional lanes like 'quick-opus55'
+      // when TASK_LANE_ENABLED=false) so editing unrelated sub-key fields never silently strips allowlist entries.
+      (found.allowedModels || []).forEach((m) => {
+        if (m) ckPickedModels.add(m);
+      });
       $("ckModelsPickerWrap").style.display = found.allowAllModels ? "none" : "block";
       renderCkChecklist();
       ckActiveExpDays = 0;

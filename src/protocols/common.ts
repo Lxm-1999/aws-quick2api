@@ -17,6 +17,140 @@ export interface CollectedTurnResult {
   metrics: TurnTokenMetrics;
 }
 
+/**
+ * Deduplicates superseded volatile mid-conversation `role: "system"` / `"developer"` status notices
+ * (such as `<total_tokens>`, `# Environment update`, `<environment_details>`, and `TodoWrite` nudges)
+ * across 50-180+ turn coding sessions while preserving ALL `<task-notification>` subagent outputs,
+ * `compaction` summaries, and standing instructions verbatim.
+ */
+export function dedupeSupersededMidSystemNotices(parts: readonly string[]): string[] {
+  if (parts.length <= 1) return [...parts];
+  const STANDING_DIRECTIVE_RE =
+    /\b(?:must|never|always|do\s+not|strictly|forbidden|rule|policy|guideline|convention|require[ds]?|deploy|secret|security|architecture|respond\s+in|reply\s+in)\b|必须|严禁|禁止|规则|规范|始终|请使用/i;
+  const ENV_META_LINE_RE =
+    /^(?:[-*]\s+)?(?:cwd|pwd|working\s+directory|primary\s+working\s+directory|root|workspace|repo(?:sitory)?|branch|git\s+branch|git\s+status|commit|os|os\s+version|platform|shell|date|today(?:'s)?\s+date|time|timezone|node|python|active\s+file|current\s+file|open\s+files?|cursor(?:\s+line)?|selection|editor|ide|model|session|user|home|path|env(?:ironment)?)\s*:/i;
+
+  const isPureTokenBudgetNotice = (trimmed: string): boolean => {
+    if (trimmed.length > 600 || STANDING_DIRECTIVE_RE.test(trimmed)) return false;
+    // Strip optional outer `<system-reminder>` wrapper first so pure token reminders inside it still match cleanly.
+    const unwrapped = trimmed
+      .replace(/^<system[-_]reminder>\s*([\s\S]*?)\s*<\/system[-_]reminder>$/i, "$1")
+      .trim();
+    if (!unwrapped) return false;
+    if (/^<(total_tokens|budget:token_budget)\b[^>]*>[\s\S]*<\/\1>$/i.test(unwrapped)) {
+      return true;
+    }
+    if (unwrapped.includes("\n\n")) return false;
+    const lines = unwrapped
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .filter(Boolean);
+    if (lines.length === 0 || lines.length > 3) return false;
+    return lines.every(
+      (line) =>
+        /^<(total_tokens|budget:token_budget)\b[^>]*>[\s\S]*<\/\1>$/i.test(line) ||
+        /^(?:token\s+usage\s*:\s*[\d,]+\s*\/\s*[\d,]+|(?:total\s+)?tokens?\s*(?:used|left|remaining|budget)\b|token[s_\s-]*budget\b|budget\s*:|you\s+have\s+[\d,]+\s+tokens?\s+(?:left|remaining)|[\d,]+(?:\s*\/\s*[\d,]+)?\s*(?:tokens?\s*)?(?:used|left|remaining)\b)/i.test(
+          line,
+        ),
+    );
+  };
+
+  const classifyPureEnvironmentNotice = (trimmed: string): string | null => {
+    if (trimmed.length > 2_400 || STANDING_DIRECTIVE_RE.test(trimmed)) return null;
+    const xmlEnvMatch = /^<(environment_details|environment_context|workspace_context|ide_context)\b[^>]*>[\s\S]*<\/\1>$/i.exec(
+      trimmed,
+    );
+    if (xmlEnvMatch) {
+      return `volatile:${xmlEnvMatch[1]!.toLowerCase()}`;
+    }
+    if (!/^#+\s*environment\s+update\b/i.test(trimmed)) return null;
+    const lines = trimmed
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .filter(Boolean);
+    if (lines.length === 0) return null;
+    // Reject mixed blocks containing additional markdown headings or arbitrary prose paragraphs.
+    for (let li = 1; li < lines.length; li += 1) {
+      const line = lines[li]!;
+      if (/^#+\s+/.test(line)) return null;
+      if (
+        !ENV_META_LINE_RE.test(line) &&
+        !/^[-*]\s+\S+/.test(line) &&
+        !/^Today's date is\b/i.test(line)
+      ) {
+        return null;
+      }
+    }
+    return "volatile:env_update";
+  };
+
+  const normalizeVolatileReminderTokens = (text: string): string =>
+    text
+      .replace(/\b\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d{1,6})?)?(?:Z|[+-]\d{2}:?\d{2})?\b/gi, "<TS>")
+      .replace(/\b\d{4}-\d{2}-\d{2}\b/g, "<DATE>")
+      .replace(/(?<![:\w./-])(?:[01]?\d|2[0-3]):[0-5]\d(?::[0-5]\d(?:\.\d{1,6})?)?(?:\s*(?:AM|PM|UTC|GMT))?\b/gi, "<TIME>")
+      .replace(/\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/gi, "<UUID>")
+      .replace(/\b\d{10}(?:\d{3})?\b/g, "<EPOCH>");
+
+  const isPureTodoReminderNotice = (trimmed: string): boolean => {
+    if (trimmed.length > 600 || STANDING_DIRECTIVE_RE.test(trimmed)) return false;
+    const unwrapped = trimmed
+      .replace(/^<system[-_]reminder>\s*([\s\S]*?)\s*<\/system[-_]reminder>$/i, "$1")
+      .trim();
+    if (!unwrapped || unwrapped.includes("\n\n")) return false;
+    const lines = unwrapped
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .filter(Boolean);
+    if (lines.length === 0 || lines.length > 4) return false;
+    return (
+      /\b(?:todowrite|todo_write|todo\s+list)\b/i.test(unwrapped) &&
+      /\b(?:haven't\s+used|remember\s+to\s+use|update\s+your\s+todo|current\s+todos?)\b/i.test(unwrapped)
+    );
+  };
+
+  const classifyVolatileFamily = (raw: string): string | null => {
+    const trimmed = raw.trim();
+    if (!trimmed) return null;
+    // Never touch subagent / background task notifications or compaction summaries!
+    if (/<task[-_]notification\b|\[system\s+notification\b|\[compacted\s+context\b/i.test(trimmed)) {
+      return null;
+    }
+    if (isPureTokenBudgetNotice(trimmed)) {
+      return "volatile:token_budget";
+    }
+    const envFamily = classifyPureEnvironmentNotice(trimmed);
+    if (envFamily) {
+      return envFamily;
+    }
+    if (isPureTodoReminderNotice(trimmed)) {
+      return "volatile:todo_reminder";
+    }
+    if (
+      trimmed.length <= 500 &&
+      !STANDING_DIRECTIVE_RE.test(trimmed) &&
+      /^<system[-_]reminder>[\s\S]*<\/system[-_]reminder>$/i.test(trimmed)
+    ) {
+      return `shape:${normalizeVolatileReminderTokens(trimmed)}`;
+    }
+    return null;
+  };
+
+  const seenFamilies = new Set<string>();
+  const keptReversed: string[] = [];
+  for (let i = parts.length - 1; i >= 0; i -= 1) {
+    const p = parts[i]!;
+    const fam = classifyVolatileFamily(p);
+    if (fam) {
+      if (seenFamilies.has(fam)) continue;
+      seenFamilies.add(fam);
+    }
+    keptReversed.push(p);
+  }
+  keptReversed.reverse();
+  return keptReversed;
+}
+
 function upgradeRoutedHeaderExact(thinking: string, actualModel: string): string {
   const exactTag = `routed=${actualModel}`;
   if (/^\[AWS Quick\] [^\n]*routed≈[^\s·\n]+/.test(thinking)) {
@@ -26,9 +160,7 @@ function upgradeRoutedHeaderExact(thinking: string, actualModel: string): string
     const nlIdx = thinking.indexOf("\n");
     const firstLine = nlIdx >= 0 ? thinking.slice(0, nlIdx) : thinking;
     const rest = nlIdx >= 0 ? thinking.slice(nlIdx) : "";
-    const updatedFirst = firstLine.includes(" · rephrased")
-      ? firstLine.replace(" · rephrased", ` · ${exactTag} · rephrased`)
-      : `${firstLine} · ${exactTag}`;
+    const updatedFirst = `${firstLine} · ${exactTag}`;
     return `${updatedFirst}${rest}`;
   }
   return thinking;

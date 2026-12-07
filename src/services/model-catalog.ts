@@ -132,7 +132,7 @@ function stripModelPrefixes(input: string): { stripped: string; hadPrefix: boole
 }
 
 const OPUS_55_CONDITIONAL_ALIAS_RE =
-  /^(?:(?:us|eu|ap|global)\.)?(?:anthropic\.)?claude[-_. ]?opus[-_. ]?5[-_. ]?5(?:-\d{8})?$/i;
+  /^(?:(?:us|eu|ap|global)\.)?(?:anthropic\.)?(?:claude[-_. ]?)?opus[-_. ]?5[-_. ]?5(?:-\d{8})?$/i;
 
 function matchKnownModel(
   requestedModel: string | undefined,
@@ -166,22 +166,33 @@ function matchKnownModel(
   let baseId = baseRaw;
 
   // Extract optional hyphenated effort suffix e.g. `claude-opus-5-5-high`, `quick-smart-low`, `quick-balanced-thinking`
-  // `gpt-max` is an alias of quick-advanced, not `gpt` + `max` effort.
-  if (!AWS_QUICK_MODELS.some((m) => m.id === baseId) && !/^gpt[-_ ]?max$/i.test(baseId)) {
-    const hypMatch = /^(.+?)-(off|none|disabled|low|medium|mid|high|xhigh|max|thinking)$/i.exec(baseId);
+  // Guard `gpt-max` / `gpt_max` so its `-max` model name token is never mis-stripped into `baseId = "gpt"`.
+  let hadThinkAliasSuffix = false;
+  if (!AWS_QUICK_MODELS.some((m) => m.id === baseId) && !/\bgpt[-_ ]?max$/i.test(baseId)) {
+    const hypMatch = /^(.+?)-(off|none|disabled|low|medium|mid|high|xhigh|max|thinking|think)$/i.exec(baseId);
     if (hypMatch) {
-      const parsed = hypMatch[2]!.toLowerCase() === "thinking" ? "high" : parseEffort(hypMatch[2]);
+      const suf = hypMatch[2]!.toLowerCase();
+      const isThinkWord = suf === "thinking" || suf === "think";
+      const parsed = isThinkWord ? "high" : parseEffort(suf);
       if (parsed) {
         suffixEffort = suffixEffort ?? parsed;
         baseId = hypMatch[1]!.trim();
+        // Preserve `-think` catalog IDs (e.g. `claude-opus-4-6-think` -> `quick-smart-think`), while `-thinking`
+        // (e.g. `[aws]-quick-smart-thinking`) acts as an explicit `thinkingEffort: "high"` modifier on the base model.
+        if (suf === "think") hadThinkAliasSuffix = true;
       }
     }
   }
 
-  // Backward-compatible silent alias: `quick-opus55-think` -> `quick-opus55` with `high` effort.
+  // Backward-compatible silent alias: `quick-opus55-think` -> `quick-opus55` with `high` effort;
+  // preserve dedicated `-think` catalog IDs when `-thinking` / `-think` suffix was stripped from `quick-smart` / `quick-balanced`.
   if (baseId === "quick-opus55-think") {
     baseId = "quick-opus55";
     suffixEffort = suffixEffort ?? "high";
+  } else if (hadThinkAliasSuffix && baseId === "quick-smart") {
+    baseId = "quick-smart-think";
+  } else if (hadThinkAliasSuffix && baseId === "quick-balanced") {
+    baseId = "quick-balanced-think";
   }
 
   // Map `auto` / `default` (including prefixed/effort variants like `quick/auto[effort=high]`)
@@ -190,30 +201,38 @@ function matchKnownModel(
     return { found: AWS_QUICK_MODELS[1]!, bracketParams: match?.[2], suffixEffort };
   }
 
+  const wantsThinkCatalog = hadThinkAliasSuffix || /think/i.test(baseId);
   const directMatch = AWS_QUICK_MODELS.find((m) => m.id === baseId);
   const conditionalOpus55Match =
     !directMatch && isTaskLaneEnabled(opts?.taskLaneEnabled) && OPUS_55_CONDITIONAL_ALIAS_RE.test(baseId)
       ? AWS_QUICK_MODELS.find((m) => m.id === "quick-opus55")
       : undefined;
-  const codexAliasMatch = !directMatch && !conditionalOpus55Match
-    ? /^codex-mini(?:-[a-z0-9._-]+)?$/i.test(baseId)
-      ? AWS_QUICK_MODELS.find((m) => m.id === "quick-fast")
-      : /^(?:gpt-5(?:\.\d+)?-codex(?:-[a-z0-9._-]+)?|codex-latest)$/i.test(baseId)
-        ? AWS_QUICK_MODELS.find((m) => m.id === (/think/i.test(baseId) ? "quick-smart-think" : "quick-smart"))
-        : undefined
-    : undefined;
+  const codexOrOpenAiAliasMatch =
+    !directMatch && !conditionalOpus55Match
+      ? /^(?:codex-mini(?:-[a-z0-9._-]+)?|gpt-4o-mini(?:-\d{4}-\d{2}-\d{2})?|gpt-4\.1-(?:mini|nano)(?:-\d{4}-\d{2}-\d{2})?|gpt-5(?:\.\d+)?-(?:mini|nano)(?:-\d{4}-\d{2}-\d{2})?)$/i.test(
+          baseId,
+        )
+        ? AWS_QUICK_MODELS.find((m) => m.id === "quick-fast")
+        : /^(?:gpt-4o(?:-\d{4}-\d{2}-\d{2})?|gpt-4\.1(?:-\d{4}-\d{2}-\d{2})?|chatgpt-4o-latest)$/i.test(baseId)
+          ? AWS_QUICK_MODELS.find((m) => m.id === (wantsThinkCatalog ? "quick-balanced-think" : "quick-balanced"))
+          : /^(?:gpt-5(?:\.\d+)?-codex(?:-[a-z0-9._-]+)?|codex-latest|gpt-5(?:\.\d+)?(?:-\d{4}-\d{2}-\d{2}|-chat-latest|-pro)?|o3(?:-\d{4}-\d{2}-\d{2}|-mini|-pro)?|o4-mini(?:-\d{4}-\d{2}-\d{2})?)$/i.test(
+              baseId,
+            )
+            ? AWS_QUICK_MODELS.find((m) => m.id === (wantsThinkCatalog ? "quick-smart-think" : "quick-smart"))
+            : undefined
+      : undefined;
   const aliasMatch =
     directMatch ??
     conditionalOpus55Match ??
-    codexAliasMatch ??
+    codexOrOpenAiAliasMatch ??
     (/advanced|\bgpt[-_ ]?max\b/i.test(baseId)
       ? AWS_QUICK_MODELS.find((m) => m.id === "quick-advanced")
       : /opus|fable|\bsmart\b|\bgpt[-_ ]?sol\b|sonnet[-_. ]?5(?![-_. ]?\d)/i.test(baseId)
-        ? AWS_QUICK_MODELS.find((m) => m.id === (/think/i.test(baseId) ? "quick-smart-think" : "quick-smart"))
+        ? AWS_QUICK_MODELS.find((m) => m.id === (wantsThinkCatalog ? "quick-smart-think" : "quick-smart"))
         : /haiku|\bfast\b|\bgpt[-_ ]?luna\b/i.test(baseId)
           ? AWS_QUICK_MODELS.find((m) => m.id === "quick-fast")
           : /sonnet|\bbalanced\b|\bgpt[-_ ]?terra\b/i.test(baseId)
-            ? AWS_QUICK_MODELS.find((m) => m.id === (/think/i.test(baseId) ? "quick-balanced-think" : "quick-balanced"))
+            ? AWS_QUICK_MODELS.find((m) => m.id === (wantsThinkCatalog ? "quick-balanced-think" : "quick-balanced"))
             : undefined);
 
   return { found: aliasMatch, bracketParams: match?.[2], suffixEffort };

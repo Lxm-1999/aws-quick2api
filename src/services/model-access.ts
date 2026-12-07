@@ -25,8 +25,11 @@ export interface ManagedModelEntry {
  * Normalize a requested model string (e.g. `quick-balanced[effort=high]` or `quick-smart-think`)
  * into its canonical base model ID (`quick-balanced`, `quick-smart-think`).
  */
-export function normalizeBaseModelId(rawModel: string | undefined): string {
-  const known = rawModel ? resolveKnownModelId(rawModel) : null;
+export function normalizeBaseModelId(
+  rawModel: string | undefined,
+  opts?: { taskLaneEnabled?: boolean },
+): string {
+  const known = rawModel ? resolveKnownModelId(rawModel, opts) : null;
   if (known) return known;
   const norm = normalizeCanonicalBaseModelId(rawModel || DEFAULT_MODEL);
   return norm || DEFAULT_MODEL;
@@ -41,10 +44,16 @@ export class ModelAccessController {
   private readonly explicitlyEnabledThink = new Set<string>();
   private readonly envFilePath?: string;
   private readonly stateFilePath?: string;
+  private readonly getTaskLaneEnabled?: () => boolean;
 
-  constructor(config: Pick<GatewayConfig, "disabledModels" | "envFilePath"> & Partial<Pick<GatewayConfig, "dataDir">>) {
+  constructor(
+    config: Pick<GatewayConfig, "disabledModels" | "envFilePath"> & Partial<Pick<GatewayConfig, "dataDir">>,
+    opts?: { getTaskLaneEnabled?: () => boolean },
+  ) {
     this.envFilePath = config.envFilePath;
     this.stateFilePath = config.dataDir ? path.join(config.dataDir, "model-access.json") : undefined;
+    this.getTaskLaneEnabled = opts?.getTaskLaneEnabled;
+    const initLaneOpts = this.getTaskLaneEnabled ? { taskLaneEnabled: this.getTaskLaneEnabled() } : undefined;
     let loadedFromState = false;
     if (this.stateFilePath && existsSync(this.stateFilePath)) {
       try {
@@ -56,14 +65,14 @@ export class ModelAccessController {
           loadedFromState = true;
           for (const m of parsed.disabledModels) {
             if (typeof m === "string") {
-              const norm = normalizeBaseModelId(m);
+              const norm = normalizeBaseModelId(m, initLaneOpts);
               if (norm) this.disabledSet.add(norm);
             }
           }
           if (Array.isArray(parsed.explicitlyEnabledThink)) {
             for (const m of parsed.explicitlyEnabledThink) {
               if (typeof m === "string") {
-                const norm = normalizeBaseModelId(m);
+                const norm = normalizeBaseModelId(m, initLaneOpts);
                 if (norm) this.explicitlyEnabledThink.add(norm);
               }
             }
@@ -75,7 +84,7 @@ export class ModelAccessController {
     }
     if (!loadedFromState) {
       for (const m of config.disabledModels) {
-        const norm = normalizeBaseModelId(m);
+        const norm = normalizeBaseModelId(m, initLaneOpts);
         if (norm) this.disabledSet.add(norm);
       }
     }
@@ -101,11 +110,12 @@ export class ModelAccessController {
   }
 
   private findDisabledModelId(rawModel: string, rawBody?: Record<string, unknown>): string | null {
-    const norm = normalizeBaseModelId(rawModel);
+    const laneOpts = this.getTaskLaneEnabled ? { taskLaneEnabled: this.getTaskLaneEnabled() } : undefined;
+    const norm = normalizeBaseModelId(rawModel, laneOpts);
     if (this.isCanonicalDisabled(norm)) return norm;
-    if (resolveKnownModelId(rawModel)) {
+    if (resolveKnownModelId(rawModel, laneOpts)) {
       try {
-        const { selection } = resolveModelSelection(rawModel, rawBody ?? {});
+        const { selection } = resolveModelSelection(rawModel, rawBody ?? {}, undefined, laneOpts);
         const effectiveId = resolveEffectiveCapabilityModelId(selection);
         if (this.isCanonicalDisabled(effectiveId)) return effectiveId;
       } catch {
@@ -138,11 +148,12 @@ export class ModelAccessController {
   buildAdminCatalog(liveModels: readonly SDKModel[]): ManagedModelEntry[] {
     const seen = new Set<string>();
     const list: ManagedModelEntry[] = [];
+    const laneOpts = this.getTaskLaneEnabled ? { taskLaneEnabled: this.getTaskLaneEnabled() } : undefined;
 
     for (const m of liveModels) {
       if (!m.id) continue;
       const canonicalDisplayId = m.id === "default" ? "auto" : m.id;
-      const norm = normalizeBaseModelId(canonicalDisplayId);
+      const norm = normalizeBaseModelId(canonicalDisplayId, laneOpts);
       if (seen.has(norm)) continue;
       seen.add(norm);
       const parameterSpecs = (m.parameters ?? []).map((p) => ({
@@ -183,7 +194,8 @@ export class ModelAccessController {
     models?: readonly string[];
     allCatalogIds?: readonly string[];
   }): { disabledCount: number; disabledModels: string[] } {
-    const targets = (params.models ?? []).map((m) => normalizeBaseModelId(m)).filter(Boolean);
+    const laneOpts = this.getTaskLaneEnabled ? { taskLaneEnabled: this.getTaskLaneEnabled() } : undefined;
+    const targets = (params.models ?? []).map((m) => normalizeBaseModelId(m, laneOpts)).filter(Boolean);
 
     if (params.action === "enable_all") {
       this.disabledSet.clear();
@@ -207,9 +219,16 @@ export class ModelAccessController {
       }
     } else if (params.action === "set_only_enabled") {
       const keepSet = new Set(targets);
-      const universe = (params.allCatalogIds ?? []).map((m) => normalizeBaseModelId(m)).filter(Boolean);
+      const universe = (params.allCatalogIds ?? []).map((m) => normalizeBaseModelId(m, laneOpts)).filter(Boolean);
+      const universeSet = new Set(universe);
+      // Preserve disabled state of models outside the visible catalog (e.g. `quick-opus55` while TASK_LANE_ENABLED=false)
+      // so applying a whitelist never accidentally re-enables a hidden model later.
+      const preservedHiddenDisabled = [...this.disabledSet].filter((id) => !universeSet.has(id) && !keepSet.has(id));
       this.disabledSet.clear();
       this.explicitlyEnabledThink.clear();
+      for (const id of preservedHiddenDisabled) {
+        this.disabledSet.add(id);
+      }
       for (const id of universe) {
         if (!keepSet.has(id)) this.disabledSet.add(id);
       }

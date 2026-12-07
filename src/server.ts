@@ -453,7 +453,9 @@ async function pipeSseStream(
 export function createGatewayServer(options: GatewayServerOptions): GatewayServerInstance {
   const { config } = options;
   const adminAuth = new AdminAuthManager(config);
-  const clientKeys = new ClientGatewayKeyManager(config);
+  const keyPool = new UpstreamKeyPool(config);
+  const getRuntimeTaskLaneEnabled = () => keyPool.getSettings().taskLaneEnabled;
+  const clientKeys = new ClientGatewayKeyManager(config, { getTaskLaneEnabled: getRuntimeTaskLaneEnabled });
   const protocolAuthThrottle = new AuthFailureThrottle();
   const authenticateProtocolClient = (req: http.IncomingMessage, opts: { checkQuotaCap?: boolean } = {}) => {
     const ip = clientIpOf(req, config.trustProxy);
@@ -474,12 +476,11 @@ export function createGatewayServer(options: GatewayServerOptions): GatewayServe
       throw err;
     }
   };
-  const keyPool = new UpstreamKeyPool(config);
-  const modelAccess = new ModelAccessController(config);
+  const modelAccess = new ModelAccessController(config, { getTaskLaneEnabled: getRuntimeTaskLaneEnabled });
   const usageTracker = new UsageTracker();
   const usageLedger = new UsageLedger(config.usageLedgerFile, config.recordClientIp !== false);
   const traceFilePath = config.dataDir ? path.join(config.dataDir, "request-traces.json") : undefined;
-  const traceLogger = new RequestTraceLogger(100, traceFilePath);
+  const traceLogger = new RequestTraceLogger(100, traceFilePath, config.recordClientIp !== false);
   const engine = new QuickExecutionEngine({
     config,
     usageTracker,
@@ -550,27 +551,48 @@ export function createGatewayServer(options: GatewayServerOptions): GatewayServe
     }
   }
 
+  function isModelDisallowedForClient(
+    clientAuth: AuthenticatedClientIdentity,
+    modelId: string,
+  ): boolean {
+    if (!modelAccess.isModelEnabled(modelId)) return true;
+    try {
+      clientKeys.assertModelPermitted(clientAuth, modelId);
+      return false;
+    } catch (err) {
+      if (
+        err instanceof GatewayError &&
+        err.status === 403 &&
+        err.code === "model_not_allowed_for_key"
+      ) {
+        return true;
+      }
+      throw err;
+    }
+  }
+
   /**
    * Enforce global disabled-model and per-key allowlist rules.
    * When Claude Code 2.1.x sends its implicit default `thinking: { type: "adaptive", display: "omitted" }`
    * on a non-`-think` base model (e.g. `quick-smart` or `quick-balanced`), keep thinking enabled when the
    * `-think` capability is permitted, or cleanly fall back to the base model with thinking `"off"` if only
    * the base model is allowed (preventing spurious 403s on restricted keys/servers).
+   * Also locks thinking disabled whenever the caller runs on a base model (`thinkingEffort === "off"`)
+   * whose `-think` capability variant is globally disabled or disallowed for `clientAuth`.
    */
   function enforceModelAccessWithAdaptiveFallback(
     clientAuth: AuthenticatedClientIdentity,
     canonicalModelId: string,
     selection: ResolvedModelSelection,
-    rawBody: Record<string, unknown>,
-  ): { fallbackToBase: boolean } {
+  ): { fallbackToBase: boolean; lockThinkingDisabled: boolean } {
     const effectiveModelId = resolveEffectiveCapabilityModelId(selection);
+    let fallbackToBase = false;
     if (selection.implicitAdaptiveOmitted && effectiveModelId !== canonicalModelId) {
       modelAccess.assertModelAllowed(canonicalModelId);
       clientKeys.assertModelPermitted(clientAuth, canonicalModelId);
       try {
         modelAccess.assertModelAllowed(effectiveModelId);
         clientKeys.assertModelPermitted(clientAuth, effectiveModelId);
-        return { fallbackToBase: false };
       } catch (err) {
         if (
           err instanceof GatewayError &&
@@ -578,17 +600,31 @@ export function createGatewayServer(options: GatewayServerOptions): GatewayServe
           (err.code === "model_disabled" || err.code === "model_not_allowed_for_key")
         ) {
           selection.thinkingEffort = "off";
-          selection.explicitThinkingEffort = false;
-          return { fallbackToBase: true };
+          selection.explicitThinkingEffort = true;
+          fallbackToBase = true;
+        } else {
+          throw err;
         }
-        throw err;
+      }
+    } else {
+      modelAccess.assertModelAllowed(canonicalModelId);
+      modelAccess.assertModelAllowed(effectiveModelId);
+      clientKeys.assertModelPermitted(clientAuth, canonicalModelId);
+      clientKeys.assertModelPermitted(clientAuth, effectiveModelId);
+    }
+
+    let lockThinkingDisabled = fallbackToBase;
+    if (!lockThinkingDisabled && selection.thinkingEffort === "off") {
+      const thinkVariantId = resolveEffectiveCapabilityModelId({ ...selection, thinkingEffort: "high" });
+      if (
+        thinkVariantId !== canonicalModelId &&
+        isModelDisallowedForClient(clientAuth, thinkVariantId)
+      ) {
+        selection.explicitThinkingEffort = true;
+        lockThinkingDisabled = true;
       }
     }
-    modelAccess.assertModelAllowed(canonicalModelId, rawBody);
-    modelAccess.assertModelAllowed(effectiveModelId);
-    clientKeys.assertModelPermitted(clientAuth, canonicalModelId, rawBody);
-    clientKeys.assertModelPermitted(clientAuth, effectiveModelId);
-    return { fallbackToBase: false };
+    return { fallbackToBase, lockThinkingDisabled };
   }
 
   async function* tapStreamWithTrace(
@@ -640,9 +676,10 @@ export function createGatewayServer(options: GatewayServerOptions): GatewayServe
   /** Records one metadata-only ledger row per finished request (success or failure); never message content. */
   async function* tapStreamWithLedger(
     events: AsyncGenerator<GatewayStreamEvent, void, unknown>,
-    info: { model: string; key: string; ip: string; ua: string; protocol: string; stream: boolean; meta: { account: string; execMode: string; usedProxy: boolean; startedAt: number } }
+    info: { traceId?: string | null; model: string; key: string; ip: string; ua: string; protocol: string; stream: boolean; meta: { account: string; execMode: string; usedProxy: boolean; startedAt: number } }
   ): AsyncGenerator<GatewayStreamEvent, void, unknown> {
     let usage = { inputTokens: 0, cacheReadTokens: 0, outputTokens: 0 };
+    let cacheWriteTokens = 0;
     let routedModel: string | undefined;
     let ttftMs: number | undefined;
     let status = 200;
@@ -651,8 +688,12 @@ export function createGatewayServer(options: GatewayServerOptions): GatewayServe
     const finish = () => {
       if (logged) return;
       logged = true;
+      const trace = info.traceId ? traceLogger.getDetail(info.traceId) : null;
+      const tm = trace?.metrics;
+      const convHash = trace?.fingerprint?.conversation;
       usageLedger.record({
         at: Date.now(),
+        ...(info.traceId ? { traceId: info.traceId } : {}),
         model: info.model,
         ...(routedModel ? { routedModel } : {}),
         key: info.key,
@@ -660,21 +701,43 @@ export function createGatewayServer(options: GatewayServerOptions): GatewayServe
         ua: info.ua,
         client: classifyClient(info.ua),
         account: info.meta.account,
+        ...(trace?.accountGroup ? { accountGroup: trace.accountGroup } : {}),
+        ...(trace?.accountFailoverCount && trace.accountFailoverCount > 0
+          ? { accountFailoverCount: trace.accountFailoverCount }
+          : {}),
         ...(info.meta.execMode ? { execMode: info.meta.execMode } : {}),
         ...(info.meta.usedProxy ? { usedProxy: true } : {}),
+        ...(trace?.warmFallbackToCold ? { warmFallbackToCold: true } : {}),
+        ...(trace?.usedDefaultSystemAgent ? { usedDefaultSystemAgent: true } : {}),
+        ...(trace?.recoveryEvents?.length ? { recoveryEvents: trace.recoveryEvents } : {}),
+        ...(convHash ? { conversationHash: convHash } : {}),
+        ...(tm?.contextWindow ? { contextWindow: tm.contextWindow } : {}),
+        ...(typeof tm?.contextPercent === "number" && Number.isFinite(tm.contextPercent) && tm.contextPercent > 0
+          ? { contextPercent: tm.contextPercent }
+          : {}),
+        ...(trace && trace.toolCount > 0 ? { toolCount: trace.toolCount } : {}),
+        ...(trace && trace.emittedToolCallsCount > 0 ? { emittedToolCallsCount: trace.emittedToolCallsCount } : {}),
+        ...(trace?.hasThinking ? { hasThinking: true } : {}),
+        ...(trace?.thinkingEffort && trace.thinkingEffort !== "off" ? { thinkingEffort: trace.thinkingEffort } : {}),
+        ...(trace && trace.outputChars > 0 ? { outputChars: trace.outputChars } : {}),
+        ...(trace && trace.transcriptTotalChars > 0 ? { transcriptTotalChars: trace.transcriptTotalChars } : {}),
         ok: status < 400,
         status,
         durationMs: Date.now() - info.meta.startedAt,
         ...(ttftMs !== undefined ? { ttftMs } : {}),
         protocol: info.protocol,
         stream: info.stream,
-        ...usage
+        ...usage,
+        ...(cacheWriteTokens > 0 ? { cacheWriteTokens } : {}),
       });
     };
     try {
       for await (const ev of events) {
         if (ev.type === "reset") {
           ttftMs = undefined;
+          usage = { inputTokens: 0, cacheReadTokens: 0, outputTokens: 0 };
+          cacheWriteTokens = 0;
+          routedModel = undefined;
         } else if (
           ttftMs === undefined &&
           (ev.type === "text" || ev.type === "thinking" || ev.type === "tool_call_start" || ev.type === "tool_calls")
@@ -683,10 +746,11 @@ export function createGatewayServer(options: GatewayServerOptions): GatewayServe
         }
         if (ev.type === "usage") {
           if (ev.metrics.resolvedModel) routedModel = ev.metrics.resolvedModel;
+          cacheWriteTokens = ev.metrics.cacheWriteTokens || 0;
           usage = {
             // Include cacheWriteTokens in uncached inputTokens so prompt cache hit rate
             // reflects cacheRead / (input + cacheWrite + cacheRead) instead of inflating to 100%.
-            inputTokens: (ev.metrics.inputTokens || 0) + (ev.metrics.cacheWriteTokens || 0),
+            inputTokens: (ev.metrics.inputTokens || 0) + cacheWriteTokens,
             cacheReadTokens: ev.metrics.cacheReadTokens || 0,
             outputTokens: ev.metrics.outputTokens || 0
           };
@@ -990,7 +1054,7 @@ export function createGatewayServer(options: GatewayServerOptions): GatewayServe
           const { selection: countSelection } = resolveModelSelection(rawCountModel, countBodyObj, undefined, {
             taskLaneEnabled,
           });
-          enforceModelAccessWithAdaptiveFallback(clientAuth, canonicalModelId, countSelection, countBodyObj);
+          enforceModelAccessWithAdaptiveFallback(clientAuth, canonicalModelId, countSelection);
         }
         sendJson(res, 200, { input_tokens: estimateAnthropicTokens(body) }, { allowCors: true });
         return;
@@ -1095,15 +1159,17 @@ export function createGatewayServer(options: GatewayServerOptions): GatewayServe
             reqSelection = resolveModelSelection(turn.requestedModel, turn.rawBody, undefined, {
               taskLaneEnabled,
             }).selection;
-            const { fallbackToBase } = enforceModelAccessWithAdaptiveFallback(
+            const { lockThinkingDisabled } = enforceModelAccessWithAdaptiveFallback(
               clientAuth,
               canonicalModelId,
               reqSelection,
-              turn.rawBody,
             );
-            if (fallbackToBase) {
-              const { thinking: _omittedAdaptiveThinking, ...restBody } = turn.rawBody;
-              turn.rawBody = restBody;
+            if (lockThinkingDisabled) {
+              // Lock thinking explicitly disabled so `engine.ts` (`explicitThinkingEffort=true`) cannot
+              // silently upgrade a disabled/disallowed `-think` capability to `"low"` via
+              // `SMART_TOOLS_DEFAULT_LOW_EFFORT=true` or `tool_soft_refusal_retry`, even when `rawBody`
+              // had no `thinking` field.
+              turn.rawBody = { ...(turn.rawBody ?? {}), thinking: { type: "disabled" } };
             }
             clientKeys.tryReserveRequest(clientKeyId);
           } catch (err) {
@@ -1179,6 +1245,7 @@ export function createGatewayServer(options: GatewayServerOptions): GatewayServe
                 clientKeyId,
               ),
               {
+                traceId,
                 model: turnForRound.requestedModel,
                 key: clientAuth.keyName || "master",
                 ip: recordedIp,

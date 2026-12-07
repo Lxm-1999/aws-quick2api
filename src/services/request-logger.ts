@@ -21,6 +21,42 @@ export type RequestProtocolTag =
   | "anthropic-messages"
   | "playground";
 
+/** Strictly allowlisted metadata-only tags describing automatic recovery/self-healing events during a turn. */
+export type TurnRecoveryEventTag =
+  | "oob_archive_retry"
+  | "stochastic_filter_retry"
+  | "cloud_hijack_retry"
+  | "soft_refusal_retry"
+  | "native_tool_salvage"
+  | "approval_auto_denied"
+  | "oauth_refresh_retry"
+  | "conn_limit_retry"
+  | "single_slot_transient_retry";
+
+export const VALID_RECOVERY_EVENT_TAGS: ReadonlySet<TurnRecoveryEventTag> = new Set([
+  "oob_archive_retry",
+  "stochastic_filter_retry",
+  "cloud_hijack_retry",
+  "soft_refusal_retry",
+  "native_tool_salvage",
+  "approval_auto_denied",
+  "oauth_refresh_retry",
+  "conn_limit_retry",
+  "single_slot_transient_retry",
+]);
+
+export function sanitizeRecoveryEvents(raw: unknown): TurnRecoveryEventTag[] | undefined {
+  if (!Array.isArray(raw) || raw.length === 0) return undefined;
+  const out: TurnRecoveryEventTag[] = [];
+  for (const item of raw) {
+    if (typeof item === "string" && VALID_RECOVERY_EVENT_TAGS.has(item as TurnRecoveryEventTag)) {
+      const tag = item as TurnRecoveryEventTag;
+      if (!out.includes(tag)) out.push(tag);
+    }
+  }
+  return out.length > 0 ? out : undefined;
+}
+
 export interface RequestTraceSummary {
   id: string;
   startedAt: string;
@@ -46,6 +82,8 @@ export interface RequestTraceSummary {
   accountFailoverCount?: number;
   /** Metadata-only boolean: true when the account had no custom Agent bound and ran on AWS Quick's default SYSTEM assistant. */
   usedDefaultSystemAgent?: boolean;
+  /** Strictly allowlisted metadata-only recovery/self-healing event tags observed during this turn. */
+  recoveryEvents?: TurnRecoveryEventTag[];
   /** Resolved upstream AWS Quick agent mode (`fast`, `balanced`, `smart`, `advanced`). */
   agentMode?: string;
   /** Resolved upstream thinking effort sent to AWS Quick (e.g. `off`, `low`, `medium`, `high`, `max`). */
@@ -98,6 +136,7 @@ const TRACE_PERSIST_DEBOUNCE_MS = 1_000;
 export class RequestTraceLogger {
   private readonly maxEntries: number;
   private readonly filePath?: string;
+  private readonly recordClientIp: boolean;
   private readonly records = new Map<string, MutableTraceRecord>();
   private dirty = false;
   private flushTimer: NodeJS.Timeout | null = null;
@@ -105,9 +144,10 @@ export class RequestTraceLogger {
   private tmpSeq = 0;
   private writeEpoch = 0;
 
-  constructor(maxEntries = 100, storageFilePath?: string) {
+  constructor(maxEntries = 100, storageFilePath?: string, recordClientIp = true) {
     this.maxEntries = maxEntries;
     this.filePath = storageFilePath;
+    this.recordClientIp = recordClientIp !== false;
     this.loadFromDisk();
   }
 
@@ -149,7 +189,7 @@ export class RequestTraceLogger {
       ...(clientKeyMeta?.keyId ? { clientKeyId: clientKeyMeta.keyId } : {}),
       ...(clientKeyMeta?.keyName ? { clientKeyName: clientKeyMeta.keyName } : {}),
       ...(clientKeyMeta?.accountGroup ? { accountGroup: clientKeyMeta.accountGroup } : {}),
-      ...(clientKeyMeta?.clientIp ? { clientIp: clientKeyMeta.clientIp } : {}),
+      ...(this.recordClientIp && clientKeyMeta?.clientIp ? { clientIp: clientKeyMeta.clientIp } : {}),
       ...(clientKeyMeta?.userAgent ? { userAgent: clientKeyMeta.userAgent, client: classifyClient(clientKeyMeta.userAgent) } : {}),
       ttftMs: null,
       durationMs: null,
@@ -186,6 +226,7 @@ export class RequestTraceLogger {
       warmFallbackToCold?: boolean;
       accountFailoverCount?: number;
       usedDefaultSystemAgent?: boolean;
+      recoveryEvents?: TurnRecoveryEventTag[];
       agentMode?: string;
       thinkingEffort?: string;
       effectiveSystemPromptChars?: number;
@@ -210,6 +251,14 @@ export class RequestTraceLogger {
     }
     if (meta.usedDefaultSystemAgent) rec.usedDefaultSystemAgent = true;
     else delete rec.usedDefaultSystemAgent;
+    const cleanRecoveries = sanitizeRecoveryEvents(meta.recoveryEvents);
+    if (cleanRecoveries) {
+      const merged = rec.recoveryEvents ? [...rec.recoveryEvents] : [];
+      for (const tag of cleanRecoveries) {
+        if (!merged.includes(tag)) merged.push(tag);
+      }
+      rec.recoveryEvents = merged;
+    }
     if (typeof meta.agentMode === "string" && meta.agentMode.trim()) {
       rec.agentMode = meta.agentMode.trim();
     }
@@ -428,6 +477,7 @@ export class RequestTraceLogger {
     try {
       const raw = JSON.parse(readFileSync(this.filePath, "utf8")) as { records?: unknown };
       const list = Array.isArray(raw?.records) ? raw.records : Array.isArray(raw) ? raw : [];
+      let scrubbedLegacyIp = false;
       for (const item of list.slice(-this.maxEntries)) {
         if (!item || typeof item !== "object") continue;
         const r = item as Partial<RequestTraceDetail>;
@@ -450,7 +500,7 @@ export class RequestTraceLogger {
           requestedModel: typeof r.requestedModel === "string" ? r.requestedModel : "auto",
           ...(typeof r.clientKeyId === "string" ? { clientKeyId: r.clientKeyId } : {}),
           ...(typeof r.clientKeyName === "string" ? { clientKeyName: r.clientKeyName } : {}),
-          ...(typeof r.clientIp === "string" ? { clientIp: r.clientIp } : {}),
+          ...(this.recordClientIp && typeof r.clientIp === "string" ? { clientIp: r.clientIp } : {}),
           ...(typeof r.userAgent === "string" ? { userAgent: r.userAgent } : {}),
           ...(typeof r.client === "string" ? { client: r.client } : {}),
           ...(typeof r.slotId === "string" ? { slotId: r.slotId } : {}),
@@ -464,6 +514,10 @@ export class RequestTraceLogger {
             ? { accountFailoverCount: r.accountFailoverCount }
             : {}),
           ...(r.usedDefaultSystemAgent ? { usedDefaultSystemAgent: true } : {}),
+          ...(() => {
+            const cleanRec = sanitizeRecoveryEvents(r.recoveryEvents);
+            return cleanRec ? { recoveryEvents: cleanRec } : {};
+          })(),
           ...(typeof r.agentMode === "string" && r.agentMode ? { agentMode: r.agentMode } : {}),
           ...(typeof r.thinkingEffort === "string" && r.thinkingEffort ? { thinkingEffort: r.thinkingEffort } : {}),
           ttftMs: typeof r.ttftMs === "number" ? r.ttftMs : null,
@@ -492,7 +546,13 @@ export class RequestTraceLogger {
           incrementalDeltaChars: 0,
           toolResumeDeltaChars: 0,
         };
+        if (!this.recordClientIp && typeof r.clientIp === "string" && r.clientIp) {
+          scrubbedLegacyIp = true;
+        }
         this.records.set(rec.id, rec);
+      }
+      if (scrubbedLegacyIp) {
+        this.schedulePersist();
       }
     } catch {
       // Corrupt or unreadable trace cache: start clean without affecting gateway boot

@@ -122,7 +122,7 @@ export const DASHBOARD_STYLES = `    :root[data-theme="dark"] {
     .c-sel-opt.active { background: var(--subtle); font-weight: 500; }
     .c-sel-chk { width: 13px; height: 13px; flex-shrink: 0; color: var(--ok); opacity: 0; }
     .c-sel-opt.active .c-sel-chk { opacity: 1; }
-    input[type="checkbox"] { width: 15px; height: 15px; padding: 0; cursor: pointer; accent-color: var(--cta-bg); }
+    input[type="checkbox"] { width: 15px; height: 15px; margin: 0; padding: 0; vertical-align: middle; cursor: pointer; accent-color: var(--cta-bg); }
     input:focus-visible, select:focus-visible, textarea:focus-visible, button:focus-visible, .clickable-row:focus-visible {
       outline: 2px solid var(--fg-muted);
       outline-offset: 2px;
@@ -254,7 +254,7 @@ export const DASHBOARD_STYLES = `    :root[data-theme="dark"] {
       grid-template-columns: 220px minmax(0, 1fr);
     }
     @media (max-width: 860px) {
-      #appShell { grid-template-columns: 1fr; }
+      #appShell { grid-template-columns: 1fr; grid-template-rows: auto 1fr; }
       aside {
         position: static !important;
         height: auto !important;
@@ -328,6 +328,7 @@ export const DASHBOARD_STYLES = `    :root[data-theme="dark"] {
     .nav-item {
       width: 100%; justify-content: flex-start; border: 1px solid transparent; background: transparent;
       color: var(--fg-muted); padding: 7px 10px; border-radius: 6px; font-size: 13px; font-weight: 500;
+      overflow: hidden;
     }
     .nav-item:hover { background: var(--panel-hover); color: var(--fg); border-color: transparent; }
     .nav-item.active { background: var(--subtle); color: var(--fg); border-color: var(--border); }
@@ -395,10 +396,13 @@ export const DASHBOARD_STYLES = `    :root[data-theme="dark"] {
       margin-bottom: 18px;
       box-shadow: 0 1px 2px rgba(0, 0, 0, 0.03);
     }
-    @media (max-width: 1120px) { .metric-strip { grid-template-columns: repeat(3, 1fr); } }
+    @media (max-width: 1120px) {
+      .metric-strip { grid-template-columns: repeat(3, 1fr); }
+      .metric-strip .metric-cell:nth-child(5) { grid-column: span 2; }
+    }
     @media (max-width: 720px) {
       .metric-strip { grid-template-columns: repeat(2, 1fr); }
-      .metric-strip .metric-cell:last-child:nth-child(odd) { grid-column: 1 / -1; }
+      .metric-strip .metric-cell:nth-child(5) { grid-column: 1 / -1; }
     }
     .metric-cell { background: var(--panel); padding: 15px 16px; min-width: 0; }
     .metric-k { font-size: 12px; color: var(--fg-muted); margin-bottom: 6px; display: flex; justify-content: space-between; align-items: center; gap: 6px; white-space: nowrap; }
@@ -502,8 +506,30 @@ export const DASHBOARD_STYLES = `    :root[data-theme="dark"] {
     tbody tr.row-busy td {
       background: color-mix(in srgb, var(--subtle) 85%, var(--fg) 3%);
     }
+    @keyframes credRowDoneFlash {
+      0% { background-color: color-mix(in srgb, var(--ok) 14%, var(--panel)); }
+      100% { background-color: transparent; }
+    }
+    @keyframes credOpsDoneFlash {
+      0% { background-color: color-mix(in srgb, var(--ok) 14%, var(--panel)); }
+      100% { background-color: var(--panel); }
+    }
+    tbody tr.row-just-synced td {
+      animation: credRowDoneFlash 0.85s cubic-bezier(0.22, 1, 0.36, 1);
+    }
+    tbody tr.row-just-synced td.ops-cell {
+      animation: credOpsDoneFlash 0.85s cubic-bezier(0.22, 1, 0.36, 1);
+    }
+    .quota-queued-dim { opacity: 0.68; transition: opacity 0.2s cubic-bezier(0.22, 1, 0.36, 1); }
+    .cred-queue-tag {
+      height: 20px; padding: 0 6px; border-radius: 4px; flex-shrink: 0;
+      display: inline-flex; align-items: center; justify-content: center;
+      font-size: 10.5px; font-weight: 500; white-space: nowrap;
+      color: var(--fg-muted); background: var(--subtle); border: 1px solid var(--border);
+    }
     @media (prefers-reduced-motion: reduce) {
-      .panel-box.is-loading::before, .inline-spin { animation: none; }
+      .panel-box.is-loading::before, .inline-spin, tbody tr.row-just-synced td { animation: none; }
+      .quota-queued-dim { transition: none; }
     }
     .panel-hdr {
       padding: 14px 18px;
@@ -566,7 +592,7 @@ export const DASHBOARD_STYLES = `    :root[data-theme="dark"] {
       white-space: nowrap;
     }
     td {
-      padding: 9px 10px; border-bottom: 1px solid var(--border); vertical-align: middle;
+      padding: 10px 10px; border-bottom: 1px solid var(--border); vertical-align: middle;
       white-space: nowrap; background: var(--panel);
     }
     table.logs-table { width: 100%; }
@@ -665,7 +691,6 @@ export const DASHBOARD_STYLES = `    :root[data-theme="dark"] {
     }
     .tok-sub-muted { font-size: 10.5px; color: var(--fg-faint); line-height: 1.35; white-space: nowrap; }
     table.cred-table, table.ov-cred-table { width: 100%; }
-    table.cred-table td, table.ov-cred-table td { padding: 10px 10px; }
     tr:last-child td { border-bottom: none; }
     tr.row-disabled td { background: color-mix(in srgb, var(--panel) 95%, var(--subtle) 5%); }
     tr.row-disabled .acct-title { opacity: 0.68; }
@@ -706,7 +731,7 @@ export const DASHBOARD_STYLES = `    :root[data-theme="dark"] {
     }
     .acct-title {
       font-weight: 500; font-size: 12.5px; color: var(--fg); line-height: 1.35;
-      overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 280px;
+      overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 195px;
     }
     .cred-type-badge {
       display: inline-flex; align-items: center; justify-content: center;
@@ -910,9 +935,40 @@ export const DASHBOARD_STYLES = `    :root[data-theme="dark"] {
     /* Split Quota Sync Button */
     .sync-split { position: relative; display: inline-flex; align-items: stretch; }
     .sync-split-main { border-top-right-radius: 0; border-bottom-right-radius: 0; }
+    .sync-split.is-batching { gap: 6px; align-items: center; }
+    .sync-split.is-batching > .sync-split-main,
+    .sync-split.is-batching > [data-sync-quota] {
+      border-radius: 6px;
+      opacity: 0.86;
+      background: var(--subtle);
+      color: var(--fg-muted);
+      border-color: var(--border);
+    }
+    .sync-split.is-batching > #syncAgentPromptAllBtn,
+    .sync-split.is-batching > #routingRowAgentSyncBtn {
+      border-radius: 4px;
+      opacity: 0.86;
+      background: var(--subtle);
+      color: var(--fg-muted);
+      border-color: var(--border);
+    }
     .sync-split-caret {
       border-top-left-radius: 0; border-bottom-left-radius: 0; border-left: none;
       padding: 0 7px; min-width: 28px;
+    }
+    .sync-split-stop {
+      border-radius: 6px;
+      border: 1px solid color-mix(in srgb, var(--err) 36%, var(--border));
+      padding: 0 11px; font-size: 12px; font-weight: 500; white-space: nowrap;
+      color: var(--err);
+      background: color-mix(in srgb, var(--err) 8%, var(--panel));
+      transition: background-color 0.15s, border-color 0.15s, color 0.15s;
+    }
+    .btn-xs.sync-split-stop { padding: 0 9px; font-size: 11.5px; border-radius: 4px; }
+    .sync-split-stop:hover:not(:disabled) {
+      color: var(--err);
+      background: color-mix(in srgb, var(--err) 15%, var(--panel));
+      border-color: color-mix(in srgb, var(--err) 52%, var(--border));
     }
     .sync-split.open .sync-split-caret { border-color: var(--fg-muted); background: var(--panel-hover); }
     .sync-split-menu {
@@ -1020,6 +1076,68 @@ export const DASHBOARD_STYLES = `    :root[data-theme="dark"] {
       font-size: 11px; padding: 1px 4px; border-radius: 4px;
       background: var(--panel); border: 1px solid var(--border); color: var(--fg);
     }
+    .prompt-policy-foot {
+      display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap;
+      padding: 12px 18px; border-top: 1px solid var(--border); background: var(--subtle);
+    }
+    .prompt-policy-foot-text { font-size: 12px; color: var(--fg-muted); }
+    .prompt-update-banner {
+      display: flex; flex-direction: column; gap: 8px; padding: 10px 12px;
+      border-radius: 7px; border: 1px solid var(--warn-border, rgba(217,119,6,0.35));
+      background: var(--warn-bg, rgba(217,119,6,0.08));
+    }
+    .tag.warn {
+      color: #b45309; background: rgba(217,119,6,0.1); border-color: rgba(217,119,6,0.32);
+    }
+    [data-theme="dark"] .tag.warn {
+      color: #fbbf24; background: rgba(251,191,36,0.12); border-color: rgba(251,191,36,0.32);
+    }
+    .prompt-update-top {
+      display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;
+    }
+    .prompt-update-msg { font-size: 12px; color: var(--fg); line-height: 1.45; }
+    .prompt-update-actions { display: flex; align-items: center; gap: 6px; flex-shrink: 0; }
+    .prompt-default-diff {
+      display: flex; flex-direction: column; gap: 5px; padding-top: 8px;
+      border-top: 1px dashed var(--border);
+    }
+    .prompt-default-diff-lbl { font-size: 11.5px; font-weight: 600; color: var(--fg-muted); }
+    .prompt-default-diff-pre {
+      margin: 0; padding: 8px 10px; border-radius: 6px; background: var(--panel);
+      border: 1px solid var(--border); font-size: 11.5px; line-height: 1.5;
+      color: var(--fg); white-space: pre-wrap; word-break: break-word; max-height: 150px; overflow-y: auto;
+    }
+    .prompt-suite-controls {
+      display: flex; align-items: center; justify-content: space-between; gap: 10px 16px; flex-wrap: wrap;
+      padding: 9px 12px; border: 1px solid var(--border); border-radius: 8px; background: var(--subtle);
+    }
+    .prompt-suite-ctrl {
+      display: inline-flex; align-items: center; gap: 8px; flex-wrap: wrap;
+    }
+    .prompt-suite-ctrl .c-sel-trigger { height: 26px; font-size: 12px; padding: 0 26px 0 8px; }
+    .prompt-suite-lbl { font-size: 12px; font-weight: 500; color: var(--fg); white-space: nowrap; }
+    .prompt-insp-toolbar {
+      display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;
+    }
+    .prompt-insp-pills { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+    .prompt-insp-list {
+      display: flex; flex-direction: column; gap: 10px; overflow-y: auto; max-height: 56vh; padding-right: 2px;
+    }
+    .prompt-insp-card {
+      border: 1px solid var(--border); border-radius: 8px; background: var(--panel); overflow: hidden; flex-shrink: 0;
+    }
+    .prompt-insp-hdr {
+      display: flex; align-items: flex-start; justify-content: space-between; gap: 10px; flex-wrap: wrap;
+      padding: 10px 12px; border-bottom: 1px solid var(--border); background: var(--subtle);
+    }
+    .prompt-insp-title { font-size: 12.5px; font-weight: 600; color: var(--fg); display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+    .prompt-insp-desc { font-size: 11.5px; color: var(--fg-muted); margin-top: 2px; line-height: 1.45; }
+    .prompt-insp-actions { display: flex; align-items: center; gap: 6px; flex-shrink: 0; }
+    .prompt-insp-pre {
+      margin: 0; padding: 10px 12px; font-size: 11.5px; line-height: 1.5;
+      white-space: pre-wrap; word-break: break-word; color: var(--fg); background: var(--panel);
+      max-height: 220px; overflow-y: auto;
+    }
     .setting-subrow {
       padding-left: 34px;
       background: var(--subtle);
@@ -1074,11 +1192,14 @@ export const DASHBOARD_STYLES = `    :root[data-theme="dark"] {
       display: flex; flex-direction: column;
       box-shadow: 0 20px 48px rgba(0, 0, 0, 0.22);
     }
+    .modal-card > .panel-hdr { flex-wrap: nowrap; align-items: flex-start; }
+    .modal-card > .panel-hdr > div:first-child { flex: 1; min-width: 0; }
+    .modal-card > .panel-hdr > button { flex-shrink: 0; }
     .modal-body { padding: 16px; display: flex; flex-direction: column; gap: 14px; overflow-y: auto; flex: 1; min-height: 0; }
     .modal-body > * { flex-shrink: 0; }
     .modal-foot {
       padding: 12px 16px; border-top: 1px solid var(--border); background: var(--subtle);
-      display: flex; justify-content: flex-end; gap: 8px; flex-shrink: 0;
+      display: flex; justify-content: flex-end; gap: 8px; flex-shrink: 0; flex-wrap: wrap;
     }
     .ag-list { display: flex; flex-direction: column; gap: 10px; max-height: 300px; overflow-y: auto; }
     .ag-item {
@@ -1403,7 +1524,7 @@ export const DASHBOARD_STYLES = `    :root[data-theme="dark"] {
 
     /* Per-row compact quota refresh button */
     .quota-cell-wrap {
-      display: inline-flex; align-items: center; gap: 8px; width: 100%; max-width: 248px; min-width: 185px;
+      display: inline-flex; align-items: center; gap: 8px; width: 100%; max-width: 222px; min-width: 175px;
     }
     .quota-cell-main { flex: 1; min-width: 0; }
     .quota-refresh-btn {

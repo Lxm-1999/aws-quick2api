@@ -2,11 +2,12 @@ import type { OAuthCredential } from "./oauth-client.js";
 import {
   callOAuthQbsEvent,
   listOAuthRunThreadIds,
+  listOAuthStoreSessions,
   purgeDeletedOAuthSessions,
   softDeleteOAuthSession,
 } from "./oauth-client.js";
 
-export { listOAuthRunThreadIds, purgeDeletedOAuthSessions, softDeleteOAuthSession };
+export { listOAuthRunThreadIds, listOAuthStoreSessions, purgeDeletedOAuthSessions, softDeleteOAuthSession };
 
 /**
  * Scheduled-agent anchor management for the experimental **task lane** (`quick-opus55`).
@@ -37,7 +38,7 @@ export { listOAuthRunThreadIds, purgeDeletedOAuthSessions, softDeleteOAuthSessio
 export const TASK_LANE_ANCHOR_DEFAULT_NAME = "q2a-opus-anchor";
 const ANCHOR_INTERVAL_MINUTES = 1380;
 export const TASK_LANE_ANCHOR_PROMPT =
-  "You are a software engineering assistant. Follow the user's requested output format concisely and accurately, including structured `<tool_call>` JSON blocks when requested by the user's local workflow parser. If triggered on a schedule with no user request, reply with OK.";
+  "You are a helpful, precise assistant. Follow the user's requested output format concisely and accurately, including structured `<tool_call>` JSON blocks when requested by the caller's parser. If triggered on a schedule with no user request, reply with OK.";
 
 export interface ScheduledAgentRecord {
   id: string;
@@ -64,6 +65,17 @@ interface RawFrame {
 function readBool(raw: unknown): boolean {
   if (raw === true || raw === "true") return true;
   return false;
+}
+
+function readOptionalBool(raw: unknown): boolean | undefined {
+  if (raw === true) return true;
+  if (raw === false) return false;
+  if (typeof raw === "string") {
+    const norm = raw.trim().toLowerCase();
+    if (norm === "true") return true;
+    if (norm === "false") return false;
+  }
+  return undefined;
 }
 
 function asRecord(raw: unknown): Record<string, unknown> | undefined {
@@ -104,17 +116,47 @@ async function callRpc(
   return extractFrames(data);
 }
 
-export async function listScheduledAgents(
+export interface ScheduledAgentsListResult {
+  agents: ScheduledAgentRecord[];
+  /** True when upstream indicated additional pages (`has_more` / `next_token` / `cursor`) that were not fetched. */
+  truncated: boolean;
+}
+
+export async function listScheduledAgentsDetailed(
   cred: OAuthCredential,
   proxyUrl?: string,
-): Promise<ScheduledAgentRecord[]> {
+): Promise<ScheduledAgentsListResult> {
   const frames = await callRpc(cred, proxyUrl, { type: "get_agent_configs", payload: {} });
   const out: ScheduledAgentRecord[] = [];
+  let sawAgentConfigs = false;
+  let truncated = false;
   for (const frame of frames) {
+    if (frame?.type === "error") {
+      const errPayload = asRecord(frame.payload);
+      const errMsg =
+        (typeof errPayload?.message === "string" && errPayload.message.trim()) ||
+        (typeof errPayload?.error === "string" && errPayload.error.trim()) ||
+        "upstream ws-rpc error frame";
+      throw new Error(`get_agent_configs failed: ${errMsg}`);
+    }
     if (frame?.type !== "agent_configs") continue;
     const payload = asRecord(frame.payload) ?? {};
     const agents = payload.agents;
     if (!Array.isArray(agents)) continue;
+    sawAgentConfigs = true;
+    const totalCount = Number(payload.total ?? payload.total_count);
+    const explicitHasMore = readOptionalBool(payload.has_more) ?? readOptionalBool(payload.hasMore);
+    if (
+      explicitHasMore === true ||
+      (typeof payload.next_token === "string" && payload.next_token.trim().length > 0) ||
+      (typeof payload.nextToken === "string" && payload.nextToken.trim().length > 0) ||
+      (typeof payload.cursor === "string" && payload.cursor.trim().length > 0) ||
+      (typeof payload.next_cursor === "string" && payload.next_cursor.trim().length > 0) ||
+      (Number.isFinite(totalCount) && totalCount > agents.length) ||
+      (agents.length >= 50 && explicitHasMore !== false)
+    ) {
+      truncated = true;
+    }
     for (const item of agents) {
       const rec = asRecord(item);
       if (!rec) continue;
@@ -131,13 +173,25 @@ export async function listScheduledAgents(
       });
     }
   }
-  return out;
+  if (!sawAgentConfigs) {
+    throw new Error("get_agent_configs returned no valid agent_configs frame");
+  }
+  return { agents: out, truncated };
+}
+
+export async function listScheduledAgents(
+  cred: OAuthCredential,
+  proxyUrl?: string,
+): Promise<ScheduledAgentRecord[]> {
+  const { agents } = await listScheduledAgentsDetailed(cred, proxyUrl);
+  return agents;
 }
 
 async function createAnchorAgent(
   cred: OAuthCredential,
   proxyUrl: string | undefined,
   name: string,
+  promptOverride: string,
 ): Promise<string | undefined> {
   const frames = await callRpc(cred, proxyUrl, {
     type: "create_agent",
@@ -147,7 +201,7 @@ async function createAnchorAgent(
       enabled: true,
       model: "smart",
       thinking_effort: "off",
-      prompt_override: TASK_LANE_ANCHOR_PROMPT,
+      prompt_override: promptOverride,
       use_memory: false,
       schedule: {
         type: "interval",
@@ -212,8 +266,15 @@ export async function deleteScheduledAgent(
 
 const anchorCache = new Map<string, Promise<EnsuredScheduledAnchor>>();
 
+let anchorCacheEpoch = 0;
+
 function anchorCacheKey(cred: OAuthCredential): string {
   return `${cred.wsHost}::${cred.clientId}`;
+}
+
+export function clearAllScheduledAnchorCaches(): void {
+  anchorCacheEpoch += 1;
+  anchorCache.clear();
 }
 
 /**
@@ -223,14 +284,24 @@ function anchorCacheKey(cred: OAuthCredential): string {
 export async function ensureScheduledAnchor(
   cred: OAuthCredential,
   proxyUrl?: string,
-  opts?: { name?: string; refresh?: boolean },
+  opts?: { name?: string; refresh?: boolean; promptOverride?: string },
 ): Promise<EnsuredScheduledAnchor> {
   const key = anchorCacheKey(cred);
-  if (opts?.refresh) anchorCache.delete(key);
+  if (opts?.refresh) {
+    anchorCacheEpoch += 1;
+    anchorCache.delete(key);
+  }
   const cached = anchorCache.get(key);
   if (cached) return cached;
 
-  const pending = (async (): Promise<EnsuredScheduledAnchor> => {
+  const startEpoch = anchorCacheEpoch;
+  const targetPrompt =
+    opts?.promptOverride?.trim() ||
+    process.env.TASK_LANE_ANCHOR_PROMPT?.trim() ||
+    TASK_LANE_ANCHOR_PROMPT;
+
+  let pending!: Promise<EnsuredScheduledAnchor>;
+  pending = (async (): Promise<EnsuredScheduledAnchor> => {
     const wanted = opts?.name?.trim() || process.env.TASK_LANE_ANCHOR_NAME?.trim() || TASK_LANE_ANCHOR_DEFAULT_NAME;
     const agents = await listScheduledAgents(cred, proxyUrl);
     const scheduled = agents.filter((a) => a.type === "scheduled");
@@ -240,39 +311,53 @@ export async function ensureScheduledAnchor(
     const chosen = byName ?? legacy;
 
     if (chosen) {
-      const promptMatches = (chosen.promptOverride || "").trim() === TASK_LANE_ANCHOR_PROMPT;
+      const promptMatches = (chosen.promptOverride || "").trim() === targetPrompt;
       const ok = chosen.visible === true && chosen.enabled === true && promptMatches;
       if (ok) return { agentId: chosen.id, name: chosen.name || wanted, created: false, repaired: false };
+      // If an admin hot-updated `TASK_LANE_ANCHOR_PROMPT` while `listScheduledAgents` was in flight,
+      // abort updating the cloud anchor with our stale `targetPrompt` so we never clobber the newer prompt.
+      if (anchorCacheEpoch !== startEpoch) {
+        if (chosen.visible === true && chosen.enabled === true) {
+          return { agentId: chosen.id, name: chosen.name || wanted, created: false, repaired: false };
+        }
+      }
       const repaired = await updateAnchorAgent(cred, proxyUrl, chosen.id, {
         visible: true,
         enabled: true,
-        prompt_override: TASK_LANE_ANCHOR_PROMPT,
+        prompt_override: targetPrompt,
       });
       if (repaired) {
         return { agentId: chosen.id, name: chosen.name || wanted, created: false, repaired: true };
       }
       if (chosen.visible === true && chosen.enabled === true) {
-        // Prompt upgrade best-effort failed, but the anchor is still usable.
+        // Prompt upgrade best-effort failed, but the anchor is still usable for this turn.
+        // Evict cache so the next request retries the `prompt_override` upgrade cleanly.
+        if (anchorCache.get(key) === pending) anchorCache.delete(key);
         return { agentId: chosen.id, name: chosen.name || wanted, created: false, repaired: false };
       }
       throw new Error(`scheduled anchor ${chosen.id} exists but could not be made visible/enabled`);
     }
 
-    const createdId = await createAnchorAgent(cred, proxyUrl, wanted);
+    const createdId = await createAnchorAgent(cred, proxyUrl, wanted, targetPrompt);
     if (!createdId) throw new Error("create_agent returned no agent id for the scheduled anchor");
     return { agentId: createdId, name: wanted, created: true, repaired: false };
   })();
 
   anchorCache.set(key, pending);
   try {
-    return await pending;
+    const res = await pending;
+    if (anchorCacheEpoch !== startEpoch && anchorCache.get(key) === pending) {
+      anchorCache.delete(key);
+    }
+    return res;
   } catch (err) {
-    anchorCache.delete(key);
+    if (anchorCache.get(key) === pending) anchorCache.delete(key);
     throw err;
   }
 }
 
 export function forgetScheduledAnchor(cred: OAuthCredential): void {
+  anchorCacheEpoch += 1;
   anchorCache.delete(anchorCacheKey(cred));
 }
 
@@ -431,6 +516,7 @@ export function selectExpiredOrphanAnchorRunIds(
     if (!row) continue;
     const tid = String(row.thread_id || row.session_id || row.id || "").trim();
     if (!tid || !tid.startsWith(prefix) || seen.has(tid)) continue;
+    if (row.deleted_at !== undefined && row.deleted_at !== null) continue;
     if (opts.isTracked?.(tid)) continue;
     const ts = parseQuickUtcTimestamp(row.updated_at ?? row.started_at ?? row.created_at);
     if (ts === null) continue;
@@ -441,9 +527,82 @@ export function selectExpiredOrphanAnchorRunIds(
   return out;
 }
 
+const SCHEDULED_TASK_THREAD_RE = /^scheduled-(task-[a-z0-9-]+?)--/i;
+
+/**
+ * Pure filter selecting backing `store/sessions` task-thread IDs safe to delete during manual
+ * `clear-cloud-sessions`:
+ *   - Class A: all `scheduled-<gatewayAnchorId>--*` threads owned by this gateway's anchors.
+ *   - Class B (ONLY when `aliveScheduledAgentIds` is provided from a complete, non-truncated
+ *     `listScheduledAgentsDetailed` call): dead-anchor orphans matching `scheduled-task-<id>--*`
+ *     whose `<id>` is no longer in `aliveScheduledAgentIds` (parent task already deleted, invisible
+ *     to `api/runs` & desktop UI).
+ *
+ * Strictly exempts `home`, non-task sessions, AWS built-in agents (`scheduled-feed-agent*`,
+ * `scheduled-profile-synthesis-agent*`), and any still-alive user-created scheduled task.
+ */
+export function selectStoreSessionTaskIdsForManualClear(
+  rawSessions: unknown,
+  opts: {
+    gatewayAnchorIds: readonly string[];
+    aliveScheduledAgentIds?: ReadonlySet<string>;
+  },
+): string[] {
+  const rec = asRecord(rawSessions);
+  const list = Array.isArray(rawSessions)
+    ? rawSessions
+    : Array.isArray(rec?.sessions)
+      ? rec.sessions
+      : Array.isArray(rec?.items)
+        ? rec.items
+        : [];
+  const gatewayPrefixesLower = opts.gatewayAnchorIds
+    .map((id) => id.trim().toLowerCase())
+    .filter(Boolean)
+    .map((id) => `scheduled-${id}--`);
+  const aliveIdsLower = opts.aliveScheduledAgentIds
+    ? new Set(
+        [...opts.aliveScheduledAgentIds]
+          .map((id) => id.trim().toLowerCase())
+          .filter(Boolean),
+      )
+    : undefined;
+
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const item of list) {
+    const row = asRecord(item);
+    if (!row) continue;
+    if (row.deleted_at !== undefined && row.deleted_at !== null) continue;
+    const id = typeof row.id === "string" ? row.id.trim() : "";
+    const idLower = id.toLowerCase();
+    if (!id || idLower === "home" || seen.has(id)) continue;
+    // Class A: explicitly belongs to a gateway anchor prefix (regardless of session_type)
+    if (gatewayPrefixesLower.some((pfx) => idLower.startsWith(pfx))) {
+      seen.add(id);
+      out.push(id);
+      continue;
+    }
+    // Class B: dead-anchor orphan `scheduled-task-<id>--*` (requires confirmed complete alive-agent set)
+    if (!aliveIdsLower) continue;
+    if (row.session_type !== "task") continue;
+    const match = SCHEDULED_TASK_THREAD_RE.exec(id);
+    if (!match) continue;
+    const ownerTaskIdLower = match[1]!.toLowerCase();
+    // Never delete AWS built-in system scheduled agents (`scheduled-task-*-agent`).
+    if (ownerTaskIdLower.endsWith("-agent")) continue;
+    if (aliveIdsLower.has(ownerTaskIdLower)) continue;
+    seen.add(id);
+    out.push(id);
+  }
+  return out;
+}
+
 /**
  * Off-hot-path orphan sweeper: discovers and retires expired `scheduled-<anchorAgentId>--*` threads
- * left behind by prior crashes, `kill -9`, or restarts. Never throws and never touches active hot sessions.
+ * left behind by prior crashes, `kill -9`, proxy timeouts, or `api/runs` pagination roll-off.
+ * Merges `GET store/sessions?limit=200` and `GET api/runs` under the same triple safety fence
+ * (strictly this gateway's anchor prefix only, skips tracked threads, requires >= 30m idle).
  */
 export async function sweepOrphanAnchorRunsAsync(
   cred: OAuthCredential,
@@ -456,15 +615,32 @@ export async function sweepOrphanAnchorRunsAsync(
   },
 ): Promise<number> {
   try {
-    const rawRuns = await callOAuthQbsEvent(cred, "api/runs", "GET", {}, opts.proxyUrl);
-    const expiredIds = selectExpiredOrphanAnchorRunIds(rawRuns, anchorAgentId, {
-      minAgeMs: opts.minAgeMs,
-      maxDelete: opts.maxDelete ?? 20,
-      isTracked: opts.isTracked,
-    });
-    if (expiredIds.length === 0) return 0;
+    const maxDelete = Math.max(1, Math.trunc(opts.maxDelete ?? 20));
+    const [storeRes, runsRes] = await Promise.allSettled([
+      listOAuthStoreSessions(cred, 200, opts.proxyUrl),
+      callOAuthQbsEvent(cred, "api/runs", "GET", {}, opts.proxyUrl),
+    ]);
+    const merged: string[] = [];
+    const seen = new Set<string>();
+    const collect = (raw: unknown) => {
+      const ids = selectExpiredOrphanAnchorRunIds(raw, anchorAgentId, {
+        minAgeMs: opts.minAgeMs,
+        maxDelete,
+        isTracked: opts.isTracked,
+      });
+      for (const tid of ids) {
+        if (merged.length >= maxDelete) break;
+        if (!seen.has(tid)) {
+          seen.add(tid);
+          merged.push(tid);
+        }
+      }
+    };
+    if (storeRes.status === "fulfilled") collect(storeRes.value);
+    if (runsRes.status === "fulfilled" && merged.length < maxDelete) collect(runsRes.value);
+    if (merged.length === 0) return 0;
     let deleted = 0;
-    for (const tid of expiredIds) {
+    for (const tid of merged) {
       try {
         await softDeleteOAuthSession(cred, tid, opts.proxyUrl);
         deleted += 1;

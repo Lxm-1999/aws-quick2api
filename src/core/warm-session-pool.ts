@@ -1,7 +1,22 @@
+import crypto from "node:crypto";
 import WebSocket from "ws";
 import { resolveOAuthAccessToken } from "../aws-quick/oauth-client.js";
 import { parseQuickCredential } from "../aws-quick/outpost-singleton.js";
 import type { QuickFrameDecoder, QuickFrameEncoder } from "../aws-quick/ws-transport.js";
+import { normalizeSystemPromptForHash } from "../utils/hash.js";
+
+export function computeWarmSystemPromptTag(
+  systemPromptStable?: string,
+  systemPrompt?: string,
+  structuredOutputPrompt?: string,
+): string {
+  const baseSys = systemPromptStable !== undefined ? systemPromptStable : (systemPrompt || "");
+  const combined = [normalizeSystemPromptForHash(baseSys), (structuredOutputPrompt || "").trim()]
+    .filter(Boolean)
+    .join("\0");
+  if (!combined) return "";
+  return crypto.createHash("sha256").update(combined).digest("hex").slice(0, 12);
+}
 
 const WARM_THREAD_TTL_MS = 60 * 60 * 1000;
 // Official AWS Quick desktop (`sncsWsProxy.js`) keeps a single WS alive indefinitely using 25s pings
@@ -1100,13 +1115,29 @@ export class WarmSessionPool {
     isIncognito: boolean,
     prefixHash: string,
     chatAgentId?: string,
+    systemPromptTag?: string,
   ): WarmLookupResult | undefined {
     const slotId = this.resolveSlotId(rawSlotId);
-    const key = this.warmKey(scope, conversationKey, slotId, isIncognito, prefixHash, chatAgentId);
-    const hit = this.warmThreads.get(key);
+    const hasExplicitSessionKey = Boolean(conversationKey) && !/(?:^|:)anc_/.test(conversationKey!);
+    const scopedPrefixHash =
+      !hasExplicitSessionKey && systemPromptTag ? `${prefixHash}:s:${systemPromptTag}` : prefixHash;
+    let matchedKey = this.warmKey(scope, conversationKey, slotId, isIncognito, scopedPrefixHash, chatAgentId);
+    let hit = this.warmThreads.get(matchedKey);
+    if (!hit) {
+      const legacyEditKey = this.warmKey(scope, conversationKey, slotId, isIncognito, prefixHash, chatAgentId);
+      const editCandidateKey =
+        systemPromptTag !== undefined
+          ? this.warmKey(scope, conversationKey, slotId, isIncognito, `${prefixHash}:edit:${systemPromptTag}`, chatAgentId)
+          : legacyEditKey;
+      const editHit = this.warmThreads.get(editCandidateKey);
+      if (editHit && editHit.editKey === editCandidateKey) {
+        matchedKey = editCandidateKey;
+        hit = editHit;
+      }
+    }
     if (!hit) return undefined;
 
-    const isEditMatch = Boolean(hit.editKey && hit.editKey === key && hit.lastUserMessageId);
+    const isEditMatch = Boolean(hit.editKey && hit.editKey === matchedKey && hit.lastUserMessageId);
     const extraMeta = {
       ...(isEditMatch ? { editOriginalMessageId: hit.lastUserMessageId } : {}),
       ...(hit.hasAttachments ? { hasThreadAttachments: true } : {}),
@@ -1134,10 +1165,15 @@ export class WarmSessionPool {
           this.handlePrimaryDead(primary, "closed", true);
         } else if (primary.borrowed) {
           // Primary WS is momentarily borrowed by another concurrent turn on this slot.
-          // CRITICAL: Do NOT delete `hit.siblingKeys` — preserve the warm entry so the next
-          // non-colliding turn can still hit warm once the primary WS is returned!
           if (isIncognito) {
+            // Preserve the warm entry for incognito mode because we return `undefined` (no mutation).
             return undefined;
+          }
+          // Non-incognito callers will dial a separate WS and mutate `hit.threadId`; consume
+          // `hit.siblingKeys` atomically now so no second caller sharing this key can attach to
+          // the same cloud thread and leak/cross-contaminate turn history.
+          for (const k of hit.siblingKeys) {
+            if (this.warmThreads.get(k) === hit) this.warmThreads.delete(k);
           }
           return {
             threadId: hit.threadId,
@@ -1243,6 +1279,7 @@ export class WarmSessionPool {
     lastAckSeq?: string;
     priority?: number;
     hasAttachments?: boolean;
+    systemPromptTag?: string;
   }): boolean {
     const {
       scope,
@@ -1265,6 +1302,7 @@ export class WarmSessionPool {
       lastAckSeq,
       priority,
       hasAttachments,
+      systemPromptTag,
     } = params;
     const slotId = this.resolveSlotId(rawSlotId);
     // Race guard: if the slot's agent/settings were hot-updated while this turn was in flight,
@@ -1272,14 +1310,27 @@ export class WarmSessionPool {
     if (expectedGeneration !== undefined && expectedGeneration !== this.getSlotGeneration(slotId)) {
       return false;
     }
+    const hasExplicitSessionKey = Boolean(conversationKey) && !/(?:^|:)anc_/.test(conversationKey!);
     const keys = Array.from(
-      new Set(prefixHashes.filter(Boolean).map((h) => this.warmKey(scope, conversationKey, slotId, isIncognito, h, chatAgentId))),
+      new Set(
+        prefixHashes
+          .filter(Boolean)
+          .map((h) => {
+            const scoped = !hasExplicitSessionKey && systemPromptTag ? `${h}:s:${systemPromptTag}` : h;
+            return this.warmKey(scope, conversationKey, slotId, isIncognito, scoped, chatAgentId);
+          }),
+      ),
     );
     if (keys.length === 0) return false;
-    const rawEditKey =
+    const rawEditHash =
       editPrefixHash && lastUserMessageId
-        ? this.warmKey(scope, conversationKey, slotId, isIncognito, editPrefixHash, chatAgentId)
+        ? systemPromptTag !== undefined
+          ? `${editPrefixHash}:edit:${systemPromptTag}`
+          : editPrefixHash
         : undefined;
+    const rawEditKey = rawEditHash
+      ? this.warmKey(scope, conversationKey, slotId, isIncognito, rawEditHash, chatAgentId)
+      : undefined;
     const uniqueEditKey = rawEditKey && !keys.includes(rawEditKey) ? rawEditKey : undefined;
     const allKeys = uniqueEditKey ? [...keys, uniqueEditKey] : keys;
 

@@ -13,7 +13,7 @@ import {
 } from "./types.js";
 
 export const POOL_STATE_FILENAME = "pool-state.json";
-export const POOL_STATE_VERSION = 1;
+export const POOL_STATE_VERSION = 2;
 const DEFAULT_DEBOUNCE_MS = 150;
 const DEFAULT_ENV_MIRROR_DEBOUNCE_MS = 1_500;
 
@@ -48,7 +48,13 @@ export interface PersistedPoolState {
   taskLaneEnabled?: boolean;
   taskLaneStateful?: boolean;
   autoEnsureCodingAgent: boolean;
-  customAgentPrompt: string;
+  customAgentPrompt?: string;
+  customAgentPromptBaseHash?: string;
+  taskLaneAnchorPrompt?: string;
+  taskLaneAnchorPromptBaseHash?: string;
+  taskLaneToolSpecEvery?: number;
+  proactiveWorkspaceTools?: boolean;
+  toolBridgeExtraNote?: string;
   sanitizeClientSystemPrompt?: SanitizeClientSystemPromptMode;
   showRoutedModelInThinking?: RoutedModelThinkingMode;
 }
@@ -163,8 +169,22 @@ export function loadPoolStateFromDisk(stateFilePath: string): PersistedPoolState
       ...(typeof parsed.taskLaneEnabled === "boolean" ? { taskLaneEnabled: parsed.taskLaneEnabled } : {}),
       ...(typeof parsed.taskLaneStateful === "boolean" ? { taskLaneStateful: parsed.taskLaneStateful } : {}),
       autoEnsureCodingAgent: typeof parsed.autoEnsureCodingAgent === "boolean" ? parsed.autoEnsureCodingAgent : true,
-      customAgentPrompt: typeof parsed.customAgentPrompt === "string" ? parsed.customAgentPrompt : "",
-      sanitizeClientSystemPrompt: parseSanitizeClientSystemPromptMode(parsed.sanitizeClientSystemPrompt),
+      ...(typeof parsed.customAgentPrompt === "string" ? { customAgentPrompt: parsed.customAgentPrompt } : {}),
+      ...(typeof parsed.customAgentPromptBaseHash === "string" && parsed.customAgentPromptBaseHash.trim()
+        ? { customAgentPromptBaseHash: parsed.customAgentPromptBaseHash.trim().slice(0, 16) }
+        : {}),
+      ...(typeof parsed.taskLaneAnchorPrompt === "string" ? { taskLaneAnchorPrompt: parsed.taskLaneAnchorPrompt } : {}),
+      ...(typeof parsed.taskLaneAnchorPromptBaseHash === "string" && parsed.taskLaneAnchorPromptBaseHash.trim()
+        ? { taskLaneAnchorPromptBaseHash: parsed.taskLaneAnchorPromptBaseHash.trim().slice(0, 16) }
+        : {}),
+      ...(typeof parsed.taskLaneToolSpecEvery === "number" && Number.isFinite(parsed.taskLaneToolSpecEvery)
+        ? { taskLaneToolSpecEvery: Math.max(0, Math.min(50, Math.trunc(parsed.taskLaneToolSpecEvery))) }
+        : {}),
+      ...(typeof parsed.proactiveWorkspaceTools === "boolean" ? { proactiveWorkspaceTools: parsed.proactiveWorkspaceTools } : {}),
+      ...(typeof parsed.toolBridgeExtraNote === "string" ? { toolBridgeExtraNote: parsed.toolBridgeExtraNote } : {}),
+      ...(parsed.sanitizeClientSystemPrompt !== undefined
+        ? { sanitizeClientSystemPrompt: parseSanitizeClientSystemPromptMode(parsed.sanitizeClientSystemPrompt) }
+        : {}),
       ...(parsed.showRoutedModelInThinking !== undefined
         ? { showRoutedModelInThinking: parseRoutedModelThinkingMode(parsed.showRoutedModelInThinking) }
         : {}),

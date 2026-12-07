@@ -48,12 +48,23 @@ export function resolveEffectiveThinkingEffort(params: {
   const {
     agentMode,
     thinkingEffort,
+    explicitThinkingEffort,
+    hasClientTools,
     isFinal = true,
     isInternalRephraseCall = false,
   } = params;
   if (isInternalRephraseCall) return undefined;
   const effectiveAgentMode = isFinal ? agentMode : "fast";
   if (effectiveAgentMode === "fast") return "off";
+  if (
+    effectiveAgentMode === "smart" &&
+    hasClientTools &&
+    !explicitThinkingEffort &&
+    (!thinkingEffort || thinkingEffort === "off") &&
+    process.env.SMART_TOOLS_DEFAULT_LOW_EFFORT?.trim().toLowerCase() === "true"
+  ) {
+    return "low";
+  }
   return thinkingEffort;
 }
 
@@ -96,10 +107,8 @@ export function buildOutboundChatFrame(params: OutboundTurnFrameParams): Record<
   const effectiveAgentMode = isFinal ? agentMode : "fast";
   // Match official desktop capture: explicitly send `"off"` for `fast` mode instead of omitting
   // (including intermediate inline-chunk ack frames which run on `fast`).
-  // For `smart` with client tools where the caller did NOT explicitly disable thinking,
-  // default `"off"` to `"low"` so the model runs a minimal internal intent check (preventing
-  // reflexive prompt-injection refusals on `<tool_call>` blocks) while keeping TTFT ~34% faster
-  // than `"medium"` and avoiding visible thinking blocks. Explicit `none`/`disabled`/`off` is always honored.
+  // Passes caller-resolved `thinkingEffort` transparently by default; setting `SMART_TOOLS_DEFAULT_LOW_EFFORT=true`
+  // (or hitting the 1-shot `tool_soft_refusal_retry` in `engine.ts`) upgrades implicit `"off"` to `"low"` on `smart`+tools.
   const effectiveThinkingEffort = resolveEffectiveThinkingEffort({
     agentMode,
     thinkingEffort,

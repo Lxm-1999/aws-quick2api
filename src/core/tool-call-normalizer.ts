@@ -12,14 +12,18 @@ const HEX4_PREFIX_RE = /^[0-9a-fA-F]{4}/;
 
 /**
  * AWS Quick's upstream system prompt explicitly forbids the built-in `web_search` tool
- * ("Do not attempt to use the web_search tool"), which can cause models to self-censor or
- * refuse when a client (Claude Code, Codex, MCP, etc.) declares its own `WebSearch` or
- * `web_search` tool. We transparently alias colliding names outbound as `client_<name>`
+ * ("Do not attempt to use the web_search tool") AND exposes a cloud-sandbox file writer
+ * (`Write` / workspace files), which can cause models to self-censor, refuse, or write to
+ * AWS's remote cloud workspace instead of calling a client's local `WebSearch`/`web_search`
+ * or `Write`/`write` tool. We transparently alias colliding names outbound as `client_<name>`
  * (unless the client already declared that aliased name) and restore the client's original
  * tool name on inbound calls in both streaming and non-streaming parsers.
+ *
+ * Acknowledgment: Thanks to the open-source Quick proxy community for highlighting the upstream
+ * `Write` cloud-workspace collision; extended cleanly here on top of our existing `client_*` alias pipeline.
  */
-export const UPSTREAM_COLLIDING_TOOL_NAME_RE = /^web[_-]?search$/i;
-const CLIENT_ALIASED_COLLIDING_TOOL_RE = /^client_(web[_-]?search)$/i;
+export const UPSTREAM_COLLIDING_TOOL_NAME_RE = /^(?:web[_-]?search|write)$/i;
+const CLIENT_ALIASED_COLLIDING_TOOL_RE = /^client_(web[_-]?search|write)$/i;
 
 export function aliasToolNameForUpstream(name: string, takenLowerNames?: ReadonlySet<string>): string {
   const trimmed = name.trim();
@@ -29,6 +33,12 @@ export function aliasToolNameForUpstream(name: string, takenLowerNames?: Readonl
     return trimmed;
   }
   return aliased;
+}
+
+function normalizeCollidingAliasKey(name: string): string | null {
+  const trimmed = name.trim();
+  if (/^web[_-]?search$/i.test(trimmed)) return "websearch";
+  return null;
 }
 
 export function unaliasToolNameFromUpstream(
@@ -112,6 +122,16 @@ export class ToolCallNormalizer {
         matched = allowed;
       }
     }
+    if (matched !== null) return matched;
+    const sepKey = normalizeCollidingAliasKey(candidate);
+    if (sepKey) {
+      for (const allowed of allowedToolNames) {
+        if (normalizeCollidingAliasKey(allowed) === sepKey) {
+          if (matched !== null) return null; // ambiguous separator collision (e.g. both WebSearch and web_search)
+          matched = allowed;
+        }
+      }
+    }
     return matched;
   }
 
@@ -123,11 +143,17 @@ export class ToolCallNormalizer {
     allDeclaredToolNames?: ReadonlySet<string>,
   ): ToolNameCanonicalizer {
     const lowerMap = new Map<string, string | null>();
+    const sepAliasMap = new Map<string, string | null>();
     if (allowedToolNames) {
       for (const toolName of allowedToolNames) {
         const lower = toolName.toLowerCase();
         if (lowerMap.has(lower)) lowerMap.set(lower, null);
         else lowerMap.set(lower, toolName);
+        const sepKey = normalizeCollidingAliasKey(toolName);
+        if (sepKey) {
+          if (sepAliasMap.has(sepKey)) sepAliasMap.set(sepKey, null);
+          else sepAliasMap.set(sepKey, toolName);
+        }
       }
     }
     return {
@@ -142,7 +168,11 @@ export class ToolCallNormalizer {
         }
         if (!allowedToolNames || allowedToolNames.size === 0) return candidate;
         if (allowedToolNames.has(candidate)) return candidate;
-        return lowerMap.get(candidate.toLowerCase()) ?? null;
+        const exactLower = lowerMap.get(candidate.toLowerCase());
+        if (exactLower !== undefined) return exactLower;
+        const sepKey = normalizeCollidingAliasKey(candidate);
+        if (sepKey) return sepAliasMap.get(sepKey) ?? null;
+        return null;
       },
     };
   }

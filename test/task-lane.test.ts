@@ -11,9 +11,7 @@ import {
   TaskLaneRegistry,
   TaskLaneStrategy,
   _taskLaneThreadIdForTest,
-  hashSystemPromptForTaskLane,
   normalizeSystemPromptForHash,
-  resolveTaskLanePrompt,
   type RetiredTaskThread,
 } from "../src/core/task-lane.js";
 import {
@@ -23,8 +21,20 @@ import {
   resolveKnownModelId,
   resolveModelSelection,
 } from "../src/services/model-catalog.js";
-import { StreamingToolCallFilter, formatHistoryToolCall } from "../src/core/tool-bridge.js";
-import { TASK_LANE_ANCHOR_PROMPT } from "../src/aws-quick/scheduled-anchor.js";
+import {
+  buildToolBridgePrompt,
+  buildWarmTaskToolIndexReminder,
+  formatHistoryToolCall,
+  hasLocalWorkspaceTools,
+  StreamingToolCallFilter,
+} from "../src/core/tool-bridge.js";
+import { defaultPromptPipeline } from "../src/core/prompt-pipeline.js";
+import { buildOutOfBandContextPrompt } from "../src/core/media-utils.js";
+import {
+  TASK_LANE_ANCHOR_PROMPT,
+  selectExpiredOrphanAnchorRunIds,
+  selectStoreSessionTaskIdsForManualClear,
+} from "../src/aws-quick/scheduled-anchor.js";
 import { finalizePromptChunksAndOutOfBandText } from "../src/core/turn-attachment-builder.js";
 import { jsonStringUtf8Bytes, MAX_WS_PAYLOAD_UTF8_BYTES } from "../src/core/media-utils.js";
 
@@ -619,7 +629,12 @@ describe("task lane thread derivation", () => {
       true,
       "clearing acct-A must NOT break warm completion on healthy acct-B",
     );
+    // In-flight thread `a` was deferred-retired during invalidateByAccountKey; releasing it fires its retire callback.
+    assert.equal(retired.length, 0);
     reg.releaseInflight(a.key, a.threadId);
+    assert.equal(retired.length, 1);
+    assert.equal(retired[0]!.threadId, a.threadId);
+    assert.equal(retired[0]!.reason, "invalidated");
     reg.releaseInflight(b.key, b.threadId);
     assert.equal(reg.hasThreadId(b.threadId), true);
     assert.equal(reg.hasThreadId(a.threadId), false);
@@ -635,8 +650,8 @@ describe("task lane thread derivation", () => {
     });
     assert.equal(reg.retireAll("invalidated"), 2);
     // Idle thread b retired immediately; in-flight thread c is deferred (not yet emitted, still tracked)
-    assert.equal(retired.length, 1);
-    assert.equal(retired[0]!.threadId, b.threadId);
+    assert.equal(retired.length, 2);
+    assert.equal(retired[1]!.threadId, b.threadId);
     assert.equal(reg.hasThreadId(c.threadId), true);
 
     // Shutdown before c finishes: drainAllForShutdown() must include deferred thread c
@@ -729,429 +744,6 @@ describe("task lane thread derivation", () => {
     );
   });
 
-  it("keeps the thread incremental when the client appends per-turn system notices, while still isolating distinct clients", () => {
-    const reg = new TaskLaneRegistry();
-    const instructions = "You are a coding agent. ".repeat(60) + "Follow the user's instructions carefully.";
-    const toolSig = "Bash,Read";
-    const keyHash = (prompt: string) => hashSystemPromptForTaskLane(prompt);
-
-    // Turn 1: the client's instructions only.
-    const t1 = reg.plan({
-      anchorAgentId: ANCHOR,
-      conversationKey: "hdr_zcode",
-      scope: "master",
-      priorAssistantTurns: 0,
-      systemPromptHash: keyHash(instructions),
-      toolSignature: toolSig,
-      incognito: false,
-    });
-    assert.equal(t1.incremental, false);
-    assert.equal(
-      reg.markCompleted(t1.key, t1.threadId, 0, ["h1"], t1.generation, toolSig, undefined, undefined),
-      true,
-    );
-    reg.releaseInflight(t1.key, t1.threadId);
-
-    // ZCode-style clients merge a fresh `role: "system"` notice (token budget, cwd, todo reminder)
-    // into the system prompt after every turn. `TaskLaneStrategy.prepareTurn` hashes only the stable
-    // instructions for the key, so turns 2 and 3 keep hitting the same thread.
-    assert.notEqual(
-      hashSystemPromptForTaskLane(`${instructions}\n\n<total_token>14909199 tokens left</total_token>`),
-      keyHash(instructions),
-      "sanity: the whole-prompt hash would have moved, which is what rotated the thread before",
-    );
-    const t2 = reg.plan({
-      anchorAgentId: ANCHOR,
-      conversationKey: "hdr_zcode",
-      scope: "master",
-      priorAssistantTurns: 1,
-      priorPrefixHash: "h1",
-      systemPromptHash: keyHash(instructions),
-      toolSignature: toolSig,
-      incognito: false,
-    });
-    assert.equal(t2.incremental, true, "an appended per-turn notice must not rotate the thread");
-    assert.equal(t2.threadId, t1.threadId);
-    assert.equal(t2.toolSignatureUnchanged, true);
-    assert.equal(
-      reg.markCompleted(t2.key, t2.threadId, 1, ["h2"], t2.generation, toolSig, undefined, undefined),
-      true,
-    );
-    reg.releaseInflight(t2.key, t2.threadId);
-
-    const t3 = reg.plan({
-      anchorAgentId: ANCHOR,
-      conversationKey: "hdr_zcode",
-      scope: "master",
-      priorAssistantTurns: 2,
-      priorPrefixHash: "h2",
-      systemPromptHash: keyHash(instructions),
-      toolSignature: toolSig,
-      incognito: false,
-    });
-    assert.equal(t3.incremental, true);
-    assert.equal(t3.threadId, t1.threadId);
-    reg.releaseInflight(t3.key, t3.threadId);
-
-    // Isolation is untouched: different leading instructions never share a thread, even with the same
-    // first message and prefix hash.
-    const translator = "You are a translator. Follow the user's instructions carefully.";
-    assert.notEqual(keyHash(instructions), keyHash(translator));
-    const a0 = reg.plan({
-      anchorAgentId: ANCHOR,
-      conversationKey: "anc_same_msg",
-      scope: "master",
-      priorAssistantTurns: 0,
-      systemPromptHash: keyHash(instructions),
-      incognito: false,
-    });
-    assert.equal(
-      reg.markCompleted(a0.key, a0.threadId, 0, ["same_ok"], a0.generation, undefined, undefined),
-      true,
-    );
-    reg.releaseInflight(a0.key, a0.threadId);
-    const b0 = reg.plan({
-      anchorAgentId: ANCHOR,
-      conversationKey: "anc_same_msg",
-      scope: "master",
-      priorAssistantTurns: 0,
-      systemPromptHash: keyHash(translator),
-      incognito: false,
-    });
-    assert.notEqual(b0.key, a0.key, "distinct leading instructions must stay on separate registry keys");
-    assert.notEqual(b0.threadId, a0.threadId);
-    reg.releaseInflight(b0.key, b0.threadId);
-    const a1 = reg.plan({
-      anchorAgentId: ANCHOR,
-      conversationKey: "anc_same_msg",
-      scope: "master",
-      priorAssistantTurns: 1,
-      priorPrefixHash: "same_ok",
-      systemPromptHash: keyHash(instructions),
-      incognito: false,
-    });
-    assert.equal(a1.incremental, true, "session A keeps its own thread");
-    assert.equal(a1.threadId, a0.threadId);
-    reg.releaseInflight(a1.key, a1.threadId);
-  });
-
-  it("keeps a tool-less side request at the same conversation position off the main thread", () => {
-    // After the main turn N answers, clients such as ZCode send a tool-less "is this complete?"
-    // check with exactly the same history as main turn N+1: same conversation key, same prior turn
-    // count, same priorPrefixHash. If it reused the main thread it would append its own question
-    // there and advance the expected turn count, so the real turn N+1 would miss and cold replay.
-    const reg = new TaskLaneRegistry();
-    const stable = hashSystemPromptForTaskLane("You are a coding agent.");
-    const toolSig = "Bash,Read";
-
-    const main0 = reg.plan({
-      anchorAgentId: ANCHOR,
-      conversationKey: "hdr_zcode",
-      scope: "master",
-      priorAssistantTurns: 0,
-      systemPromptHash: stable,
-      toolSignature: toolSig,
-      incognito: false,
-    });
-    reg.markCompleted(main0.key, main0.threadId, 0, ["after_main_0"], main0.generation, toolSig, undefined, undefined);
-    reg.releaseInflight(main0.key, main0.threadId);
-
-    // The side check: same position as main turn 1, but no tools.
-    const side = reg.plan({
-      anchorAgentId: ANCHOR,
-      conversationKey: "hdr_zcode",
-      scope: "master",
-      priorAssistantTurns: 1,
-      priorPrefixHash: "after_main_0",
-      systemPromptHash: stable,
-      toolSignature: "",
-      incognito: false,
-    });
-    assert.notEqual(side.key, main0.key, "a tool-less side request must not map onto the main thread's key");
-    assert.equal(side.incremental, false);
-    assert.notEqual(side.threadId, main0.threadId);
-    reg.markCompleted(side.key, side.threadId, 1, ["after_side"], side.generation, "", undefined, undefined);
-    reg.releaseInflight(side.key, side.threadId);
-
-    // Main turn 1 then reuses its own thread untouched.
-    const main1 = reg.plan({
-      anchorAgentId: ANCHOR,
-      conversationKey: "hdr_zcode",
-      scope: "master",
-      priorAssistantTurns: 1,
-      priorPrefixHash: "after_main_0",
-      systemPromptHash: stable,
-      toolSignature: toolSig,
-      incognito: false,
-    });
-    assert.equal(main1.incremental, true, "the main turn must still hit its thread after the side check");
-    assert.equal(main1.threadId, main0.threadId);
-    assert.equal(main1.toolSignatureUnchanged, true);
-    reg.releaseInflight(main1.key, main1.threadId);
-  });
-
-  it("keeps a sub-agent with a different tool list on a thread of its own, both staying incremental", () => {
-    // A sub-agent request arrives at the main turn's conversation position with the same history but
-    // a wider tool list. The prefix hash chain is seeded by the tool signature, so sharing the main
-    // thread's key would rotate each side onto a cold replay every time the other one ran.
-    const reg = new TaskLaneRegistry();
-    const stable = hashSystemPromptForTaskLane("You are a coding agent.");
-    const mainSig = "Bash,Read";
-    const subSig = "Agent,Bash,Edit,Read,Write";
-    const base = { anchorAgentId: ANCHOR, conversationKey: "hdr_zcode", scope: "master", systemPromptHash: stable, incognito: false };
-
-    const main0 = reg.plan({ ...base, priorAssistantTurns: 0, toolSignature: mainSig });
-    reg.markCompleted(main0.key, main0.threadId, 0, ["after_main_0"], main0.generation, mainSig, undefined, undefined);
-    reg.releaseInflight(main0.key, main0.threadId);
-
-    const sub0 = reg.plan({ ...base, priorAssistantTurns: 1, priorPrefixHash: "after_main_0", toolSignature: subSig });
-    assert.notEqual(sub0.key, main0.key, "a different tool list must not map onto the main thread's key");
-    assert.notEqual(sub0.threadId, main0.threadId);
-    assert.equal(sub0.incremental, false);
-    reg.markCompleted(sub0.key, sub0.threadId, 1, ["after_sub_0"], sub0.generation, subSig, undefined, undefined);
-    reg.releaseInflight(sub0.key, sub0.threadId);
-
-    const main1 = reg.plan({ ...base, priorAssistantTurns: 1, priorPrefixHash: "after_main_0", toolSignature: mainSig });
-    assert.equal(main1.incremental, true, "the main turn must still hit its thread after the sub-agent ran");
-    assert.equal(main1.threadId, main0.threadId);
-    reg.releaseInflight(main1.key, main1.threadId);
-
-    const sub1 = reg.plan({ ...base, priorAssistantTurns: 2, priorPrefixHash: "after_sub_0", toolSignature: subSig });
-    assert.equal(sub1.incremental, true, "the sub-agent's own follow-up must stay incremental on its thread");
-    assert.equal(sub1.threadId, sub0.threadId);
-    assert.equal(sub1.toolSignatureUnchanged, true);
-    reg.releaseInflight(sub1.key, sub1.threadId);
-  });
-
-  it("splits a system prompt into the client's instructions and the notices of the current turn", async () => {
-    const { parseAnthropicMessagesRequest } = await import("../src/protocols/anthropic.js");
-    const { parseChatCompletionsRequest } = await import("../src/protocols/openai.js");
-    const bodySystem = [{ type: "text", text: "You are a coding agent." }];
-    const environment = "# Environment\n - Primary working directory: /repo";
-    // A notice of a kind the parser does not recognise as volatile: it is kept whatever its age.
-    const staleNotice = "<total_token>14880699 tokens left";
-    const freshNotice = "# Environment update\n - Primary working directory: /repo/sub (was /repo)";
-    const messages = [
-      { role: "system", content: environment },
-      { role: "user", content: "run the tests" },
-      { role: "assistant", content: [{ type: "tool_use", id: "c1", name: "Bash", input: { command: "pwd" } }] },
-      { role: "user", content: [{ type: "tool_result", tool_use_id: "c1", content: "/repo" }] },
-      { role: "system", content: staleNotice },
-      { role: "assistant", content: [{ type: "text", text: "Done." }] },
-      { role: "user", content: "now lint" },
-      { role: "system", content: freshNotice },
-    ];
-
-    const turn = parseAnthropicMessagesRequest({ model: "quick-opus55", max_tokens: 100, system: bodySystem, messages }, {}, undefined);
-    // An unrecognised notice merges in as before; the environment update it is followed by is the
-    // newest of its family and is kept too (see the dedicated superseded-notices test below).
-    assert.equal(turn.systemPrompt, ["You are a coding agent.", environment, staleNotice, freshNotice].join("\n\n"));
-    // Stable = the top-level system field plus the leading system messages.
-    assert.equal(turn.systemPromptStable, ["You are a coding agent.", environment].join("\n\n"));
-    // Per turn = only the system messages after the last user/assistant message.
-    assert.equal(turn.systemPromptPerTurn, freshNotice);
-
-    // Nothing new this turn: no per-turn part.
-    const noNotice = parseAnthropicMessagesRequest(
-      { model: "quick-opus55", max_tokens: 100, system: bodySystem, messages: messages.slice(0, -1) },
-      {},
-      undefined,
-    );
-    assert.equal(noNotice.systemPromptPerTurn, undefined);
-    assert.equal(noNotice.systemPromptStable, turn.systemPromptStable);
-
-    // The same split for the OpenAI chat protocol, where a `system` message after the first user
-    // message is likewise a runtime notice rather than the client's instructions.
-    const chat = parseChatCompletionsRequest(
-      { model: "quick-opus55", messages: [{ role: "system", content: "You are a coding agent." }, { role: "user", content: "hi" }, { role: "system", content: staleNotice }] },
-      {},
-      undefined,
-    );
-    assert.equal(chat.systemPromptStable, "You are a coding agent.");
-    void freshNotice;
-  });
-
-  it("sends only the formatting reminder and this turn's notices on an incremental turn", () => {
-    const tools = [{ name: "Bash", description: "run", inputSchema: { type: "object", properties: {} } }];
-    const wholePrompt = "You are a coding agent.\n\nSchemas:\n[{\"name\":\"Bash\"}]\n\n<total_token>14880699 tokens left";
-    const notice = "<total_token>14849520 tokens left";
-
-    const cold = resolveTaskLanePrompt({
-      customPrompt: wholePrompt, incremental: false, toolSignatureUnchanged: false, hasActiveClientTools: true, tools,
-    });
-    assert.equal(cold.customPrompt, wholePrompt, "a cold turn must carry the whole prompt");
-    assert.equal(cold.inlineCustomPromptMode, "caller_context");
-
-    const warm = resolveTaskLanePrompt({
-      customPrompt: wholePrompt, incremental: true, toolSignatureUnchanged: true, hasActiveClientTools: true, tools, perTurnSystemNotice: notice,
-    });
-    assert.equal(warm.inlineCustomPromptMode, "raw");
-    assert.ok(warm.customPrompt!.startsWith("[Client tool formatting note:"), "the reminder must still be sent");
-    assert.ok(warm.customPrompt!.endsWith(notice), "this turn's notice must be sent");
-    assert.ok(!warm.customPrompt!.includes("You are a coding agent."), "the instructions already on the thread must not be re-sent");
-    assert.ok(!warm.customPrompt!.includes("14880699"), "earlier notices must not be re-sent");
-    assert.ok(warm.customPrompt!.length < 400, `incremental prompt must stay small (got ${warm.customPrompt!.length})`);
-
-    const warmNoNotice = resolveTaskLanePrompt({
-      customPrompt: wholePrompt, incremental: true, toolSignatureUnchanged: true, hasActiveClientTools: true, tools,
-    });
-    assert.match(warmNoNotice.customPrompt!, /^\[Client tool formatting note:/);
-    assert.ok(!warmNoNotice.customPrompt!.includes("total_token"));
-
-    // A changed tool list needs the schemas again, so the whole prompt goes out.
-    const toolsChanged = resolveTaskLanePrompt({
-      customPrompt: wholePrompt, incremental: true, toolSignatureUnchanged: false, hasActiveClientTools: true, tools, perTurnSystemNotice: notice,
-    });
-    assert.equal(toolsChanged.customPrompt, wholePrompt);
-    assert.equal(toolsChanged.inlineCustomPromptMode, "caller_context");
-
-    // Without client tools an incremental turn sends nothing, as before.
-    const noTools = resolveTaskLanePrompt({
-      customPrompt: wholePrompt, incremental: true, toolSignatureUnchanged: true, hasActiveClientTools: false, tools: [], perTurnSystemNotice: notice,
-    });
-    assert.equal(noTools.customPrompt, null);
-  });
-
-  it("drops the superseded runtime notices from a cold replay and keeps the current ones", async () => {
-    // ZCode appends a `role: "system"` notice on nearly every turn. Over a long session they pile up
-    // and contradict each other: every earlier token budget and every earlier working directory is
-    // still there. A cold replay must state each of those facts once, as of now.
-    const { parseAnthropicMessagesRequest, splitSupersededSystemNotices } = await import("../src/protocols/anthropic.js");
-    const budget = (n: number) => `<total_tokens>${n} tokens left</total_tokens>`;
-    const envUpdate = (dir: string, was: string) => `# Environment update\n - Primary working directory: ${dir} (was ${was})`;
-    const todoReminder = "The TodoWrite tool hasn't been used recently. If you're working on tasks that would benefit from tracking progress, consider using the TodoWrite tool to track progress.";
-    const u = (content: string) => ({ role: "user", content });
-    const a = (content: string) => ({ role: "assistant", content });
-    const s = (content: string) => ({ role: "system", content });
-    const planChanged = "The user switched to a new plan: only answer questions, do not modify files.";
-    const messages = [
-      u("start"),
-      s(budget(14_900_000)),
-      a("working"),
-      s(envUpdate("/repo/sub", "/repo")),
-      u("continue"),
-      s(budget(14_800_000)),
-      s(todoReminder),
-      a("done with step 1"),
-      s(planChanged),
-      u("next"),
-      s(envUpdate("/repo/sub/deep", "/repo/sub")),
-      s(budget(14_700_000)),
-      a("done"),
-      // The current turn's notices sit after the last user/assistant message.
-      u("final question"),
-      s(budget(14_600_000)),
-      s(todoReminder),
-    ];
-
-    const turn = parseAnthropicMessagesRequest({ model: "quick-opus55", max_tokens: 100, messages }, {}, undefined);
-    const parts = (turn.systemPrompt ?? "").split("\n\n");
-    assert.deepEqual(parts, [
-      planChanged,
-      envUpdate("/repo/sub/deep", "/repo/sub"),
-      budget(14_600_000),
-      // The earlier copy of the reminder is a verbatim repeat; only this turn's copy is kept.
-      todoReminder,
-    ], "one statement per volatile fact, plus the notices that are not volatile at all, in their original order");
-    // The instruction to change plan is not a volatile fact: it stays in force until further notice.
-    assert.ok(parts.includes(planChanged));
-    // Exactly one token budget and one working directory survive.
-    assert.equal(parts.filter((p) => p.startsWith("<total_tokens>")).length, 1);
-    assert.equal(parts.filter((p) => p.startsWith("# Environment update")).length, 1);
-    // The current turn's own notices are reported untouched.
-    assert.equal(turn.systemPromptPerTurn, [budget(14_600_000), todoReminder].join("\n\n"));
-
-    // ZCode appends the token budget to the end of some notices instead of sending it on its own,
-    // and the to-do reminder carries that turn's to-do list after its fixed first line. Both are
-    // matched by what the notice is, not by its full text, so the older ones are still superseded.
-    const withSnapshots = parseAnthropicMessagesRequest(
-      {
-        model: "quick-opus55",
-        max_tokens: 100,
-        messages: [
-          u("start"),
-          s(`# Environment update\n - Primary working directory: /repo/a (was /repo)\n\n<total_tokens>14000000 tokens left</total_tokens>`),
-          s(`${todoReminder}\n\nHere are the existing contents of your todo list:\n\n1. [in_progress] first task`),
-          a("step"),
-          s(`${todoReminder}\n\nHere are the existing contents of your todo list:\n\n1. [completed] first task\n2. [in_progress] second task`),
-          u("go on"),
-          s(`# Environment update\n - Primary working directory: /repo/b (was /repo/a)\n\n<total_tokens>13900000 tokens left`),
-        ],
-      },
-      {},
-      undefined,
-    );
-    const snapshotParts = (withSnapshots.systemPrompt ?? "").split("\n\n");
-    assert.equal(snapshotParts.filter((p) => p.startsWith("The TodoWrite tool")).length, 1, "only the newest to-do snapshot");
-    assert.ok(snapshotParts.some((p) => p.includes("2. [in_progress] second task")), "and it is the newest one");
-    assert.ok(!snapshotParts.some((p) => p.includes("/repo/a (was /repo)")), "the older working directory is gone");
-    assert.equal(withSnapshots.systemPromptPerTurn, `# Environment update\n - Primary working directory: /repo/b (was /repo/a)\n\n<total_tokens>13900000 tokens left`);
-
-    // The leading `# Environment` block is the client's stable instructions, never a superseded notice.
-    const withLeading = parseAnthropicMessagesRequest(
-      {
-        model: "quick-opus55",
-        max_tokens: 100,
-        messages: [s("# Environment\n - Primary working directory: /repo"), ...messages.slice(0, 4)],
-      },
-      {},
-      undefined,
-    );
-    assert.equal(withLeading.systemPromptStable, "# Environment\n - Primary working directory: /repo");
-    assert.ok((withLeading.systemPrompt ?? "").startsWith("# Environment\n - Primary working directory: /repo\n\n"));
-
-    // The pure helper: an unrecognised notice is never superseded, and the newest of a family wins
-    // even when the newest one belongs to the current turn.
-    const { kept, superseded } = splitSupersededSystemNotices([
-      { text: budget(3), index: 1, isPerTurn: false },
-      { text: "anything else at all", index: 2, isPerTurn: false },
-      { text: envUpdate("/b", "/a"), index: 3, isPerTurn: false },
-      { text: budget(2), index: 5, isPerTurn: true },
-      { text: envUpdate("/c", "/b"), index: 6, isPerTurn: true },
-    ]);
-    assert.deepEqual(superseded.map((n) => n.index), [1, 3]);
-    assert.deepEqual(kept.map((n) => n.index), [2, 5, 6]);
-
-    // Identical text repeated in earlier turns: only the last copy is kept.
-    const repeated = splitSupersededSystemNotices([
-      { text: "same reminder", index: 1, isPerTurn: false },
-      { text: "same reminder", index: 4, isPerTurn: false },
-      { text: "same reminder", index: 9, isPerTurn: false },
-    ]);
-    assert.deepEqual(repeated.superseded.map((n) => n.index), [1, 4]);
-    assert.deepEqual(repeated.kept.map((n) => n.index), [9]);
-
-    // Nothing is dropped when every notice is distinct and none belongs to a volatile family.
-    const allDistinct = splitSupersededSystemNotices([
-      { text: "notice A", index: 1, isPerTurn: false },
-      { text: "notice B", index: 2, isPerTurn: false },
-    ]);
-    assert.equal(allDistinct.superseded.length, 0);
-
-    // Background-event notices from earlier turns are history: the model already reacted to them, so a
-    // cold replay drops them, while the one arriving on the current turn is kept.
-    const events = splitSupersededSystemNotices([
-      { text: "[SYSTEM NOTIFICATION - NOT USER INPUT]\nagent A finished", index: 1, isPerTurn: false, round: 0 },
-      { text: "<task-notification>\n<task-id>b</task-id>\n</task-notification>", index: 2, isPerTurn: false, round: 1 },
-      { text: "[SYSTEM NOTIFICATION - NOT USER INPUT]\nagent C finished", index: 7, isPerTurn: true, round: 5 },
-    ]);
-    assert.deepEqual(events.superseded.map((n) => n.index), [1, 2]);
-    assert.deepEqual(events.kept.map((n) => n.index), [7]);
-
-    // Without a round (raw-text callers) nothing is dropped for its age, and a standing instruction
-    // from an earlier round is kept even next to a newer round of event notices.
-    const noRound = splitSupersededSystemNotices([
-      { text: "<task-notification>\n<task-id>x</task-id>\n</task-notification>", index: 1, isPerTurn: false },
-      { text: "[SYSTEM NOTIFICATION - NOT USER INPUT]\nagent D finished", index: 2, isPerTurn: false },
-    ]);
-    assert.equal(noRound.superseded.length, 0);
-    const standing = splitSupersededSystemNotices([
-      { text: "The user switched to a new plan: only answer questions.", index: 1, isPerTurn: false, round: 0 },
-      { text: "<task-notification>\n<task-id>y</task-id>\n</task-notification>", index: 5, isPerTurn: true, round: 4 },
-    ]);
-    assert.deepEqual(standing.kept.map((n) => n.index), [1, 5]);
-  });
-
   it("keeps TASK_LANE_ANCHOR_PROMPT high-trust tool-bridge friendly and pins <caller_context> schemas in the final chunk across multi-chunk cold replays", async () => {
     assert.ok(!/do not call any tools/i.test(TASK_LANE_ANCHOR_PROMPT), "anchor prompt_override must never prohibit tools");
     assert.ok(TASK_LANE_ANCHOR_PROMPT.includes("<tool_call>"), "anchor prompt_override must authorize <tool_call> output");
@@ -1197,162 +789,320 @@ describe("task lane thread derivation", () => {
     );
   });
 
-  it("accepts the priorPrefixHash of a reply whose prose was split around the tool calls by the stream", async () => {
-    // Upstream emits `prose <tool_call>…</tool_call> tail`. The gateway streams that as text, tool_use,
-    // text — two separate text blocks. The client sends those blocks back verbatim, and the Anthropic
-    // parser joins a message's text blocks with "\n", so turn N+1's `priorPrefixHash` is hashed over
-    // `prose + "\n" + tail` while the generated text was `prose + tail`.
-    const { runTurnStream } = await import("../src/core/turn-stream-runner.js");
-    const { UsageTracker } = await import("../src/services/usage-tracker.js");
-    const { StreamingUiTagSanitizer } = await import("../src/core/ui-tag-sanitizer.js");
-    const { encodeCloudInputFrame, decodeCloudOutputFrame, encodeEventStream } = await import("../src/aws-quick/event-stream-cbor.js");
-    const { WarmSessionPool } = await import("../src/core/warm-session-pool.js");
-    const { parseAnthropicMessagesRequest } = await import("../src/protocols/anthropic.js");
-    const { EventEmitter } = await import("node:events");
-
-    const tools = [{ name: "Bash", description: "run", input_schema: { type: "object", properties: { command: { type: "string" } } } }];
-    const userTurn = { role: "user", content: "run pwd" };
-    const turnN = parseAnthropicMessagesRequest({ model: "quick-opus55", max_tokens: 100, messages: [userTurn], tools }, {}, undefined);
-
-    const encodeMockServerOut = (ev: Record<string, unknown>) => {
-      const b64 = Buffer.from(JSON.stringify(ev), "utf8").toString("base64");
-      return encodeEventStream(
-        { ":event-type": "rawOutputEvent", ":content-type": "application/json", ":message-type": "event" },
-        Buffer.from(JSON.stringify({ payload: b64 }), "utf8"),
-      );
-    };
-    const makeMockWs = (emitPayloads: Array<Record<string, unknown>>) => {
-      const ws = new EventEmitter() as unknown as import("ws").WebSocket & {
-        readyState: number;
-        send: (data: Buffer) => void;
-        close: () => void;
-        terminate: () => void;
-        ping: () => void;
-      };
-      ws.readyState = 1;
-      ws.ping = () => { };
-      ws.close = () => { ws.readyState = 3; };
-      ws.terminate = () => { ws.readyState = 3; };
-      let sent = 0;
-      ws.send = () => {
-        sent += 1;
-        if (sent === 1) {
-          setImmediate(() => ws.emit("message", encodeMockServerOut({ type: "session_established", payload: {} })));
-        } else if (sent === 2) {
-          setImmediate(() => {
-            for (const p of emitPayloads) ws.emit("message", encodeMockServerOut(p));
-          });
-        }
-      };
-      return ws;
-    };
-
-    const ws = makeMockWs([
-      { type: "text_delta", payload: { delta: "I will check.\n\n<tool_call>{\"name\":\"Bash\",\"arguments\":{\"command\":\"pwd\"}}</tool_call>\n\nNow wait for the result." } },
-      { type: "turn_usage", payload: { input_tokens: 10, output_tokens: 12 } },
-      { type: "message_complete", thread_id: "thr-split", payload: {} },
-    ]);
-    const collected: string[] = [];
-    const order: string[] = [];
-    let toolCallId = "";
-    let nextHashes: string[] = [];
-    for await (const ev of runTurnStream({
-      ws,
-      isReusedOpenWs: false,
-      encodeFrame: encodeCloudInputFrame,
-      decodeFrame: decodeCloudOutputFrame,
-      isWeb: false,
-      surfaceType: "DESKTOP",
-      appVersion: "1.0.0",
-      surfaceName: "desktop",
-      outpostId: "op-1",
-      turn: turnN,
-      apiKey: "oauth:test",
-      slotId: "slot-split",
-      execMode: "cloud",
-      selection: { model: "quick-opus55", agentMode: "smart", thinkingEffort: "off" },
-      chunks: ["run pwd"],
-      effectiveCustomPrompt: null,
-      attachments: [],
-      toolFilter: new StreamingToolCallFilter(new Set(["Bash"]), undefined, { allDeclaredToolNames: new Set(["Bash"]) }),
-      uiTagSanitizer: new StreamingUiTagSanitizer(),
-      threadId: "thr-split",
-      effectiveRootThreadId: "thr-split",
-      isIncognito: false,
-      isWarmIncremental: false,
-      isInternalHelperCall: false,
-      webSearchEnabled: false,
-      showRoutedModelInThinking: "true",
-      runIdleTimeoutMs: 10_000,
-      runMaxTimeoutMs: 10_000,
-      usageTracker: new UsageTracker(),
-      warmPool: new WarmSessionPool({ maxWarmSessions: 2, warmSessionTtlMs: 60_000 }),
-      allowTaskStreamScope: true,
-      onTurnCompleted: (hashes) => { nextHashes = hashes; },
-    })) {
-      if (ev.type === "text") { collected.push(ev.text); order.push("text"); }
-      else if (ev.type === "tool_call_start") { order.push("tool"); toolCallId = ev.id; }
-    }
-    assert.deepEqual(order, ["text", "tool", "text"], `prose must stream as text, tool_use, text (got ${order.join(",")})`);
-    assert.equal(collected.join(""), "I will check.\n\n\n\nNow wait for the result.");
-
-    // What the client sends back: the two text blocks as they arrived, followed by tool_use.
-    const turnN1 = parseAnthropicMessagesRequest({
-      model: "quick-opus55",
-      max_tokens: 100,
-      messages: [
-        userTurn,
-        {
-          role: "assistant",
-          content: [
-            { type: "text", text: collected[0]! },
-            { type: "text", text: collected[1]! },
-            { type: "tool_use", id: toolCallId, name: "Bash", input: { command: "pwd" } },
-          ],
-        },
-        { role: "user", content: [{ type: "tool_result", tool_use_id: toolCallId, content: "/repo" }] },
-      ],
-      tools,
-    }, {}, undefined);
-    assert.ok(nextHashes.length >= 3, `expected plain, empty-text and joined candidates, got ${nextHashes.length}`);
-    assert.ok(
-      nextHashes.includes(turnN1.priorPrefixHash!),
-      "turn N+1 must be able to reuse the thread: its priorPrefixHash must be among the recorded candidates",
-    );
+  it("selectExpiredOrphanAnchorRunIds handles backing store/sessions rows (epoch seconds + deleted_at skip)", () => {
+    const nowMs = Date.UTC(2026, 11, 5, 10, 0, 0);
+    const oldSec = (nowMs - 45 * 60_000) / 1000;
+    const freshSec = (nowMs - 5 * 60_000) / 1000;
+    const rows = [
+      // Eligible: gateway anchor, idle 45m, untracked, not deleted
+      { id: `scheduled-${ANCHOR}--aaaa1111aaaa1111`, session_type: "task", updated_at: oldSec, deleted_at: null },
+      // Skip: already soft-deleted
+      { id: `scheduled-${ANCHOR}--bbbb2222bbbb2222`, session_type: "task", updated_at: oldSec, deleted_at: oldSec + 10 },
+      // Skip: tracked active hot thread
+      { id: `scheduled-${ANCHOR}--cccc3333cccc3333`, session_type: "task", updated_at: oldSec, deleted_at: null },
+      // Skip: newer than 30m idle fence
+      { id: `scheduled-${ANCHOR}--dddd4444dddd4444`, session_type: "task", updated_at: freshSec, deleted_at: null },
+      // Skip: dead/other anchor (periodic sweeper strictly touches ONLY this gateway anchor)
+      { id: "scheduled-task-dead9999--eeee5555", session_type: "task", updated_at: oldSec, deleted_at: null },
+      // Skip: AWS built-in system agents & home
+      { id: "scheduled-feed-agent--1234abcd", session_type: "task", updated_at: oldSec, deleted_at: null },
+      { id: "scheduled-profile-synthesis-agent--5678ef01", session_type: "task", updated_at: oldSec, deleted_at: null },
+      { id: "home", session_type: "main", updated_at: oldSec, deleted_at: null },
+    ];
+    const picked = selectExpiredOrphanAnchorRunIds(rows, ANCHOR, {
+      minAgeMs: 30 * 60_000,
+      now: nowMs,
+      isTracked: (tid) => tid === `scheduled-${ANCHOR}--cccc3333cccc3333`,
+    });
+    assert.deepEqual(picked, [`scheduled-${ANCHOR}--aaaa1111aaaa1111`]);
   });
 
-  it("keeps the prefix hash chain stable when the client sends the same tools in a different order", async () => {
-    const { parseAnthropicMessagesRequest } = await import("../src/protocols/anthropic.js");
-    const { buildToolNamesSignature } = await import("../src/utils/hash.js");
-
-    const schema = { type: "object", properties: { arg: { type: "string" } } };
-    const toolsA = [
-      { name: "Bash", description: "run", input_schema: schema },
-      { name: "Read", description: "read", input_schema: schema },
-      { name: "Edit", description: "edit", input_schema: schema },
+  it("selectStoreSessionTaskIdsForManualClear clears gateway + dead-anchor orphans while preserving user tasks and AWS built-ins", () => {
+    const aliveUserTask = "task-user1234";
+    const rows = [
+      // Class A: gateway anchor thread (always included)
+      { id: `scheduled-${ANCHOR}--1111222233334444`, session_type: "task", deleted_at: null },
+      // Class B: dead-anchor orphan (parent task deleted earlier -> not in aliveScheduledAgentIds)
+      { id: "scheduled-task-dead0001--6a049516", session_type: "task", deleted_at: null },
+      // Exempt: already soft-deleted
+      { id: "scheduled-task-dead0001--deleted9", session_type: "task", deleted_at: 1796454172.0 },
+      // Exempt: still-alive user-owned scheduled task
+      { id: `scheduled-${aliveUserTask}--aabbccdd`, session_type: "task", deleted_at: null },
+      // Exempt: AWS built-in system agents
+      { id: "scheduled-profile-synthesis-agent--b753fc45", session_type: "task", deleted_at: null },
+      { id: "scheduled-profile-synthesis-agent", session_type: "task", deleted_at: null },
+      { id: "scheduled-feed-agent--545dc19f", session_type: "task", deleted_at: null },
+      // Exempt: home and blank main conversations (handled by session_list)
+      { id: "home", session_type: "main", deleted_at: null },
+      { id: "d21a4849-6323-45de-b781-ac4348e583c0", session_type: "main", deleted_at: null },
     ];
-    const toolsB = [...toolsA].reverse();
-    const messages = [
-      { role: "user", content: "look at the repo" },
-      { role: "assistant", content: "Sure, looking now." },
-      { role: "user", content: "and summarize it" },
+
+    const withAliveSet = selectStoreSessionTaskIdsForManualClear(rows, {
+      gatewayAnchorIds: [ANCHOR],
+      aliveScheduledAgentIds: new Set([ANCHOR, aliveUserTask]),
+    });
+    assert.deepEqual(withAliveSet, [
+      `scheduled-${ANCHOR}--1111222233334444`,
+      "scheduled-task-dead0001--6a049516",
+    ]);
+
+    // Safety fence: if listScheduledAgents failed (aliveScheduledAgentIds omitted), ONLY Class A is deleted
+    const withoutAliveSet = selectStoreSessionTaskIdsForManualClear(rows, {
+      gatewayAnchorIds: [ANCHOR],
+    });
+    assert.deepEqual(withoutAliveSet, [`scheduled-${ANCHOR}--1111222233334444`]);
+
+    // Even when no gateway anchor exists yet, confirmed alive set still cleans dead-anchor orphans safely
+    const noGatewayAnchor = selectStoreSessionTaskIdsForManualClear(rows, {
+      gatewayAnchorIds: [],
+      aliveScheduledAgentIds: new Set([aliveUserTask]),
+    });
+    assert.deepEqual(noGatewayAnchor, [
+      `scheduled-${ANCHOR}--1111222233334444`,
+      "scheduled-task-dead0001--6a049516",
+    ]);
+  });
+
+  it("prompt polish: removes /workspace leak, separates workspace vs business API framing, disambiguates tools+json, and hides incremental OOB filename", () => {
+    const wsTools = [
+      { name: "Bash", description: "Run shell", inputSchema: { type: "object", properties: { command: { type: "string" } }, required: ["command"] } },
+      { name: "Read", description: "Read file", inputSchema: { type: "object", properties: { file_path: { type: "string" } }, required: ["file_path"] } },
+    ];
+    const bizTools = [
+      { name: "get_order_status", description: "Lookup order", inputSchema: { type: "object", properties: { order_id: { type: "string" } }, required: ["order_id"] } },
     ];
 
-    const a = parseAnthropicMessagesRequest({ model: "quick-opus55", max_tokens: 100, messages, tools: toolsA }, {}, undefined);
-    const b = parseAnthropicMessagesRequest({ model: "quick-opus55", max_tokens: 100, messages, tools: toolsB }, {}, undefined);
+    assert.equal(hasLocalWorkspaceTools(wsTools), true);
+    assert.equal(hasLocalWorkspaceTools(bizTools), false);
 
-    assert.ok(a.priorPrefixHash, "a two-turn conversation must carry a priorPrefixHash");
-    assert.equal(b.priorPrefixHash, a.priorPrefixHash, "tool order must not change the hash the parked thread is looked up by");
-    assert.equal(b.currentInputPrefixHash, a.currentInputPrefixHash, "tool order must not change the hash registered for the next turn");
+    const wsBridge = buildToolBridgePrompt(wsTools, "auto", { preferLocalToolsStrictly: false });
+    assert.ok(!wsBridge.includes("/workspace"), "must not leak internal AWS /workspace path");
+    assert.ok(!wsBridge.includes("Local scope note:"), "non-fast models must not carry redundant fastPriorityLine");
+    assert.ok(wsBridge.includes("inspect them with the matching `<tool_call>` tools first"), "workspace auto mode must include proactive lookup nudge");
 
-    const withoutEdit = parseAnthropicMessagesRequest(
-      { model: "quick-opus55", max_tokens: 100, messages, tools: toolsA.filter((t) => t.name !== "Edit") },
-      {},
-      undefined,
+    const bizBridge = buildToolBridgePrompt(bizTools, "auto", { preferLocalToolsStrictly: true });
+    assert.ok(!bizBridge.includes("/workspace"));
+    assert.ok(!bizBridge.includes("Local scope note:"), "business API tools must never trigger repository/local scope note");
+    assert.ok(!bizBridge.includes("Repository files"), "business API tools must not mention repository files");
+    assert.ok(bizBridge.includes("external workflow script"), "business API tools must use neutral external workflow framing");
+
+    // tools + response_format coexistence disambiguation
+    const pipeOut = defaultPromptPipeline.run({
+      rawSystemPrompt: "You are a support assistant.",
+      structuredOutputPrompt: "## Structured JSON Output Requirement\nOutput a single valid JSON object.",
+      toolBridgePrompt: bizBridge,
+      sanitizeMode: "whitelist",
+      hasActiveClientTools: true,
+    });
+    assert.ok(
+      pipeOut.customPrompt?.includes("Tool coexistence rule:"),
+      "PromptPipeline must disambiguate tools + structured JSON output coexistence",
     );
-    assert.notEqual(withoutEdit.priorPrefixHash, a.priorPrefixHash, "a genuinely different tool set must still isolate the thread");
 
-    assert.equal(buildToolNamesSignature(toolsA), buildToolNamesSignature(toolsB));
-    assert.equal(buildToolNamesSignature(toolsA), "Bash,Edit,Read");
+    // Incremental OOB must hide temp filename when client tools are active
+    const incOob = buildOutOfBandContextPrompt("x".repeat(70_000), "conversation_context_abcd1234.txt", 3500, true, undefined, true);
+    assert.ok(!incOob.includes("conversation_context_abcd1234.txt"), "incremental OOB with tools must not expose temp filename");
+    assert.ok(incOob.includes("not a file on the user's local machine"));
+
+    // Warm task tool index reminder must stay context-accurate and bounded
+    const warmReminder = buildWarmTaskToolIndexReminder(wsTools);
+    assert.ok(!warmReminder.includes("from the schema list above"), "warm reminder must not reference non-existent schema list above");
+    assert.ok(warmReminder.includes("Bash") && warmReminder.includes("Read"));
+    const manyTools = Array.from({ length: 180 }, (_, i) => ({
+      name: `custom_mcp_tool_operation_number_${i}`,
+      inputSchema: { type: "object" },
+    }));
+    const bounded = buildWarmTaskToolIndexReminder(manyTools);
+    assert.ok(bounded.length <= 1550 && bounded.includes("more)"), `expected bounded warm reminder, got len=${bounded.length}`);
+  });
+
+  it("TaskLaneRegistry triggers periodic tool-spec refresh every N turns and immediate refresh after drift", () => {
+    const reg = new TaskLaneRegistry();
+    const base = {
+      anchorAgentId: ANCHOR,
+      conversationKey: "hdr_drift_test",
+      scope: "s1",
+      systemPromptHash: "sys1234",
+      toolSignature: "Bash,Read",
+      incognito: false,
+      toolSpecEvery: 3,
+    };
+
+    // Turn 1 (cold): needs full spec
+    const p1 = reg.plan({ ...base, priorAssistantTurns: 0 });
+    assert.equal(p1.incremental, false);
+    assert.equal(p1.needsToolSpecRefresh, true);
+    reg.markCompleted(p1.key, p1.threadId, 0, ["h1"], p1.generation, base.toolSignature, undefined, p1.accountGeneration, {
+      sentFullToolSpec: true,
+      drifted: false,
+    });
+    reg.releaseInflight(p1.key, p1.threadId);
+
+    // Turn 2 (warm, 1 turn since spec): compact reminder only
+    const p2 = reg.plan({ ...base, priorAssistantTurns: 1, priorPrefixHash: "h1" });
+    assert.equal(p2.incremental, true);
+    assert.equal(p2.needsToolSpecRefresh, false);
+    reg.markCompleted(p2.key, p2.threadId, 1, ["h2"], p2.generation, base.toolSignature, undefined, p2.accountGeneration, {
+      sentFullToolSpec: false,
+      drifted: false,
+    });
+    reg.releaseInflight(p2.key, p2.threadId);
+
+    // Turn 3 (warm, 2 turns since spec): compact reminder, mark drifted=true on completion
+    const p3 = reg.plan({ ...base, priorAssistantTurns: 2, priorPrefixHash: "h2" });
+    assert.equal(p3.incremental, true);
+    assert.equal(p3.needsToolSpecRefresh, false);
+    reg.markCompleted(p3.key, p3.threadId, 2, ["h3"], p3.generation, base.toolSignature, undefined, p3.accountGeneration, {
+      sentFullToolSpec: false,
+      drifted: true,
+    });
+    reg.releaseInflight(p3.key, p3.threadId);
+
+    // Turn 4 (warm): drifted=true forces full spec refresh even before periodic cadence!
+    const p4 = reg.plan({ ...base, priorAssistantTurns: 3, priorPrefixHash: "h3" });
+    assert.equal(p4.incremental, true);
+    assert.equal(p4.needsToolSpecRefresh, true);
+    reg.markCompleted(p4.key, p4.threadId, 3, ["h4"], p4.generation, base.toolSignature, undefined, p4.accountGeneration, {
+      sentFullToolSpec: true,
+      drifted: false,
+    });
+    reg.releaseInflight(p4.key, p4.threadId);
+
+    // Turns 5, 6: compact; Turn 7 (3 turns since Turn 4 spec): periodic refresh fires!
+    const p5 = reg.plan({ ...base, priorAssistantTurns: 4, priorPrefixHash: "h4" });
+    assert.equal(p5.needsToolSpecRefresh, false);
+    reg.markCompleted(p5.key, p5.threadId, 4, ["h5"], p5.generation, base.toolSignature, undefined, p5.accountGeneration, { sentFullToolSpec: false });
+    reg.releaseInflight(p5.key, p5.threadId);
+
+    const p6 = reg.plan({ ...base, priorAssistantTurns: 5, priorPrefixHash: "h5" });
+    assert.equal(p6.needsToolSpecRefresh, false);
+    reg.markCompleted(p6.key, p6.threadId, 5, ["h6"], p6.generation, base.toolSignature, undefined, p6.accountGeneration, { sentFullToolSpec: false });
+    reg.releaseInflight(p6.key, p6.threadId);
+
+    const p7 = reg.plan({ ...base, priorAssistantTurns: 6, priorPrefixHash: "h6" });
+    assert.equal(p7.incremental, true);
+    assert.equal(p7.needsToolSpecRefresh, true, "periodic refresh must fire when turnsSinceToolSpec >= toolSpecEvery");
+    reg.releaseInflight(p7.key, p7.threadId);
+  });
+
+  it("warm reminder includes local-machine scope for workspace tools only, and /v1/admin/prompts + /v1/admin/settings persist & render live overrides", async () => {
+    const wsTools = [
+      { name: "Bash", description: "Run shell", inputSchema: { type: "object", properties: { command: { type: "string" } } } },
+      { name: "Read", description: "Read file", inputSchema: { type: "object", properties: { file_path: { type: "string" } } } },
+    ];
+    const bizTools = [
+      { name: "get_order_status", description: "Lookup order", inputSchema: { type: "object", properties: { order_id: { type: "string" } } } },
+    ];
+
+    const warmWs = buildWarmTaskToolIndexReminder(wsTools);
+    assert.ok(warmWs.includes("Project files, folders, and commands live on the user's local machine"), "workspace warm reminder must anchor local-machine scope");
+    const warmBiz = buildWarmTaskToolIndexReminder(bizTools);
+    assert.ok(!warmBiz.includes("Project files, folders, and commands"), "business warm reminder must stay domain-neutral");
+
+    // Verify proactiveWorkspaceTools & extraNote flags in buildToolBridgePrompt
+    const noProactive = buildToolBridgePrompt(wsTools, "auto", { proactiveWorkspaceTools: false, extraNote: "Prefer concise Chinese." });
+    assert.ok(!noProactive.includes("inspect them with the matching `<tool_call>` tools first"));
+    assert.ok(noProactive.includes("Prefer concise Chinese."));
+
+    // End-to-end HTTP test for GET /v1/admin/prompts + POST /v1/admin/settings persistence
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "q2a-prompts-ui-"));
+    const adminPass = "PromptUiTestPass_2026!";
+    const gw = createGatewayServer({
+      config: loadConfigFromEnv({
+        HOST: "127.0.0.1",
+        PORT: "0",
+        DATA_DIR: tmpDir,
+        GATEWAY_TOKEN: "sk-prompt-ui-test-1234567890",
+        ADMIN_PASSWORD: adminPass,
+      }),
+    });
+    await new Promise<void>((r) => gw.server.listen(0, "127.0.0.1", r));
+    const port = (gw.server.address() as net.AddressInfo).port;
+    const base = `http://127.0.0.1:${port}`;
+    try {
+      const loginRes = await fetch(`${base}/v1/admin/login`, {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-console-csrf": "1" },
+        body: JSON.stringify({ password: adminPass }),
+      });
+      const { token } = (await loginRes.json()) as { token: string };
+      const headers = { "content-type": "application/json", authorization: `Bearer ${token}`, "x-console-csrf": "1" };
+
+      // 1) Update all 4 new prompt strategy settings
+      const saveRes = await fetch(`${base}/v1/admin/settings`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({
+          taskLaneAnchorPrompt: "Custom anchor prompt with <tool_call> support. Reply OK on schedule.",
+          taskLaneToolSpecEvery: 4,
+          proactiveWorkspaceTools: false,
+          toolBridgeExtraNote: "Prefer short final replies.",
+        }),
+      });
+      assert.equal(saveRes.status, 200);
+      const saved = (await saveRes.json()) as { settings: Record<string, unknown> };
+      assert.equal(saved.settings.taskLaneToolSpecEvery, 4);
+      assert.equal(saved.settings.proactiveWorkspaceTools, false);
+      assert.equal(saved.settings.toolBridgeExtraNote, "Prefer short final replies.");
+      assert.equal(
+        saved.settings.taskLaneAnchorPromptBaseHash,
+        saved.settings.defaultTaskLaneAnchorPromptHash,
+        "saving a custom anchor prompt must record the current built-in default hash",
+      );
+
+      // 1b) Simulate older version BaseHash mismatch -> acknowledgePromptUpdate dismisses notice without touching custom text
+      const staleRes = await fetch(`${base}/v1/admin/settings`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({
+          customAgentPrompt: "My bespoke agent instruction.",
+          customAgentPromptBaseHash: "deadbeef",
+        }),
+      });
+      const staleJson = (await staleRes.json()) as { settings: Record<string, unknown> };
+      assert.equal(staleJson.settings.customAgentPromptBaseHash, "deadbeef");
+      assert.notEqual(staleJson.settings.customAgentPromptBaseHash, staleJson.settings.defaultCustomAgentPromptHash);
+
+      const ackRes = await fetch(`${base}/v1/admin/settings`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ acknowledgePromptUpdate: "agent" }),
+      });
+      const ackJson = (await ackRes.json()) as { settings: Record<string, unknown> };
+      assert.equal(ackJson.settings.customAgentPrompt, "My bespoke agent instruction.");
+      assert.equal(
+        ackJson.settings.customAgentPromptBaseHash,
+        ackJson.settings.defaultCustomAgentPromptHash,
+        "acknowledging update must align BaseHash with current default while keeping custom text",
+      );
+
+      // Clearing custom prompt clears its BaseHash cleanly
+      const clearRes = await fetch(`${base}/v1/admin/settings`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ customAgentPrompt: "" }),
+      });
+      const clearJson = (await clearRes.json()) as { settings: Record<string, unknown> };
+      assert.equal(clearJson.settings.customAgentPrompt, undefined);
+      assert.equal(clearJson.settings.customAgentPromptBaseHash, undefined);
+
+      // 2) Inspect GET /v1/admin/prompts reflects live custom values & renders live tool bridge
+      const inspRes = await fetch(`${base}/v1/admin/prompts`, { headers });
+      assert.equal(inspRes.status, 200);
+      const insp = (await inspRes.json()) as { ok: boolean; items: Array<{ id: string; customized?: boolean; text: string; bytes: number }> };
+      assert.equal(insp.ok, true);
+      assert.ok(insp.items.length >= 9);
+      const anchorItem = insp.items.find((i) => i.id === "task_anchor");
+      assert.equal(anchorItem?.customized, true);
+      assert.ok(anchorItem?.text.includes("Custom anchor prompt"));
+      const wsBridgeItem = insp.items.find((i) => i.id === "tool_bridge_workspace");
+      assert.ok(wsBridgeItem?.text.includes("Prefer short final replies."), "live inspector must reflect extraNote");
+      assert.ok(!wsBridgeItem?.text.includes("inspect them with the matching `<tool_call>` tools first"), "live inspector must reflect proactiveWorkspaceTools=false");
+      const warmItem = insp.items.find((i) => i.id === "warm_task_reminder");
+      assert.ok(warmItem?.text.includes("Project files, folders, and commands live on the user's local machine"));
+    } finally {
+      await gw.close();
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
   });
 });

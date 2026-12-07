@@ -115,7 +115,11 @@ export class ClientGatewayKeyManager {
   /** Notable startup reconciliation events (pruned / suppressed env keys) for the caller to log. */
   readonly startupEvents: Array<{ event: string; id: string; name: string }> = [];
 
-  constructor(config: Pick<GatewayConfig, "gatewayTokens" | "envFilePath" | "dataDir">) {
+  constructor(
+    config: Pick<GatewayConfig, "gatewayTokens" | "envFilePath" | "dataDir">,
+    opts?: { getTaskLaneEnabled?: () => boolean },
+  ) {
+    this.getTaskLaneEnabled = opts?.getTaskLaneEnabled;
     const dir = config.dataDir ?? (config.envFilePath ? path.dirname(config.envFilePath) : undefined);
     if (dir) {
       this.stateFilePath = path.join(dir, "gateway-keys.json");
@@ -167,7 +171,9 @@ export class ClientGatewayKeyManager {
             const token = typeof rec.token === "string" ? rec.token.trim() : "";
             if (!token) continue;
             const allowedList = Array.isArray(rec.allowedModels)
-              ? rec.allowedModels.filter((x): x is string => typeof x === "string").map((m) => normalizeBaseModelId(m))
+              ? rec.allowedModels
+                  .filter((x): x is string => typeof x === "string")
+                  .map((m) => normalizeBaseModelId(m, this.laneOpts()))
               : [];
             const st = rec.stats && typeof rec.stats === "object" ? (rec.stats as Record<string, unknown>) : {};
             // Files written before `source` existed: a key whose token is currently in `.env` is env-managed, the rest are console keys.
@@ -409,6 +415,16 @@ export class ClientGatewayKeyManager {
     throw new GatewayError("Invalid or missing gateway API key.", 401, "authentication_error");
   }
 
+  private getTaskLaneEnabled?: () => boolean;
+
+  setTaskLaneEnabledResolver(fn: () => boolean): void {
+    this.getTaskLaneEnabled = fn;
+  }
+
+  private laneOpts(): { taskLaneEnabled: boolean } | undefined {
+    return this.getTaskLaneEnabled ? { taskLaneEnabled: this.getTaskLaneEnabled() } : undefined;
+  }
+
   filterModelsForClient<T extends { id: string }>(
     auth: AuthenticatedClientIdentity,
     models: readonly T[]
@@ -416,7 +432,8 @@ export class ClientGatewayKeyManager {
     if (auth.kind !== "gateway_key" || auth.allowAllModels) {
       return [...models];
     }
-    return models.filter((m) => auth.allowedModels.has(normalizeBaseModelId(m.id)));
+    const opts = this.laneOpts();
+    return models.filter((m) => auth.allowedModels.has(normalizeBaseModelId(m.id, opts)));
   }
 
   assertModelPermitted(
@@ -425,7 +442,8 @@ export class ClientGatewayKeyManager {
     rawBody?: Record<string, unknown>,
   ): void {
     if (auth.kind !== "gateway_key" || auth.allowAllModels) return;
-    const norm = normalizeBaseModelId(requestedModel);
+    const opts = this.laneOpts();
+    const norm = normalizeBaseModelId(requestedModel, opts);
     if (!auth.allowedModels.has(norm)) {
       throw new GatewayError(
         `Gateway key '${auth.keyName}' is not authorized to access model '${norm}'.`,
@@ -434,9 +452,9 @@ export class ClientGatewayKeyManager {
         "model"
       );
     }
-    if (resolveKnownModelId(requestedModel)) {
+    if (resolveKnownModelId(requestedModel, opts)) {
       try {
-        const { selection } = resolveModelSelection(requestedModel, rawBody ?? {});
+        const { selection } = resolveModelSelection(requestedModel, rawBody ?? {}, undefined, opts);
         const effectiveId = resolveEffectiveCapabilityModelId(selection);
         if (!auth.allowedModels.has(effectiveId)) {
           throw new GatewayError(
@@ -525,9 +543,10 @@ export class ClientGatewayKeyManager {
       throw new GatewayError("A gateway key with this token already exists.", 400, "duplicate_token");
     }
 
+    const opts = this.laneOpts();
     const allowAllModels = params.allowAllModels !== false;
     const allowedSet = new Set(
-      (params.allowedModels ?? []).map((m) => normalizeBaseModelId(m)).filter(Boolean)
+      (params.allowedModels ?? []).map((m) => normalizeBaseModelId(m, opts)).filter(Boolean)
     );
     if (!allowAllModels && allowedSet.size === 0) {
       throw new GatewayError("Select at least one allowed model under custom allowlist mode.", 400, "empty_model_allowlist");
@@ -578,9 +597,10 @@ export class ClientGatewayKeyManager {
     const entry = this.keys.find((k) => k.id === id);
     if (!entry) throw new GatewayError(`Gateway key '${id}' not found.`, 404, "not_found");
 
+    const opts = this.laneOpts();
     const nextAllowAll = typeof patch.allowAllModels === "boolean" ? patch.allowAllModels : entry.allowAllModels;
     const nextAllowed = Array.isArray(patch.allowedModels)
-      ? new Set(patch.allowedModels.map((m) => normalizeBaseModelId(m)).filter(Boolean))
+      ? new Set(patch.allowedModels.map((m) => normalizeBaseModelId(m, opts)).filter(Boolean))
       : entry.allowedModels;
     if (!nextAllowAll && nextAllowed.size === 0) {
       throw new GatewayError("Select at least one allowed model under custom allowlist mode.", 400, "empty_model_allowlist");

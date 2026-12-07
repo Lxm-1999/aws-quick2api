@@ -60,6 +60,7 @@ const identityCache = new Map<string, OAuthUserIdentity>();
 const identityNegativeCache = new Map<string, number>();
 const IDENTITY_NEGATIVE_CACHE_TTL_MS = 60_000;
 const IDENTITY_WS_TIMEOUT_MS = 2_200;
+const IDENTITY_WS_PROXY_TIMEOUT_MS = 6_000;
 
 const AWS_QUICK_WSHOST_RE = /^(?:[a-z0-9-]+\.)+(?:plato\.ai\.aws\.dev|quick\.aws\.com|quicksight\.aws\.amazon\.com)$/i;
 
@@ -93,7 +94,7 @@ export function cacheOAuthUserIdentity(clientId: string, info: OAuthUserIdentity
     ...(info.name?.trim() ? { name: info.name.trim() } : {}),
     ...(info.accountId?.trim() ? { accountId: info.accountId.trim() } : {}),
   };
-  if (next.email) {
+  if (next.email && next.accountId) {
     identityNegativeCache.delete(clientId);
   }
   if (next.email || next.name || next.accountId) {
@@ -143,12 +144,23 @@ export async function fetchOAuthUserIdentity(
   proxyUrl?: string,
 ): Promise<OAuthUserIdentity | null> {
   const cached = identityCache.get(cred.clientId);
-  if (cached?.email) return cached;
-  if (cred.email && cred.name) {
+  if (cached?.email && cached.accountId) return cached;
+  const fallbackEmail = cached?.email || cred.email?.trim() || undefined;
+  const fallbackName = cached?.name || cred.name?.trim() || undefined;
+  const fallbackAccountId = cached?.accountId || cred.accountId?.trim() || undefined;
+  const fallback: OAuthUserIdentity | null =
+    fallbackEmail || fallbackName || fallbackAccountId
+      ? {
+          ...(fallbackEmail ? { email: fallbackEmail } : {}),
+          ...(fallbackName ? { name: fallbackName } : {}),
+          ...(fallbackAccountId ? { accountId: fallbackAccountId } : {}),
+        }
+      : null;
+  if (cred.email && cred.name && cred.accountId) {
     const info: OAuthUserIdentity = {
       email: cred.email,
       name: cred.name,
-      ...(cred.accountId ? { accountId: cred.accountId } : {}),
+      accountId: cred.accountId,
     };
     identityNegativeCache.delete(cred.clientId);
     identityCache.set(cred.clientId, info);
@@ -156,7 +168,7 @@ export async function fetchOAuthUserIdentity(
   }
   const negUntil = identityNegativeCache.get(cred.clientId);
   if (negUntil && negUntil > Date.now()) {
-    return cached ?? null;
+    return fallback;
   }
 
   try {
@@ -176,6 +188,8 @@ export async function fetchOAuthUserIdentity(
     const wsUrl = `wss://${cred.wsHost}/streaming/quickwork-chat-bidirectional-stream?${qs.toString()}`;
     const effectiveProxy = resolveEffectiveProxyUrl(proxyUrl, `https://${cred.wsHost}/`);
     const agent = getProxyAgent(effectiveProxy);
+    const probeTimeoutMs = effectiveProxy ? IDENTITY_WS_PROXY_TIMEOUT_MS : IDENTITY_WS_TIMEOUT_MS;
+    const handshakeTimeoutMs = Math.max(2_000, probeTimeoutMs - 200);
 
     const user = await new Promise<OAuthUserIdentity | null>((resolve) => {
       let settled = false;
@@ -191,7 +205,7 @@ export async function fetchOAuthUserIdentity(
           "X-Agent-Service-Type": "UNIFIED_QUICK",
           "X-Working-Session-Id": workingSessionId,
         },
-        handshakeTimeout: 2_000,
+        handshakeTimeout: handshakeTimeoutMs,
       });
       ws.on("error", () => { });
       const finish = (val: OAuthUserIdentity | null) => {
@@ -202,7 +216,7 @@ export async function fetchOAuthUserIdentity(
         try { ws.close(); } catch { }
         resolve(val);
       };
-      const timer = setTimeout(() => finish(null), IDENTITY_WS_TIMEOUT_MS);
+      const timer = setTimeout(() => finish(null), probeTimeoutMs);
       timer.unref?.();
       ws.once("open", () => {
         try {
@@ -265,15 +279,24 @@ export async function fetchOAuthUserIdentity(
       ws.once("error", () => finish(null));
       ws.once("close", () => finish(null));
     });
-    if (!user?.email && cred.clientId) {
+    const merged: OAuthUserIdentity | null = user
+      ? {
+          ...(fallback ?? {}),
+          ...user,
+        }
+      : fallback;
+    if (merged && (merged.email || merged.name || merged.accountId) && cred.clientId) {
+      cacheOAuthUserIdentity(cred.clientId, merged);
+    }
+    if ((!merged?.email || !merged?.accountId) && cred.clientId) {
       identityNegativeCache.set(cred.clientId, Date.now() + IDENTITY_NEGATIVE_CACHE_TTL_MS);
     }
-    return user;
+    return merged;
   } catch {
     if (cred.clientId) {
       identityNegativeCache.set(cred.clientId, Date.now() + IDENTITY_NEGATIVE_CACHE_TTL_MS);
     }
-    return null;
+    return fallback;
   }
 }
 
@@ -464,9 +487,23 @@ function extractEmailFromIdToken(idToken?: string | null): string | undefined {
   if (parts.length !== 3) return undefined;
   try {
     const claims = JSON.parse(Buffer.from(parts[1]!, "base64url").toString("utf8")) as Record<string, unknown>;
-    for (const k of ["email", "preferred_username", "name"]) {
+    for (const k of ["email", "preferred_username", "upn"]) {
       const v = claims[k];
-      if (typeof v === "string" && v.trim()) return v.trim();
+      if (typeof v === "string" && v.trim() && v.includes("@")) return v.trim();
+    }
+  } catch { }
+  return undefined;
+}
+
+function extractNameFromIdToken(idToken?: string | null): string | undefined {
+  if (!idToken || typeof idToken !== "string") return undefined;
+  const parts = idToken.split(".");
+  if (parts.length !== 3) return undefined;
+  try {
+    const claims = JSON.parse(Buffer.from(parts[1]!, "base64url").toString("utf8")) as Record<string, unknown>;
+    for (const k of ["name", "given_name"]) {
+      const v = claims[k];
+      if (typeof v === "string" && v.trim() && !v.includes("@")) return v.trim();
     }
   } catch { }
   return undefined;
@@ -504,6 +541,7 @@ async function exchangeAuthCode(flow: PendingOAuthFlow, code: string): Promise<O
   }
   const expiresAt = Date.now() + Math.max(300, Number(data.expiresIn || 3600)) * 1000;
   const email = extractEmailFromIdToken(data.idToken);
+  const name = extractNameFromIdToken(data.idToken);
   const cred: OAuthCredential = {
     region: flow.region,
     issuerUrl: flow.issuerUrl,
@@ -515,6 +553,7 @@ async function exchangeAuthCode(flow: PendingOAuthFlow, code: string): Promise<O
     expiresAt,
     ...(flow.accountId ? { accountId: flow.accountId } : {}),
     ...(email ? { email } : {}),
+    ...(name ? { name } : {}),
   };
   tokenCache.set(flow.clientId, {
     accessToken: data.accessToken,
@@ -524,7 +563,7 @@ async function exchangeAuthCode(flow: PendingOAuthFlow, code: string): Promise<O
   // Best-effort single WS connected-frame handshake to capture real user email & display name
   const wsIdentity = await fetchOAuthUserIdentity(cred, flow.proxyUrl).catch(() => null);
   if (wsIdentity) {
-    if (wsIdentity.email && !cred.email) cred.email = wsIdentity.email;
+    if (wsIdentity.email && (!cred.email || !cred.email.includes("@"))) cred.email = wsIdentity.email;
     if (wsIdentity.name && !cred.name) cred.name = wsIdentity.name;
     if (wsIdentity.accountId && !cred.accountId) cred.accountId = wsIdentity.accountId;
   }
@@ -1540,11 +1579,10 @@ export async function uploadOAuthBinaryAttachment(
           "x-amzn-qs-internal-trace-id": crypto.randomUUID(),
         },
         body: buf,
-        timeoutMs: 60_000,
         ...(signal ? { signal } : {}),
       },
       proxyUrl,
-      { maxRetries: attempt === 0 ? 1 : 0 },
+      { maxRetries: attempt === 0 ? 1 : 0, timeoutMs: 60_000 },
     );
     if (upRes.status === 401 && !refreshedOnUpload401) {
       await upRes.text().catch(() => "");
@@ -1811,4 +1849,59 @@ export async function listOAuthRunThreadIds(
     if (tid) seen.add(tid);
   }
   return [...seen];
+}
+
+export interface OAuthStoreSessionRow {
+  id: string;
+  session_type?: string | null;
+  created_at?: unknown;
+  updated_at?: unknown;
+  message_count?: number;
+  deleted_at?: unknown;
+}
+
+/**
+ * Lists raw backing sessions (`GET store/sessions?limit=...`).
+ * Unlike `api/ws-rpc session_list` and `GET api/runs`, this returns all backing rows,
+ * including `session_type === "task"` threads whose anchor was deleted/rotated or that
+ * rolled past `api/runs` pagination.
+ */
+export async function listOAuthStoreSessions(
+  cred: OAuthCredential,
+  limit = 200,
+  proxyUrl?: string,
+): Promise<OAuthStoreSessionRow[]> {
+  const safeLimit = Number.isFinite(limit) ? Math.max(1, Math.min(200, Math.trunc(limit))) : 200;
+  const data = await callOAuthQbsEvent(
+    cred,
+    "store/sessions",
+    "GET",
+    undefined,
+    proxyUrl,
+    undefined,
+    { limit: String(safeLimit) },
+  );
+  const rec = data && typeof data === "object" && !Array.isArray(data) ? (data as Record<string, unknown>) : undefined;
+  const list = Array.isArray(data)
+    ? data
+    : Array.isArray(rec?.sessions)
+      ? rec.sessions
+      : Array.isArray(rec?.items)
+        ? rec.items
+        : [];
+  const out: OAuthStoreSessionRow[] = [];
+  for (const item of list) {
+    const row = item && typeof item === "object" && !Array.isArray(item) ? (item as Record<string, unknown>) : undefined;
+    const id = typeof row?.id === "string" ? row.id.trim() : "";
+    if (!id) continue;
+    out.push({
+      id,
+      session_type: typeof row?.session_type === "string" ? row.session_type : null,
+      created_at: row?.created_at,
+      updated_at: row?.updated_at,
+      message_count: typeof row?.message_count === "number" ? row.message_count : undefined,
+      deleted_at: row?.deleted_at,
+    });
+  }
+  return out;
 }

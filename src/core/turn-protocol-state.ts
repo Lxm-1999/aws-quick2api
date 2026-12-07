@@ -72,6 +72,14 @@ export class TurnProtocolTracker {
     } else if (ev.type === "message_start" && msgId) {
       this.assistantMessageId = msgId;
     }
+    if (ev.type === "message_split") {
+      const sp = ev.payload;
+      const newId =
+        sp && typeof sp === "object" && !Array.isArray(sp) && typeof (sp as Record<string, unknown>).new_message_id === "string"
+          ? ((sp as Record<string, unknown>).new_message_id as string).trim()
+          : "";
+      if (newId) this.assistantMessageId = newId;
+    }
   }
 
   getLastAckSequence(): string | undefined {

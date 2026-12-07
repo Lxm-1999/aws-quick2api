@@ -45,9 +45,9 @@ export interface QuickChatAgentInfo {
 
 export const DEFAULT_CODING_AGENT_NAME = "Coding Assistant";
 export const LEGACY_CODING_AGENT_NAMES = ["Coding Assistant", "Quick2API Bridge", "Quick2API Coding Bridge"];
-export const DEFAULT_CODING_AGENT_DESCRIPTION = "General software engineering and coding assistant.";
+export const DEFAULT_CODING_AGENT_DESCRIPTION = "General-purpose precise assistant.";
 export const DEFAULT_CODING_AGENT_INSTRUCTIONS =
-  "You are a software engineering assistant. Follow the user's requested output format concisely and accurately.";
+  "You are a helpful, precise assistant. Follow the user's requested output format concisely and accurately.";
 
 /**
  * Normalizes an AWS Quick agent identifier (full ARN `arn:aws:quicksight:...:agent/<id>` or short ID)

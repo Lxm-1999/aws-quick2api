@@ -9,13 +9,17 @@ import {
   type ToolChoiceMode,
   type TurnTokenMetrics
 } from "../core/types.js";
-import { buildToolNamesSignature, computeDialogPrefixHashes, extractFirstUserTurnText, type HashableDialogItem } from "../utils/hash.js";
+import {
+  buildToolNamesSignature,
+  computeDialogPrefixHashes,
+  extractFirstUserTurnText,
+  type HashableDialogItem,
+} from "../utils/hash.js";
 import { deriveConversationAffinityKey } from "../core/session-affinity.js";
 import { isTextOrCodeFilename } from "../core/media-utils.js";
 import { parseStopSequences } from "../core/stop-sequence-matcher.js";
-import { formatHistoryToolCall } from "../core/tool-bridge.js";
-import { buildStructuredOutputBridgePrompt, officialErrorType, requireModelField, collectTurnEvents, toolRecoverySetsForTurn, estimateImageTokens, isRecord, parseDataUrlOrRemoteImage, type ProtocolAdapter } from "./common.js";
-import { splitSupersededSystemNotices } from "./system-notices.js";
+import { aliasToolNameForUpstream, formatHistoryToolCall } from "../core/tool-bridge.js";
+import { buildStructuredOutputBridgePrompt, dedupeSupersededMidSystemNotices, officialErrorType, requireModelField, collectTurnEvents, toolRecoverySetsForTurn, estimateImageTokens, isRecord, parseDataUrlOrRemoteImage, type ProtocolAdapter } from "./common.js";
 
 function inferFileMimeFromName(filename: string): string {
   const lower = filename.trim().toLowerCase();
@@ -241,11 +245,20 @@ export function parseOpenAiTools(rawTools: unknown): {
         inputSchema: {
           type: "object",
           properties: {
+            operation: {
+              type: "object",
+              properties: {
+                type: { type: "string", enum: ["create_file", "update_file", "delete_file"] },
+                path: { type: "string" },
+                diff: { type: "string" },
+              },
+              required: ["type", "path"],
+            },
             input: { type: "string", description: "Raw patch text payload" },
           },
-          required: ["input"],
         },
         toolKind: "custom",
+        nativeApplyPatch: true,
       });
     } else if (rawType === "local_shell" || rawType === "shell") {
       // OpenAI Responses / Codex CLI local shell / GA shell tool
@@ -432,29 +445,16 @@ export function parseChatCompletionsRequest(
   const tools = filterOpenAiToolsByAllowedTools(parsedCustomTools, body.tool_choice);
   const takenToolLowerNames = new Set(parsedCustomTools.map((t) => t.name.trim().toLowerCase()));
 
-  // `system`/`developer` messages before the first user/assistant/tool message carry the client's
-  // instructions; later ones are per-turn runtime notices (see `ParsedProtocolTurn.systemPromptStable`).
+  const systemParts: string[] = [];
   const leadingSystemParts: string[] = [];
-  // Notices sent after the conversation started; split into current and superseded below.
-  const midSystemNotices: Array<{ text: string; index: number; isPerTurn: boolean; round: number }> = [];
-  let seenNonSystemMessage = false;
-  let lastNonSystemSeen = -1;
+  const perTurnSystemParts: string[] = [];
+  let sawNonSystemTurn = false;
+  let sawAssistantTurn = false;
   const items: ChatTurnLine[] = [];
   const allImages: NormalizedImage[] = [];
   const allFiles: NormalizedFile[] = [];
-  const lastNonSystemIndex = (() => {
-    for (let i = body.messages.length - 1; i >= 0; i--) {
-      const m = body.messages[i];
-      if (isRecord(m)) {
-        const r = typeof m.role === "string" ? m.role.toLowerCase() : "user";
-        if (r !== "system" && r !== "developer") return i;
-      }
-    }
-    return body.messages.length - 1;
-  })();
 
-  for (let msgIndex = 0; msgIndex < body.messages.length; msgIndex++) {
-    const rawMsg = body.messages[msgIndex];
+  for (const rawMsg of body.messages) {
     if (!isRecord(rawMsg)) continue;
     const role = typeof rawMsg.role === "string" ? rawMsg.role.toLowerCase() : "user";
     const { text, images, files } = extractContentParts(rawMsg.content, allFiles.length);
@@ -462,22 +462,28 @@ export function parseChatCompletionsRequest(
     allFiles.push(...files);
 
     if (role === "system" || role === "developer") {
-      if (text.trim()) {
-        if (!seenNonSystemMessage) {
-          leadingSystemParts.push(text.trim());
-        } else {
-          // Only notices sent after the conversation started can have been superseded by a later one.
-          midSystemNotices.push({ text: text.trim(), index: msgIndex, isPerTurn: msgIndex > lastNonSystemIndex, round: lastNonSystemSeen });
+      const trimmedSys = text.trim();
+      if (trimmedSys) {
+        systemParts.push(trimmedSys);
+        if (!sawNonSystemTurn) {
+          leadingSystemParts.push(trimmedSys);
+        } else if (sawAssistantTurn) {
+          perTurnSystemParts.push(trimmedSys);
         }
       }
       continue;
     }
-    seenNonSystemMessage = true;
-    lastNonSystemSeen = msgIndex;
+
+    sawNonSystemTurn = true;
+    if (role === "assistant") {
+      sawAssistantTurn = true;
+      perTurnSystemParts.length = 0;
+    }
 
     if (role === "tool") {
       const callId = typeof rawMsg.tool_call_id === "string" ? rawMsg.tool_call_id : "";
-      const name = typeof rawMsg.name === "string" ? rawMsg.name : "";
+      const rawName = typeof rawMsg.name === "string" ? rawMsg.name : "";
+      const name = rawName ? aliasToolNameForUpstream(rawName, takenToolLowerNames) : "";
       const meta = [name ? `name=${name}` : "", callId ? `id=${callId}` : ""].filter(Boolean).join(" ");
       const toolFallback = images.length ? "[Image]" : files.length ? `[File: ${files.map((f) => f.filename).join(", ")}]` : "[empty]";
       items.push({
@@ -542,12 +548,11 @@ export function parseChatCompletionsRequest(
     });
   }
 
-  const splitNotices = splitSupersededSystemNotices(midSystemNotices);
-  const keptNotices = splitNotices.kept;
-  const systemParts = [...leadingSystemParts, ...keptNotices.map((n) => n.text)];
-
   if (items.length === 0 && systemParts.length > 0) {
     const lastSys = systemParts.pop()!;
+    if (leadingSystemParts[leadingSystemParts.length - 1] === lastSys) {
+      leadingSystemParts.pop();
+    }
     items.push({ role: "user", text: lastSys, images: [], hasTools: false, formattedLine: lastSys });
   }
 
@@ -555,10 +560,14 @@ export function parseChatCompletionsRequest(
     ? (items[0].text || (items[0].images.length ? "[Image]" : allFiles.length ? `[File: ${allFiles.map((f) => f.filename).join(", ")}]` : ""))
     : items.map((it) => it.formattedLine).join("\n\n");
 
-  const systemJoined = systemParts.join("\n\n");
-  const systemStableJoined = leadingSystemParts.join("\n\n");
-  const perTurnNotices = keptNotices.filter((n) => n.isPerTurn).map((n) => n.text);
-  const systemPerTurnJoined = perTurnNotices.join("\n\n");
+  const dedupedChatSystemParts = [
+    ...leadingSystemParts,
+    ...dedupeSupersededMidSystemNotices(systemParts.slice(leadingSystemParts.length)),
+  ];
+  const systemJoined = dedupedChatSystemParts.join("\n\n");
+  const systemPromptStable = leadingSystemParts.join("\n\n");
+  const dedupedChatPerTurnParts = dedupeSupersededMidSystemNotices(perTurnSystemParts);
+  const systemPromptPerTurn = dedupedChatPerTurnParts.length > 0 ? dedupedChatPerTurnParts.join("\n\n") : undefined;
   const toolSig = buildToolNamesSignature(toolChoice === "none" ? [] : tools);
   const prefixHashes = computeDialogPrefixHashes({
     systemPrompt: systemJoined,
@@ -601,7 +610,7 @@ export function parseChatCompletionsRequest(
   const conversationKey = deriveConversationAffinityKey({
     headers,
     rawBody: body,
-    systemPrompt: systemJoined,
+    systemPrompt: sawNonSystemTurn ? systemPromptStable : (systemPromptStable || systemJoined),
     firstUserText: extractFirstUserTurnText(items)
   });
 
@@ -610,8 +619,8 @@ export function parseChatCompletionsRequest(
     rawBody: body,
     ...(conversationKey ? { conversationKey } : {}),
     ...(systemJoined ? { systemPrompt: systemJoined } : {}),
-    ...(systemStableJoined ? { systemPromptStable: systemStableJoined } : {}),
-    ...(systemPerTurnJoined ? { systemPromptPerTurn: systemPerTurnJoined } : {}),
+    systemPromptStable,
+    ...(systemPromptPerTurn ? { systemPromptPerTurn } : {}),
     ...(structuredPrompt ? { structuredOutputPrompt: structuredPrompt } : {}),
     fullTranscriptText,
     ...prefixHashes,
@@ -661,27 +670,14 @@ export function parseResponsesRequest(
   const tools = filterOpenAiToolsByAllowedTools(parsedCustomTools, body.tool_choice);
   const takenToolLowerNames = new Set(parsedCustomTools.map((t) => t.name.trim().toLowerCase()));
   const systemParts: string[] = [];
-  // `instructions` is the client's own directive and stays stable across turns; `system`/`developer`
-  // items inside `input` are treated as per-turn notices (see `ParsedProtocolTurn.systemPromptStable`).
-  const instructionsPart: string[] = [];
-  // Notices sent after the conversation started; split into current and superseded below.
-  const midSystemNotices: Array<{ text: string; index: number; isPerTurn: boolean; round: number }> = [];
-  /** Index of the last user/assistant/tool item seen: the turn a notice belongs to. */
-  let lastNonSystemSeen = -1;
-  const inputItems: unknown[] = Array.isArray(body.input) ? body.input : [];
-  const lastNonSystemIndex = (() => {
-    for (let i = inputItems.length - 1; i >= 0; i--) {
-      const it = inputItems[i];
-      if (!isRecord(it)) return i;
-      const r = typeof it.role === "string" ? it.role.toLowerCase() : "";
-      if (r !== "system" && r !== "developer") return i;
-    }
-    return inputItems.length - 1;
-  })();
+  const leadingSystemParts: string[] = [];
+  const perTurnSystemParts: string[] = [];
+  let sawNonSystemTurn = false;
+  let sawAssistantTurn = false;
   if (typeof body.instructions === "string" && body.instructions.trim()) {
-    const trimmed = body.instructions.trim();
-    systemParts.push(trimmed);
-    instructionsPart.push(trimmed);
+    const instr = body.instructions.trim();
+    systemParts.push(instr);
+    leadingSystemParts.push(instr);
   }
 
   const transcriptLines: string[] = [];
@@ -697,12 +693,8 @@ export function parseResponsesRequest(
     transcriptLines.push(body.input);
     items.push({ role: "user", text: body.input, images: [], hasTools: false });
   } else if (Array.isArray(body.input)) {
-    for (let itemIndex = 0; itemIndex < body.input.length; itemIndex++) {
-      const item = body.input[itemIndex];
+    for (const item of body.input) {
       if (!isRecord(item)) continue;
-      // Every non-system item advances the round, so a notice knows which turn it arrived on.
-      const roleAtItem = typeof item.role === "string" ? item.role.toLowerCase() : "";
-      if (roleAtItem !== "system" && roleAtItem !== "developer") lastNonSystemSeen = itemIndex;
       const itemType = typeof item.type === "string" ? item.type : "message";
       if (
         itemType === "function_call_output" ||
@@ -711,12 +703,18 @@ export function parseResponsesRequest(
         itemType === "shell_call_output" ||
         itemType === "apply_patch_call_output"
       ) {
+        sawNonSystemTurn = true;
         hasToolResults = true;
         const callId = typeof item.call_id === "string" ? item.call_id.trim() : "";
         let outStr = "";
         let outImages: NormalizedImage[] = [];
         let outFiles: NormalizedFile[] = [];
-        if (typeof item.output === "string") {
+        if (itemType === "apply_patch_call_output" && typeof item.status === "string") {
+          const rawPatchOut = typeof item.output === "string" ? item.output : (item.output ? JSON.stringify(item.output) : "");
+          outStr = rawPatchOut
+            ? (item.status !== "completed" ? `[status=${item.status}]\n${rawPatchOut}` : rawPatchOut)
+            : `status=${item.status}`;
+        } else if (typeof item.output === "string") {
           outStr = item.output;
         } else if (Array.isArray(item.output)) {
           // Codex CLI GA `shell_call_output` entries have `{ stdout, stderr, outcome }`
@@ -741,8 +739,6 @@ export function parseResponsesRequest(
             allImages.push(...outImages);
             allFiles.push(...outFiles);
           }
-        } else if (itemType === "apply_patch_call_output" && typeof item.status === "string") {
-          outStr = item.output ? JSON.stringify(item.output) : `status=${item.status}`;
         } else {
           outStr = JSON.stringify(item.output ?? "");
         }
@@ -773,6 +769,9 @@ export function parseResponsesRequest(
         itemType === "shell_call" ||
         itemType === "apply_patch_call"
       ) {
+        sawNonSystemTurn = true;
+        sawAssistantTurn = true;
+        perTurnSystemParts.length = 0;
         trailingToolResults.length = 0;
         trailingUserText = undefined;
         trailingImages.length = 0;
@@ -822,6 +821,7 @@ export function parseResponsesRequest(
               ? ""
               : "";
         if (summary) {
+          sawNonSystemTurn = true;
           const line = `[USER]:\n[Compacted Context Summary]\n${summary}`;
           transcriptLines.push(line);
           items.push({ role: "user", text: summary, images: [], hasTools: false, formattedLine: line });
@@ -857,21 +857,26 @@ export function parseResponsesRequest(
       allImages.push(...images);
       allFiles.push(...files);
       if (role === "system" || role === "developer") {
-        if (text.trim()) {
-          midSystemNotices.push({
-            text: text.trim(),
-            index: itemIndex,
-            isPerTurn: itemIndex > lastNonSystemIndex,
-            round: lastNonSystemSeen,
-          });
+        const trimmedSys = text.trim();
+        if (trimmedSys) {
+          systemParts.push(trimmedSys);
+          if (!sawNonSystemTurn) {
+            leadingSystemParts.push(trimmedSys);
+          } else if (sawAssistantTurn) {
+            perTurnSystemParts.push(trimmedSys);
+          }
         }
       } else if (role === "assistant") {
+        sawNonSystemTurn = true;
+        sawAssistantTurn = true;
+        perTurnSystemParts.length = 0;
         trailingToolResults.length = 0;
         trailingUserText = undefined;
         trailingImages.length = 0;
         if (text.trim()) transcriptLines.push(`[ASSISTANT]:\n${text}`);
         items.push({ role: "assistant", text, images, hasTools: false });
       } else {
+        sawNonSystemTurn = true;
         const placeholder = images.length ? "[Image]" : files.length ? `[File: ${files.map((f) => f.filename).join(", ")}]` : "[empty]";
         const userLine = `[USER]:\n${text || placeholder}`;
         transcriptLines.push(userLine);
@@ -891,21 +896,23 @@ export function parseResponsesRequest(
     throw new GatewayError("`input` must be a string or array.", 400, "invalid_request_error", "input");
   }
 
-  const splitNotices = splitSupersededSystemNotices(midSystemNotices);
-  const keptNotices = splitNotices.kept;
-  systemParts.push(...keptNotices.map((n) => n.text));
-
   if (items.length === 0 && systemParts.length > 0) {
     const lastSys = systemParts.pop()!;
+    if (leadingSystemParts[leadingSystemParts.length - 1] === lastSys) {
+      leadingSystemParts.pop();
+    }
     items.push({ role: "user", text: lastSys, images: [], hasTools: false, formattedLine: lastSys });
     transcriptLines.push(lastSys);
   }
 
-  const systemJoined = systemParts.join("\n\n");
-  const systemPerTurnJoined = keptNotices
-    .filter((n) => n.isPerTurn)
-    .map((n) => n.text)
-    .join("\n\n");
+  const dedupedRespSystemParts = [
+    ...leadingSystemParts,
+    ...dedupeSupersededMidSystemNotices(systemParts.slice(leadingSystemParts.length)),
+  ];
+  const systemJoined = dedupedRespSystemParts.join("\n\n");
+  const systemPromptStable = leadingSystemParts.join("\n\n");
+  const dedupedRespPerTurnParts = dedupeSupersededMidSystemNotices(perTurnSystemParts);
+  const systemPromptPerTurn = dedupedRespPerTurnParts.length > 0 ? dedupedRespPerTurnParts.join("\n\n") : undefined;
   const fullTranscriptText =
     items.length === 1 && items[0].role === "user"
       ? (items[0].text || (items[0].images.length ? "[Image]" : allFiles.length ? `[File: ${allFiles.map((f) => f.filename).join(", ")}]` : ""))
@@ -919,7 +926,7 @@ export function parseResponsesRequest(
   const conversationKey = deriveConversationAffinityKey({
     headers,
     rawBody: body,
-    systemPrompt: systemJoined,
+    systemPrompt: sawNonSystemTurn ? systemPromptStable : (systemPromptStable || systemJoined),
     firstUserText: extractFirstUserTurnText(items)
   });
   return {
@@ -927,8 +934,8 @@ export function parseResponsesRequest(
     rawBody: body,
     ...(conversationKey ? { conversationKey } : {}),
     ...(systemJoined ? { systemPrompt: systemJoined } : {}),
-    ...(instructionsPart.length > 0 ? { systemPromptStable: instructionsPart.join("\n\n") } : {}),
-    ...(systemPerTurnJoined ? { systemPromptPerTurn: systemPerTurnJoined } : {}),
+    systemPromptStable,
+    ...(systemPromptPerTurn ? { systemPromptPerTurn } : {}),
     ...(structuredPrompt ? { structuredOutputPrompt: structuredPrompt } : {}),
     fullTranscriptText,
     ...prefixHashes,
@@ -1123,6 +1130,55 @@ export const openAiChatAdapter: ProtocolAdapter = {
   formatSseErrorFrame: (err) => `data: ${JSON.stringify(formatOpenAiError(err))}\n\ndata: [DONE]\n\n`
 };
 
+function extractV4aSingleFileDiff(rawDiff: string, headerMatch: RegExpExecArray): string {
+  const afterHeader = rawDiff
+    .slice((headerMatch.index ?? 0) + headerMatch[0].length)
+    .replace(/^\r?\n/, "");
+  const termMatch = /^\*{3}\s+(?:End Patch|End of File|(?:Add|Update|Delete)\s+File:)/im.exec(afterHeader);
+  const body = termMatch ? afterHeader.slice(0, termMatch.index) : afterHeader;
+  return body.replace(/\r?\n$/, "");
+}
+
+function buildApplyPatchOperation(argsObject: Record<string, unknown>, argumentsJson: string): Record<string, unknown> {
+  if (isRecord(argsObject.operation)) return argsObject.operation;
+  const V4A_HEADER_RE = /^\*{3}\s+(Add|Update|Delete)\s+File:\s*(.+?)\s*$/im;
+  if (typeof argsObject.type === "string" && typeof argsObject.path === "string") {
+    if (typeof argsObject.diff === "string") {
+      const wrappedHeader = V4A_HEADER_RE.exec(argsObject.diff);
+      if (wrappedHeader) {
+        return { ...argsObject, diff: extractV4aSingleFileDiff(argsObject.diff, wrappedHeader) };
+      }
+    }
+    return argsObject;
+  }
+  const rawDiff =
+    typeof argsObject.diff === "string"
+      ? argsObject.diff
+      : typeof argsObject.input === "string"
+        ? argsObject.input
+        : typeof argsObject.patch === "string"
+          ? argsObject.patch
+          : argumentsJson;
+  let opType: "create_file" | "update_file" | "delete_file" =
+    argsObject.type === "create_file" || argsObject.type === "delete_file" || argsObject.type === "update_file"
+      ? argsObject.type
+      : "update_file";
+  let path = typeof argsObject.path === "string" ? argsObject.path.trim() : "";
+  let diffBody = typeof rawDiff === "string" ? rawDiff : "";
+  if (typeof rawDiff === "string") {
+    const v4aMatch = V4A_HEADER_RE.exec(rawDiff);
+    if (v4aMatch) {
+      if (!path) {
+        const verb = v4aMatch[1].toLowerCase();
+        opType = verb === "add" ? "create_file" : verb === "delete" ? "delete_file" : "update_file";
+        path = v4aMatch[2].trim();
+      }
+      diffBody = extractV4aSingleFileDiff(rawDiff, v4aMatch);
+    }
+  }
+  return opType === "delete_file" ? { type: opType, path } : { type: opType, path, diff: diffBody };
+}
+
 export const openAiResponsesAdapter: ProtocolAdapter = {
   errorFormat: "openai",
   parse: (body, headers, signal) => parseResponsesRequest(body, headers, signal),
@@ -1162,7 +1218,16 @@ export const openAiResponsesAdapter: ProtocolAdapter = {
       const kind = meta?.toolKind ?? "function";
       const wireName = meta?.wireName ?? tc.name;
       const nsField = meta?.toolNamespace ? { namespace: meta.toolNamespace } : {};
-      if (kind === "custom") {
+      if (meta?.nativeApplyPatch) {
+        const op = buildApplyPatchOperation(tc.argsObject, tc.argumentsJson);
+        output.push({
+          id: `apc_${crypto.randomUUID().replace(/-/g, "")}`,
+          type: "apply_patch_call",
+          status: "completed",
+          call_id: tc.id,
+          operation: op,
+        });
+      } else if (kind === "custom") {
         const inputStr = typeof tc.argsObject.input === "string" ? tc.argsObject.input : tc.argumentsJson;
         output.push({
           id: `ctc_${crypto.randomUUID().replace(/-/g, "")}`,
@@ -1323,7 +1388,19 @@ export const openAiResponsesAdapter: ProtocolAdapter = {
       const wireName = meta?.wireName ?? tc.name;
       const nsField = meta?.toolNamespace ? { namespace: meta.toolNamespace } : {};
       output.push({});
-      if (kind === "custom") {
+      if (meta?.nativeApplyPatch) {
+        const id = newId("apc");
+        const op = buildApplyPatchOperation(tc.argsObject, tc.argumentsJson);
+        const item = { id, type: "apply_patch_call", status: "completed", call_id: tc.id, operation: op };
+        const addedOp = typeof op.diff === "string" ? { ...op, diff: "" } : op;
+        yield sse("response.output_item.added", { output_index: index, item: { ...item, status: "in_progress", operation: addedOp } });
+        if (typeof op.diff === "string" && op.diff) {
+          yield sse("response.apply_patch_call_operation_diff.delta", { item_id: id, output_index: index, delta: op.diff });
+          yield sse("response.apply_patch_call_operation_diff.done", { item_id: id, output_index: index, diff: op.diff });
+        }
+        output[index] = item;
+        yield sse("response.output_item.done", { output_index: index, item });
+      } else if (kind === "custom") {
         const id = newId("ctc");
         const inputStr = typeof tc.argsObject.input === "string" ? tc.argsObject.input : tc.argumentsJson;
         const base = { id, type: "custom_tool_call", call_id: tc.id, name: wireName, ...nsField };
@@ -1529,7 +1606,21 @@ export const openAiResponsesAdapter: ProtocolAdapter = {
         ? streamErr
         : new GatewayError(streamErr instanceof Error ? streamErr.message : String(streamErr), 502, "upstream_error");
       yield* closeOpen();
-      yield* closeOpenTool();
+      if (openTool) {
+        // Never emit `function_call_arguments.done` or `output_item.done (status: "completed")`
+        // for a truncated/failed tool call; mark it incomplete so clients never execute partial args.
+        const cur = openTool;
+        openTool = null;
+        output[cur.outputIndex] = {
+          id: cur.id,
+          type: "function_call",
+          call_id: cur.callId,
+          name: cur.wireName,
+          ...cur.nsField,
+          status: "incomplete",
+          arguments: cur.args,
+        };
+      }
       yield sse("response.failed", {
         response: baseResponse("failed", output, {
           error: { code: gwErr.code, message: gwErr.message },

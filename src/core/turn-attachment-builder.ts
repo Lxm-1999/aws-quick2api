@@ -341,7 +341,7 @@ export async function buildPromptAndAttachmentsForTurn(
         )
         : await resolveNormalizedFiles(sourceFiles, turn.signal);
       if (preResolvedOAuthFiles.length > 0) {
-        predictableFileBanner = `[Attached file(s) in workspace: ${preResolvedOAuthFiles.map((f) => `\`${f.filename}\``).join(", ")}. Read the attached file(s) to answer the user's request.]`;
+        predictableFileBanner = `[Attached file(s) included with this message: ${preResolvedOAuthFiles.map((f) => `\`${f.filename}\``).join(", ")} (attached directly to this turn, not a path on the user's local machine). Read the attached file(s) directly to answer the user's request.]`;
       }
       promptPredictable = true;
     }
@@ -369,8 +369,8 @@ export async function buildPromptAndAttachmentsForTurn(
         const fileName = `conversation_context_${threadId.slice(0, 8)}${suffix}.txt`;
         const promptBytes = Buffer.from(predictedCombined, "utf8");
         const uploadTimeoutSignal = turn.signal
-          ? AbortSignal.any([turn.signal, AbortSignal.timeout(65_000)])
-          : AbortSignal.timeout(65_000);
+          ? AbortSignal.any([turn.signal, AbortSignal.timeout(105_000)])
+          : AbortSignal.timeout(105_000);
         const doTextUpload = () =>
           isOAuthAccount && oauthCred
             ? uploadOAuthTextAttachment(oauthCred, threadId, fileName, predictedCombined, effectiveProxy, uploadTimeoutSignal)
@@ -404,7 +404,7 @@ export async function buildPromptAndAttachmentsForTurn(
 
   const fileBanner =
     uploadedFileNames.length > 0
-      ? `[Attached file(s) in workspace: ${uploadedFileNames.map((n) => `\`${n}\``).join(", ")}. Read the attached file(s) to answer the user's request.]`
+      ? `[Attached file(s) included with this message: ${uploadedFileNames.map((n) => `\`${n}\``).join(", ")} (attached directly to this turn, not a path on the user's local machine). Read the attached file(s) directly to answer the user's request.]`
       : "";
   const combinedText = [omissionBanner, fileBanner, ...inlineDocTexts, rawPromptText?.trim() || ""]
     .filter(Boolean)
@@ -493,8 +493,8 @@ export async function finalizePromptChunksAndOutOfBandText(params: {
       })
     ) {
       const uploadTimeoutSignal = turn.signal
-        ? AbortSignal.any([turn.signal, AbortSignal.timeout(65_000)])
-        : AbortSignal.timeout(65_000);
+        ? AbortSignal.any([turn.signal, AbortSignal.timeout(105_000)])
+        : AbortSignal.timeout(105_000);
       try {
         const suffix = isWarmIncremental ? `_${crypto.randomUUID().slice(0, 4)}` : "";
         const fileName = `conversation_context_${threadId.slice(0, 8)}${suffix}.txt`;
@@ -584,8 +584,8 @@ export async function finalizePromptChunksAndOutOfBandText(params: {
           !customPrompt.includes("explicitly attached to this turn")
         ) {
           customPrompt = customPrompt.replace(
-            "to execute locally.",
-            "to execute locally; read files explicitly attached to this turn directly when I ask about them.",
+            "for my local client to run.",
+            "for my local client; read files explicitly attached to this turn directly when I ask about them.",
           );
         }
       } catch (uploadErr) {

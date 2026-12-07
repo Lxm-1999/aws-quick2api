@@ -3,6 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import {
   evictOAuthTokenCache,
+  getCachedOAuthUserIdentity,
   isAccountSuspendedError,
   isPermanentOAuthRevocationError,
   onOAuthRefreshTokenRotated,
@@ -12,6 +13,8 @@ import {
   type QuickAccountCapabilities,
 } from "../aws-quick/oauth-client.js";
 import { parseWebCurlOrCredential, serializeWebCredential } from "../aws-quick/web-client.js";
+import { TASK_LANE_ANCHOR_PROMPT } from "../aws-quick/scheduled-anchor.js";
+import { DEFAULT_CODING_AGENT_INSTRUCTIONS } from "../aws-quick/ws-transport.js";
 import { resolveKnownModelId } from "../services/model-catalog.js";
 import type { BotQuotaView, QuickPlanQuotaView } from "../services/quota-service.js";
 import { evictQuotaCachesForKey, FORCE_REFRESH_MIN_INTERVAL_MS } from "../services/quota-service.js";
@@ -186,6 +189,12 @@ export interface PoolRoutingSettings {
   taskLaneStateful: boolean;
   autoEnsureCodingAgent: boolean;
   customAgentPrompt?: string;
+  customAgentPromptBaseHash?: string;
+  taskLaneAnchorPrompt?: string;
+  taskLaneAnchorPromptBaseHash?: string;
+  taskLaneToolSpecEvery: number;
+  proactiveWorkspaceTools: boolean;
+  toolBridgeExtraNote?: string;
   sanitizeClientSystemPrompt: SanitizeClientSystemPromptMode;
   showRoutedModelInThinking: RoutedModelThinkingMode;
   chatAgentId?: string;
@@ -283,6 +292,12 @@ function normalizeAccountIdForMatch(raw?: string): string | undefined {
   return v;
 }
 
+function isGenericPlaceholderLabel(raw?: string): boolean {
+  const v = String(raw || "").trim();
+  if (!v) return true;
+  return /^(?:AWS #[A-Za-z0-9]+|Account #\d+|OAuth #\d+|Key #\d+)$/i.test(v);
+}
+
 export class UpstreamKeyPool {
   private readonly slots: InternalKeySlot[] = [];
   private readonly accountGroups = new Set<string>();
@@ -316,6 +331,12 @@ export class UpstreamKeyPool {
   private taskLaneStateful: boolean;
   private autoEnsureCodingAgent: boolean;
   private customAgentPrompt?: string;
+  private customAgentPromptBaseHash?: string;
+  private taskLaneAnchorPrompt?: string;
+  private taskLaneAnchorPromptBaseHash?: string;
+  private taskLaneToolSpecEvery: number;
+  private proactiveWorkspaceTools: boolean;
+  private toolBridgeExtraNote?: string;
   private sanitizeClientSystemPrompt: SanitizeClientSystemPromptMode;
   private showRoutedModelInThinking: RoutedModelThinkingMode;
   private chatAgentId?: string;
@@ -349,6 +370,10 @@ export class UpstreamKeyPool {
     | "taskLaneEnabled"
     | "taskLaneStateful"
     | "customAgentPrompt"
+    | "taskLaneAnchorPrompt"
+    | "taskLaneToolSpecEvery"
+    | "proactiveWorkspaceTools"
+    | "toolBridgeExtraNote"
     | "sanitizeClientSystemPrompt"
     | "showRoutedModelInThinking"
   >> & {
@@ -370,6 +395,27 @@ export class UpstreamKeyPool {
     this.taskLaneStateful = config.taskLaneStateful !== false;
     this.autoEnsureCodingAgent = config.autoEnsureCodingAgent !== false;
     this.customAgentPrompt = config.customAgentPrompt?.trim() || undefined;
+    this.taskLaneAnchorPrompt = config.taskLaneAnchorPrompt?.trim() || undefined;
+    if (this.customAgentPrompt && this.customAgentPrompt !== DEFAULT_CODING_AGENT_INSTRUCTIONS.trim()) {
+      this.customAgentPromptBaseHash = crypto
+        .createHash("sha256")
+        .update(DEFAULT_CODING_AGENT_INSTRUCTIONS.trim())
+        .digest("hex")
+        .slice(0, 8);
+    }
+    if (this.taskLaneAnchorPrompt && this.taskLaneAnchorPrompt !== TASK_LANE_ANCHOR_PROMPT.trim()) {
+      this.taskLaneAnchorPromptBaseHash = crypto
+        .createHash("sha256")
+        .update(TASK_LANE_ANCHOR_PROMPT.trim())
+        .digest("hex")
+        .slice(0, 8);
+    }
+    this.taskLaneToolSpecEvery =
+      typeof config.taskLaneToolSpecEvery === "number" && Number.isFinite(config.taskLaneToolSpecEvery)
+        ? Math.max(0, Math.min(50, Math.trunc(config.taskLaneToolSpecEvery)))
+        : 6;
+    this.proactiveWorkspaceTools = config.proactiveWorkspaceTools !== false;
+    this.toolBridgeExtraNote = config.toolBridgeExtraNote?.trim().slice(0, 600) || undefined;
     this.sanitizeClientSystemPrompt = parseSanitizeClientSystemPromptMode(config.sanitizeClientSystemPrompt);
     this.showRoutedModelInThinking = parseRoutedModelThinkingMode(config.showRoutedModelInThinking);
     this.chatAgentId = (() => {
@@ -404,8 +450,57 @@ export class UpstreamKeyPool {
         this.taskLaneStateful = persistedState.taskLaneStateful;
       }
       this.autoEnsureCodingAgent = persistedState.autoEnsureCodingAgent;
-      this.customAgentPrompt = persistedState.customAgentPrompt.trim() || undefined;
-      this.sanitizeClientSystemPrompt = parseSanitizeClientSystemPromptMode(persistedState.sanitizeClientSystemPrompt);
+      if (typeof persistedState.customAgentPrompt === "string") {
+        this.customAgentPrompt = persistedState.customAgentPrompt.trim() || undefined;
+      }
+      if (typeof persistedState.customAgentPromptBaseHash === "string") {
+        this.customAgentPromptBaseHash = persistedState.customAgentPromptBaseHash.trim().slice(0, 16) || undefined;
+      } else if (typeof persistedState.customAgentPrompt === "string") {
+        if (this.customAgentPrompt && this.customAgentPrompt !== DEFAULT_CODING_AGENT_INSTRUCTIONS.trim()) {
+          // Legacy pre-v0.1.33 pool-state.json had custom prompt without BaseHash: mark "legacy" so user sees default diff notice once.
+          this.customAgentPromptBaseHash = "legacy";
+        } else {
+          // Explicitly cleared in pool-state.json: drop any constructor-seeded `.env` BaseHash.
+          this.customAgentPromptBaseHash = undefined;
+        }
+      }
+      if (typeof persistedState.taskLaneAnchorPrompt === "string") {
+        this.taskLaneAnchorPrompt = persistedState.taskLaneAnchorPrompt.trim() || undefined;
+      }
+      if (typeof persistedState.taskLaneAnchorPromptBaseHash === "string") {
+        this.taskLaneAnchorPromptBaseHash = persistedState.taskLaneAnchorPromptBaseHash.trim().slice(0, 16) || undefined;
+      } else if (typeof persistedState.taskLaneAnchorPrompt === "string") {
+        if (this.taskLaneAnchorPrompt && this.taskLaneAnchorPrompt !== TASK_LANE_ANCHOR_PROMPT.trim()) {
+          this.taskLaneAnchorPromptBaseHash = "legacy";
+        } else {
+          this.taskLaneAnchorPromptBaseHash = undefined;
+        }
+      }
+      if (typeof persistedState.taskLaneToolSpecEvery === "number") {
+        this.taskLaneToolSpecEvery = Math.max(0, Math.min(50, Math.trunc(persistedState.taskLaneToolSpecEvery)));
+      }
+      if (typeof persistedState.proactiveWorkspaceTools === "boolean") {
+        this.proactiveWorkspaceTools = persistedState.proactiveWorkspaceTools;
+      }
+      if (typeof persistedState.toolBridgeExtraNote === "string") {
+        this.toolBridgeExtraNote = persistedState.toolBridgeExtraNote.trim().slice(0, 600) || undefined;
+      }
+      let migratedV1Sanitize = false;
+      if (persistedState.sanitizeClientSystemPrompt !== undefined) {
+        const persistedSanitize = parseSanitizeClientSystemPromptMode(persistedState.sanitizeClientSystemPrompt);
+        // One-time v1 -> v2 upgrade: pre-v0.1.33 serialized the old default `"false"` into BOTH
+        // `pool-state.json` (version 1) and `.env` (via `mirrorToEnv`). Promote `"false"` to the new
+        // `"whitelist"` default (while preserving an explicit `"strip"` in `.env`), and flush `version: 2`
+        // so any subsequent explicit `"false"` selection at version >= 2 is permanently honored.
+        if (persistedState.version < 2 && persistedSanitize === "false") {
+          if (this.sanitizeClientSystemPrompt === "false") {
+            this.sanitizeClientSystemPrompt = "whitelist";
+          }
+          migratedV1Sanitize = true;
+        } else {
+          this.sanitizeClientSystemPrompt = persistedSanitize;
+        }
+      }
       if (persistedState.showRoutedModelInThinking !== undefined) {
         this.showRoutedModelInThinking = parseRoutedModelThinkingMode(persistedState.showRoutedModelInThinking);
       }
@@ -525,8 +620,11 @@ export class UpstreamKeyPool {
       };
       for (const k of config.quickTokens) tryImportNewEnvKey(k, true);
       for (const k of config.disabledQuickTokens) tryImportNewEnvKey(k, false);
-      if (mergedNewEnvKeys) {
+      if (mergedNewEnvKeys || migratedV1Sanitize) {
         this.persist();
+        if (migratedV1Sanitize) {
+          this.poolStateWriter?.flushSync(this.buildPersistedState());
+        }
       }
     } else {
       // First boot / seamless migration from `.env`
@@ -927,6 +1025,12 @@ export class UpstreamKeyPool {
       taskLaneStateful: this.taskLaneStateful,
       autoEnsureCodingAgent: this.autoEnsureCodingAgent,
       customAgentPrompt: this.customAgentPrompt ?? "",
+      ...(this.customAgentPromptBaseHash ? { customAgentPromptBaseHash: this.customAgentPromptBaseHash } : {}),
+      taskLaneAnchorPrompt: this.taskLaneAnchorPrompt ?? "",
+      ...(this.taskLaneAnchorPromptBaseHash ? { taskLaneAnchorPromptBaseHash: this.taskLaneAnchorPromptBaseHash } : {}),
+      taskLaneToolSpecEvery: this.taskLaneToolSpecEvery,
+      proactiveWorkspaceTools: this.proactiveWorkspaceTools,
+      toolBridgeExtraNote: this.toolBridgeExtraNote ?? "",
       sanitizeClientSystemPrompt: this.sanitizeClientSystemPrompt,
       showRoutedModelInThinking: this.showRoutedModelInThinking,
     };
@@ -952,6 +1056,12 @@ export class UpstreamKeyPool {
       taskLaneStateful: this.taskLaneStateful,
       autoEnsureCodingAgent: this.autoEnsureCodingAgent,
       ...(this.customAgentPrompt ? { customAgentPrompt: this.customAgentPrompt } : {}),
+      ...(this.customAgentPromptBaseHash ? { customAgentPromptBaseHash: this.customAgentPromptBaseHash } : {}),
+      ...(this.taskLaneAnchorPrompt ? { taskLaneAnchorPrompt: this.taskLaneAnchorPrompt } : {}),
+      ...(this.taskLaneAnchorPromptBaseHash ? { taskLaneAnchorPromptBaseHash: this.taskLaneAnchorPromptBaseHash } : {}),
+      taskLaneToolSpecEvery: this.taskLaneToolSpecEvery,
+      proactiveWorkspaceTools: this.proactiveWorkspaceTools,
+      ...(this.toolBridgeExtraNote ? { toolBridgeExtraNote: this.toolBridgeExtraNote } : {}),
       sanitizeClientSystemPrompt: this.sanitizeClientSystemPrompt,
       showRoutedModelInThinking: this.showRoutedModelInThinking,
       ...(this.chatAgentId ? { chatAgentId: this.chatAgentId } : {})
@@ -984,6 +1094,26 @@ export class UpstreamKeyPool {
     }
     if (typeof patch.customAgentPrompt === "string") {
       this.customAgentPrompt = patch.customAgentPrompt.trim().slice(0, 4000) || undefined;
+      if (!this.customAgentPrompt) this.customAgentPromptBaseHash = undefined;
+    }
+    if (typeof patch.customAgentPromptBaseHash === "string") {
+      this.customAgentPromptBaseHash = patch.customAgentPromptBaseHash.trim().slice(0, 16) || undefined;
+    }
+    if (typeof patch.taskLaneAnchorPrompt === "string") {
+      this.taskLaneAnchorPrompt = patch.taskLaneAnchorPrompt.trim().slice(0, 2000) || undefined;
+      if (!this.taskLaneAnchorPrompt) this.taskLaneAnchorPromptBaseHash = undefined;
+    }
+    if (typeof patch.taskLaneAnchorPromptBaseHash === "string") {
+      this.taskLaneAnchorPromptBaseHash = patch.taskLaneAnchorPromptBaseHash.trim().slice(0, 16) || undefined;
+    }
+    if (typeof patch.taskLaneToolSpecEvery === "number" && Number.isFinite(patch.taskLaneToolSpecEvery)) {
+      this.taskLaneToolSpecEvery = Math.max(0, Math.min(50, Math.trunc(patch.taskLaneToolSpecEvery)));
+    }
+    if (typeof patch.proactiveWorkspaceTools === "boolean") {
+      this.proactiveWorkspaceTools = patch.proactiveWorkspaceTools;
+    }
+    if (typeof patch.toolBridgeExtraNote === "string") {
+      this.toolBridgeExtraNote = patch.toolBridgeExtraNote.trim().slice(0, 600) || undefined;
     }
     if (patch.sanitizeClientSystemPrompt !== undefined) {
       this.sanitizeClientSystemPrompt = parseSanitizeClientSystemPromptMode(patch.sanitizeClientSystemPrompt);
@@ -2149,17 +2279,22 @@ export class UpstreamKeyPool {
   private extractOAuthAccountIdentity(slot: InternalKeySlot): {
     clientId?: string;
     accountId?: string;
+    wsHost?: string;
+    issuerUrl?: string;
     email?: string;
   } {
     if (slot.authType !== "oauth") return {};
     const parsed = parseOAuthCredential(slot.rawKey);
+    const cached = parsed?.clientId ? getCachedOAuthUserIdentity(parsed.clientId) : undefined;
     return {
       clientId: parsed?.clientId || undefined,
-      accountId: normalizeAccountIdForMatch(parsed?.accountId),
+      accountId: normalizeAccountIdForMatch(parsed?.accountId || cached?.accountId),
+      wsHost: parsed?.wsHost?.trim().toLowerCase() || undefined,
+      issuerUrl: parsed?.issuerUrl?.trim().toLowerCase().replace(/\/+$/, "") || undefined,
       email:
         normalizeRealEmailForMatch(slot.identity?.userEmail) ||
-        normalizeRealEmailForMatch(parsed?.email) ||
-        normalizeRealEmailForMatch(slot.label),
+        normalizeRealEmailForMatch(cached?.email) ||
+        normalizeRealEmailForMatch(parsed?.email),
     };
   }
 
@@ -2167,6 +2302,8 @@ export class UpstreamKeyPool {
     clientId?: string,
     accountId?: string,
     email?: string,
+    wsHost?: string,
+    issuerUrl?: string,
   ): InternalKeySlot | undefined {
     // 1. Exact OIDC clientId match (same client registration token renewal)
     if (clientId) {
@@ -2175,29 +2312,82 @@ export class UpstreamKeyPool {
       );
       if (byClient) return byClient;
     }
-    // 2. Exact AWS accountId match (re-authorized OAuth with new clientId for same AWS account)
-    const normAccountId = normalizeAccountIdForMatch(accountId);
-    if (normAccountId) {
-      const byAccount = this.slots.find(
-        (s) => s.authType === "oauth" && this.extractOAuthAccountIdentity(s).accountId === normAccountId,
-      );
-      if (byAccount) return byAccount;
-    }
-    // 3. Exact real email match (case-insensitive; ignores masked/region placeholders)
+    // 2. An AWS accountId / Quick instance identifies a workspace that can contain multiple distinct members.
+    // When clientId differs, require a verified member email match scoped by workspace identity.
+    // Acknowledgment: Thanks to community PR #25 for surfacing multi-member AWS workspace OAuth isolation;
+    // implemented here with workspace-scoped email matching (accountId / wsHost / issuerUrl) and custom-label preservation.
+    const candidates = this.findMatchingOAuthMembers(accountId, email, wsHost, issuerUrl);
+    if (candidates.length === 0) return undefined;
+    return (
+      candidates.find((s) => !s.enabled || Boolean(s.autoDisabledKind)) ||
+      [...candidates].sort((a, b) => b.addedAt - a.addedAt)[0]
+    );
+  }
+
+  private findMatchingOAuthMembers(
+    accountId?: string,
+    email?: string,
+    wsHost?: string,
+    issuerUrl?: string,
+    excludeSlotId?: string,
+  ): InternalKeySlot[] {
     const normEmail = normalizeRealEmailForMatch(email);
-    if (normEmail) {
-      const candidates = this.slots.filter(
-        (s) => s.authType === "oauth" && this.extractOAuthAccountIdentity(s).email === normEmail,
-      );
-      if (candidates.length === 1) return candidates[0];
-      if (candidates.length > 1) {
-        return (
-          candidates.find((s) => !s.enabled || Boolean(s.autoDisabledKind)) ||
-          candidates.sort((a, b) => b.addedAt - a.addedAt)[0]
-        );
+    if (!normEmail) return [];
+    const normAccountId = normalizeAccountIdForMatch(accountId);
+    const normWsHost = wsHost?.trim().toLowerCase() || undefined;
+    const normIssuerUrl = issuerUrl?.trim().toLowerCase().replace(/\/+$/, "") || undefined;
+    const rawEmailMatches = this.slots.flatMap((slot) => {
+      if (slot.authType !== "oauth") return [];
+      if (excludeSlotId && slot.slotId === excludeSlotId) return [];
+      const identity = this.extractOAuthAccountIdentity(slot);
+      return identity.email === normEmail ? [{ slot, ...identity }] : [];
+    });
+    if (rawEmailMatches.length === 0) return [];
+
+    // Filter out slots proven to belong to a different AWS account, Quick wsHost, or Identity Center issuerUrl.
+    const compatible = rawEmailMatches.filter((m) => {
+      if (normAccountId && m.accountId && m.accountId !== normAccountId) return false;
+      if (!normAccountId || !m.accountId) {
+        if (normWsHost && m.wsHost && m.wsHost !== normWsHost) return false;
+        if (normIssuerUrl && m.issuerUrl && m.issuerUrl !== normIssuerUrl) return false;
       }
+      return true;
+    });
+    if (compatible.length === 0) return [];
+
+    const allKnownAccountIds = new Set(rawEmailMatches.flatMap((m) => (m.accountId ? [m.accountId] : [])));
+    const distinctWorkspaceScopes = new Set(
+      rawEmailMatches.map((m) => m.accountId || `${m.wsHost || ""}|${m.issuerUrl || ""}`),
+    );
+    const isSharedRegionalWsHost = !normWsHost || /^(?:chat|api)\.[a-z0-9-]+\.quick\.aws\.com$/i.test(normWsHost);
+    if (normAccountId) {
+      const hasConflictingAccountId = [...allKnownAccountIds].some((id) => id !== normAccountId);
+      if (hasConflictingAccountId) {
+        // Same email exists in another workspace; require exact accountId match so ambiguous unscoped slots are never absorbed.
+        return compatible.filter((m) => m.accountId === normAccountId).map((m) => m.slot);
+      }
+      if (distinctWorkspaceScopes.size > 1) {
+        // Zero conflicting accountIds: allow exact accountId matches plus older unscoped slots on the same wsHost|issuerUrl.
+        const targetHostScope = `${normWsHost || ""}|${normIssuerUrl || ""}`;
+        return compatible
+          .filter((m) => {
+            if (m.accountId === normAccountId) return true;
+            if (!m.accountId && (normWsHost || normIssuerUrl)) {
+              return `${m.wsHost || ""}|${m.issuerUrl || ""}` === targetHostScope;
+            }
+            return false;
+          })
+          .map((m) => m.slot);
+      }
+    } else if (
+      allKnownAccountIds.size > 1 ||
+      (distinctWorkspaceScopes.size > 1 && (isSharedRegionalWsHost || compatible.some((m) => Boolean(m.accountId))))
+    ) {
+      // Unscoped email (no accountId) across multiple distinct workspaces — decline ambiguous guess until quota/WS sync
+      // discovers the real `accountId` (unless matched exclusively by a dedicated custom enterprise `wsHost`).
+      return [];
     }
-    return undefined;
+    return compatible.map((m) => m.slot);
   }
 
   addKey(
@@ -2257,7 +2447,9 @@ export class UpstreamKeyPool {
         existing.lastSyncError = undefined;
         existing.cooldownUntil = 0;
         existing.connLimitCooldownUntil = 0;
-        if (label?.trim()) existing.label = label.trim();
+        if (label?.trim() && (!isGenericPlaceholderLabel(label) || isGenericPlaceholderLabel(existing.label))) {
+          existing.label = label.trim();
+        }
         if (proxyUrl !== undefined) existing.proxyUrl = validProxy;
         if (chatAgentId !== undefined) existing.chatAgentId = validChatAgentId;
         if (group !== undefined) existing.group = validGroup;
@@ -2283,11 +2475,16 @@ export class UpstreamKeyPool {
         syncOAuthTokenCacheFromCredential(oauthCred);
         const matchEmail =
           normalizeRealEmailForMatch(oauthCred.email) ||
-          normalizeRealEmailForMatch(emailHint) ||
-          normalizeRealEmailForMatch(label);
-        // Account-level renewal: match by clientId -> accountId -> real email so re-authorized OAuth
+          normalizeRealEmailForMatch(emailHint);
+        // Account-level renewal: match by clientId -> workspace-scoped real email so re-authorized OAuth
         // overwrites the existing account slot in place while preserving group/proxy/agent metadata.
-        const existing = this.findMatchingOAuthSlot(oauthCred.clientId, oauthCred.accountId, matchEmail);
+        const existing = this.findMatchingOAuthSlot(
+          oauthCred.clientId,
+          oauthCred.accountId,
+          matchEmail,
+          oauthCred.wsHost,
+          oauthCred.issuerUrl,
+        );
         if (existing) {
           const previousSlotId = existing.slotId;
           const prevClientId = parseOAuthCredential(existing.rawKey)?.clientId;
@@ -2310,7 +2507,9 @@ export class UpstreamKeyPool {
           existing.authPermanentlyRevoked = false;
           existing.authFailureCategory = undefined;
           this.lastAuthFailureBySlot.delete(existing.slotId);
-          if (label?.trim()) existing.label = label.trim();
+          if (label?.trim() && (!isGenericPlaceholderLabel(label) || isGenericPlaceholderLabel(existing.label))) {
+            existing.label = label.trim();
+          }
           if (proxyUrl !== undefined) existing.proxyUrl = validProxy;
           if (chatAgentId !== undefined) existing.chatAgentId = validChatAgentId;
           if (group !== undefined) existing.group = validGroup;
@@ -2403,25 +2602,38 @@ export class UpstreamKeyPool {
       const newSlot = this.slots.find((s) => s.slotId === this.resolveSlotId(candId));
       if (!newSlot || newSlot.authType !== "oauth" || !newSlot.enabled || newSlot.lastSyncError) continue;
       const newId = this.extractOAuthAccountIdentity(newSlot);
-      if (!newId.email && !newId.accountId) continue;
-
-      const duplicates = this.slots.filter((s) => {
-        if (s.slotId === newSlot.slotId || s.authType !== "oauth") return false;
-        if (s.activeInflight > 0) return false;
-        const otherId = this.extractOAuthAccountIdentity(s);
-        if (newId.accountId && otherId.accountId && newId.accountId === otherId.accountId) return true;
-        if (newId.email && otherId.email && newId.email === otherId.email) return true;
-        return false;
-      });
+      const duplicates = this.findMatchingOAuthMembers(
+        newId.accountId,
+        newId.email,
+        newId.wsHost,
+        newId.issuerUrl,
+        newSlot.slotId,
+      ).filter((s) => s.slotId !== newSlot.slotId && s.activeInflight === 0);
+      const prevNewGroup = newSlot.group || "";
+      const prevNewProxy = newSlot.proxyUrl || "";
+      const prevNewAgent = newSlot.chatAgentId || "";
+      let mergedIntoNew = false;
 
       for (const oldSlot of duplicates) {
         if (!newSlot.group && oldSlot.group) newSlot.group = oldSlot.group;
         if (!newSlot.proxyUrl && oldSlot.proxyUrl) newSlot.proxyUrl = oldSlot.proxyUrl;
         if (!newSlot.chatAgentId && oldSlot.chatAgentId) newSlot.chatAgentId = oldSlot.chatAgentId;
-        if (!newSlot.label && oldSlot.label) newSlot.label = oldSlot.label;
+        const trimmedNewLabel = newSlot.label?.trim() || "";
+        const trimmedOldLabel = oldSlot.label?.trim() || "";
+        const newIsAutoPlaceholder =
+          isGenericPlaceholderLabel(trimmedNewLabel) ||
+          (Boolean(newId.email) && normalizeRealEmailForMatch(trimmedNewLabel) === newId.email);
+        if (newIsAutoPlaceholder && trimmedOldLabel && !isGenericPlaceholderLabel(trimmedOldLabel)) {
+          newSlot.label = trimmedOldLabel;
+        }
 
         const idx = this.slots.findIndex((s) => s.slotId === oldSlot.slotId);
         if (idx >= 0) {
+          if (!mergedIntoNew && (newSlot.group || "") !== prevNewGroup) {
+            // Drop any ungrouped affinities bound onto `newSlot` before dedupe inherited `oldSlot.group`.
+            this.affinityTable.evictAllForKey(newSlot.rawKey);
+          }
+          mergedIntoNew = true;
           this.slots.splice(idx, 1);
           oldSlot.enabled = false;
           this.seenEnvKeyHashes.add(hashEnvKeyForSeedTracking(oldSlot.rawKey));
@@ -2445,6 +2657,14 @@ export class UpstreamKeyPool {
           mergedCount += 1;
           mutated = true;
         }
+      }
+      if (
+        mergedIntoNew &&
+        ((newSlot.group || "") !== prevNewGroup ||
+          (newSlot.proxyUrl || "") !== prevNewProxy ||
+          (newSlot.chatAgentId || "") !== prevNewAgent)
+      ) {
+        this.emitSlotInvalidated(newSlot.slotId);
       }
     }
 

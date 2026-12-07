@@ -1,6 +1,7 @@
 import { jsonStringUtf8Bytes, MAX_INLINE_CUSTOM_PROMPT_BYTES } from "./media-utils.js";
 import {
   defaultSystemPromptStrategyRegistry,
+  extractDeferredToolSearchBlock,
   runIdeBoilerplateTrim,
   type SystemPromptStrategyRegistry,
 } from "./system-prompt-strategies.js";
@@ -46,8 +47,14 @@ function compactStructuredOutputPromptToBudget(structRule: string, maxBytes: num
   if (!structRule || maxBytes <= 0) return "";
   if (jsonStringUtf8Bytes(structRule) <= maxBytes) return structRule;
 
+  // Separate any trailing `Tool coexistence rule: ...` directive so schema truncation never chops it off.
+  const coexistMarker = "\nTool coexistence rule:";
+  const coexistIdx = structRule.lastIndexOf(coexistMarker);
+  const coexistTail = coexistIdx !== -1 ? structRule.slice(coexistIdx) : "";
+  const baseStruct = coexistIdx !== -1 ? structRule.slice(0, coexistIdx) : structRule;
+
   // Step 1: Minify any embedded pretty-printed JSON schema object and strip redundant indentation/blank lines.
-  let minified = structRule;
+  let minified = baseStruct;
   const firstBrace = minified.indexOf("{");
   const lastBrace = minified.lastIndexOf("}");
   if (firstBrace !== -1 && lastBrace > firstBrace) {
@@ -66,15 +73,16 @@ function compactStructuredOutputPromptToBudget(structRule: string, maxBytes: num
     .replace(/\n{3,}/g, "\n\n")
     .trim();
 
-  if (jsonStringUtf8Bytes(minified) <= maxBytes) return minified;
+  const minifiedFull = `${minified}${coexistTail}`;
+  if (jsonStringUtf8Bytes(minifiedFull) <= maxBytes) return minifiedFull;
 
-  // Step 2: Still above budget — truncate safely while preserving a clear JSON-output directive.
+  // Step 2: Still above budget — truncate safely while preserving a clear JSON-output directive + coexistence rule.
   const suffix =
-    "\n[... JSON schema truncated to fit single-frame budget; output a single strictly valid JSON value matching the fields above ...]";
+    `\n[... JSON schema truncated to fit single-frame budget; output a single strictly valid JSON value matching the fields above ...]${coexistTail}`;
   const suffixBytes = jsonStringUtf8Bytes(suffix);
   const headBudget = maxBytes - suffixBytes - 32;
   if (headBudget <= 64) {
-    const fallbackNote = "Output ONLY a single strictly valid JSON value matching the requested schema.";
+    const fallbackNote = `Output ONLY a single strictly valid JSON value matching the requested schema.${coexistTail}`;
     return jsonStringUtf8Bytes(fallbackNote) <= maxBytes ? fallbackNote : fallbackNote.slice(0, Math.max(0, maxBytes));
   }
 
@@ -174,9 +182,49 @@ export interface PromptPipelineStage {
 
 export interface PromptPipelineResult {
   customPrompt: string | null;
+  /** Client system prompt + structured-output rule ONLY (excludes `toolBridgePrompt`) for stable Task Lane hashing. */
+  systemPromptText: string;
   effectiveSystemPromptChars: number;
   appliedStages: string[];
   compactionEvent?: PromptPipelineContext["compactionEvent"];
+}
+
+function extractCompactedContextSummaryBlocks(text: string): string[] {
+  if (!text) return [];
+  const out: string[] = [];
+  const headerRe = /(?:^|\n)(\[Compacted\s+Context[^\n\]]*\][^\n]*)/gi;
+  const stopBoundaryRe =
+    /(?:\n\n(?=<(?:total_tokens|budget:token_budget|system[-_]reminder|environment_details|environment_context|workspace_context|ide_context|task[-_]notification)\b|\[(?:Context note|Compacted\s+Context|System\s+notification)\b|#+\s*Environment\s+update\b|The following deferred tools are now available via ToolSearch\b|Token\s+usage\s*:)|\n(?=<\/system[-_]reminder>|\[\/Context note\]))/i;
+  let m: RegExpExecArray | null;
+  while ((m = headerRe.exec(text)) !== null && out.length < 8) {
+    const headerStart = m.index + (m[0].startsWith("\n") ? 1 : 0);
+    const afterHeader = m.index + m[0].length;
+    const remainder = text.slice(afterHeader);
+    const stopMatch = stopBoundaryRe.exec(remainder);
+    const end = stopMatch ? afterHeader + stopMatch.index : text.length;
+    const block = text.slice(headerStart, end).trim();
+    if (block) out.push(block);
+    headerRe.lastIndex = Math.max(afterHeader, end);
+  }
+  const lower = text.replace(/[A-Z]/g, (c) => String.fromCharCode(c.charCodeAt(0) | 32));
+  const openTag = "<compaction>";
+  const closeTag = "</compaction>";
+  if (lower.includes(openTag) && lower.includes(closeTag)) {
+    let pos = 0;
+    while (pos < text.length && out.length < 16) {
+      const start = lower.indexOf(openTag, pos);
+      if (start < 0) break;
+      const bodyStart = start + openTag.length;
+      const end = lower.indexOf(closeTag, bodyStart);
+      if (end < 0) break;
+      const inner = text.slice(bodyStart, end).trim();
+      if (inner) {
+        out.push(/^\[Compacted\s+Context/i.test(inner) ? inner : `[Compacted Context Summary]\n${inner}`);
+      }
+      pos = end + closeTag.length;
+    }
+  }
+  return out;
 }
 
 export class PromptPipeline {
@@ -210,6 +258,8 @@ export class PromptPipeline {
 
   run(input: {
     rawSystemPrompt?: string;
+    /** Optional mid-conversation `system`/`developer`/`compaction` notices preserved across `whitelist` IDE wrapper distillation. */
+    midSystemPrompt?: string;
     structuredOutputPrompt?: string;
     toolBridgePrompt?: string;
     sanitizeMode: SanitizeClientSystemPromptMode;
@@ -218,26 +268,58 @@ export class PromptPipeline {
     slotId?: string;
     disabledStages?: ReadonlySet<string>;
   }): PromptPipelineResult {
-    const structRule = input.structuredOutputPrompt?.trim() || "";
+    const rawStructRule = input.structuredOutputPrompt?.trim() || "";
     const toolBridgePrompt = input.toolBridgePrompt || "";
+    const structRule =
+      rawStructRule && input.hasActiveClientTools && toolBridgePrompt
+        ? `${rawStructRule}\nTool coexistence rule: When you need to invoke a client tool first, output only the matching \`<tool_call>\` block(s); once you have all needed information and are giving the final reply to the user, output only the single valid JSON value above.`
+        : rawStructRule;
 
     if (input.sanitizeMode === "strip" || input.forceStripSystemPrompt) {
       const stripStrategy = this.strategyRegistry.resolve("strip");
+      const rawSys = input.rawSystemPrompt?.trim() || "";
+      const rawMidSys = input.midSystemPrompt?.trim() || "";
       const stripped = stripStrategy.transform({
-        sysText: input.rawSystemPrompt?.trim() || "",
+        sysText: rawSys,
         rawSystemPrompt: input.rawSystemPrompt || "",
         hasTools: input.hasActiveClientTools,
         preserveDeferredToolSearch: Boolean(input.forceStripSystemPrompt && input.sanitizeMode !== "strip"),
       });
+      const preservedParts: string[] = [];
+      const pushPreserved = (part: string) => {
+        const clean = normalizeSystemReminderTagsForUpstream(stripHighRiskClientHeaders(part)).trim();
+        if (clean && !preservedParts.includes(clean)) {
+          preservedParts.push(clean);
+        }
+      };
+      if (stripped.sysText) {
+        pushPreserved(stripped.sysText);
+      }
+      if (input.forceStripSystemPrompt) {
+        if (rawSys && input.sanitizeMode !== "strip") {
+          for (const comp of extractCompactedContextSummaryBlocks(rawSys)) {
+            pushPreserved(comp);
+          }
+        }
+        if (rawMidSys) {
+          const midDeferred = extractDeferredToolSearchBlock(rawMidSys);
+          if (midDeferred) {
+            pushPreserved(midDeferred);
+          }
+          for (const comp of extractCompactedContextSummaryBlocks(rawMidSys)) {
+            pushPreserved(comp);
+          }
+        }
+      }
       const stripCtx: PromptPipelineContext = {
-        rawSystemPrompt: input.rawSystemPrompt?.trim() || "",
+        rawSystemPrompt: rawSys,
         structuredOutputPrompt: structRule,
         toolBridgePrompt,
         sanitizeMode: input.sanitizeMode,
         hasActiveClientTools: input.hasActiveClientTools,
         forceStripSystemPrompt: Boolean(input.forceStripSystemPrompt),
         slotId: input.slotId,
-        sysText: stripped.sysText,
+        sysText: preservedParts.join("\n\n"),
         appliedStages: ["strip_system_prompt"],
       };
       if (!input.disabledStages?.has("single_frame_budget_compact")) {
@@ -248,19 +330,23 @@ export class PromptPipeline {
           stripCtx.appliedStages.push("single_frame_budget_compact");
         }
       }
+      const sysOnlyParts: string[] = [];
       const parts: string[] = [];
       let effectiveSystemPromptChars = 0;
       if (stripCtx.sysText) {
         effectiveSystemPromptChars += stripCtx.sysText.length;
+        sysOnlyParts.push(stripCtx.sysText);
         parts.push(stripCtx.sysText);
       }
       if (stripCtx.structuredOutputPrompt) {
         effectiveSystemPromptChars += stripCtx.structuredOutputPrompt.length;
+        sysOnlyParts.push(stripCtx.structuredOutputPrompt);
         parts.push(stripCtx.structuredOutputPrompt);
       }
       if (toolBridgePrompt) parts.push(toolBridgePrompt);
       return {
         customPrompt: parts.length > 0 ? parts.join("\n\n") : null,
+        systemPromptText: sysOnlyParts.join("\n\n"),
         effectiveSystemPromptChars,
         appliedStages: stripCtx.appliedStages,
         ...(stripCtx.compactionEvent ? { compactionEvent: stripCtx.compactionEvent } : {}),
@@ -268,6 +354,7 @@ export class PromptPipeline {
     }
 
     const rawSys = input.rawSystemPrompt?.trim() || "";
+    const rawMidSys = input.midSystemPrompt?.trim() || "";
     const ctx: PromptPipelineContext = {
       rawSystemPrompt: rawSys,
       structuredOutputPrompt: structRule,
@@ -280,8 +367,32 @@ export class PromptPipeline {
       appliedStages: [],
     };
 
-    if (ctx.sysText || ctx.structuredOutputPrompt || ctx.toolBridgePrompt) {
+    if (ctx.sysText || rawMidSys || ctx.structuredOutputPrompt || ctx.toolBridgePrompt) {
+      let midAppended = false;
+      const appendSanitizedMidIfNeeded = () => {
+        if (midAppended || !rawMidSys) return;
+        midAppended = true;
+        let cleanMid = stripHighRiskClientHeaders(rawMidSys);
+        if (input.sanitizeMode === "true" || input.hasActiveClientTools) {
+          const midStrategy = this.strategyRegistry.resolve(input.sanitizeMode === "true" ? "true" : "false");
+          cleanMid = midStrategy.transform({
+            sysText: cleanMid,
+            rawSystemPrompt: rawMidSys,
+            hasTools: input.hasActiveClientTools,
+          }).sysText;
+        } else {
+          cleanMid = normalizeSystemReminderTagsForUpstream(cleanMid);
+        }
+        cleanMid = cleanMid.trim();
+        if (cleanMid) {
+          ctx.sysText = ctx.sysText ? `${ctx.sysText}\n\n${cleanMid}` : cleanMid;
+        }
+      };
+
       for (const stage of this.stages) {
+        if (stage.phase === "budget") {
+          appendSanitizedMidIfNeeded();
+        }
         if (input.disabledStages?.has(stage.name)) continue;
         if (!stage.enabled(ctx)) continue;
         const beforeSys = ctx.sysText;
@@ -291,22 +402,27 @@ export class PromptPipeline {
           ctx.appliedStages.push(stage.name);
         }
       }
+      appendSanitizedMidIfNeeded();
     }
 
+    const sysOnlyParts: string[] = [];
     const parts: string[] = [];
     let effectiveSystemPromptChars = 0;
     if (ctx.sysText) {
       effectiveSystemPromptChars += ctx.sysText.length;
+      sysOnlyParts.push(ctx.sysText);
       parts.push(ctx.sysText);
     }
     if (ctx.structuredOutputPrompt) {
       effectiveSystemPromptChars += ctx.structuredOutputPrompt.length;
+      sysOnlyParts.push(ctx.structuredOutputPrompt);
       parts.push(ctx.structuredOutputPrompt);
     }
     if (toolBridgePrompt) parts.push(toolBridgePrompt);
 
     return {
       customPrompt: parts.length > 0 ? parts.join("\n\n") : null,
+      systemPromptText: sysOnlyParts.join("\n\n"),
       effectiveSystemPromptChars,
       appliedStages: ctx.appliedStages,
       ...(ctx.compactionEvent ? { compactionEvent: ctx.compactionEvent } : {}),

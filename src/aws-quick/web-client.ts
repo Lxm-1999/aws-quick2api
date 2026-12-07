@@ -362,11 +362,10 @@ export async function uploadWebBinaryAttachment(
           "x-amzn-web-client-version": "0.1.4",
         },
         body: buf,
-        timeoutMs: 60_000,
         ...(signal ? { signal } : {}),
       },
       proxyUrl,
-      { maxRetries: attempt === 0 ? 1 : 0 },
+      { maxRetries: attempt === 0 ? 1 : 0, timeoutMs: 60_000 },
     );
     if (
       attempt === 0 &&

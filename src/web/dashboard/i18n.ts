@@ -63,6 +63,8 @@ export function renderDashboardI18nScript(serializedDashPath: string): string {
       "重测异常凭证": "Recheck Abnormal",
       "清理云端会话": "Clear Cloud Sessions",
       "清理冻结凭证": "Purge Suspended",
+      "停止": "Stop",
+      "停止后续未发出的批次（已完成批次的结果会保留）": "Stop remaining queued batches (completed results are kept)",
       "取消选择": "Clear Selection",
       "分配分组": "Assign Group",
       "设置代理": "Set Proxy",
@@ -91,15 +93,18 @@ export function renderDashboardI18nScript(serializedDashPath: string): string {
       "客户端系统提示词兼容模式": "Client System Prompt Compatibility",
       "默认档保持最小改动（纯聊天 100% 原样透传，带工具仅剔除第三方 CLI/IDE 品牌身份撞车句）；重型 IDE、公益站或 quick-smart 推荐切换为「白名单瘦身」（完整保留目录、项目规则、自定义 Skills 与全部工具）。": "Default keeps minimal changes (100% verbatim on plain chat; only removes conflicting 3rd-party CLI/IDE identity lines on tool turns). Heavy IDEs, shared hubs, or quick-smart are recommended to use Whitelist Diet (keeps cwd, project rules, custom skills, and all tools).",
       "标准兼容（默认 · 最小改动）": "Standard Compat (Default)",
+      "标准兼容（最小改动 · 原样透传）": "Standard Compat (Verbatim)",
       "白名单瘦身（重型 IDE / smart 推荐）": "Whitelist Diet (IDE / smart)",
+      "白名单瘦身（默认 · IDE 推荐）": "Whitelist Diet (Default)",
+      "自动精简 Claude Code / Cursor 等 IDE 冗余外壳，保留项目规则与工具，减少拒答（推荐）。": "Distills heavy IDE shells (Claude Code / Cursor / Codex) while keeping project rules & tools (recommended).",
       "纯净模式（抗误拦最强 · 仅保留工具）": "Minimal Strip (Tools Only)",
       "同步 Agent": "Sync Cloud Agents",
       "同步云端智能体": "Sync Cloud Agents",
       "智能体名称": "Agent Name",
       "智能体描述": "Agent Description",
       "同步方式": "Sync Mode",
-      "新增云端智能体（推荐 · 不覆盖已有个人智能体）": "Create New Cloud Agent (Recommended · never overwrites existing agents)",
-      "优先原地升级同名 / 旧版 Bridge（无则新增）": "Upgrade Matching Name / Legacy Bridge In-Place (create if missing)",
+      "优先原地升级同名 / 旧版 Bridge（推荐 · 无则新增，不产生重复副本）": "Upgrade Matching Name / Legacy Bridge In-Place (Recommended · creates if missing, avoids duplicates)",
+      "强制新增云端智能体（不覆盖已有个人智能体）": "Force Create New Cloud Agent (never overwrites existing agents)",
       "创建 / 更新后自动设为账号默认智能体": "Set as account default agent automatically",
       "立即更新账号绑定的 Agent ID 并刷新该账号热会话连接，下一轮对话直接生效": "Immediately binds the new Agent ID and refreshes warm sessions for the next turn",
       "高级：查看 / 微调智能体系统指令（默认套用全局推荐模板）": "Advanced: View / customize agent instructions (uses global template by default)",
@@ -115,7 +120,7 @@ export function renderDashboardI18nScript(serializedDashPath: string): string {
       "切换语言": "Switch language",
       "总览监控": "Overview",
       "实时请求日志": "Request Logs",
-      "凭证与额度池": "Credentials & Quotas",
+      "凭证与额度池": "Credentials",
       "网关子密钥管理": "Client Sub-Keys",
       "模型权限管理": "Model Access",
       "路由与亲和策略": "Routing & Affinity",
@@ -164,6 +169,7 @@ export function renderDashboardI18nScript(serializedDashPath: string): string {
       "运行与调度": "Status & Dispatch",
       "最近请求": "Recent Requests",
       "仅元数据，默认展示最近 10 条（不保存任何对话内容）": "Metadata only · latest 10 requests (no conversation text stored)",
+      "仅元数据，默认展示最近 10 条（点击任意行查看复用诊断）": "Metadata only · latest 10 requests (click a row for trace diagnostics)",
       "全部 IP": "All IPs",
       "全部子密钥": "All Sub-Keys",
       "全部客户端": "All Clients",
@@ -178,6 +184,7 @@ export function renderDashboardI18nScript(serializedDashPath: string): string {
       "入 / 缓 / 出": "In / Cache / Out",
       "Token 用量": "Tokens",
       "实时请求日志（仅元数据，点击任意行查看复用诊断）": "Live Request Logs (metadata only; click a row for trace diagnostics)",
+      "仅元数据（不保存对话内容），点击任意行查看会话复用与耗时诊断": "Metadata only (no chat content stored); click any row for session reuse & latency diagnostics",
       "网关不保存对话内容，仅记录模型、账号、耗时、Token 与单向指纹": "Metadata only: records model, account, latency, tokens, and one-way hashes (never chat content)",
       "全部执行账号": "All Accounts",
       "全部请求类型": "All Types",
@@ -193,6 +200,8 @@ export function renderDashboardI18nScript(serializedDashPath: string): string {
       "实时刷新(3s): 开": "Live Poll (3s): ON",
       "刷新": "Refresh",
       "清空": "Clear",
+      "全部": "All",
+      "保存并生效": "Save & Apply",
       "模型 / 协议": "Model / Protocol",
       "执行账号 / 模式": "Account / Mode",
       "执行账号": "Account",
@@ -203,6 +212,9 @@ export function renderDashboardI18nScript(serializedDashPath: string): string {
       "设为白名单": "Set Whitelist",
       "全部启用": "Enable All",
       "刷新目录": "Refresh Catalog",
+      "直接复制以下配置发给同事或填入任意 AI 客户端（Claude Code / Cherry Studio / Cline / NextChat）": "Copy and share this snippet or paste directly into any AI client (Claude Code / Cherry Studio / Cline / NextChat)",
+      "OpenAI 兼容协议接入示例（含真实地址与当前选中子密钥）": "OpenAI-compatible integration snippet (with live Base URL and selected sub-key)",
+      "Anthropic Claude 原生协议接入示例（Claude Code CLI / @ai-sdk/anthropic）": "Anthropic Messages native integration snippet (Claude Code CLI / @ai-sdk/anthropic)",
       "对外开放模型管理": "Model Access Control",
       "模型 ID": "Model ID",
       "密钥 Token": "API Token",
@@ -269,13 +281,35 @@ export function renderDashboardI18nScript(serializedDashPath: string): string {
       "第 1 步 · 识别账号归属": "Step 1 · Identify Account Region",
       "先识别你的账号所在区域：复制下方链接到已登录 AWS Quick 的浏览器打开，页面跳转报错后，把地址栏 URL 粘贴回来。": "First identify your account region: copy the URL below, open it in a browser signed into AWS Quick, and paste back the redirected localhost URL.",
       "复制第 1 步链接（识别账号）": "Copy Step 1 URL (Identify Account)",
-      "粘贴 localhost:18080/callback?... 地址（粘贴自动进第 2 步）": "Paste localhost:18080/callback?... URL (auto-advances to Step 2)",
+      "粘贴 localhost:18080/callback?... 地址（粘贴自动进第 2 步）": "Paste localhost:18080/callback?... URL",
       "下一步": "Next",
       "第 1 步已完成": "Step 1 completed",
       "← 返回上一步": "← Back to Step 1",
       "最后一步 · 获取 90 天授权": "Step 2 · Grant 90-Day Authorization",
       "复制授权链接（去点 Allow access）": "Copy Auth URL (Click Allow access)",
       "粘贴 127.0.0.1:18080/?code=... 地址（粘贴自动完成）": "Paste 127.0.0.1:18080/?code=... URL (auto-completes)",
+      "先识别你的账号所在区域：复制下方链接到已登录 AWS Quick 的浏览器打开，页面跳转报错后，把地址栏 URL 粘贴回来。": "Step 1 — Detect your account region: open the link below in a browser signed in to AWS Quick, then paste the redirected URL back here.",
+      "复制第 1 步链接（识别账号）": "Copy Step 1 URL (Detect Account)",
+      "粘贴 localhost:18080/callback?... 地址（粘贴自动进第 2 步）": "Paste localhost:18080/callback?... URL (auto-advances to Step 2)",
+      "下一步": "Next",
+      "第 1 步已完成": "Step 1 completed",
+      "← 返回上一步": "← Back",
+      "最后一步 · 获取 90 天授权": "Final Step · Grant 90-Day Access",
+      "账号已识别成功！复制下方": "Account detected! Copy the ",
+      "专属授权链接": "authorization link",
+      "到同一个浏览器打开并点「Allow access」，跳转报错后把地址栏粘回即完成绑定。": " into the same browser, click Allow access, and paste the redirected URL back here.",
+      "复制授权链接（去点 Allow access）": "Copy Auth URL (Click Allow access)",
+      "在已登录": "In a browser signed in to",
+      "的浏览器按 F12 → 打开「网络 (Network)」→ 右键任意请求选「复制为 cURL」粘贴到下方（也支持直接粘贴": ", press F12 -> Network -> right-click any request -> Copy as cURL and paste below (or paste raw",
+      "或": "or",
+      "凭证）。": "credentials directly).",
+      "JSON 凭证导入（单条 / 批量）": "JSON Credential Import (Single / Batch)",
+      "支持拖拽 · 自动覆写去重": "Drag & Drop · Auto Dedupe",
+      "拖入或点击上传 JSON 文件（支持多选）": "Drop or click to upload JSON file(s)",
+      "支持单条对象、备份数组或裸 OAuth JSON，自动还原备注、分组与独立代理": "Supports single objects, backup arrays, or raw OAuth JSON; restores labels, groups & proxies",
+      '或直接粘贴单个 JSON 对象或数组，例如 {"apiKey":"oauth:...","label":"主力 1号"} 或 [{"apiKey":"oauth:..."}]': 'Or paste a single JSON object or array, e.g. {"apiKey":"oauth:...","label":"Primary #1"}',
+      "点击「发送测试」查看实时返回结果与实际路由模型...": "Click Send Test to inspect live response and routed model...",
+      "开始同步并发布": "Sync & Publish",
       "完成授权": "Complete",
       "网页 Cookie / 凭证导入": "Web Cookie / Credential Import",
       "短期备用": "Short-term Fallback",
@@ -315,7 +349,7 @@ export function renderDashboardI18nScript(serializedDashPath: string): string {
       "并发保护与有效期": "Concurrency & Expiration",
       "留空或 0 表示不限制": "Blank or 0 = unlimited",
       "单 IP 最大并发": "Max Concurrent per IP",
-      "不限（公益站建议 2）": "Unlimited (2 recommended for public)",
+      "不限（公益站建议 2）": "Unlimited (e.g. 2 for public)",
       "不限": "None",
       "1 并发": "1",
       "2 并发": "2",
@@ -373,10 +407,10 @@ export function renderDashboardI18nScript(serializedDashPath: string): string {
       "直接复制以下配置发给同事或填入任意 AI 客户端（Claude Code / Cherry Studio / Cline / NextChat）": "Copy this config to share or paste into any AI client (Claude Code / Cherry Studio / Cline / NextChat)",
       "思考档位传法：① 模型名后缀如": "Reasoning effort: ① model suffix like",
       "；② 标准参数": "; ② standard param",
-      "（网关自动映射）": "(auto-mapped by gateway)",
+      "（网关自动映射）": " (auto-mapped by gateway)",
       "Opus 5.5 任务通道 (": "Opus 5.5 Task Lane (",
       "默认关闭。开启后可使用": "Off by default. Enables",
-      "（自带轻度思考，支持按需调高档位）；关闭后立即隐藏并拦截调用。": " (adaptive low thinking, raise effort on demand); hides & blocks requests when off.",
+      "（默认关闭思考，支持按需调高档位）；关闭后立即隐藏并拦截调用。": " (thinking off by default, raise effort on demand); hides & blocks requests when off.",
       "Opus 5.5 热持续会话（闲置自动硬清）": "Opus 5.5 Warm Sessions (Auto-Purge Idle)",
       "续聊更快更省额度，闲置 30 分钟自动彻底清理云端记录（将同步清空该账号云端回收站）；关闭则每轮用完立即清理。": "Faster & cheaper follow-ups; hard-purges after 30 min idle (also empties that account's AWS Quick cloud trash). When off, clears every turn.",
       "Opus 5.5 任务通道": "Opus 5.5 Task Lane",
@@ -422,7 +456,56 @@ export function renderDashboardI18nScript(serializedDashPath: string): string {
       "开启粘性会话": "Enable sticky sessions",
       "自动熔断耗尽账号": "Auto-skip exhausted accounts",
       "自动熔断故障账号": "Auto-skip unhealthy accounts",
-      "自动配置编程助手": "Auto-configure coding assistant"
+      "自动配置编程助手": "Auto-configure coding assistant",
+      "提示词与工具策略": "Prompt & Tool Strategy",
+      "5 项": "5 items",
+      "3 项": "3 items",
+      "高级调度配置": "Advanced Scheduling",
+      "Cloud 默认智能体指令": "Cloud Default Agent Prompt",
+      "首次使用新账号时自动创建并绑定轻量助手；存量账号可点右侧按钮一键同步发布。": "Auto-creates a lightweight default agent for new accounts; sync existing accounts with one click.",
+      "同步存量": "Sync All",
+      "保存并同步存量": "Save & Sync All",
+      "0 条": "0 active",
+      "点击展开查看或清空粘性绑定": "Click to inspect or clear sticky bindings",
+      "官方内置默认模板已在新版本优化，您的自定义版本已保留未覆盖。": "Built-in default prompt was updated in a newer version; your custom prompt is preserved.",
+      "对比新版默认": "Compare New Default",
+      "收起新版默认": "Hide New Default",
+      "知道了（保留我的）": "Keep Mine",
+      "当前版本官方内置默认模板（只读参考）": "Current Version Built-In Default Prompt (Read-Only Reference)",
+      "Opus 5.5 定时锚点指令": "Opus 5.5 Anchor Prompt",
+      "Opus 5.5 任务通道高信任锚点指令；修改保存后下次请求自动原地热升级。": "High-trust prompt_override for the Opus 5.5 task-lane anchor; auto-upgrades on next request.",
+      "Opus 5.5 长对话工具防漂移周期": "Opus 5.5 Tool-Spec Refresh Cadence",
+      "热续聊每隔指定轮次（或检测到漂移/拒答时）自动重发完整工具表，防止超长会话失忆。": "Periodically resends full tool schemas on long warm threads (or immediately on drift/refusal).",
+      "每 6 轮重发（默认 · 推荐）": "Every 6 Turns (Default)",
+      "每 4 轮重发（高频工具场景）": "Every 4 Turns (Heavy Tools)",
+      "每 10 轮重发（更省输入）": "Every 10 Turns (Leaner)",
+      "关闭定期重发（仅漂移时补发）": "Periodic Off (Drift Only)",
+      "工作区工具主动行动力提示": "Proactive Workspace Tool Lookup",
+      "仅对含 Bash/Read/Edit 等本地工作区工具的请求生效，引导优先查目录并直接用工具改文件。": "Applies to local workspace toolsets (Bash/Read/Edit), nudging proactive repo inspection and direct edits.",
+      "工具桥接自定义追加偏好": "Tool Bridge Extra Preference Note",
+      "可选在工具桥接模板末尾追加一句自定义偏好（最多 600 字），不破坏核心解析协议。": "Optional preference note (up to 600 chars) appended safely after the core tool-bridge protocol.",
+      "未设置": "Unset",
+      "编辑备注": "Edit Note",
+      "底层协议模板受解析器与防风控约束保护，可随时只读查看实时生效全文与字节数。": "Core protocol templates are read-only to protect parsing and guardrails; inspect live values anytime.",
+      "查看内置提示词全景": "Inspect Built-In Prompts",
+      "内置提示词全景检查器（只读）": "Built-In Prompt Inspector (Read-Only)",
+      "实时展示当前网关发往 AWS 上游的全部生效提示词与协议模板": "Live view of all active prompt templates sent upstream to AWS Quick",
+      "可热改配置": "Editable Settings",
+      "协议内置（只读）": "Protocol Built-In",
+      "系统注入提示词集": "System Injected Prompt Suite",
+      "完整展示网关全部 11 组注入提示词与工具策略，支持按需热改默认助手、锚点与偏好（建议交由 AI 辅助修改）。": "Inspect all 11 gateway prompt groups and tool policies; customize default agent, anchor, or extra notes anytime (AI-assisted editing recommended).",
+      "默认预设": "Default",
+      "查看与管理": "Inspect & Edit",
+      "0 条绑定": "0 pinned",
+      "当前内存中固定复用账号的活跃对话数": "Active conversations currently pinned to an upstream account in memory",
+      "完整展示网关发往 AWS 上游的全部 11 组提示词与策略；前 3 组支持自定义热改，协议内置组只读防破坏": "Complete live view of all 11 gateway prompt groups & policies; first 3 support live customization while core protocol templates remain read-only",
+      "新号自动绑定默认助手": "Auto-Bind Default Agent",
+      "将当前 Cloud 默认智能体指令按 5 个一批同步到存量账号": "Sync current Cloud Default Agent prompt to existing accounts in batches of 5",
+      "工作区主动行动力提示": "Proactive Workspace Lookup",
+      "Opus 5.5 工具防漂移": "Opus 5.5 Anti-Drift",
+      "可自定义": "Customizable",
+      "一键复制全部（发给 AI）": "Copy All for AI",
+      "复制全部提示词 Markdown 摘要，方便粘贴给 AI 辅助评估或改写": "Copy all prompt groups as Markdown to paste into an AI assistant for review or tuning"
     };
 
 
@@ -603,7 +686,7 @@ export function renderDashboardI18nScript(serializedDashPath: string): string {
       let node;
       while ((node = walk.nextNode())) {
         const p = node.parentElement;
-        if (!p || p.tagName === "SCRIPT" || p.tagName === "STYLE" || p.classList.contains("mono")) continue;
+        if (!p || p.tagName === "SCRIPT" || p.tagName === "STYLE" || (p.classList.contains("mono") && p.id !== "pgOutput")) continue;
         const raw = node.nodeValue || "";
         const trimmed = raw.trim();
         if (!trimmed) continue;
@@ -637,6 +720,8 @@ export function renderDashboardI18nScript(serializedDashPath: string): string {
       localStorage.setItem(LANG_KEY, currentLang);
       document.documentElement.lang = currentLang === "en" ? "en" : "zh-CN";
       applyDomI18n();
+      if ($("credBatchEnableBtn")) $("credBatchEnableBtn").textContent = currentLang === "en" ? "Enable" : "启用";
+      if ($("batchEnableBtn")) $("batchEnableBtn").textContent = currentLang === "en" ? "Enable" : "启用";
       if (typeof syncAllSelects === 'function') syncAllSelects();
       if (typeof window.__syncPromptUiState === 'function') window.__syncPromptUiState();
       if ($("langToggleBtn")) $("langToggleBtn").querySelector(".tb-lbl").textContent = currentLang === "en" ? "EN" : "中文";
@@ -653,11 +738,17 @@ export function renderDashboardI18nScript(serializedDashPath: string): string {
       if (lastConsoleData) renderAll(lastConsoleData);
       if (lastOverviewData) renderOverview(lastOverviewData);
       if (typeof renderCredStatusMs === "function") renderCredStatusMs();
+      if (typeof syncCredBatchHeaderUi === "function") syncCredBatchHeaderUi();
       if (logsCache.length) renderLogsTable();
       if (openTraceDetail) renderDrawerContent();
       if (modelsCatalogCache.length) renderModelsTable();
       if (clientKeysCache.length) renderClientKeysTable();
+      if (typeof renderCkConnectSnippets === "function") {
+        const activeCk = clientKeysCache.find((k) => k.id === selectedCkConnectId) || null;
+        renderCkConnectSnippets(activeCk, activeCk ? (ckRevealedCache[selectedCkConnectId] || "") : "");
+      }
       if ($("groupsModal") && $("groupsModal").classList.contains("open")) renderGroupsModalList();
+      if ($("promptInspectorModal") && $("promptInspectorModal").classList.contains("open") && typeof window.__rerenderPromptInspector === "function") window.__rerenderPromptInspector();
       if (cachedVersionInfo) {
         updateVersionPill(cachedVersionInfo);
         if ($("updateModal") && $("updateModal").classList.contains("open")) renderUpdateModal(cachedVersionInfo);

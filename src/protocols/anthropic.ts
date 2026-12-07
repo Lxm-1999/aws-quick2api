@@ -9,13 +9,17 @@ import {
   type ToolChoiceMode,
   type TurnTokenMetrics
 } from "../core/types.js";
-import { buildToolNamesSignature, computeDialogPrefixHashes, extractFirstUserTurnText, type HashableDialogItem } from "../utils/hash.js";
+import {
+  buildToolNamesSignature,
+  computeDialogPrefixHashes,
+  extractFirstUserTurnText,
+  type HashableDialogItem,
+} from "../utils/hash.js";
 import { deriveConversationAffinityKey } from "../core/session-affinity.js";
 import { parseStopSequences } from "../core/stop-sequence-matcher.js";
 import { formatHistoryToolCall } from "../core/tool-bridge.js";
 import { resolveKnownModelId, resolveModelSelection } from "../services/model-catalog.js";
-import { buildStructuredOutputBridgePrompt, officialErrorType, requireModelField, collectTurnEvents, toolRecoverySetsForTurn, estimateImageTokens, isRecord, parseDataUrlOrRemoteImage, type ProtocolAdapter } from "./common.js";
-import { splitSupersededSystemNotices } from "./system-notices.js";
+import { buildStructuredOutputBridgePrompt, dedupeSupersededMidSystemNotices, officialErrorType, requireModelField, collectTurnEvents, toolRecoverySetsForTurn, estimateImageTokens, isRecord, parseDataUrlOrRemoteImage, type ProtocolAdapter } from "./common.js";
 
 function flattenAnthropicSystem(system: unknown): string | undefined {
   if (typeof system === "string") return system.trim() || undefined;
@@ -167,22 +171,24 @@ function assertSupportedBlockType(bType: string): void {
   );
 }
 
-function formatToolReferenceBlock(block: Record<string, unknown>): string {
-  const refName =
-    typeof block.tool_name === "string" && block.tool_name.trim()
-      ? block.tool_name.trim()
-      : typeof block.name === "string" && block.name.trim()
-        ? block.name.trim()
-        : "";
-  return refName ? `[TOOL_REFERENCE: ${refName}]` : "";
+function extractToolReferenceName(block: Record<string, unknown>): string {
+  return typeof block.tool_name === "string" && block.tool_name.trim()
+    ? block.tool_name.trim()
+    : typeof block.name === "string" && block.name.trim()
+      ? block.name.trim()
+      : "";
 }
 
-function flattenToolResultContent(content: unknown, fileOffset = 0): { text: string; images: NormalizedImage[]; files: NormalizedFile[] } {
-  if (typeof content === "string") return { text: content, images: [], files: [] };
-  if (!Array.isArray(content)) return { text: "", images: [], files: [] };
+function flattenToolResultContent(
+  content: unknown,
+  fileOffset = 0,
+): { text: string; images: NormalizedImage[]; files: NormalizedFile[]; toolReferences: string[] } {
+  if (typeof content === "string") return { text: content, images: [], files: [], toolReferences: [] };
+  if (!Array.isArray(content)) return { text: "", images: [], files: [], toolReferences: [] };
   const texts: string[] = [];
   const images: NormalizedImage[] = [];
   const files: NormalizedFile[] = [];
+  const toolReferences: string[] = [];
   for (const b of content) {
     if (typeof b === "string") {
       texts.push(b);
@@ -198,11 +204,14 @@ function flattenToolResultContent(content: unknown, fileOffset = 0): { text: str
       if (parsed.text) texts.push(parsed.text);
       if (parsed.file) files.push(parsed.file);
     } else if (b.type === "tool_reference") {
-      const refText = formatToolReferenceBlock(b);
-      if (refText) texts.push(refText);
+      const refName = extractToolReferenceName(b);
+      if (refName) {
+        toolReferences.push(refName);
+        texts.push(`[TOOL_REFERENCE: ${refName}]`);
+      }
     } else assertSupportedBlockType(typeof b.type === "string" ? b.type : "");
   }
-  return { text: texts.join("\n"), images, files };
+  return { text: texts.join("\n"), images, files, toolReferences };
 }
 
 export function parseAnthropicTools(rawTools: unknown): {
@@ -244,7 +253,7 @@ export function parseAnthropicTools(rawTools: unknown): {
       name,
       ...(typeof item.description === "string" && item.description ? { description: item.description } : {}),
       inputSchema: isRecord(item.input_schema) ? item.input_schema : { type: "object", properties: {} },
-      ...(item.defer_loading === true ? { deferLoading: true } : {}),
+      ...(typeof item.defer_loading === "boolean" ? { deferLoading: item.defer_loading } : {}),
     });
   }
   return { customTools, nativeSdkTools: [...nativeSet] };
@@ -358,12 +367,6 @@ interface AnthropicTurnLine extends HashableDialogItem {
   formattedLine: string;
 }
 
-export {
-  splitSupersededSystemNotices,
-  VOLATILE_SYSTEM_NOTICE_FAMILIES,
-  type SystemNoticeEntry,
-} from "./system-notices.js";
-
 export function parseAnthropicMessagesRequest(
   body: unknown,
   headers: Record<string, string | string[] | undefined> = {},
@@ -390,18 +393,14 @@ export function parseAnthropicMessagesRequest(
 
   const requestedModel = requireModelField(body);
   const rawSystemPrompt = flattenAnthropicSystem(body.system);
-  // `role: "system"` messages before the first user/assistant message carry the client's instructions;
-  // later ones are per-turn runtime notices (see `ParsedProtocolTurn.systemPromptStable`).
-  const leadingSystemParts: string[] = [];
-  // Notices that arrived with this turn: the `role: "system"` messages after the last user/assistant one.
+  const leadingSystemParts: string[] = rawSystemPrompt ? [rawSystemPrompt] : [];
+  const midConversationSystemParts: string[] = [];
   const perTurnSystemParts: string[] = [];
-  // `role: "system"` notices sent after the conversation started; split into current and superseded below.
-  const midSystemNotices: Array<{ text: string; index: number; isPerTurn: boolean; round: number }> = [];
-  let seenNonSystemMessage = false;
-  // Index of the last user/assistant message seen so far: the turn a notice belongs to.
-  let lastNonSystemSeen = -1;
+  let sawNonSystemTurn = false;
+  let sawAssistantTurn = false;
   const { customTools: tools, nativeSdkTools } = parseAnthropicTools(body.tools);
   const takenToolLowerNames = new Set(tools.map((t) => t.name.trim().toLowerCase()));
+  const referencedToolLowerNames = new Set<string>();
   const toolChoice = parseAnthropicToolChoice(body.tool_choice);
 
   const items: AnthropicTurnLine[] = [];
@@ -427,39 +426,43 @@ export function parseAnthropicMessagesRequest(
     // deferred tools, available agents/skills). Route them into `systemPrompt` instead of
     // coercing them into `[USER]:` after the user's real request.
     if (rawMsg.role === "system") {
-      const parts: string[] = [];
+      const blockParts: string[] = [];
       if (typeof rawMsg.content === "string") {
-        const s = rawMsg.content.trim();
-        if (s) parts.push(s);
+        if (rawMsg.content.trim()) blockParts.push(rawMsg.content.trim());
       } else if (Array.isArray(rawMsg.content)) {
         for (const block of rawMsg.content) {
           if (typeof block === "string") {
-            if (block.trim()) parts.push(block.trim());
+            if (block.trim()) blockParts.push(block.trim());
           } else if (isRecord(block)) {
             if (block.type === "text" && typeof block.text === "string" && block.text.trim()) {
-              parts.push(block.text.trim());
+              blockParts.push(block.text.trim());
             } else if (block.type === "compaction" && typeof block.content === "string" && block.content.trim()) {
-              parts.push(block.content.trim());
+              const compacted = block.content.trim();
+              blockParts.push(
+                /^\[Compacted\s+Context/i.test(compacted)
+                  ? compacted
+                  : `[Compacted Context Summary]\n${compacted}`,
+              );
             }
           }
         }
       }
-      if (parts.length > 0) {
-        const joined = parts.join("\n\n");
-        if (!seenNonSystemMessage) {
-          leadingSystemParts.push(joined);
-        } else {
-          // Only notices sent after the conversation started can have been superseded by a later one.
-          const isPerTurn = msgIndex > lastNonSystemIndex;
-          midSystemNotices.push({ text: joined, index: msgIndex, isPerTurn, round: lastNonSystemSeen });
-          if (isPerTurn) perTurnSystemParts.push(joined);
+      for (const extractedSys of blockParts) {
+        midConversationSystemParts.push(extractedSys);
+        if (!sawNonSystemTurn) {
+          leadingSystemParts.push(extractedSys);
+        } else if (sawAssistantTurn) {
+          perTurnSystemParts.push(extractedSys);
         }
       }
       return;
     }
-    seenNonSystemMessage = true;
-    lastNonSystemSeen = msgIndex;
+    sawNonSystemTurn = true;
     const role: "user" | "assistant" = rawMsg.role === "assistant" ? "assistant" : "user";
+    if (role === "assistant") {
+      sawAssistantTurn = true;
+      perTurnSystemParts.length = 0;
+    }
     const isLastMessage = msgIndex === lastNonSystemIndex;
 
     if (typeof rawMsg.content === "string") {
@@ -504,7 +507,10 @@ export function parseAnthropicMessagesRequest(
       } else if (bType === "tool_result") {
         const toolUseId = typeof block.tool_use_id === "string" ? block.tool_use_id.trim() : "";
         const isError = block.is_error === true;
-        const { text, images, files } = flattenToolResultContent(block.content, allFiles.length);
+        const { text, images, files, toolReferences } = flattenToolResultContent(block.content, allFiles.length);
+        for (const refName of toolReferences) {
+          referencedToolLowerNames.add(refName.toLowerCase());
+        }
         msgImages.push(...images);
         allImages.push(...images);
         msgFiles.push(...files);
@@ -528,8 +534,11 @@ export function parseAnthropicMessagesRequest(
           allFiles.push(parsed.file);
         }
       } else if (bType === "tool_reference") {
-        const refText = formatToolReferenceBlock(block);
-        if (refText) textChunks.push(refText);
+        const refName = extractToolReferenceName(block);
+        if (refName) {
+          referencedToolLowerNames.add(refName.toLowerCase());
+          textChunks.push(`[TOOL_REFERENCE: ${refName}]`);
+        }
       } else if (bType === "compaction") {
         if (typeof block.content === "string" && block.content.trim()) {
           textChunks.push(block.content.trim());
@@ -588,14 +597,26 @@ export function parseAnthropicMessagesRequest(
     }
   });
 
-  const splitNotices = splitSupersededSystemNotices(midSystemNotices);
-  const combinedSystemParts = [rawSystemPrompt, ...leadingSystemParts, ...splitNotices.kept.map((n) => n.text)].filter(
-    (s): s is string => Boolean(s),
-  );
+  // Claude Code / Desktop ToolSearch returns `{ type: "tool_reference", tool_name }` in `tool_result`
+  // while leaving `defer_loading: true` on `body.tools`. Promote every referenced tool to active
+  // (`deferLoading = false`) so Tier 8b retains its typed parameter schema instead of dropping/stripping it.
+  if (referencedToolLowerNames.size > 0 && tools.length > 0) {
+    for (const t of tools) {
+      if (t.deferLoading === true && referencedToolLowerNames.has(t.name.trim().toLowerCase())) {
+        t.deferLoading = false;
+      }
+    }
+  }
+
+  const rawCombinedSystemParts = [rawSystemPrompt, ...midConversationSystemParts].filter((s): s is string => Boolean(s));
+  const combinedSystemParts = [
+    ...leadingSystemParts,
+    ...dedupeSupersededMidSystemNotices(rawCombinedSystemParts.slice(leadingSystemParts.length)),
+  ];
   const systemPrompt = combinedSystemParts.length > 0 ? combinedSystemParts.join("\n\n") : undefined;
-  const stableSystemParts = [rawSystemPrompt, ...leadingSystemParts].filter((s): s is string => Boolean(s));
-  const systemPromptStable = stableSystemParts.length > 0 ? stableSystemParts.join("\n\n") : undefined;
-  const systemPromptPerTurn = perTurnSystemParts.length > 0 ? perTurnSystemParts.join("\n\n") : undefined;
+  const systemPromptStable = leadingSystemParts.join("\n\n");
+  const dedupedPerTurnSystemParts = dedupeSupersededMidSystemNotices(perTurnSystemParts);
+  const systemPromptPerTurn = dedupedPerTurnSystemParts.length > 0 ? dedupedPerTurnSystemParts.join("\n\n") : undefined;
 
   const lastItem = items[items.length - 1];
   const hasAssistantPrefill = Boolean(
@@ -620,7 +641,7 @@ export function parseAnthropicMessagesRequest(
   const conversationKey = deriveConversationAffinityKey({
     headers,
     rawBody,
-    systemPrompt,
+    systemPrompt: sawNonSystemTurn ? systemPromptStable : (systemPromptStable || systemPrompt),
     firstUserText: extractFirstUserTurnText(items)
   });
 
@@ -629,7 +650,7 @@ export function parseAnthropicMessagesRequest(
     rawBody,
     ...(conversationKey ? { conversationKey } : {}),
     ...(systemPrompt ? { systemPrompt } : {}),
-    ...(systemPromptStable ? { systemPromptStable } : {}),
+    systemPromptStable,
     ...(systemPromptPerTurn ? { systemPromptPerTurn } : {}),
     ...(structuredOutputPrompt ? { structuredOutputPrompt } : {}),
     fullTranscriptText,
@@ -872,6 +893,15 @@ export const anthropicMessagesAdapter: ProtocolAdapter = {
 
     try {
       let step = await iter.next();
+      // Skip filtered-out empty thinking events before emitting `message_start` so we do not
+      // prematurely commit HTTP 200 if the upstream stream subsequently retries or fails cleanly.
+      while (
+        !step.done &&
+        step.value.type === "thinking" &&
+        !filterAnthropicThinkingChunk(step.value.text, thinkingPolicy)
+      ) {
+        step = await iter.next();
+      }
 
       yield sse("message_start", {
         type: "message_start",

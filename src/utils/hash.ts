@@ -101,7 +101,7 @@ export function computeConversationHash(parts: readonly string[]): string {
  * Used solely for conversation affinity & prefix-hash stability; never mutates outbound upstream prompts.
  */
 const VOLATILE_IDE_TAG_NAME_RE =
-  /^(?:system[-_]reminder|(?:user|ide|editor|workspace|cursor|client|session|environment|env|runtime|additional|git|tab|open_and_recently_viewed)[-_](?:info|context|details|metadata|status|files?|opened_file|state|reminder|commands?)|current_time|current_date|timestamp|datetime)$/;
+  /^(?:system[-_]reminder|(?:user|ide|editor|workspace|cursor|client|session|environment|env|runtime|additional|git|tab|open_and_recently_viewed)[-_](?:info(?:rmation)?|context|details|metadata|status|files?|opened_file|state|reminder|commands?)|current_time|current_date|timestamp|datetime)$/;
 
 const MAX_TAG_ATTR_LEN = 160;
 
@@ -239,13 +239,52 @@ function stripTagBlocksLinear(
 const VOLATILE_CLOCK_LINE_RE =
   /^(?:current(?:\s+local)?\s+(?:date|time)|today(?:'s)?\s+date|当前(?:本地)?(?:时间|日期)|现在时间)\s*[:：].*$/gim;
 
+const CONTEXT_NOTE_OPEN = "[Context note]";
+const CONTEXT_NOTE_CLOSE = "[/Context note]";
+
+function stripContextNotesLinear(input: string): string {
+  if (!input || !input.includes(CONTEXT_NOTE_OPEN)) return input;
+  let out = "";
+  let pos = 0;
+  let cachedCloseIdx = -1;
+  while (pos < input.length) {
+    const openIdx = input.indexOf(CONTEXT_NOTE_OPEN, pos);
+    if (openIdx === -1) {
+      out += input.slice(pos);
+      break;
+    }
+    const searchFrom = openIdx + CONTEXT_NOTE_OPEN.length;
+    if (cachedCloseIdx < searchFrom) {
+      cachedCloseIdx = input.indexOf(CONTEXT_NOTE_CLOSE, searchFrom);
+    }
+    const closeIdx = cachedCloseIdx;
+    if (closeIdx === -1) {
+      out += input.slice(pos);
+      break;
+    }
+    const nextOpen = input.indexOf(CONTEXT_NOTE_OPEN, searchFrom);
+    if (nextOpen !== -1 && nextOpen < closeIdx) {
+      out += input.slice(pos, nextOpen);
+      pos = nextOpen;
+      continue;
+    }
+    out += input.slice(pos, openIdx);
+    out += "<TS_BLOCK>";
+    pos = closeIdx + CONTEXT_NOTE_CLOSE.length;
+  }
+  return out;
+}
+
 function normalizeVolatileTimestamps(text: string): string {
   return text
     .replace(/\r\n/g, "\n")
     .replace(/^(?:current(?:\s+local)?\s+(?:date|time)|today(?:'s)?\s+date|timestamp|now|当前(?:本地)?(?:时间|日期)|现在时间)\s*[:：].*$/gim, "<TIME_LINE>")
     .replace(/\b\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})?\b/g, "<ISO_TS>")
+    .replace(/\b20\d{2}[-/.]\d{1,2}[-/.]\d{1,2}\b/g, "<DATE>")
     .replace(/\b\d{4}年\d{1,2}月\d{1,2}日(?:\s+\d{1,2}:\d{2}(?::\d{2})?)?/g, "<CN_TS>")
-    .replace(/\b\d{2}:\d{2}:\d{2}\b/g, "<HMS>")
+    .replace(/\b\d{1,2}:\d{2}(?::\d{2}(?:\.\d+)?)?\b/g, "<TIME>")
+    .replace(/\b(?:UTC|GMT)[+-]\d{1,2}(?::?\d{2})?\b/gi, "<TZ>")
+    .replace(/\b1[6-9]\d{8}(?:\d{3})?\b/g, "<TS>")
     .replace(/((?:request|trace|turn|invocation)[_-]?id["':=\s]+)[0-9a-f-]{8,36}\b/gi, "$1<ID>");
 }
 
@@ -304,9 +343,8 @@ function filesDigest(files: readonly NormalizedFile[]): string {
 
 export function normalizeSystemPromptForHash(systemPrompt: string): string {
   if (!systemPrompt) return "";
-  return normalizeVolatileTimestamps(
-    stripTagBlocksLinear(systemPrompt, (tag) => VOLATILE_IDE_TAG_NAME_RE.test(tag), "<TS_BLOCK>"),
-  ).trim();
+  const noIdeTags = stripTagBlocksLinear(systemPrompt, (tag) => VOLATILE_IDE_TAG_NAME_RE.test(tag), "<TS_BLOCK>");
+  return normalizeVolatileTimestamps(stripContextNotesLinear(noIdeTags)).trim();
 }
 
 export interface HashableToolCallRef {
@@ -346,17 +384,6 @@ export function extendHashWithAssistantTurn(
     .slice(0, 32);
 }
 
-/**
- * Canonical tool-list signature used to seed the prefix hash chain. Sorted so a client that sends
- * the same tools in a different order still matches the thread parked on the previous turn.
- */
-export function buildToolNamesSignature(tools: readonly { name: string }[]): string {
-  return tools
-    .map((t) => t.name.trim())
-    .sort()
-    .join(",");
-}
-
 export interface HashableDialogItem {
   role: "user" | "assistant" | "tool";
   text: string;
@@ -380,6 +407,19 @@ export interface ComputedDialogPrefix {
 type LogicalDialogGroup =
   | { kind: "assistant"; text: string; toolCalls: HashableToolCallRef[] }
   | { kind: "input"; items: HashableDialogItem[] };
+
+/**
+ * Deterministic sorted tool-name signature used by both protocol prefix-hash seeding
+ * and Task Lane thread-key isolation so nondeterministic MCP tool ordering never breaks warm reuse.
+ */
+export function buildToolNamesSignature(tools: readonly { name: string }[]): string {
+  if (!tools.length) return "";
+  return tools
+    .map((t) => t.name.trim())
+    .filter(Boolean)
+    .sort()
+    .join(",");
+}
 
 /**
  * Unified incremental prefix hash calculator shared across OpenAI Chat, OpenAI Responses,
@@ -432,7 +472,11 @@ export function computeDialogPrefixHashes(params: {
     return {};
   }
 
-  let runningHash = computeConversationHash([`TOOLS:${toolNamesSignature}`]);
+  // Seed with tool-presence bit (`TOOLS:1` vs `TOOLS:0`) rather than the full tool name list so dynamic
+  // mid-session MCP/skill activations (`ToolSearch` adding tools) keep `WarmSessionPool` prefix hashes intact
+  // (the final warm frame carries the updated `custom_prompt` schemas), while tool-less side checks (`tools: []`)
+  // remain strictly isolated from tool-bearing main threads.
+  let runningHash = computeConversationHash([toolNamesSignature ? "TOOLS:1" : "TOOLS:0"]);
   let priorPrefixHash: string | undefined;
   let incrementalUserText: string | undefined;
   let incrementalImages: NormalizedImage[] | undefined;

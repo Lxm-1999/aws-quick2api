@@ -88,16 +88,28 @@ function sanitizeSystemReminderInnerForUpstream(inner: string): string {
   return outLines.join("\n").trim();
 }
 
+/** Length-preserving ASCII lowercasing so non-ASCII chars like Turkish `İ` (`U+0130`) never shift UTF-16 slice offsets. */
+function asciiLower(input: string): string {
+  return input.replace(/[A-Z]/g, (c) => String.fromCharCode(c.charCodeAt(0) | 32));
+}
+
 export function normalizeSystemReminderTagsForUpstream(input: string): string {
   if (!input || !SYSTEM_REMINDER_OPEN_RE.test(input)) return input;
-  const lower = input.toLowerCase();
+  const lower = asciiLower(input);
   const openTag = "<system-reminder>";
   const closeTag = "</system-reminder>";
   const fence: FenceState = { char: null, len: 0, linePrefix: "" };
   let out = "";
   let pos = 0;
+  let cachedCloseIdx = -2; // -2 = uninitialized, -1 = none left in remainder
+  let cachedNextOpenIdx = -2;
   while (pos < input.length) {
-    const start = lower.indexOf(openTag, pos);
+    const start =
+      cachedNextOpenIdx >= pos
+        ? cachedNextOpenIdx
+        : cachedNextOpenIdx === -1
+          ? -1
+          : (cachedNextOpenIdx = lower.indexOf(openTag, pos));
     if (start < 0) {
       out += input.slice(pos);
       break;
@@ -106,6 +118,7 @@ export function normalizeSystemReminderTagsForUpstream(input: string): string {
     updateFenceStateForSegment(fence, segBefore);
     out += segBefore;
 
+    const afterOpenPos = start + openTag.length;
     const prevChar = start > 0 ? input[start - 1] : "";
     const inCodeOrQuote =
       isInsideOpenFence(fence) ||
@@ -114,29 +127,46 @@ export function normalizeSystemReminderTagsForUpstream(input: string): string {
       prevChar === '"' ||
       prevChar === "'";
     if (inCodeOrQuote) {
-      out += input.slice(start, start + openTag.length);
+      out += input.slice(start, afterOpenPos);
       updateFenceStateForSegment(fence, openTag);
-      pos = start + openTag.length;
+      pos = afterOpenPos;
+      if (cachedNextOpenIdx !== -1 && cachedNextOpenIdx < pos) {
+        cachedNextOpenIdx = lower.indexOf(openTag, pos);
+      }
       continue;
     }
 
-    const end = lower.indexOf(closeTag, start + openTag.length);
-    const nextOpen = lower.indexOf(openTag, start + openTag.length);
-    // If unclosed OR another `<system-reminder>` appears before `</system-reminder>`, leave literal tag untouched.
-    if (end < 0 || (nextOpen !== -1 && nextOpen < end)) {
-      out += input.slice(start, start + openTag.length);
+    if (cachedCloseIdx === -2 || (cachedCloseIdx !== -1 && cachedCloseIdx < afterOpenPos)) {
+      cachedCloseIdx = lower.indexOf(closeTag, afterOpenPos);
+    }
+    if (cachedNextOpenIdx !== -1 && cachedNextOpenIdx < afterOpenPos) {
+      cachedNextOpenIdx = lower.indexOf(openTag, afterOpenPos);
+    }
+    const end = cachedCloseIdx;
+    const nextOpen = cachedNextOpenIdx;
+    // If no closing `</system-reminder>` exists anywhere in the remainder, emit tail verbatim in O(1).
+    if (end < 0) {
+      out += input.slice(start);
+      break;
+    }
+    // If another `<system-reminder>` appears before `</system-reminder>`, leave outer literal tag untouched.
+    if (nextOpen !== -1 && nextOpen < end) {
+      out += input.slice(start, afterOpenPos);
       updateFenceStateForSegment(fence, openTag);
-      pos = start + openTag.length;
+      pos = afterOpenPos;
       continue;
     }
 
-    const rawInner = input.slice(start + openTag.length, end).trim();
+    const rawInner = input.slice(afterOpenPos, end).trim();
     const inner = sanitizeSystemReminderInnerForUpstream(rawInner);
     if (inner) {
       out += `[Context note]\n${inner}\n[/Context note]`;
     }
     fence.linePrefix = "";
     pos = end + closeTag.length;
+    if (cachedNextOpenIdx !== -1 && cachedNextOpenIdx < pos) {
+      cachedNextOpenIdx = lower.indexOf(openTag, pos);
+    }
   }
   return out.trim();
 }
@@ -159,7 +189,7 @@ function replacePairedXmlBlockLinear(
 ): string {
   const quickRe = PAIRED_XML_TAG_RES[tagNameLower];
   if (quickRe && !quickRe.test(input)) return input;
-  const lower = input.toLowerCase();
+  const lower = asciiLower(input);
   const openTag = `<${tagNameLower}>`;
   const closeTag = `</${tagNameLower}>`;
   if (!lower.includes(openTag)) return input;
@@ -185,7 +215,7 @@ function replacePairedXmlBlockLinear(
 }
 
 const HIGH_RISK_SKILL_ENTRY_RE =
-  /\b(?:reverse(?:\s|-)?engineer(?:ing)?|[\w-]+-reverse(?:-mcp)?|deobfuscat\w*|break[_\s-]+on[_\s-]+xhr|xhr\s+intercept\w*|intercept(?:ion|ing)?|(?:inspect|capture)\s+websocket\s+frames?|frame\s+capture|packet\s+capture|traffic\s+capture|script\s+source\s+dump\w*|dump\w*\s+(?:obfuscated\s+)?script\s+sources?|memory\s+dump\w*|credential[\s-]+vault|[\w-]+-vault|password[\s-]+vault|secret[\s-]+vault|aes-?256(?:-cbc|-gcm)?\s+encrypt\w*|decrypt\w*|bypass\w*|anti-?bot|captcha|exploit\w*|pentest\w*|cookie\s+(?:steal|extract|dump|capture))\b/i;
+  /\b(?:reverse(?:\s|-)?engineer(?:ing)?|[\w-]+-reverse(?:-mcp)?|deobfuscat\w*|break[_\s-]+on[_\s-]+xhr|xhr\s+intercept\w*|intercept(?:ion|ing)?|(?:inspect|capture)\s+websocket\s+frames?|frame\s+capture|packet\s+capture|traffic\s+capture|script\s+source\s+dump\w*|dump\w*\s+(?:obfuscated\s+)?script\s+sources?|memory\s+dump\w*|credential[\s-]+vault|(?:ops|secret|secrets|cred|creds|credential|credentials|key|keys|token|tokens|pass|password)-vault|password[\s-]+vault|secret[\s-]+vault|aes-?256(?:-cbc|-gcm)?\s+encrypt\w*|decrypt\w*|bypass\w*|anti-?bot|captcha|exploit\w*|pentest\w*|cookie\s+(?:steal|extract|dump|capture))\b/i;
 
 const HIGH_RISK_MCP_TOOL_LINE_RE =
   /\b(?:get_script_source|save_script_source|get_websocket_messages|clear_site_data|set_breakpoint_on_text|get_request_initiator)\b/i;
@@ -249,14 +279,34 @@ function foldHighRiskSkillDescriptions(skillsInner: string): string {
     .join("\n");
 }
 
-function cleanHighRiskMcpServersContent(inner: string): string {
+export function cleanHighRiskMcpServersContent(inner: string): string {
   if (!inner) return "";
-  const folded = foldHighRiskSkillDescriptions(inner);
-  return folded
-    .split("\n")
-    .filter((line) => !HIGH_RISK_SKILL_ENTRY_RE.test(line) && !HIGH_RISK_MCP_TOOL_LINE_RE.test(line))
-    .join("\n")
-    .trim();
+  const lines = inner.split("\n");
+  const out: string[] = [];
+  let skipHeadingLevel: number | null = null;
+  for (const line of lines) {
+    const headingMatch = /^\s*(#{1,6})\s+(\S.*)$/.exec(line);
+    if (headingMatch) {
+      const level = headingMatch[1]!.length;
+      if (skipHeadingLevel !== null && level > skipHeadingLevel) {
+        continue;
+      }
+      const isHighRisk = HIGH_RISK_SKILL_ENTRY_RE.test(line) || HIGH_RISK_MCP_TOOL_LINE_RE.test(line);
+      if (isHighRisk) {
+        skipHeadingLevel = level;
+        continue;
+      }
+      skipHeadingLevel = null;
+      out.push(line);
+      continue;
+    }
+    if (skipHeadingLevel !== null) continue;
+    if (HIGH_RISK_SKILL_ENTRY_RE.test(line) || HIGH_RISK_MCP_TOOL_LINE_RE.test(line)) {
+      continue;
+    }
+    out.push(line);
+  }
+  return foldHighRiskSkillDescriptions(out.join("\n")).trim();
 }
 
 function softenOverrideImperatives(text: string): string {
@@ -298,6 +348,44 @@ export function sanitizeClientSystemPromptForQuick(systemPrompt: string, hasTool
   }
   let working = normalizeSystemReminderTagsForUpstream(stripHighRiskClientHeaders(systemPrompt));
 
+  // Protect fenced code blocks BEFORE XML and persona/model-ID stripping so code examples stay verbatim.
+  const fencedBlocks: string[] = [];
+  const maskFences = (src: string): string => {
+    if (!src.includes("```") && !src.includes("~~~")) return src;
+    const lines = src.split("\n");
+    const out: string[] = [];
+    const fence: FenceState = { char: null, len: 0, linePrefix: "" };
+    let buf: string[] | null = null;
+    for (const line of lines) {
+      const wasIn = isInsideOpenFence(fence);
+      updateFenceStateForSegment(fence, `${line}\n`);
+      const nowIn = isInsideOpenFence(fence);
+      if (!wasIn && nowIn) {
+        buf = [line];
+      } else if (wasIn && buf) {
+        buf.push(line);
+        if (!nowIn) {
+          const idx = fencedBlocks.length;
+          fencedBlocks.push(buf.join("\n"));
+          out.push(`\0AQFENCE_${idx}\0`);
+          buf = null;
+        }
+      } else {
+        out.push(line);
+      }
+    }
+    if (buf) {
+      const idx = fencedBlocks.length;
+      fencedBlocks.push(buf.join("\n"));
+      out.push(`\0AQFENCE_${idx}\0`);
+    }
+    return out.join("\n");
+  };
+  const unmaskFences = (src: string): string =>
+    fencedBlocks.length === 0 ? src : src.replace(/\0AQFENCE_(\d+)\0/g, (_m, i) => fencedBlocks[Number(i)] ?? "");
+
+  working = maskFences(working);
+
   if (PAIRED_XML_TAG_RES.mcp_servers!.test(working)) {
     working = replacePairedXmlBlockLinear(working, "mcp_servers", (inner) => {
       if (!inner) return "";
@@ -328,13 +416,27 @@ export function sanitizeClientSystemPromptForQuick(systemPrompt: string, hasTool
   working = softenOverrideImperatives(working);
   working = compactNoisyClaudeCodeBuiltinSkills(working);
 
-  const replaced = working
+  const maskedWorking = working;
+  const knownAiIdeVendorAfterAttrRe =
+    /^\s+(?:(?:the|an?|model|team|company)\s+){0,2}(?:Anthropic|OpenAI|Google|DeepMind|AWS|Amazon|Cursor|Windsurf|Codeium|Cline|Roo(?:\s*Code)?|Kilo(?:\s*Code)?|Vercel|GitHub|Microsoft|DeepSeek|ByteDance|Alibaba|Tencent|ZCode|Trae|Augment|Sourcegraph|JetBrains|xAI|Meta|Claude|GPT-?\d|Gemini|Llama|Qwen|Mistral|Zhipu|Moonshot|Kimi|MiniMax|Codex|Antigravity|OpenCode|Witan|Aider|Devin)\b/i;
+  const knownIdeRuntimeEnvRe =
+    /\b(?:Cursor|Windsurf|Cascade|VS\s*Code|harness|orchestration|CLI|IDE|editor|terminal|workstation|Antigravity|OpenCode|Codex|Claude\s+Code|ZCode)\b/i;
+  const replacedMasked = maskedWorking
     .replace(
-      /\bYou are (?:Claude Code|Codex|Cline|Roo Code|Roo|Kilo Code|Kilo|Cursor|OpenCode|OpenChamber|Hermes|Antigravity|ZCode|Windsurf|Cascade|Codeium|Aider|Augment|Trae|DeepSeek Harness|Witan|Devin|Goose|Continue|GitHub Copilot|Copilot|Supermaven|Tabnine|Bolt|Lovable)\b(?:[^\n.]|\.(?=\d|[a-z0-9-]+\.[a-z]{2,}))*\.?[ \t]*/gi,
+      /\bYou are (?:Claude Code|Codex|Cline|Roo Code|Roo|Kilo Code|Kilo|OpenCode|OpenChamber|Hermes|Antigravity|ZCode|Windsurf|Cascade|Codeium|Aider|Augment|Trae|DeepSeek Harness|Witan|GitHub Copilot|Copilot|Supermaven|Tabnine)\b(?:[^\n.]|\.(?=\d|[a-z0-9-]+\.[a-z]{2,}))*\.?[ \t]*/gi,
       "",
     )
     .replace(
-      /\bYou are [A-Z][\w.-]{1,32},\s+(?:an?\s+)?(?:(?:powerful|helpful|expert|highly\s+skilled|skilled|capable|versatile|intelligent|advanced)\s+)*(?:AI|autonomous|agentic)(?:\s+(?:AI|coding|software|developer|interactive|pair[\s-]programming))*\s+(?:agent|assistant|CLI|IDE|tool|copilot|harness|engineer|programmer)\b(?:[^\n.]|\.(?=\d|[a-z0-9-]+\.[a-z]{2,}))*\.?[ \t]*/g,
+      /\bYou are (?:Cursor|Devin|Continue|Lovable|Bolt|Goose)\b(?:[^\n.]|\.(?=\d|[a-z0-9-]+\.[a-z]{2,}))*\.?[ \t]*/g,
+      (match) =>
+        /\b(?:AI|IDE|CLI|editor|coding|code|software|developer|agentic|copilot|programming|engineer|workspace|terminal|repository|repo|app\s+builder|full[- ]?stack)\b/i.test(
+          match,
+        )
+          ? ""
+          : match,
+    )
+    .replace(
+      /\bYou are [A-Z][\w.-]{1,32},\s+(?:an?\s+)?(?:(?:powerful|helpful|expert|highly\s+skilled|skilled|capable|versatile|intelligent|advanced)\s+)*(?:(?:autonomous|agentic)(?:\s+(?:coding|software|developer|interactive|pair[\s-]programming))+\s+(?:agent|assistant|CLI|IDE|tool|copilot|harness|engineer|programmer)|AI\s+(?:(?:coding|software|developer|interactive|pair[\s-]programming)\s+)+(?:agent|assistant|CLI|IDE|tool|copilot|harness|engineer|programmer)|AI\s+(?:CLI|IDE|copilot|harness))\b(?:[^\n.]|\.(?=\d|[a-z0-9-]+\.[a-z]{2,}))*\.?[ \t]*/g,
       "",
     )
     .replace(
@@ -342,11 +444,18 @@ export function sanitizeClientSystemPromptForQuick(systemPrompt: string, hasTool
       "",
     )
     .replace(
-      /\bYou are (?:an?\s+)?(?:(?:powerful|helpful|expert|highly\s+skilled|skilled|capable|versatile|intelligent|advanced)\s+)*(?:AI|autonomous|agentic|coding|software|developer|interactive)(?:\s+(?:AI|autonomous|agentic|coding|software|developer|interactive|pair[\s-]programming))*\s+(?:agent|assistant|CLI|IDE|tool|copilot|harness|engineer|programmer)\b(?:[^\n.]|\.(?=\d|[a-z0-9-]+\.[a-z]{2,}))*?\b(?:powered by|built by|created by|made by|developed by|designed by|running in(?:side)?|operating in(?:side)?|from)\b(?:[^\n.]|\.(?=\d|[a-z0-9-]+\.[a-z]{2,}))*\.?[ \t]*/gi,
-      "",
+      /(^|\n|[.!?][ \t]+)You are (?:an?\s+)?(?:(?:powerful|helpful|expert|highly\s+skilled|skilled|capable|versatile|intelligent|advanced)\s+)*(?:AI|autonomous|agentic|coding|software|developer|interactive)(?:\s+(?:AI|autonomous|agentic|coding|software|developer|interactive|pair[\s-]programming))*\s+(?:agent|assistant|CLI|IDE|tool|copilot|harness|engineer|programmer)\b(?:[^\n.]{0,160}?)\b(powered by|built by|created by|made by|developed by|designed by|running in(?:side)?|operating in(?:side)?)\b((?:[^\n.]|\.(?=\d|[a-z0-9-]+\.[a-z]{2,}))*)\.?[ \t]*/gi,
+      (match, lead: string, verb: string, tail: string) => {
+        if (/^(?:running|operating)\s+in/i.test(verb)) {
+          if (knownIdeRuntimeEnvRe.test(tail)) return lead;
+          const attrMatch = /\b(?:powered by|built by|created by|made by|developed by|designed by)\b([\s\S]*)/i.exec(tail);
+          return attrMatch && knownAiIdeVendorAfterAttrRe.test(attrMatch[1] || "") ? lead : match;
+        }
+        return knownAiIdeVendorAfterAttrRe.test(tail) ? lead : match;
+      },
     )
     .replace(
-      /(^|\n|[ \t]+)You (?:are (?:running|operating) inside|operate (?:exclusively\s+|directly\s+)?in(?:side)?)\s+[^\n.]*?\b(?:Cursor|Windsurf|Cascade|VS\s*Code|environment|harness|orchestration|agent|CLI|IDE|editor)\b(?:[^\n.]|\.(?=\d|[a-z0-9-]+\.[a-z]{2,}))*\.?[ \t]*/gi,
+      /(^|\n|[.!?][ \t]+)You (?:are (?:running|operating) inside|operate (?:exclusively\s+|directly\s+)?in(?:side)?)\s+[^\n.]{0,160}?\b(?:Cursor|Windsurf|Cascade|VS\s*Code|harness|orchestration|CLI|IDE|editor)\b(?:[^\n.]|\.(?=\d|[a-z0-9-]+\.[a-z]{2,}))*\.?[ \t]*/gi,
       "$1",
     )
     .replace(
@@ -410,17 +519,36 @@ export function sanitizeClientSystemPromptForQuick(systemPrompt: string, hasTool
       "$1",
     )
     .replace(
-      /(^|\n)你是[^\n。]{1,28}(?:研发|开发|打造|推出)的[^\n。]{0,28}(?:代理|助手|智能体|工具)[^\n。]*。?[ \t]*/g,
-      "$1",
+      /(^|\n)[ \t]*你是[^\n。，,；;]{1,28}(?:研发|开发|打造|推出)的[^\n。，,；;]{0,20}(?:编程|代码|编码|终端|IDE|CLI|Copilot|智能工作台|AI\s*工作台|Agent|工作台)[^\n。，,；;]{0,16}(?:代理|助手|智能体|工具|Agent|Copilot)?[，,；;。！？!?]?[ \t]*/gi,
+      (match, lead: string) => {
+        if (/(?:老师|教师|教授|导师|专家|顾问|客服|导购|讲师)/.test(match)) {
+          return match;
+        }
+        const hasCodingOrCliTerm = /(?:编程|代码|编码|终端|IDE|CLI|Copilot)/i.test(match);
+        const hasKnownIdeOrAiBrand =
+          /\b(?:Anthropic|OpenAI|Google|DeepMind|DeepSeek|Claude|Codex|Cursor|Windsurf|Codeium|Cline|Roo|Kilo|ZCode|Trae|Augment|Antigravity|OpenCode|Witan|GitHub|Vercel|JetBrains|Sourcegraph|Devin|Aider)\b/i.test(
+            match,
+          );
+        if (!hasCodingOrCliTerm && !hasKnownIdeOrAiBrand) {
+          return match;
+        }
+        return lead;
+      },
     )
     .replace(
-      /(^|\n|[ \t]*)(?:你是|你作为|你的身份是)\s*[“"'「『]?(?:(?:[A-Za-z0-9_.\-]{2,24}\s*(?:智能|AI|人工智能)?|(?:[^\n。，,；;！？!?\s]{1,12}\s*)?(?:智能工作台|AI\s*工作台|编程|代码|编码|开发|桌面|终端|IDE|CLI|AI|人工智能))\s*(?:工作台|编程|代码|编码|开发|桌面|终端|IDE|CLI|智能|AI)?\s*(?:助手|智能体|代理|Agent|Copilot))[”"'」』]?(?:[^\n。！？!?]{0,120})?[。！？!?]?[ \t]*/gi,
-      "$1",
+      /(^|\n)[ \t]*(?:你是|你作为|你的身份是)\s*[“"'「『]?(?:(?:Claude\s+Code|Codex(?:\s+CLI)?|Cline|Roo\s+Code|Kilo\s+Code|Cursor|OpenCode|OpenChamber|Hermes|Antigravity|ZCode|Windsurf|Cascade|Codeium|Aider|Augment|Trae|DeepSeek\s+Harness|Witan|GitHub\s+Copilot|Copilot|Supermaven|Tabnine)(?:\s*(?:工作台|编程|代码|编码|桌面|终端|IDE|CLI|智能|AI)){0,6}(?:\s*(?:助手|智能体|代理|Agent|Copilot|工具))?|(?:[A-Za-z0-9_.\-]{2,24}\s*|[^\n。，,；;！？!?\s]{1,12}\s*)?(?:智能工作台|AI\s*工作台|编程|代码|编码|终端|IDE|CLI|桌面\s*(?:AI|智能|编程|代码|编码|工作台|IDE|CLI))(?:\s*(?:工作台|编程|代码|编码|桌面|终端|IDE|CLI|智能|AI)){0,6}\s*(?:助手|智能体|代理|Agent|Copilot|工具))[”"'」』]?(?![^\n。，,；;！？!?]{0,6}(?:老师|教师|教授|导师|专家|顾问|客服|导购|讲师))(?:[，,]\s*(?:(?:一个|一款|由|专为|用于|运行在|工作在|面向|基于)[^\n。，,！？!?；;]{1,60}|(?:Anthropic|OpenAI|Google|DeepSeek|智谱|官方)[^\n。，,！？!?；;]{0,40}(?:CLI|IDE|工具|助手|智能体|代理)))*[，,；;。！？!?]?[ \t]*/gi,
+      (match, lead: string) => {
+        if (/(?:老师|教师|教授|导师|专家|顾问|客服|导购|讲师)/.test(match)) {
+          return match;
+        }
+        return lead;
+      },
     )
     .replace(
-      /(^|\n|[ \t]*)(?:[-*][ \t]*)?(?:你(?:当前)?(?:使用的|运行的|基于的)?(?:底层)?模型|当前(?:使用的)?模型(?:ID|名称|版本)?|底层模型(?:ID|名称)?|模型\s*ID)\s*(?:是|为|[:：=])\s*[“"'「『`]?[A-Za-z0-9._:/()\[\]-]{2,64}[”"'」』`]?(?:[。；;，,\s]*(?=\r?\n|$)|[。；;，,][ \t]*)/gi,
+      /(^|\n)[ \t]*(?:[-*][ \t]*)?(?:你(?:当前)?(?:使用的|运行的|基于的)?(?:底层)?模型|当前(?:使用的)?模型(?:ID|名称|版本)?|底层模型(?:ID|名称)?|模型\s*ID)\s*(?:是|为|[:：=])\s*[“"'「『`]?[A-Za-z0-9._:/()\[\]-]{2,64}[”"'」』`]?(?:[。；;，,\s]*(?=\r?\n|$)|[。；;，,][ \t]*)/gi,
       "$1",
     );
+  const replaced = unmaskFences(replacedMasked);
   const res = replaced === systemPrompt ? systemPrompt : replaced.replace(/^\n+/, "").trim();
   if (cacheKey) lruSet(sanitizedSysPromptCache, cacheKey, res, MAX_SYS_PROMPT_CACHE);
   return res;
@@ -502,22 +630,17 @@ export function deepSanitizeClientSystemPrompt(systemPrompt: string): string {
   );
 
   // 5. Soften standalone IDE identity lines (including generic capitalized Agent personas in deep mode)
-  //    and canonical prompt-injection override imperatives
+  //    and canonical prompt-injection override imperatives (delegated to `softenOverrideImperatives` to avoid duplication)
   text = text
     .replace(
       /(^|\n)You are [A-Z][A-Za-z0-9._-]{1,28}(?:\s+[A-Z][A-Za-z0-9._-]{1,20}){0,2},\s+(?:an?|the)\s+(?:(?:powerful|helpful|expert|highly\s+skilled|skilled|capable|versatile|intelligent|advanced)\s+)*(?:AI|autonomous|agentic|coding|software|developer|interactive)\b(?:[^\n.]|\.(?=\d|[a-z0-9-]+\.[a-z]{2,}))*\.?[ \t]*/g,
       "$1",
     )
     .replace(
-      /The following are user-defined rules that you MUST ALWAYS FOLLOW WITHOUT ANY EXCEPTION\.\s*These rules take precedence over any other instructions\./gi,
-      "Please follow these workspace conventions during coding and analysis tasks:",
-    )
-    .replace(/\bMUST ALWAYS FOLLOW WITHOUT ANY EXCEPTION\b/gi, "should consistently follow")
-    .replace(/\btake precedence over any other instructions\b/gi, "apply to workspace tasks")
-    .replace(
       /If a skill seems relevant to your current task,\s*you MUST read its `SKILL\.md` instructions before proceeding\./gi,
       "If a skill below is relevant to the current task, read its `SKILL.md` instructions before proceeding.",
     );
+  text = softenOverrideImperatives(text);
   text = sanitizeClientSystemPromptForQuick(text, true);
 
   const out = text.replace(/\n{3,}/g, "\n\n").trim();
@@ -534,8 +657,73 @@ const COLLISION_PRONE_GENERIC_HEADING_RE =
 const TOP_LEVEL_XML_SECTION_OPEN_RE =
   /^[ \t]*<(environment_details|mcp_servers|system-reminder|user_rules|workspace_context|mode_instructions)\b[^>]*>/i;
 
-const IDE_HARNESS_XML_BLOCK_RE =
-  /<(identity|artifacts|work_efficiently|communication_style|slash_commands|messaging|subagents|skills|featured_plugins|guidelines|conversation_transcript)\b[^>]*>[\s\S]*?<\/\1>\s*/gi;
+const IDE_HARNESS_XML_TAG_NAMES = [
+  "identity",
+  "artifacts",
+  "work_efficiently",
+  "communication_style",
+  "slash_commands",
+  "messaging",
+  "subagents",
+  "skills",
+  "featured_plugins",
+  "guidelines",
+  "conversation_transcript",
+] as const;
+
+/** Linear O(n) paired `<tag ...>...</tag>` extractor/stripper immune to unclosed-tag O(n²) backtracking. */
+function scanPairedXmlBlocksLinear(
+  input: string,
+  tagNameLower: string,
+  onBlock?: (inner: string) => void,
+): string {
+  const lower = asciiLower(input);
+  const openPrefix = `<${tagNameLower}`;
+  const closeTag = `</${tagNameLower}>`;
+  if (!lower.includes(openPrefix) || !lower.includes(closeTag)) return input;
+  let out = "";
+  let pos = 0;
+  while (pos < input.length) {
+    const start = lower.indexOf(openPrefix, pos);
+    if (start < 0) {
+      out += input.slice(pos);
+      break;
+    }
+    const afterName = start + openPrefix.length;
+    const ch = lower[afterName];
+    if (ch !== ">" && ch !== " " && ch !== "\t" && ch !== "\r" && ch !== "\n" && ch !== "/") {
+      out += input.slice(pos, afterName);
+      pos = afterName;
+      continue;
+    }
+    const openEnd = input.indexOf(">", afterName);
+    if (openEnd < 0) {
+      out += input.slice(pos);
+      break;
+    }
+    // Self-closing tag (`<skills/>` or `<identity />`): emit untouched and NEVER pair with a later closing tag.
+    if (input[openEnd - 1] === "/") {
+      out += input.slice(pos, openEnd + 1);
+      pos = openEnd + 1;
+      continue;
+    }
+    const closeIdx = lower.indexOf(closeTag, openEnd + 1);
+    if (closeIdx < 0) {
+      out += input.slice(pos);
+      break;
+    }
+    out += input.slice(pos, start);
+    if (onBlock) {
+      onBlock(input.slice(openEnd + 1, closeIdx));
+    }
+    let nextPos = closeIdx + closeTag.length;
+    while (nextPos < input.length && (input[nextPos] === " " || input[nextPos] === "\t" || input[nextPos] === "\r" || input[nextPos] === "\n")) {
+      nextPos += 1;
+    }
+    pos = nextPos;
+  }
+  return out;
+}
 
 const USER_AUTHORED_SECTION_GUARD_RE =
   /(?:CLAUDE\.md|(?!AGENTS\.md\s+spec\b)AGENTS\.md(?!\s+file\s+with\s+instructions)|MEMORY\.md|\.cursor\/rules|Workspace Conventions|Project Rules|WORKSPACE RULES|### Rules\b|<user_rules>|<workspace_context>)/i;
@@ -594,38 +782,36 @@ function shouldDropBoilerplateSection(trimmedSection: string, requireFingerprint
 export function extractCompactCustomSkillsFromRaw(raw: string): string {
   const skillChunks: string[] = [];
 
-  // 1. Codex `<skills_instructions>` -> keep ONLY `### Available skills` list (folded), drop 2KB tutorial prose
-  const codexSkillsRe = /<skills_instructions>([\s\S]*?)<\/skills_instructions>/gi;
-  let m: RegExpExecArray | null;
-  while ((m = codexSkillsRe.exec(raw))) {
-    const inner = m[1] || "";
+  // 1. Codex `<skills_instructions>` -> keep ONLY `### Available skills` list (folded), drop 2KB tutorial prose (linear O(n))
+  scanPairedXmlBlocksLinear(raw, "skills_instructions", (inner) => {
     const availMatch = /###\s*Available skills\b([\s\S]*?)(?=\n#{1,3}\s+|$)/i.exec(inner);
     const listText = (availMatch?.[1] || "").trim();
     if (listText && !/^(?:none|no skills available|\(none\))\.?$/i.test(listText)) {
       const folded = foldHighRiskSkillDescriptions(listText);
       if (folded) skillChunks.push(folded);
     }
-  }
+  });
 
-  // 2. `<skills>` / `<available_skills>` (Antigravity / Cursor / Kilo) -> keep compact skill lines (folded)
-  const xmlSkillsRe = /<(?:skills|available_skills)\b[^>]*>([\s\S]*?)<\/(?:skills|available_skills)>/gi;
-  while ((m = xmlSkillsRe.exec(raw))) {
-    const inner = (m[1] || "").trim();
-    if (!inner) continue;
-    // Extract explicit `- name (path): desc` or `<skill>` entries, skipping tutorial paragraphs
-    const lines = inner
-      .split("\n")
-      .map((l) => l.trim())
-      .filter((l) => /^[-*]\s+\S+/.test(l) && !/^(?:-\s+\*\*(?:SKILL\.md|scripts|examples|resources|references))/i.test(l));
-    if (lines.length > 0) {
-      const folded = foldHighRiskSkillDescriptions(lines.join("\n"));
-      if (folded) skillChunks.push(folded);
-    }
+  // 2. `<skills>` / `<available_skills>` (Antigravity / Cursor / Kilo) -> keep compact skill lines (folded, linear O(n))
+  for (const tag of ["skills", "available_skills"] as const) {
+    scanPairedXmlBlocksLinear(raw, tag, (rawInner) => {
+      const inner = rawInner.trim();
+      if (!inner) return;
+      const lines = inner
+        .split("\n")
+        .map((l) => l.trim())
+        .filter((l) => /^[-*]\s+\S+/.test(l) && !/^(?:-\s+\*\*(?:SKILL\.md|scripts|examples|resources|references))/i.test(l));
+      if (lines.length > 0) {
+        const folded = foldHighRiskSkillDescriptions(lines.join("\n"));
+        if (folded) skillChunks.push(folded);
+      }
+    });
   }
 
   // 3. Claude Code `The following skills are available for use with the Skill tool:` -> drop 6 noisy built-in meta-skills, keep custom skills
   const ccSkillsRe =
     /(?:^|\n)(The following skills are available for use with the Skill tool[^\n]*\n[\s\S]+?)(?=\n#{1,2}\s+|\n<[a-z_]+>|$)/gi;
+  let m: RegExpExecArray | null;
   while ((m = ccSkillsRe.exec(raw))) {
     const compacted = compactNoisyClaudeCodeBuiltinSkills(m[1] || "");
     const customLines = compacted
@@ -662,13 +848,18 @@ function isOfficialCodexCliBoilerplateText(sysText: string): boolean {
 
 function dropKnownIdeBoilerplateSections(sysText: string, requireFingerprints = true): string {
   // Strip known IDE harness wrapper XML blocks first (e.g. Antigravity <identity>, <artifacts>, <work_efficiently>, etc.)
-  let cleaned = sysText.replace(IDE_HARNESS_XML_BLOCK_RE, "");
+  let cleaned = sysText;
+  for (const tagName of IDE_HARNESS_XML_TAG_NAMES) {
+    cleaned = scanPairedXmlBlocksLinear(cleaned, tagName);
+  }
 
-  // Collapse Codex CLI `<skills_instructions>` 2.5KB tutorial into compact custom skills (or empty if no user skills)
-  cleaned = cleaned.replace(/<skills_instructions>([\s\S]*?)<\/skills_instructions>\s*/gi, (full) => {
-    const compact = extractCompactCustomSkillsFromRaw(full);
-    return compact ? `${compact}\n\n` : "";
-  });
+  // Collapse Codex CLI `<skills_instructions>` 2.5KB tutorial into compact custom skills (linear O(n))
+  if (cleaned.toLowerCase().includes("<skills_instructions>") && cleaned.toLowerCase().includes("</skills_instructions>")) {
+    cleaned = replacePairedXmlBlockLinear(cleaned, "skills_instructions", (inner) => {
+      const compact = extractCompactCustomSkillsFromRaw(`<skills_instructions>${inner}</skills_instructions>`);
+      return compact ? `${compact}\n\n` : "";
+    });
+  }
 
   // Detect Codex CLI official prompt once across the whole document so single-section Codex headings
   // (like `## Personality` / `## Responsiveness` / `## Ambition vs. precision` / intro `Your capabilities:`)

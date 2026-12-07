@@ -133,11 +133,64 @@ export function classifyJsonStringQuoteLookahead(
   }
 
   if (ch === "}" || ch === "]") {
-    if ((ch === "}" && ctx.topBracket !== "{") || (ch === "]" && ctx.topBracket !== "[")) {
+    const stack = ctx.bracketStack && ctx.bracketStack.length > 0 ? ctx.bracketStack : [ctx.topBracket];
+    let stackIdx = stack.length - 1;
+    if (ch === "]" && ctx.topBracket !== "[") {
       return "escape";
     }
-    const stack = ctx.bracketStack && ctx.bracketStack.length > 0 ? ctx.bracketStack : [ctx.topBracket];
-    let stackIdx = stack.length - 2; // `ch` at `j` matches `stack[stack.length - 1]`
+    if (ch === "}" && ctx.topBracket !== "{") {
+      // Malformed string array before `}`: either `]` was omitted (`{"items":["a","b"}`)
+      // or `}` was emitted as a typo for `]` (`{"items":["a","b"}}` or `{"items":["a","b"},"next":"ok"}`).
+      while (stackIdx >= 0 && stack[stackIdx] === "[") {
+        stackIdx -= 1;
+      }
+      if (stackIdx < 0 || stack[stackIdx] !== "{") {
+        return "escape";
+      }
+      let nextNonWs = j + 1;
+      while (nextNonWs < lookahead.length && /\s/.test(lookahead[nextNonWs]!)) nextNonWs += 1;
+      if (nextNonWs >= lookahead.length && !ctx.isEndOfStream) {
+        return "need_more";
+      }
+      let openBracesInStack = 0;
+      for (let si = 0; si <= stackIdx; si += 1) {
+        if (stack[si] === "{") openBracesInStack += 1;
+      }
+      const maxExpectedBraces = openBracesInStack + (ctx.hasOuterWrapperBrace ? 1 : 0);
+      let consecutiveBraces = 1;
+      let scanB = nextNonWs;
+      while (scanB < lookahead.length && lookahead[scanB] === "}") {
+        consecutiveBraces += 1;
+        scanB += 1;
+        while (scanB < lookahead.length && /\s/.test(lookahead[scanB]!)) scanB += 1;
+      }
+      if (scanB >= lookahead.length && !ctx.isEndOfStream && consecutiveBraces <= maxExpectedBraces) {
+        return "need_more";
+      }
+      const hasCommaAhead = nextNonWs < lookahead.length && lookahead[nextNonWs] === ",";
+      let isBracketTypoBeforeComma = false;
+      if (hasCommaAhead) {
+        if (stackIdx === 0) {
+          isBracketTypoBeforeComma = true;
+        } else {
+          const restAfterComma = lookahead.slice(nextNonWs);
+          const closeIdxInLookahead = restAfterComma.toLowerCase().indexOf(TOOL_CALL_CLOSE.toLowerCase());
+          const braceSlice = closeIdxInLookahead >= 0 ? restAfterComma.slice(0, closeIdxInLookahead) : restAfterComma;
+          const netBracesAhead = countNetUnquotedClosingBraces(braceSlice);
+          if (netBracesAhead >= maxExpectedBraces) {
+            isBracketTypoBeforeComma = true;
+          } else if (!ctx.isEndOfStream && closeIdxInLookahead < 0 && lookahead.length < STREAM_JSON_KEY_HOLD_CAP) {
+            return "need_more";
+          }
+        }
+      }
+      const isBracketTypoBeforeExtraBrace = consecutiveBraces > maxExpectedBraces;
+      if (!isBracketTypoBeforeComma && !isBracketTypoBeforeExtraBrace) {
+        stackIdx -= 1; // `}` also closes the enclosing `{`
+      }
+    } else {
+      stackIdx -= 1; // `ch` at `j` matches the popped bracket
+    }
     let consumedOuterWrapper = false;
     let p = j + 1;
     while (p < lookahead.length && /\s/.test(lookahead[p]!)) p += 1;
@@ -145,6 +198,20 @@ export function classifyJsonStringQuoteLookahead(
     while (p < lookahead.length && (lookahead[p] === "}" || lookahead[p] === "]")) {
       const bc = lookahead[p]!;
       if (stackIdx >= 0) {
+        if (bc === "}" && stack[stackIdx] === "[") {
+          while (stackIdx >= 0 && stack[stackIdx] === "[") {
+            stackIdx -= 1;
+          }
+          if (stackIdx < 0) {
+            if (ctx.hasOuterWrapperBrace && !consumedOuterWrapper) {
+              consumedOuterWrapper = true;
+              p += 1;
+              while (p < lookahead.length && /\s/.test(lookahead[p]!)) p += 1;
+              break;
+            }
+            return "escape";
+          }
+        }
         const expected = stack[stackIdx] === "{" ? "}" : "]";
         if (bc !== expected) return "escape";
         stackIdx -= 1;
@@ -251,6 +318,25 @@ export function classifyJsonStringQuoteLookahead(
   return "escape";
 }
 
+export function countNetUnquotedClosingBraces(slice: string): number {
+  let inStr = false;
+  let esc = false;
+  let netClose = 0;
+  for (let k = 0; k < slice.length; k += 1) {
+    const c = slice[k]!;
+    if (inStr) {
+      if (esc) esc = false;
+      else if (c === "\\") esc = true;
+      else if (c === "\"") inStr = false;
+      continue;
+    }
+    if (c === "\"") inStr = true;
+    else if (c === "{") netClose -= 1;
+    else if (c === "}") netClose += 1;
+  }
+  return netClose;
+}
+
 function repairJsonOutsideStrings(input: string): string {
   // Single pass: (1) escape literal \n/\r/\t and unescaped inner `"` inside JSON strings;
   // (2) strip trailing commas before `}` or `]` strictly OUTSIDE JSON strings so user code is never mutated.
@@ -271,8 +357,24 @@ function repairJsonOutsideStrings(input: string): string {
       } else if (ch === "[") {
         bracketStack.push("[");
         expectingKeyStack.push(false);
-      } else if (ch === "}" || ch === "]") {
-        if (bracketStack.length > 0) {
+      } else if (ch === "]") {
+        if (bracketStack.length > 0 && bracketStack[bracketStack.length - 1] === "[") {
+          bracketStack.pop();
+          expectingKeyStack.pop();
+        }
+      } else if (ch === "}") {
+        const hadTopArray = bracketStack.length > 0 && bracketStack[bracketStack.length - 1] === "[";
+        while (bracketStack.length > 0 && bracketStack[bracketStack.length - 1] === "[") {
+          bracketStack.pop();
+          expectingKeyStack.pop();
+          escapedOut += "]";
+        }
+        const openBracesInStack = bracketStack.reduce((acc, b) => acc + (b === "{" ? 1 : 0), 0);
+        if (hadTopArray && openBracesInStack > 0 && openBracesInStack <= countNetUnquotedClosingBraces(input.slice(i + 1))) {
+          // `}` was emitted as a typo for `]` (every `{` on stack already has its own matching `}` ahead): emit only `]`.
+          continue;
+        }
+        if (bracketStack.length > 0 && bracketStack[bracketStack.length - 1] === "{") {
           bracketStack.pop();
           expectingKeyStack.pop();
         }
@@ -450,8 +552,9 @@ export function buildNormalizedToolCall(
   } else {
     return null;
   }
+  const explicitId = typeof parsed.id === "string" && parsed.id.trim() ? parsed.id.trim() : "";
   return {
-    id: `call_${crypto.randomBytes(8).toString("hex")}`,
+    id: explicitId || `call_${crypto.randomBytes(8).toString("hex")}`,
     name,
     argumentsJson: JSON.stringify(argsObject),
     argsObject,
@@ -463,7 +566,11 @@ export function buildNormalizedToolCall(
  * skipping any `</tool_call>` that occurs inside a JSON double-quoted string literal
  * so editing source files containing `</tool_call>` never prematurely truncates tool arguments.
  */
-export function findToolCallCloseOutsideJsonStrings(text: string, contentStart: number): number {
+export function findToolCallCloseOutsideJsonStrings(
+  text: string,
+  contentStart: number,
+  allowUnclosedStringFallback = true,
+): number {
   const lower = text.toLowerCase();
   const closeLower = TOOL_CALL_CLOSE.toLowerCase();
   const openLower = TOOL_CALL_OPEN.toLowerCase();
@@ -496,6 +603,9 @@ export function findToolCallCloseOutsideJsonStrings(text: string, contentStart: 
         return -1;
       }
     }
+  }
+  if (!allowUnclosedStringFallback) {
+    return -1;
   }
   // Fallback: if JSON string was unclosed/malformed, locate the closing tag so recovery still works
   // (unless an earlier `<tool_call>` opening tag preceded it outside strings).

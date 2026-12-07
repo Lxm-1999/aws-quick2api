@@ -27,26 +27,45 @@ interface Bucket extends LedgerCounters {
 
 export interface LedgerRecord {
   at: number;
+  /** Optional in-memory/persisted request trace ID so Overview recent rows can open the diagnostics drawer. */
+  traceId?: string;
   model: string;
   /** Actual underlying upstream model returned by AWS Quick dynamic routing (e.g. claude-opus-5-5). */
   routedModel?: string;
   key: string;
   ip: string;
   account: string;
+  accountGroup?: string;
+  accountFailoverCount?: number;
   ok: boolean;
   status: number;
   durationMs: number;
   ttftMs?: number;
   execMode?: string;
   usedProxy?: boolean;
+  warmFallbackToCold?: boolean;
+  usedDefaultSystemAgent?: boolean;
+  /** Strictly metadata-only fixed recovery/self-healing tags (never prompt or output text). */
+  recoveryEvents?: string[];
   protocol: string;
   stream: boolean;
   /** Sanitized User-Agent (capped); metadata only. */
   ua?: string;
   /** Coarse client label derived from the User-Agent (Kilo / Claude Code / ...). */
   client?: string;
+  /** Short 8-char one-way conversation fingerprint; never raw text. */
+  conversationHash?: string;
+  contextWindow?: number;
+  contextPercent?: number;
+  toolCount?: number;
+  emittedToolCallsCount?: number;
+  hasThinking?: boolean;
+  thinkingEffort?: string;
+  outputChars?: number;
+  transcriptTotalChars?: number;
   inputTokens: number;
   cacheReadTokens: number;
+  cacheWriteTokens?: number;
   outputTokens: number;
 }
 
@@ -260,12 +279,41 @@ export class UsageLedger {
     try {
       const data = JSON.parse(readFileSync(this.filePath, "utf8")) as { buckets?: Bucket[]; recent?: LedgerRecord[] };
       const cutoff = Math.floor(Date.now() / HOUR) - RETENTION_HOURS;
+      let scrubbedIpOnLoad = false;
       for (const b of data.buckets ?? []) {
+        const rawIp = b.ip || UNKNOWN;
+        if (!this.recordIp && rawIp !== UNKNOWN) scrubbedIpOnLoad = true;
         if (typeof b.hour !== "number" || b.hour < cutoff) continue;
-        const ip = this.recordIp ? b.ip || UNKNOWN : UNKNOWN;
-        this.buckets.set(`${b.hour}|${b.model}|${b.routedModel || ""}|${b.key}|${ip}|${b.account}`, { ...zero(), ...b, ip });
+        const ip = this.recordIp ? rawIp : UNKNOWN;
+        const normalized: Bucket = {
+          ...zero(),
+          ...b,
+          ip,
+          requests: Number.isFinite(b.requests) ? b.requests : 0,
+          errors: Number.isFinite(b.errors) ? b.errors : 0,
+          inputTokens: Number.isFinite(b.inputTokens) ? b.inputTokens : 0,
+          cacheReadTokens: Number.isFinite(b.cacheReadTokens) ? b.cacheReadTokens : 0,
+          outputTokens: Number.isFinite(b.outputTokens) ? b.outputTokens : 0,
+        };
+        const key = `${b.hour}|${b.model}|${b.routedModel || ""}|${b.key}|${ip}|${b.account}`;
+        const existing = this.buckets.get(key);
+        if (existing) {
+          add(existing, normalized);
+        } else {
+          this.buckets.set(key, normalized);
+        }
       }
-      this.recent = (data.recent ?? []).slice(0, RECENT_LIMIT);
+      this.recent = (data.recent ?? []).slice(0, RECENT_LIMIT).map((r) => {
+        const rawIp = r.ip || UNKNOWN;
+        if (!this.recordIp && rawIp !== UNKNOWN) scrubbedIpOnLoad = true;
+        return {
+          ...r,
+          ip: this.recordIp ? rawIp : UNKNOWN,
+        };
+      });
+      if (scrubbedIpOnLoad) {
+        this.markDirty();
+      }
     } catch {
       // A corrupt ledger must never block startup; start empty.
     }

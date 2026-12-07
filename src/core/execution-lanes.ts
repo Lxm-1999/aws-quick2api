@@ -8,6 +8,8 @@ import type { ParsedProtocolTurn } from "./types.js";
 export interface ExecutionLaneRuntimeConfig {
   taskLaneEnabled?: boolean;
   taskLaneStateful?: boolean;
+  taskLaneAnchorPrompt?: string;
+  taskLaneToolSpecEvery?: number;
 }
 
 export interface ExecutionLanePrepareInput {
@@ -17,10 +19,19 @@ export interface ExecutionLanePrepareInput {
   effectiveProxy?: string;
   turn: ParsedProtocolTurn;
   customPrompt: string | null;
+  /** Client system prompt + structured-output rule WITHOUT `toolBridgePrompt` so dynamic tool changes reuse the warm thread via `needsToolSpecRefresh`. */
+  systemPromptForHash?: string;
+  /** Sanitized new mid-conversation `system`/`developer` notices from the current turn (delivered on incremental Task Lane continuations). */
+  perTurnSystemPrompt?: string;
   hasActiveClientTools: boolean;
   overridePromptText?: string;
   forceColdReplay?: boolean;
   runtimeConfig?: ExecutionLaneRuntimeConfig;
+}
+
+export interface ExecutionLaneTurnCompletedMeta {
+  emittedToolCallsCount?: number;
+  responseText?: string;
 }
 
 /**
@@ -41,7 +52,7 @@ export interface ExecutionLaneTurnHandle {
   readonly inlineCustomPromptMode?: "caller_context" | "raw";
   readonly overridePromptText?: string;
   onResolvedModel?(modelId: string): void;
-  onTurnCompleted?(nextPrefixHashes: string[]): void;
+  onTurnCompleted?(nextPrefixHashes: string[], meta?: ExecutionLaneTurnCompletedMeta): void;
   onTurnError?(err: unknown): void;
   onTurnFinally?(): void;
 }

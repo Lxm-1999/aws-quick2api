@@ -17,15 +17,16 @@ request-traces.json.*
 pool-state.json
 pool-state.json.*
 pool-state.*.json
-*.backup-*
 model-access.json
 model-access.json.*
 admin-password.json
 account-identities.json
+env-key-tombstones.json
 admin-session.key
 *.key
 *.bak
 *.bak-*
+*.backup-*
 data/
 
 # Logs & OS files

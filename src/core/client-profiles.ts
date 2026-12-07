@@ -1,3 +1,5 @@
+import { type FenceState, isInsideOpenFence, updateFenceStateForSegment } from "./tool-bridge/shared.js";
+
 /**
  * Declarative Client Profile Registry for third-party coding IDEs & CLI agents.
  *
@@ -33,14 +35,18 @@ export const BUILTIN_CLIENT_PROFILES: readonly ClientProfile[] = [
   {
     id: "claude-code",
     label: "Claude Code / Agent SDK",
-    personaPatterns: ["You are Claude Code\\b", "Anthropic's official CLI\\b"],
-    brandPatterns: ["Claude Code", "Claude Agent SDK"],
+    personaPatterns: [
+      "You are Claude Code\\b",
+      "\\b(?:You are|I am)\\b(?:\\s+(?:an?|the))?(?:[^\\n.!?]{0,40},\\s*|\\s+)Anthropic's official CLI\\b",
+      "You are a Claude agent,\\s+built on Anthropic's",
+    ],
+    brandPatterns: ["Claude Code", "Claude Agent SDK", "Anthropic's official CLI"],
     ruleFilePatterns: ["CLAUDE\\.md", "CLAUDE\\.local\\.md", "\\.claude\\/rules", "MEMORY\\.md"],
     structuralMarkers: [
       /\bbypassPermissions\b/,
       /\bdangerously-skip-permissions\b/,
       /\bToolSearch\b/,
-      /^Primary working directory:/im,
+      /^[ \t]*(?:[-*•][ \t]+)?Primary working directory:/im,
       /^#{1,3}\s*claudeMd\b/im,
       /\bTodoWrite\b/,
     ],
@@ -48,8 +54,8 @@ export const BUILTIN_CLIENT_PROFILES: readonly ClientProfile[] = [
   {
     id: "codex-cli",
     label: "OpenAI Codex CLI",
-    personaPatterns: [`You are Codex${GENERIC_PERSONA_SUFFIX}`, "powered by GPT-5\\b"],
-    brandPatterns: ["Codex CLI"],
+    personaPatterns: [`You are Codex${GENERIC_PERSONA_SUFFIX}`],
+    brandPatterns: ["Codex CLI", "powered by GPT-5"],
     ruleFilePatterns: ["AGENTS\\.md", "AGENTS\\.override\\.md"],
     structuralMarkers: [/\bapply_patch\b/, /<environment_context>/i, /\bexec_command\b/, /\bwrite_stdin\b/],
   },
@@ -102,8 +108,8 @@ export const BUILTIN_CLIENT_PROFILES: readonly ClientProfile[] = [
   {
     id: "zcode",
     label: "ZCode",
-    personaPatterns: [`You are ZCode${GENERIC_PERSONA_SUFFIX}`],
-    brandPatterns: ["ZCode\\s+(?:IDE|CLI|Agent)"],
+    personaPatterns: [`You are ZCode${GENERIC_PERSONA_SUFFIX}`, "(?:你是|你作为|你的身份是)\\s*ZCode\\b"],
+    brandPatterns: ["ZCode\\s*(?:IDE|CLI|Agent|智能|编程|助手)"],
     ruleFilePatterns: ["AGENTS\\.md", "CLAUDE\\.md"],
   },
   {
@@ -128,15 +134,18 @@ export const BUILTIN_CLIENT_PROFILES: readonly ClientProfile[] = [
       "\\.github\\/copilot-instructions\\.md",
       "\\.github\\/instructions",
     ],
-    structuralMarkers: [/<workspace_context>/i, /<user_information>/i, /<mcp_servers>/i, /<custom_instructions>/i],
+    structuralMarkers: [/<mcp_servers>/i],
   },
 ];
 
 const COMMON_IDE_CORROBORATORS: readonly RegExp[] = [
-  /^(?:Working directory|Current working directory|Primary working directory):/im,
+  /^[ \t]*(?:[-*•][ \t]+)?(?:Working directory|Current working directory|Primary working directory):/im,
   /^Instructions from:[ \t]*\S+/im,
   /^Contents of [^\n]{1,300}\b(?:CLAUDE|AGENTS|GEMINI|MEMORY|rules|copilot-instructions)/im,
   /^#{1,2}[ \t]+(?:Doing tasks|Using your tools|Output efficiency|Tone and style|Executing actions)[ \t]*$/im,
+  /<workspace_context>/i,
+  /<user_information>/i,
+  /<custom_instructions>/i,
 ];
 
 export class ClientProfileRegistry {
@@ -181,25 +190,29 @@ export class ClientProfileRegistry {
       const patterns: string[] = [];
       for (const p of this.profiles.values()) {
         for (const frag of p.personaPatterns ?? []) {
-          if (frag) patterns.push(frag);
+          if (!frag) continue;
+          // Only prepend `\b` when fragment starts with an ASCII word character so CJK personas (`你是 ZCode`) match cleanly.
+          patterns.push(/^[A-Za-z0-9_]/.test(frag) ? `\\b${frag}` : frag);
         }
       }
-      this.cachedPersonaRe = patterns.length > 0 ? new RegExp(`\\b(?:${patterns.join("|")})`, "i") : null;
+      this.cachedPersonaRe = patterns.length > 0 ? new RegExp(`(?:${patterns.join("|")})`, "i") : null;
     }
     return this.cachedPersonaRe;
   }
 
-  /** Strict whole-word brand regex (`\b(?:...)\b`) so `Kilo Codes` never matches `Kilo Code`. */
+  /** Strict whole-word brand regex (`\b...\b` on ASCII boundaries) so `Kilo Codes` never matches `Kilo Code`. */
   getBrandRegex(): RegExp {
     if (!this.cachedBrandRe) {
       const patterns: string[] = [];
       for (const p of this.profiles.values()) {
         for (const frag of p.brandPatterns) {
-          if (frag) patterns.push(frag);
+          if (!frag) continue;
+          const lead = /^[A-Za-z0-9_]/.test(frag) ? "\\b" : "";
+          const tail = /[A-Za-z0-9_]$/.test(frag) ? "\\b" : "";
+          patterns.push(`${lead}${frag}${tail}`);
         }
       }
-      this.cachedBrandRe =
-        patterns.length > 0 ? new RegExp(`\\b(?:${patterns.join("|")})\\b`, "i") : /(?!)/;
+      this.cachedBrandRe = patterns.length > 0 ? new RegExp(`(?:${patterns.join("|")})`, "i") : /(?!)/;
     }
     return this.cachedBrandRe;
   }
@@ -249,26 +262,43 @@ export class ClientProfileRegistry {
    */
   isForeignCodingIdePrompt(raw: string): boolean {
     if (!raw || raw.length < 240) return false;
+    // Strip fenced code blocks linearly (O(n)) so unclosed fence floods never backtrack and
+    // docs/prompts showing XML examples inside fences never false-trigger IDE detection.
+    let prose = raw;
+    if (raw.includes("```") || raw.includes("~~~")) {
+      const lines = raw.split("\n");
+      const kept: string[] = [];
+      const fence: FenceState = { char: null, len: 0, linePrefix: "" };
+      for (const line of lines) {
+        const wasIn = isInsideOpenFence(fence);
+        updateFenceStateForSegment(fence, `${line}\n`);
+        if (!wasIn && !isInsideOpenFence(fence)) {
+          kept.push(line);
+        }
+      }
+      prose = kept.join("\n");
+    }
+    if (prose.length < 240) return false;
     const personaRe = this.getPersonaRegex();
-    if (personaRe && personaRe.test(raw)) return true;
+    if (personaRe && personaRe.test(prose)) return true;
 
-    const brandHit = this.getBrandRegex().test(raw);
+    const brandHit = this.getBrandRegex().test(prose);
     let hits = 0;
     for (const re of this.getStructuralMarkers()) {
-      if (re.test(raw)) {
+      if (re.test(prose)) {
         hits += 1;
         if (brandHit || hits >= 2) return true;
       }
     }
     if (brandHit) {
       for (const re of COMMON_IDE_CORROBORATORS) {
-        if (re.test(raw)) return true;
+        if (re.test(prose)) return true;
       }
       const ruleFileRe = this.getRuleFileRegex();
-      if (ruleFileRe && /^Contents of [^\n]{1,512}$/im.test(raw)) {
+      if (ruleFileRe && /^Contents of [^\n]{1,512}$/im.test(prose)) {
         const headerRe = /^Contents of ([^\n]{1,512})$/gim;
         let hm: RegExpExecArray | null;
-        while ((hm = headerRe.exec(raw))) {
+        while ((hm = headerRe.exec(prose))) {
           if (ruleFileRe.test(hm[1] || "")) return true;
         }
       }

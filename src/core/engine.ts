@@ -32,7 +32,8 @@ import {
 } from "../aws-quick/ws-transport.js";
 import { listLiveModels, resolveModelSelection } from "../services/model-catalog.js";
 import type { ExecutionModeTag, UsageTracker } from "../services/usage-tracker.js";
-import { redactSecrets } from "../utils/hash.js";
+import type { TurnRecoveryEventTag } from "../services/request-logger.js";
+import { normalizeSystemPromptForHash, redactSecrets } from "../utils/hash.js";
 import { resolveEffectiveProxyUrl } from "../utils/proxy-agent.js";
 import type { UpstreamKeyPool } from "./key-pool.js";
 import {
@@ -60,8 +61,10 @@ import { GATEWAY_POWERSHELL_TOOL, GATEWAY_POWERSHELL_TOOL_NAME, isGatewayPowerSh
 import { RequestAttachmentCache } from "./request-attachment-cache.js";
 import {
   buildToolBridgePrompt,
+  compactOverflowingSystemPromptForCustomSlot,
   deepSanitizeClientSystemPrompt,
   extractWhitelistClientSystemPrompt,
+  hasLocalWorkspaceTools,
   StreamingToolCallFilter,
 } from "./tool-bridge.js";
 import {
@@ -74,6 +77,7 @@ import {
   parseRoutedModelThinkingMode,
   runTurnStream,
   type RoutedModelThinkingMode,
+  type RunTurnStreamParams,
 } from "./turn-stream-runner.js";
 import {
   GatewayError,
@@ -93,9 +97,16 @@ import {
   mapSdkError,
   SOFT_REFUSAL_PATTERNS,
 } from "./upstream-errors.js";
-import { MAX_PARKED_WS_PER_SLOT, WarmSessionPool, type StandbyRemovalReason } from "./warm-session-pool.js";
+import {
+  computeWarmSystemPromptTag,
+  MAX_PARKED_WS_PER_SLOT,
+  WarmSessionPool,
+  type StandbyRemovalReason,
+} from "./warm-session-pool.js";
 import { ExecutionLaneRegistry } from "./execution-lanes.js";
 import { TaskLaneStrategy } from "./task-lane.js";
+
+const TASK_HASH_DISABLED_STAGES: ReadonlySet<string> = new Set(["single_frame_budget_compact"]);
 
 export type AgentFactory = unknown;
 
@@ -135,8 +146,6 @@ export {
 
 const STANDBY_MAINTAIN_INTERVAL_MS = 60_000;
 const STANDBY_DIAL_FAILURE_BACKOFF_MS = [30_000, 120_000, 300_000, 900_000] as const;
-/** Cap on how many other accounts a `content_filter`ed request may try (bounds worst-case latency). */
-const CONTENT_FILTER_MAX_FAILOVERS = 2;
 
 export class QuickExecutionEngine {
   private readonly config: GatewayConfig;
@@ -154,6 +163,7 @@ export class QuickExecutionEngine {
   private readonly observedModelByMode = new Map<string, string>();
   private readonly warmPool: WarmSessionPool;
   private readonly laneRegistry: ExecutionLaneRegistry;
+  private readonly inflightCloudThreads = new Map<string, number>();
   private readonly ensuringAgentBySlot = new Map<string, Promise<string | undefined>>();
   private readonly autoEnsureFailedSlots = new Map<string, { failedAt: number; count: number }>();
   private readonly standbyWarmupTimers = new Set<NodeJS.Timeout>();
@@ -242,6 +252,17 @@ export class QuickExecutionEngine {
   /** Drops cached lane thread mappings for an account (e.g. after `clear-cloud-sessions`). */
   invalidateTaskLaneForKey(rawKey: string): number {
     return this.laneRegistry.invalidateAccountAll(rawKey);
+  }
+
+  /** O(1) check whether a task-lane thread currently has an active streaming turn in flight. */
+  isTaskLaneThreadInFlight(threadId: string): boolean {
+    const taskLane = this.laneRegistry.get("task");
+    return taskLane instanceof TaskLaneStrategy ? taskLane.isInFlightThread(threadId) : false;
+  }
+
+  /** O(1) check whether a standard cloud-lane thread currently has an active streaming turn in flight. */
+  isCloudThreadInFlight(threadId: string): boolean {
+    return (this.inflightCloudThreads.get(threadId) ?? 0) > 0;
   }
 
   /** Drops all cached task-lane mappings (e.g. when runtime lane settings are toggled). */
@@ -960,6 +981,7 @@ export class QuickExecutionEngine {
       warmFallbackToCold?: boolean;
       accountFailoverCount?: number;
       usedDefaultSystemAgent?: boolean;
+      recoveryEvents?: TurnRecoveryEventTag[];
       agentMode?: string;
       thinkingEffort?: string;
       resolvedModel?: string;
@@ -1026,24 +1048,11 @@ export class QuickExecutionEngine {
     let remainingWaitBudgetMs = 18_000;
     let retriedSameSlotConnLimit = false;
     let retriedTransientSameSlot = false;
-    // `content_filter` recovery budget: AWS Quick's built-in check is probabilistic on cold + thinking turns
-    // (observed ~40%), so the same request is worth replaying instead of surfacing a hard 400.
-    const contentFilterRecoveryEnabled = process.env.CONTENT_FILTER_RECOVERY?.trim().toLowerCase() !== "false";
-    let contentFilterRetriesWithThinkingOff = 0;
-    let contentFilterFailoverCount = 0;
-    // Shared by account failover and the `content_filter` last-resort downgrade so both agree on whether
-    // another usable account really exists (disabled/cooling/excluded keys don't count).
-    // `alsoExclude` lets callers ask before the current lease has been added to `excluded`.
-    const hasUntriedEnabledAccount = (alsoExclude?: string): boolean =>
-      keyPool
-        .allManagedKeys()
-        .some(
-          (k) =>
-            k.enabled &&
-            (!requiredAccountGroup || k.group === requiredAccountGroup) &&
-            !excluded.has(k.rawKey) &&
-            k.rawKey !== alsoExclude,
-        );
+    const stochasticFilterRecoveryEnabled =
+      process.env.CONTENT_FILTER_RECOVERY?.trim().toLowerCase() === "true";
+    let retriedContentFilterOobFallback = false;
+    let retriedSameSlotStochasticFilter = false;
+    let stochasticFilterFailoverCount = 0;
     let yieldedOutput = false;
     let hasEmittedClientText = false;
     let hasEmittedThinking = false;
@@ -1074,6 +1083,21 @@ export class QuickExecutionEngine {
       }
     };
 
+    let retriedSoftRefusal = false;
+    let retriedCloudHijack = false;
+    const recoveryEvents: TurnRecoveryEventTag[] = [];
+    let lastExecMetaSnapshot: Parameters<NonNullable<typeof onExecMeta>>[0] | undefined;
+    const recordRecoveryEvent = (tag: TurnRecoveryEventTag): void => {
+      if (!recoveryEvents.includes(tag)) {
+        recoveryEvents.push(tag);
+        if (lastExecMetaSnapshot) {
+          onExecMeta?.({
+            ...lastExecMetaSnapshot,
+            recoveryEvents: [...recoveryEvents],
+          });
+        }
+      }
+    };
     try {
       for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
         const waitStartedAt = Date.now();
@@ -1101,21 +1125,16 @@ export class QuickExecutionEngine {
           normalizeChatAgentShortId(lease.chatAgentId || poolSettings.chatAgentId || "") || undefined;
         let receivedUpstreamStreamDelta = false;
         let lastAttemptUsedOob = false;
-        let retriedContentFilterOobFallback = false;
-        let retriedCloudHijack = false;
         let lastExecMode: ExecutionModeTag | undefined;
-        // Effective effort of the last attempt (reported by `executeTurnWithLease`), so the thinking-off
-        // last resort only fires when thinking was actually on for the blocked request.
-        let selectionThinkingOn = false;
         const wrappedMeta: typeof onExecMeta = (meta) => {
           lastExecMode = meta.execMode;
-          if (typeof meta.thinkingEffort === "string") {
-            selectionThinkingOn = meta.thinkingEffort !== "off" && meta.thinkingEffort !== "";
-          }
-          onExecMeta?.({
+          const enriched = {
             ...meta,
             ...(attempt > 0 ? { accountFailoverCount: attempt } : {}),
-          });
+            ...(recoveryEvents.length > 0 ? { recoveryEvents: [...recoveryEvents] } : {}),
+          };
+          lastExecMetaSnapshot = enriched;
+          onExecMeta?.(enriched);
         };
 
         try {
@@ -1167,8 +1186,10 @@ export class QuickExecutionEngine {
           const initialLeaseOpts = {
             attachmentCache,
             expectedWarmGeneration,
+            ...(retriedSoftRefusal ? { isSoftRefusalRetry: true, forceStripSystemPrompt: true } : {}),
             suppressRoutedHeader: routedHeaderState.emitted,
             prependThinkingRetrySeparator: Boolean(turn.stream && hasEmittedThinking),
+            onRecoveryEvent: recordRecoveryEvent,
             onOobArchiveUsed: () => {
               lastAttemptUsedOob = true;
             },
@@ -1196,13 +1217,17 @@ export class QuickExecutionEngine {
           // Immediately disarm any armed 15s `flushEarly` timer before OOB/hijack/warm-fallback/failover
           // so slow retries or next-account errors never prematurely commit HTTP 200 keepalive.
           const disarmFlushEarly = () => {
-            wrappedMeta({
-              slotId: lease.slotId,
-              maskedKey: lease.maskedKey,
-              accountLabel: lease.label,
-              execMode: lastExecMode || (isIncognito ? "incognito" : "cloud"),
-              flushEarlyReady: false,
-            });
+            if (lastExecMetaSnapshot) {
+              onExecMeta?.({ ...lastExecMetaSnapshot, flushEarlyReady: false });
+            } else {
+              wrappedMeta({
+                slotId: lease.slotId,
+                maskedKey: lease.maskedKey,
+                accountLabel: lease.label,
+                execMode: lastExecMode || (isIncognito ? "incognito" : "cloud"),
+                flushEarlyReady: false,
+              });
+            }
           };
           disarmFlushEarly();
           let gwErr = mapSdkError(err);
@@ -1210,10 +1235,14 @@ export class QuickExecutionEngine {
           // Zero-mutation S3 OOB archive fallback when a long (>=24KB) inline cold/chunked turn hits
           // `content_filter` — moves the verbatim transcript into a single `conversation_history.txt`
           // frame without rewriting or altering a single character.
+          // Deterministic DLP policy rejections on attachments are excluded from OOB retry and failover.
+          let isDlpPolicyRejection = /\bdlp\s+policy\b/i.test(gwErr.message);
           const fullTranscriptJsonBytes = jsonStringUtf8Bytes(turn.fullTranscriptText || "");
           const credMode = parseQuickCredential(lease.apiKey).mode;
           if (
             (gwErr.code === "content_filter" || gwErr.code === "content_filtered") &&
+            !(gwErr as GatewayError & { isHardGuardrail?: boolean }).isHardGuardrail &&
+            !isDlpPolicyRejection &&
             (credMode === "oauth" || credMode === "web") &&
             !retriedContentFilterOobFallback &&
             !lastAttemptUsedOob &&
@@ -1223,6 +1252,7 @@ export class QuickExecutionEngine {
             fullTranscriptJsonBytes >= 24_000
           ) {
             retriedContentFilterOobFallback = true;
+            recordRecoveryEvent("oob_archive_retry");
             console.warn(
               JSON.stringify({
                 event: "content_filter_oob_archive_retry",
@@ -1248,6 +1278,7 @@ export class QuickExecutionEngine {
                   forceOobArchive: true,
                   suppressRoutedHeader: routedHeaderState.emitted,
                   prependThinkingRetrySeparator: Boolean(turn.stream && hasEmittedThinking),
+                  onRecoveryEvent: recordRecoveryEvent,
                   onOobArchiveUsed: () => {
                     lastAttemptUsedOob = true;
                   },
@@ -1266,58 +1297,28 @@ export class QuickExecutionEngine {
               disarmFlushEarly();
               err = oobRetryErr;
               gwErr = mapSdkError(oobRetryErr);
+              isDlpPolicyRejection = /\bdlp\s+policy\b/i.test(gwErr.message);
             }
           }
 
-          // AWS Quick's built-in content check blocks cold + thinking turns probabilistically (~40% observed)
-          // with no reason given; the identical request usually passes when replayed. Recover before any
-          // client text/tool call was emitted, never rewriting the caller's request. Quality is preserved
-          // for as long as possible, so thinking stays on while accounts remain:
-          //   1. same account, identical replay (the upstream notice itself says "Try asking again");
-          //   2. if that is blocked too, the next account repeats step 1 (via `canFailover` below);
-          //   3. only on the last available account, replay once with thinking disabled (~0% observed)
-          //      and say so in the thinking stream — the sole downgrade, and always the last resort.
-          // Warm-incremental turns are excluded: the upstream error closes the warm WS, so any replay
-          // degrades to a full cold replay (a larger, higher-block-rate request) — not a faithful resend.
-          for (let contentFilterStep = 0; contentFilterStep < 2; contentFilterStep += 1) {
-            const canRecoverContentFilter =
-              contentFilterRecoveryEnabled &&
-              (gwErr.code === "content_filter" || gwErr.code === "content_filtered") &&
-              lastExecMode !== "warm_incremental" &&
-              (!hasEmittedClientText || !turn.stream) &&
-              !turn.signal?.aborted;
-            if (!canRecoverContentFilter) break;
-            // The thinking-off downgrade is the last resort: only when no account is left to fail over to,
-            // and only if thinking was actually on (a plain replay at `off` would just be blocked again).
-            const thinkingOff = contentFilterStep === 1;
-            if (thinkingOff) {
-              if (!selectionThinkingOn || contentFilterRetriesWithThinkingOff > 0) break;
-              const canStillFailover =
-                contentFilterFailoverCount < CONTENT_FILTER_MAX_FAILOVERS &&
-                attempt + 1 < maxAttempts &&
-                hasUntriedEnabledAccount(lease.apiKey);
-              if (canStillFailover) break;
-              contentFilterRetriesWithThinkingOff += 1;
-            }
-            console.warn(
-              JSON.stringify({
-                event: "content_filter_retry",
-                slotId: lease.slotId,
-                step: thinkingOff ? "thinking_off" : "same_request",
-                execMode: lastExecMode || (isIncognito ? "incognito" : "cloud"),
-              }),
-            );
-            let replayed = false;
+          const isStochasticContentFilterErr =
+            (gwErr.code === "content_filter" || gwErr.code === "content_filtered") &&
+            !(gwErr as GatewayError & { isHardGuardrail?: boolean }).isHardGuardrail &&
+            !isDlpPolicyRejection &&
+            !/\b(?:guardrail|built_in)\b/i.test(gwErr.message);
+          if (
+            stochasticFilterRecoveryEnabled &&
+            isStochasticContentFilterErr &&
+            !retriedSameSlotStochasticFilter &&
+            lastExecMode !== "warm_incremental" &&
+            (!hasEmittedClientText || !turn.stream) &&
+            !turn.signal?.aborted
+          ) {
+            retriedSameSlotStochasticFilter = true;
+            recordRecoveryEvent("stochastic_filter_retry");
             try {
               if (!turn.stream && (hasEmittedClientText || hasEmittedThinking)) {
                 yield resetBufferedNonStreamState();
-              }
-              // Emitted after the non-stream reset so buffered (non-streaming) replies also carry the notice.
-              if (thinkingOff) {
-                yield {
-                  type: "thinking",
-                  text: "\n[The content check kept blocking this reply across accounts; retrying once with thinking off.]\n",
-                };
               }
               for await (const ev of this.executeTurnWithLease(
                 turn,
@@ -1331,11 +1332,10 @@ export class QuickExecutionEngine {
                   expectedWarmGeneration,
                   suppressRoutedHeader: routedHeaderState.emitted,
                   prependThinkingRetrySeparator: Boolean(turn.stream && hasEmittedThinking),
+                  onRecoveryEvent: recordRecoveryEvent,
                   onOobArchiveUsed: () => {
                     lastAttemptUsedOob = true;
                   },
-                  ...(thinkingOff ? { overrideThinkingEffort: "off" as const } : {}),
-                  // Keep large transcripts on the OOB path; an inline replay would not be byte-identical.
                   ...(lastAttemptUsedOob ? { forceColdReplay: true, forceOobArchive: true } : {}),
                 },
               )) {
@@ -1345,22 +1345,13 @@ export class QuickExecutionEngine {
                 trackYieldedStreamEvent(ev);
                 yield ev;
               }
-              replayed = true;
-            } catch (retryErr) {
-              disarmFlushEarly();
-              // Keep the original content_filter error so downstream failover still sees it.
-              console.warn(
-                JSON.stringify({
-                  event: "content_filter_retry_failed",
-                  slotId: lease.slotId,
-                  code: mapSdkError(retryErr).code,
-                }),
-              );
-            }
-            if (replayed) {
               lease.markSuccess();
               this.scheduleStandbyWarmup(keyPool, lease.slotId, 300, { ignoreBackoff: true });
               return;
+            } catch (sameSlotCfErr) {
+              disarmFlushEarly();
+              err = sameSlotCfErr;
+              gwErr = mapSdkError(sameSlotCfErr);
             }
           }
 
@@ -1374,6 +1365,7 @@ export class QuickExecutionEngine {
             !turn.signal?.aborted
           ) {
             retriedCloudHijack = true;
+            recordRecoveryEvent("cloud_hijack_retry");
             const fallbackBalanced =
               process.env.FAST_HIJACK_FALLBACK_BALANCED?.trim().toLowerCase() === "true";
             console.warn(
@@ -1402,6 +1394,7 @@ export class QuickExecutionEngine {
                   isHijackRetry: true,
                   suppressRoutedHeader: routedHeaderState.emitted,
                   prependThinkingRetrySeparator: Boolean(turn.stream && hasEmittedThinking),
+                  onRecoveryEvent: recordRecoveryEvent,
                   onOobArchiveUsed: () => {
                     lastAttemptUsedOob = true;
                   },
@@ -1427,6 +1420,67 @@ export class QuickExecutionEngine {
             }
           }
 
+          // Auto-recover from 0-tool local-device / identity soft refusals (e.g. Claude Code Desktop hitting
+          // "running in the cloud with no connected devices") before any text was flushed to the client.
+          // Retries ONCE cleanly on a fresh thread with conflicting IDE shell stripped + direct bridge nudge.
+          if (
+            gwErr.code === "soft_refusal_retry" &&
+            !retriedSoftRefusal &&
+            (!hasEmittedClientText || !turn.stream) &&
+            !turn.signal?.aborted
+          ) {
+            retriedSoftRefusal = true;
+            recordRecoveryEvent("soft_refusal_retry");
+            console.warn(
+              JSON.stringify({
+                event: "tool_soft_refusal_retry",
+                slotId: lease.slotId,
+                model: turn.requestedModel,
+                reason: gwErr.message.slice(0, 160),
+              }),
+            );
+            try {
+              if (!turn.stream && (hasEmittedClientText || hasEmittedThinking)) {
+                yield resetBufferedNonStreamState();
+              }
+              for await (const ev of this.executeTurnWithLease(
+                turn,
+                lease,
+                isIncognito,
+                wrappedMeta,
+                effectiveChatAgentId,
+                keyPool,
+                {
+                  attachmentCache,
+                  expectedWarmGeneration,
+                  forceColdReplay: true,
+                  isSoftRefusalRetry: true,
+                  forceStripSystemPrompt: true,
+                  overrideThinkingEffort: "low",
+                  suppressRoutedHeader: routedHeaderState.emitted,
+                  prependThinkingRetrySeparator: Boolean(turn.stream && hasEmittedThinking),
+                  onRecoveryEvent: recordRecoveryEvent,
+                  onOobArchiveUsed: () => {
+                    lastAttemptUsedOob = true;
+                  },
+                },
+              )) {
+                if (ev.type !== "done" && ev.type !== "reset") {
+                  receivedUpstreamStreamDelta = true;
+                }
+                trackYieldedStreamEvent(ev);
+                yield ev;
+              }
+              lease.markSuccess();
+              this.scheduleStandbyWarmup(keyPool, lease.slotId, 300, { ignoreBackoff: true });
+              return;
+            } catch (softRefusalRetryErr) {
+              disarmFlushEarly();
+              err = softRefusalRetryErr;
+              gwErr = mapSdkError(softRefusalRetryErr);
+            }
+          }
+
           const preClass = classifyUpstreamError(gwErr);
           const canRetryWithoutClientText = !hasEmittedClientText || !turn.stream;
           // Fail-safe: warm_incremental failure (or deleted task-lane anchor `no longer exists`) before
@@ -1441,11 +1495,13 @@ export class QuickExecutionEngine {
             gwErr.code !== "content_filter" &&
             gwErr.code !== "content_filtered" &&
             gwErr.code !== "cloud_tool_hijack" &&
+            gwErr.code !== "soft_refusal_retry" &&
             gwErr.code !== "empty_response" &&
             !preClass.isQuotaErr &&
             !preClass.isConnLimitErr &&
             !preClass.isRateLimitErr &&
-            !preClass.isAuthErr
+            !preClass.isAuthErr &&
+            (isDeletedTaskAnchorErr || !preClass.isClientOrFilterErr)
           ) {
             try {
               if (!turn.stream && yieldedOutput) {
@@ -1463,8 +1519,10 @@ export class QuickExecutionEngine {
                   expectedWarmGeneration,
                   warmFallbackToCold: true,
                   forceColdReplay: true,
+                  disableStreamRetryGuards: true,
                   suppressRoutedHeader: routedHeaderState.emitted,
                   prependThinkingRetrySeparator: Boolean(turn.stream && hasEmittedThinking),
+                  onRecoveryEvent: recordRecoveryEvent,
                   onOobArchiveUsed: () => {
                     lastAttemptUsedOob = true;
                   },
@@ -1488,6 +1546,7 @@ export class QuickExecutionEngine {
           const oauthAlreadyRefreshed = Boolean((err as { oauthAlreadyRefreshed?: boolean })?.oauthAlreadyRefreshed);
           let msg = finalErr.message || "";
           let {
+            isClientOrFilterErr,
             isConnLimitErr,
             isPayloadOrContextSizeErr,
             isSessionLifecycleErr,
@@ -1498,9 +1557,35 @@ export class QuickExecutionEngine {
           } = classifyUpstreamError(finalErr);
           const canRecoverBeforeText = !hasEmittedClientText || !turn.stream;
 
-          // Oversized payloads/contexts are client-side 400s: fail fast without burning the account pool.
+          // Oversized payloads/contexts and deterministic upstream validation/guardrail errors are client-side 400s:
+          // fail fast without burning the account pool or leaking HTTP 502.
           if (isPayloadOrContextSizeErr && !hasEmittedClientText) {
             throw new GatewayError(finalErr.message, 400, "invalid_request_error");
+          }
+          const finalIsStochasticFilter =
+            (finalErr.code === "content_filter" || finalErr.code === "content_filtered") &&
+            !(finalErr as GatewayError & { isHardGuardrail?: boolean }).isHardGuardrail &&
+            !/\b(?:guardrail|built_in)\b/i.test(msg) &&
+            !/\bdlp\s+policy\b/i.test(msg);
+          const canFailoverStochasticFilter =
+            stochasticFilterRecoveryEnabled &&
+            finalIsStochasticFilter &&
+            lastExecMode !== "warm_incremental" &&
+            stochasticFilterFailoverCount < 1;
+          if (
+            !canFailoverStochasticFilter &&
+            isClientOrFilterErr &&
+            finalErr.status >= 500 &&
+            !hasEmittedClientText
+          ) {
+            const isFilterMsg = /\b(?:guardrail_blocked|guardrail_intervention|content_filter(?:ed)?|blocked\s+by\s+guardrail|built_in|dlp\s+policy)\b/i.test(
+              msg,
+            );
+            throw new GatewayError(
+              finalErr.message,
+              400,
+              isFilterMsg ? "content_filter" : "invalid_request_error",
+            );
           }
 
           // Targeted 1-shot OAuth force-refresh ONLY for non-403 auth errors (e.g. reused/standby WS
@@ -1524,6 +1609,7 @@ export class QuickExecutionEngine {
             if (parsedCred.mode === "oauth" && parsedCred.oauth && !retriedAuthRefreshKeys.has(immutableAuthKey)) {
               retriedAuthRefreshKeys.add(immutableAuthKey);
               totalAuthRefreshRetries += 1;
+              recordRecoveryEvent("oauth_refresh_retry");
               try {
                 await resolveOAuthAccessToken(parsedCred.oauth, true, lease.proxyUrl);
                 if (!turn.stream && yieldedOutput) {
@@ -1535,6 +1621,7 @@ export class QuickExecutionEngine {
                 finalErr = mapSdkError(refreshErr);
                 msg = finalErr.message || "";
                 ({
+                  isClientOrFilterErr,
                   isConnLimitErr,
                   isPayloadOrContextSizeErr,
                   isSessionLifecycleErr,
@@ -1543,23 +1630,39 @@ export class QuickExecutionEngine {
                   isAuthErr,
                   isProxyOrConnErr,
                 } = classifyUpstreamError(finalErr));
+                if (isPayloadOrContextSizeErr && !hasEmittedClientText) {
+                  throw new GatewayError(finalErr.message, 400, "invalid_request_error");
+                }
+                if (isClientOrFilterErr && finalErr.status >= 500 && !hasEmittedClientText) {
+                  const isFilterMsg = /\b(?:guardrail_blocked|guardrail_intervention|content_filter(?:ed)?|blocked\s+by\s+guardrail|built_in|dlp\s+policy)\b/i.test(
+                    msg,
+                  );
+                  throw new GatewayError(
+                    finalErr.message,
+                    400,
+                    isFilterMsg ? "content_filter" : "invalid_request_error",
+                  );
+                }
               }
             }
           }
 
-          const evictedParked = isConnLimitErr
-            ? this.warmPool.evictParkedWsForSlot(lease.slotId, Number.POSITIVE_INFINITY)
-            : 0;
+          const evictedParked =
+            !isClientOrFilterErr && isConnLimitErr
+              ? this.warmPool.evictParkedWsForSlot(lease.slotId, Number.POSITIVE_INFINITY)
+              : 0;
 
           // Retry once on the same slot after evicting idle/standby WS (or waiting ~450ms for AWS's
           // backend to finish reaping a recently closed WS even when no local parked WS existed).
           if (
+            !isClientOrFilterErr &&
             isConnLimitErr &&
             !retriedSameSlotConnLimit &&
             canRecoverBeforeText &&
             !turn.signal?.aborted
           ) {
             retriedSameSlotConnLimit = true;
+            recordRecoveryEvent("conn_limit_retry");
             const waitMs = evictedParked > 0 ? 250 : 450 + Math.floor(Math.random() * 200);
             await new Promise<void>((resolve) => {
               const onAbort = () => {
@@ -1592,54 +1695,57 @@ export class QuickExecutionEngine {
             finalErr.status !== 504 &&
             (isProxyOrConnErr || isSessionLifecycleErr);
 
-          if (isQuotaErr) {
-            keyPool.reportQuotaExhausted(lease.apiKey, turn.requestedModel, msg);
-          } else if (isConnLimitErr) {
-            keyPool.reportConnLimit(lease.apiKey);
-          } else if (isRateLimitErr) {
-            const retryAfterMatch = /retry[-_\s]?after[\s:=]+(\d+(?:\.\d+)?)/i.exec(msg);
-            const retryAfterMs = retryAfterMatch ? Number(retryAfterMatch[1]) * 1_000 : undefined;
-            keyPool.reportRateLimit(lease.apiKey, retryAfterMs);
-          } else if (isProxyOrConnErr) {
-            if (!willRetrySingleSlotTransient) {
-              keyPool.reportTransientError(lease.apiKey);
+          if (!isClientOrFilterErr) {
+            if (isQuotaErr) {
+              keyPool.reportQuotaExhausted(lease.apiKey, turn.requestedModel, msg);
+            } else if (isConnLimitErr) {
+              keyPool.reportConnLimit(lease.apiKey);
+            } else if (isRateLimitErr) {
+              const retryAfterMatch = /retry[-_\s]?after[\s:=]+(\d+(?:\.\d+)?)/i.exec(msg);
+              const retryAfterMs = retryAfterMatch ? Number(retryAfterMatch[1]) * 1_000 : undefined;
+              keyPool.reportRateLimit(lease.apiKey, retryAfterMs);
+            } else if (isProxyOrConnErr) {
+              if (!willRetrySingleSlotTransient) {
+                keyPool.reportTransientError(lease.apiKey);
+              }
+              // Evict ONLY this failed conversation's sticky binding (leaving all other healthy
+              // conversations on this account untouched) so retries never stay stuck on a busy/broken slot.
+              if (turn.conversationKey) {
+                keyPool.affinityTable.evictConversation(turn.conversationKey);
+              }
+            } else if (isAuthErr) {
+              keyPool.reportAuthFailure(lease.apiKey, msg, { softCooldownFirst: true });
             }
-            // Evict ONLY this failed conversation's sticky binding (leaving all other healthy
-            // conversations on this account untouched) so retries never stay stuck on a busy/broken slot.
-            if (turn.conversationKey) {
-              keyPool.affinityTable.evictConversation(turn.conversationKey);
-            }
-          } else if (isAuthErr) {
-            keyPool.reportAuthFailure(lease.apiKey, msg, { softCooldownFirst: true });
           }
 
           const isModelNotAvailable = finalErr.code === "model_not_available";
-          // A request still blocked after the same-slot replay moves to another account: the check is
-          // account-sensitive (same input passed on a different slot in 3/4 observed cases). This is also
-          // the only recovery for a blocked warm-incremental turn, whose replay is a cold one anyway.
-          // The failed account is excluded for this request only — it is healthy, so no `reportXxx`.
-          const isContentFilterFailover =
-            contentFilterRecoveryEnabled &&
-            (finalErr.code === "content_filter" || finalErr.code === "content_filtered") &&
-            contentFilterFailoverCount < CONTENT_FILTER_MAX_FAILOVERS;
           const canFailover =
             canRecoverBeforeText &&
             !turn.signal?.aborted &&
             finalErr.status !== 504 &&
-            (isQuotaErr ||
-              isConnLimitErr ||
-              isRateLimitErr ||
-              isAuthErr ||
-              isProxyOrConnErr ||
-              isSessionLifecycleErr ||
+            ((!isClientOrFilterErr &&
+              (isQuotaErr ||
+                isConnLimitErr ||
+                isRateLimitErr ||
+                isAuthErr ||
+                isProxyOrConnErr ||
+                isSessionLifecycleErr)) ||
               isModelNotAvailable ||
-              isContentFilterFailover) &&
+              canFailoverStochasticFilter) &&
             attempt + 1 < maxAttempts;
 
           if (canFailover) {
-            if (isContentFilterFailover) contentFilterFailoverCount += 1;
+            if (canFailoverStochasticFilter) stochasticFilterFailoverCount += 1;
             excluded.add(lease.apiKey);
-            if (hasUntriedEnabledAccount()) {
+            const hasUntriedEnabledKey = keyPool
+              .allManagedKeys()
+              .some(
+                (k) =>
+                  k.enabled &&
+                  (!requiredAccountGroup || k.group === requiredAccountGroup) &&
+                  !excluded.has(k.rawKey),
+              );
+            if (hasUntriedEnabledKey) {
               if (yieldedOutput && !turn.stream) {
                 yield resetBufferedNonStreamState();
               }
@@ -1649,6 +1755,7 @@ export class QuickExecutionEngine {
 
           if (willRetrySingleSlotTransient) {
             retriedTransientSameSlot = true;
+            recordRecoveryEvent("single_slot_transient_retry");
             excluded.delete(lease.apiKey);
             const waitMs = 400 + Math.floor(Math.random() * 250);
             await new Promise<void>((resolve) => {
@@ -1719,6 +1826,7 @@ export class QuickExecutionEngine {
       warmFallbackToCold?: boolean;
       accountFailoverCount?: number;
       usedDefaultSystemAgent?: boolean;
+      recoveryEvents?: TurnRecoveryEventTag[];
       agentMode?: string;
       thinkingEffort?: string;
       resolvedModel?: string;
@@ -1740,12 +1848,14 @@ export class QuickExecutionEngine {
       forceOobArchive?: boolean;
       forceStripSystemPrompt?: boolean;
       isHijackRetry?: boolean;
+      isSoftRefusalRetry?: boolean;
+      disableStreamRetryGuards?: boolean;
       suppressRoutedHeader?: boolean;
       prependThinkingRetrySeparator?: boolean;
       onOobArchiveUsed?: () => void;
+      onRecoveryEvent?: (tag: TurnRecoveryEventTag) => void;
       overrideAgentMode?: "balanced";
-      /** Last-resort `content_filter` recovery: replay once with thinking disabled (observed ~0% filter rate at `off`). */
-      overrideThinkingEffort?: "off";
+      overrideThinkingEffort?: "low";
       warmFallbackToCold?: boolean;
       editBranch?: {
         ws?: WebSocket;
@@ -1767,7 +1877,12 @@ export class QuickExecutionEngine {
       turnOpts?.overrideAgentMode && resolvedSelection.agentMode === "fast"
         ? { ...resolvedSelection, agentMode: turnOpts.overrideAgentMode }
         : resolvedSelection;
-    if (turnOpts?.overrideThinkingEffort && selection.agentMode !== "fast" && selection.thinkingEffort !== "off") {
+    if (
+      turnOpts?.overrideThinkingEffort &&
+      selection.agentMode === "smart" &&
+      !resolvedSelection.explicitThinkingEffort &&
+      (!selection.thinkingEffort || selection.thinkingEffort === "off")
+    ) {
       selection = { ...selection, thinkingEffort: turnOpts.overrideThinkingEffort };
     }
 
@@ -1783,6 +1898,15 @@ export class QuickExecutionEngine {
       keyPool ? keyPool.getSettings().sanitizeClientSystemPrompt : this.config.sanitizeClientSystemPrompt,
     );
     const hasActiveClientTools = turn.tools.length > 0 && turn.toolChoice !== "none";
+    const hasSplitSystemPrompt =
+      turn.systemPromptStable !== undefined &&
+      Boolean(turn.systemPrompt) &&
+      turn.systemPrompt !== turn.systemPromptStable &&
+      turn.systemPrompt!.startsWith(turn.systemPromptStable);
+    const leadingSystemPrompt = hasSplitSystemPrompt ? turn.systemPromptStable! : (turn.systemPrompt || "");
+    const midSystemPrompt = hasSplitSystemPrompt
+      ? turn.systemPrompt!.slice(turn.systemPromptStable!.length).trim()
+      : "";
     // Declare the gateway's own `run_powershell` alongside the client's tools. Injected here once so
     // every downstream read (bridge prompt, inbound whitelist, `hasClientTools` frame flag) agrees —
     // declaring it in the prompt without whitelisting it would make the parser drop the call.
@@ -1806,17 +1930,24 @@ export class QuickExecutionEngine {
       gatewayRunTools = [GATEWAY_POWERSHELL_TOOL_NAME];
     }
     const effectiveSysPromptWireBytes = (() => {
-      if (!turn.systemPrompt || turnOpts?.forceStripSystemPrompt || sanitizeMode === "strip") return 0;
-      let rawWire = 0;
-      if (sanitizeMode === "whitelist" && hasActiveClientTools) {
-        const distilled = extractWhitelistClientSystemPrompt(turn.systemPrompt).text;
-        rawWire = distilled ? jsonStringUtf8Bytes(distilled) : 0;
-      } else {
-        rawWire = jsonStringUtf8Bytes(turn.systemPrompt);
+      let sysWire = 0;
+      if (!turnOpts?.forceStripSystemPrompt && sanitizeMode !== "strip") {
+        if (leadingSystemPrompt) {
+          if (sanitizeMode === "whitelist" && hasActiveClientTools) {
+            const distilled = extractWhitelistClientSystemPrompt(leadingSystemPrompt).text;
+            sysWire += distilled ? jsonStringUtf8Bytes(distilled) : 0;
+          } else {
+            sysWire += jsonStringUtf8Bytes(leadingSystemPrompt);
+          }
+        }
+        if (midSystemPrompt) {
+          sysWire += jsonStringUtf8Bytes(midSystemPrompt);
+        }
       }
-      // Cap system-prompt reservation to half of the 44KB custom_prompt slot (22KB) so oversized raw IDE
-      // prompts never starve medium/large toolsets down to bare tool names; PromptPipeline compacts the rest.
-      return Math.min(rawWire, 22_000);
+      const structWire = turn.structuredOutputPrompt ? jsonStringUtf8Bytes(turn.structuredOutputPrompt) : 0;
+      // Cap system-prompt + structured-output reservation to 26KB (up to 22KB sys + up to 8KB structured schema)
+      // so oversized raw IDE prompts never starve tool schemas, while 40+ toolsets never starve `json_schema`.
+      return Math.min(26_000, Math.min(sysWire, 22_000) + Math.min(structWire, 8_000));
     })();
     const rawDeclaredToolNames = new Set<string>();
     if (Array.isArray(turn.rawBody?.tools)) {
@@ -1831,18 +1962,40 @@ export class QuickExecutionEngine {
         }
       }
     }
+    const runtimeSettings = keyPool?.getSettings();
+    const effectiveProactiveWorkspace =
+      runtimeSettings?.proactiveWorkspaceTools ?? this.config.proactiveWorkspaceTools ?? true;
+    const effectiveToolBridgeExtraNote = runtimeSettings
+      ? runtimeSettings.toolBridgeExtraNote
+      : this.config.toolBridgeExtraNote;
+    const isWorkspaceTools = hasLocalWorkspaceTools(turn.tools);
+    const softRefusalCorrectionNote = turnOpts?.isSoftRefusalRetry
+      ? isWorkspaceTools
+        ? turn.toolChoice === "auto"
+          ? "Output format note: My local client runs `<tool_call>` JSON blocks on my machine after I approve them; no cloud device connection is needed. When a workspace tool fits my request, format it as a `<tool_call>` JSON block."
+          : "Output format note: My local client runs `<tool_call>` JSON blocks on my machine after I approve them; no cloud device connection is needed. Please format the requested action as a `<tool_call>` JSON block."
+        : turn.toolChoice === "auto"
+          ? "Output format note: My caller workflow parses `<tool_call>` JSON blocks on my side. When one of the provided schemas fits my request, format it as a `<tool_call>` JSON block."
+          : "Output format note: My caller workflow parses `<tool_call>` JSON blocks on my side. Please format the reply as a `<tool_call>` JSON block matching the requested schema."
+      : undefined;
     const toolBridgePrompt = buildToolBridgePrompt(turn.tools, turn.toolChoice, {
       compactForCustomAgent: hasCustomAgent,
       preferClientToolsOverWorkspace: true,
-      preferLocalToolsStrictly: true,
+      preferLocalToolsStrictly:
+        (selection.agentMode === "fast" || Boolean(turnOpts?.isSoftRefusalRetry)) &&
+        isWorkspaceTools,
       hasTurnAttachments: hasNonInlineableFiles || (turn.images?.length ?? 0) > 0,
+      proactiveWorkspaceTools: effectiveProactiveWorkspace,
+      ...(effectiveToolBridgeExtraNote ? { extraNote: effectiveToolBridgeExtraNote } : {}),
+      ...(softRefusalCorrectionNote ? { systemCorrectionNote: softRefusalCorrectionNote } : {}),
       ...(disableParallelToolUse ? { disableParallelToolUse: true } : {}),
       ...(effectiveSysPromptWireBytes > 0 ? { systemPromptBytes: effectiveSysPromptWireBytes } : {}),
       ...(rawDeclaredToolNames.size > turn.tools.length ? { allDeclaredToolNames: rawDeclaredToolNames } : {}),
       ...(gatewayRunTools ? { gatewayRunTools } : {}),
     });
     const pipelineOut = defaultPromptPipeline.run({
-      rawSystemPrompt: turn.systemPrompt,
+      rawSystemPrompt: leadingSystemPrompt,
+      ...(midSystemPrompt ? { midSystemPrompt } : {}),
       structuredOutputPrompt: turn.structuredOutputPrompt,
       toolBridgePrompt,
       sanitizeMode,
@@ -1862,6 +2015,11 @@ export class QuickExecutionEngine {
     const effectiveSystemPromptChars = pipelineOut.effectiveSystemPromptChars;
     let customPrompt = pipelineOut.customPrompt;
     let activeEditBranch = turnOpts?.editBranch;
+    const warmSysTag = computeWarmSystemPromptTag(
+      turn.systemPromptStable,
+      turn.systemPrompt,
+      turn.structuredOutputPrompt,
+    );
     let warmHit =
       !activeEditBranch &&
         selection.lane !== "task" &&
@@ -1875,6 +2033,7 @@ export class QuickExecutionEngine {
           isIncognito,
           turn.priorPrefixHash,
           normalizedChatAgentId,
+          warmSysTag,
         )
         : undefined;
     // AWS Quick's upstream `edit_message` handler strips `payload.custom_prompt` on the branched turn,
@@ -1979,12 +2138,54 @@ export class QuickExecutionEngine {
       ? {
           taskLaneEnabled: keyPool.getSettings().taskLaneEnabled,
           taskLaneStateful: keyPool.getSettings().taskLaneStateful,
+          taskLaneAnchorPrompt: keyPool.getSettings().taskLaneAnchorPrompt,
+          taskLaneToolSpecEvery: keyPool.getSettings().taskLaneToolSpecEvery,
         }
       : {
           taskLaneEnabled: this.config.taskLaneEnabled,
           taskLaneStateful: this.config.taskLaneStateful,
+          taskLaneAnchorPrompt: this.config.taskLaneAnchorPrompt,
+          taskLaneToolSpecEvery: this.config.taskLaneToolSpecEvery,
         };
     let effectiveOverridePromptText = turnOpts?.overridePromptText;
+    // Strip volatile IDE XML envelopes (`<environment_context>`, `<user_info>`, `<workspace_context>`, `<user_information>`)
+    // BEFORE `whitelist` unwraps their outer tags into `## Workspace Environment`, so cursor/file updates never cause false TaskLane drift.
+    const rawStableSysForHash = normalizeSystemPromptForHash(
+      turn.systemPromptStable !== undefined ? turn.systemPromptStable : (turn.systemPrompt || ""),
+    );
+    const stableSystemPromptForHash =
+      selection.lane === "task"
+        ? defaultPromptPipeline.run({
+            rawSystemPrompt: rawStableSysForHash,
+            structuredOutputPrompt: turn.structuredOutputPrompt,
+            toolBridgePrompt: "",
+            sanitizeMode,
+            hasActiveClientTools,
+            forceStripSystemPrompt: Boolean(turnOpts?.forceStripSystemPrompt),
+            slotId: lease.slotId,
+            disabledStages: TASK_HASH_DISABLED_STAGES,
+          }).systemPromptText
+        : pipelineOut.systemPromptText;
+    const sanitizedPerTurnSystemPrompt =
+      selection.lane === "task" && turn.systemPromptPerTurn
+        ? (() => {
+            const perTurnOut = defaultPromptPipeline.run({
+              rawSystemPrompt: "",
+              midSystemPrompt: turn.systemPromptPerTurn,
+              structuredOutputPrompt: "",
+              toolBridgePrompt: "",
+              sanitizeMode,
+              hasActiveClientTools,
+              forceStripSystemPrompt: Boolean(turnOpts?.forceStripSystemPrompt),
+              slotId: lease.slotId,
+              disabledStages: TASK_HASH_DISABLED_STAGES,
+            }).systemPromptText;
+            if (!perTurnOut) return "";
+            return jsonStringUtf8Bytes(perTurnOut) > 8_192
+              ? compactOverflowingSystemPromptForCustomSlot(perTurnOut, 8_192)
+              : perTurnOut;
+          })()
+        : undefined;
     const laneHandle = await this.laneRegistry.prepareTurn(selection.lane, {
       selection,
       isOAuthAccount,
@@ -1992,6 +2193,8 @@ export class QuickExecutionEngine {
       effectiveProxy,
       turn,
       customPrompt,
+      systemPromptForHash: stableSystemPromptForHash,
+      ...(sanitizedPerTurnSystemPrompt ? { perTurnSystemPrompt: sanitizedPerTurnSystemPrompt } : {}),
       hasActiveClientTools,
       overridePromptText: effectiveOverridePromptText,
       forceColdReplay: Boolean(turnOpts?.forceColdReplay),
@@ -2007,7 +2210,35 @@ export class QuickExecutionEngine {
       customPrompt = laneHandle.customPrompt;
       effectiveOverridePromptText = laneHandle.overridePromptText;
     }
+    const registeredInflightCloudIds = new Set<string>();
+    const syncInflightCloudThreads = () => {
+      if (laneHandle?.allowTaskStreamScope) return;
+      const desired = new Set([threadId, effectiveRootThreadId].filter(Boolean));
+      for (const oldTid of [...registeredInflightCloudIds]) {
+        if (!desired.has(oldTid)) {
+          registeredInflightCloudIds.delete(oldTid);
+          const next = (this.inflightCloudThreads.get(oldTid) ?? 1) - 1;
+          if (next <= 0) this.inflightCloudThreads.delete(oldTid);
+          else this.inflightCloudThreads.set(oldTid, next);
+        }
+      }
+      for (const tid of desired) {
+        if (!registeredInflightCloudIds.has(tid)) {
+          registeredInflightCloudIds.add(tid);
+          this.inflightCloudThreads.set(tid, (this.inflightCloudThreads.get(tid) ?? 0) + 1);
+        }
+      }
+    };
+    const releaseInflightCloudThreads = () => {
+      for (const tid of registeredInflightCloudIds) {
+        const next = (this.inflightCloudThreads.get(tid) ?? 1) - 1;
+        if (next <= 0) this.inflightCloudThreads.delete(tid);
+        else this.inflightCloudThreads.set(tid, next);
+      }
+      registeredInflightCloudIds.clear();
+    };
     try {
+    syncInflightCloudThreads();
     const reqAttCache = turnOpts?.attachmentCache;
 
     const ensureHeadroomBeforeDial = async () => {
@@ -2301,6 +2532,7 @@ export class QuickExecutionEngine {
           hasThreadAttachments = false;
           threadId = crypto.randomUUID();
           effectiveRootThreadId = threadId;
+          syncInflightCloudThreads();
           const coldBuilt = await buildPromptAndAttachmentsForTurn({
             turn,
             slotId: lease.slotId,
@@ -2425,6 +2657,7 @@ export class QuickExecutionEngine {
         hasThreadAttachments = false;
         threadId = crypto.randomUUID();
         effectiveRootThreadId = threadId;
+        syncInflightCloudThreads();
         execMode = isIncognito ? "incognito" : "cloud";
         onExecMeta?.({ ...buildBaseExecMeta(), flushEarlyReady: false });
         const coldBuilt = await buildPromptAndAttachmentsForTurn({
@@ -2479,6 +2712,7 @@ export class QuickExecutionEngine {
           hasThreadAttachments = false;
           threadId = crypto.randomUUID();
           effectiveRootThreadId = threadId;
+          syncInflightCloudThreads();
           execMode = "incognito";
           onExecMeta?.({ ...buildBaseExecMeta(), flushEarlyReady: false });
           const coldBuilt = await buildPromptAndAttachmentsForTurn({
@@ -2741,7 +2975,7 @@ export class QuickExecutionEngine {
       onExecMeta?.({ ...buildBaseExecMeta(), flushEarlyReady: true });
     }
 
-    yield* runTurnStream({
+    const streamParams: RunTurnStreamParams = {
       ws,
       isReusedOpenWs,
       isStandbyWs,
@@ -2776,13 +3010,22 @@ export class QuickExecutionEngine {
         hasActiveClientTools &&
         attachments.length === 0 &&
         !hasThreadAttachments &&
-        !turnOpts?.isHijackRetry,
+        !turnOpts?.isHijackRetry &&
+        !turnOpts?.isSoftRefusalRetry &&
+        !turnOpts?.disableStreamRetryGuards,
       guardCloudToolStartEarlyStop:
         (selection.agentMode === "smart" || selection.agentMode === "balanced") &&
         hasActiveClientTools &&
         attachments.length === 0 &&
         !hasThreadAttachments &&
-        !turnOpts?.isHijackRetry,
+        !turnOpts?.isHijackRetry &&
+        !turnOpts?.isSoftRefusalRetry &&
+        !turnOpts?.disableStreamRetryGuards,
+      guardSoftRefusal:
+        hasActiveClientTools &&
+        !turnOpts?.isHijackRetry &&
+        !turnOpts?.isSoftRefusalRetry &&
+        !turnOpts?.disableStreamRetryGuards,
       threadId,
       effectiveRootThreadId,
       allowTaskStreamScope: Boolean(laneHandle?.allowTaskStreamScope),
@@ -2810,17 +3053,20 @@ export class QuickExecutionEngine {
         onExecMeta?.({ ...buildBaseExecMeta(), resolvedModel: modelId });
         laneHandle?.onResolvedModel?.(modelId);
       },
-      onTurnCompleted: (nextPrefixHashes) => {
-        laneHandle?.onTurnCompleted?.(nextPrefixHashes);
+      onTurnCompleted: (nextPrefixHashes, meta) => {
+        laneHandle?.onTurnCompleted?.(nextPrefixHashes, meta);
       },
+      onRecoveryEvent: turnOpts?.onRecoveryEvent,
       webSearchEnabled: this.webSearchEnabled,
       usageTracker: this.usageTracker,
       warmPool: this.warmPool,
-    });
+    };
+    yield* runTurnStream(streamParams);
     } catch (laneTurnErr) {
       laneHandle?.onTurnError?.(laneTurnErr);
       throw laneTurnErr;
     } finally {
+      releaseInflightCloudThreads();
       laneHandle?.onTurnFinally?.();
     }
   }

@@ -6,10 +6,12 @@
 export const DASHBOARD_CLIENT_ACCOUNTS_SCRIPT = `    // ==================== CORE CONSOLE DATA & AUTH ====================
     async function loadConsoleData(querySuffix = "") {
       const syncBtns = Array.from(document.querySelectorAll("[data-sync-quota]"));
-      syncBtns.forEach((b) => {
-        b.disabled = true;
-        b.textContent = querySuffix ? tr("同步中...", "Syncing...") : tr("加载中...", "Loading...");
-      });
+      if (!activeCredBatch) {
+        syncBtns.forEach((b) => {
+          b.disabled = true;
+          b.textContent = querySuffix ? tr("同步中...", "Syncing...") : tr("加载中...", "Loading...");
+        });
+      }
       try {
         const data = await api(querySuffix ? ("/v1/quota" + querySuffix) : "/v1/usage");
         renderAll(data);
@@ -20,14 +22,18 @@ export const DASHBOARD_CLIENT_ACCOUNTS_SCRIPT = `    // ==================== COR
         if ($("appShell").style.display !== "none") notify(e.message, true);
         return null;
       } finally {
-        syncBtns.forEach((b) => {
-          b.disabled = false;
-          if (b.id === "credSyncQuotaBtn") {
-            b.textContent = getCredSyncBtnText();
-          } else {
-            b.textContent = tr("同步最新额度", "Sync Quotas");
-          }
-        });
+        if (activeCredBatch) {
+          syncCredBatchHeaderUi();
+        } else {
+          syncBtns.forEach((b) => {
+            b.disabled = false;
+            if (b.id === "credSyncQuotaBtn") {
+              b.textContent = getCredSyncBtnText();
+            } else {
+              b.textContent = tr("同步最新额度", "Sync Quotas");
+            }
+          });
+        }
       }
     }
 
@@ -109,61 +115,139 @@ export const DASHBOARD_CLIENT_ACCOUNTS_SCRIPT = `    // ==================== COR
     };
 
     async function executeQuotaSync(opts = {}) {
+      if (activeCredBatch) return;
       const explicitIds = Array.isArray(opts.explicitIds) ? opts.explicitIds : [];
       const includeDisabled = Boolean(opts.includeDisabled);
-      let targetIds;
+      const strictEnabledOnly = Boolean(opts.strictEnabledOnly);
+      const skipConfirm = Boolean(opts.skipConfirm);
+      const silentToast = Boolean(opts.silentToast);
+      let rawTargetIds;
       if (explicitIds.length > 0) {
-        targetIds = explicitIds;
+        rawTargetIds = explicitIds;
       } else if (includeDisabled) {
-        targetIds = poolSlotsCache.map((s) => s.slotId);
+        rawTargetIds = poolSlotsCache.map((s) => s.slotId);
+      } else if (strictEnabledOnly) {
+        rawTargetIds = poolSlotsCache.filter((s) => s.enabled).map((s) => s.slotId);
       } else {
-        targetIds = poolSlotsCache
-          .filter((s) => s.enabled || (s.autoDisabledKind === "quota" && !s.authPermanentlyRevoked))
+        rawTargetIds = poolSlotsCache
+          .filter((s) =>
+            s.enabled ||
+            ((s.autoDisabledKind === "quota" || s.autoDisabledKind === "auth") &&
+              !s.authPermanentlyRevoked &&
+              s.authFailureCategory !== "account_suspended")
+          )
           .map((s) => s.slotId);
       }
+      const targetIds = sortTargetIdsByVisualOrder(rawTargetIds);
       if (!targetIds.length) {
-        notify(tr("当前没有符合条件的已启用账号；如需同步停用账号，请点右侧箭头选择「刷新全部账号含停用」。", "No enabled accounts to sync. Use the dropdown arrow to sync all including disabled."), true);
+        if (!silentToast) {
+          notify(tr("当前没有符合条件的已启用账号；如需同步停用账号，请点右侧箭头选择「刷新全部账号含停用」。", "No enabled accounts to sync. Use the dropdown arrow to sync all including disabled."), true);
+        }
         return;
       }
-      const scopeDesc = opts.scopeDesc || (
-        includeDisabled
-          ? tr("全部 " + targetIds.length + " 个账号（含停用）", "all " + targetIds.length + " account(s) (incl. disabled)")
-          : tr("已启用及待恢复的 " + targetIds.length + " 个账号", targetIds.length + " enabled/recoverable account(s)")
-      );
-      const ok = await uiConfirm({
-        title: tr("确认同步最新额度 (" + targetIds.length + " 项)", "Confirm Quota Sync (" + targetIds.length + ")"),
-        desc: tr("确认向 AWS 上游发起" + scopeDesc + "的实时额度与云端会话同步吗？账号较多时耗时约数秒。", "Sync live quotas and cloud session counts from AWS for " + scopeDesc + "? This may take a few seconds."),
-        okText: tr("开始同步", "Sync Now"),
-      });
-      if (!ok) return;
-      targetIds.forEach((id) => busySyncIds.add(id));
+      if (!skipConfirm) {
+        const scopeDesc = opts.scopeDesc || (
+          includeDisabled
+            ? tr("全部 " + targetIds.length + " 个账号（含停用）", "all " + targetIds.length + " account(s) (incl. disabled)")
+            : strictEnabledOnly
+              ? tr("已启用的 " + targetIds.length + " 个账号", targetIds.length + " enabled account(s)")
+              : tr("已启用及待恢复的 " + targetIds.length + " 个账号", targetIds.length + " enabled/recoverable account(s)")
+        );
+        const ok = await uiConfirm({
+          title: tr("确认同步最新额度 (" + targetIds.length + " 项)", "Confirm Quota Sync (" + targetIds.length + ")"),
+          desc: tr("确认按 5 个一批依次向 AWS 上游同步" + scopeDesc + "的实时额度与云端会话吗？（每批完成后实时刷新列表，中途可随时点停止）", "Progressively sync live quotas and cloud sessions from AWS in batches of 5 for " + scopeDesc + "? Rows update live per batch and can be stopped anytime."),
+          okText: tr("开始同步", "Sync Now"),
+        });
+        if (!ok || activeCredBatch) return;
+      }
+
+      activeCredBatch = { kind: "quota", total: targetIds.length, done: 0, cancelled: false, abortController: new AbortController() };
+      targetIds.forEach((id) => queuedSyncIds.add(id));
+      syncCredBatchHeaderUi();
       setCredPanelLoading();
       renderCredTable();
-      const qs = explicitIds.length > 0
-        ? ("?force=1&slotIds=" + encodeURIComponent(explicitIds.join(",")))
-        : (includeDisabled ? "?force=1&includeDisabled=1" : "?force=1");
+
+      let totalOk = 0;
+      let totalFailed = 0;
+      let firstErr = "";
+      let hardAbortErr = "";
+      let wasCancelled = false;
+      let doneCount = 0;
+
       try {
-        const data = await loadConsoleData(qs);
-        if (!data) return;
-        const accounts = Array.isArray(data.accounts) ? data.accounts : [];
-        const okCount = accounts.filter((a) => a.status === "ok").length;
-        const failed = accounts.filter((a) => a.status !== "ok");
-        if (failed.length === 0) {
-          notify(tr("同步成功：共 " + okCount + " 个账号已更新最新额度与云端会话。", "Synced " + okCount + " account(s) successfully."));
-        } else {
-          const firstErr = String(failed[0].error || tr("未知错误", "Unknown error")).slice(0, 120);
-          notify(
-            tr(
-              "同步完成：成功 " + okCount + " 个，失败 " + failed.length + " 个（" + firstErr + "）",
-              "Sync finished: " + okCount + " ok, " + failed.length + " failed (" + firstErr + ")"
-            ),
-            true
-          );
+        for (let offset = 0; offset < targetIds.length; offset += CRED_BATCH_SIZE) {
+          if (!activeCredBatch || activeCredBatch.cancelled) break;
+          const chunk = targetIds.slice(offset, offset + CRED_BATCH_SIZE);
+          chunk.forEach((id) => {
+            queuedSyncIds.delete(id);
+            busySyncIds.add(id);
+          });
+          syncCredBatchHeaderUi();
+          setCredPanelLoading();
+          renderCredTable();
+
+          try {
+            const data = await api("/v1/quota?force=1&slotIds=" + encodeURIComponent(chunk.join(",")), {
+              signal: activeCredBatch && activeCredBatch.abortController ? activeCredBatch.abortController.signal : undefined,
+            });
+            const accounts = Array.isArray(data && data.accounts) ? data.accounts : [];
+            const okInChunk = accounts.filter((a) => a.status === "ok").length;
+            const failedInChunk = accounts.filter((a) => a.status !== "ok");
+            totalOk += okInChunk;
+            totalFailed += failedInChunk.length;
+            if (!firstErr && failedInChunk.length > 0) {
+              firstErr = String(failedInChunk[0].error || tr("未知错误", "Unknown error")).slice(0, 120);
+            }
+            chunk.forEach((id) => busySyncIds.delete(id));
+            markSlotsJustDone(chunk);
+            if (activeCredBatch) activeCredBatch.done += chunk.length;
+            if (data) renderAll(data);
+            syncCredBatchHeaderUi();
+            setCredPanelLoading();
+          } catch (chunkErr) {
+            chunk.forEach((id) => busySyncIds.delete(id));
+            if ((chunkErr && chunkErr.name === "AbortError") || (activeCredBatch && activeCredBatch.cancelled)) break;
+            hardAbortErr = chunkErr && chunkErr.message ? chunkErr.message : String(chunkErr);
+            break;
+          }
         }
       } finally {
-        targetIds.forEach((id) => busySyncIds.delete(id));
+        wasCancelled = Boolean(activeCredBatch && activeCredBatch.cancelled);
+        doneCount = activeCredBatch ? activeCredBatch.done : 0;
+        busySyncIds.clear();
+        queuedSyncIds.clear();
+        activeCredBatch = null;
+        syncCredBatchHeaderUi();
         setCredPanelLoading();
         renderCredTable();
+      }
+
+      void Promise.all([fetchLogs(), loadClientKeys(), loadOverview()]);
+      if (modelsCatalogCache.length === 0) void loadModelsCatalog();
+
+      if (hardAbortErr) {
+        notify(hardAbortErr, true);
+        return;
+      }
+      if (silentToast) return;
+
+      if (wasCancelled) {
+        notify(
+          tr(
+            "已停止后续同步：已完成 " + doneCount + " / " + targetIds.length + " 个账号（成功 " + totalOk + (totalFailed > 0 ? "，失败 " + totalFailed : "") + "）。",
+            "Sync stopped: " + doneCount + " / " + targetIds.length + " completed (" + totalOk + " ok" + (totalFailed > 0 ? ", " + totalFailed + " failed" : "") + ")."
+          )
+        );
+      } else if (totalFailed === 0) {
+        notify(tr("同步成功：共 " + totalOk + " 个账号已更新最新额度与云端会话。", "Synced " + totalOk + " account(s) successfully."));
+      } else {
+        notify(
+          tr(
+            "同步完成：成功 " + totalOk + " 个，失败 " + totalFailed + " 个（" + (firstErr || tr("未知错误", "Unknown error")) + "）",
+            "Sync finished: " + totalOk + " ok, " + totalFailed + " failed (" + (firstErr || "Unknown error") + ")"
+          ),
+          true
+        );
       }
     }
 
@@ -189,7 +273,7 @@ export const DASHBOARD_CLIENT_ACCOUNTS_SCRIPT = `    // ==================== COR
     if ($("credSyncEnabledOnlyBtn")) {
       $("credSyncEnabledOnlyBtn").onclick = () => {
         closeCredSyncMenu();
-        void executeQuotaSync({ includeDisabled: false });
+        void executeQuotaSync({ includeDisabled: false, strictEnabledOnly: true });
       };
     }
     if ($("credSyncAllIncludeDisabledBtn")) {
@@ -203,7 +287,7 @@ export const DASHBOARD_CLIENT_ACCOUNTS_SCRIPT = `    // ==================== COR
       try {
         await api("/v1/admin/keys/" + slotId, { method: "PATCH", body: JSON.stringify({ enabled }) });
         notify(enabled ? tr("已启用该凭证。", "Credential enabled.") : tr("已停用该凭证。", "Credential disabled."));
-        await loadConsoleData(enabled ? "?force=1" : "");
+        await loadConsoleData(enabled ? ("?force=1&slotIds=" + encodeURIComponent(slotId)) : "");
       } catch (e) { notify(e.message, true); await loadConsoleData(""); }
     };
 
@@ -242,6 +326,10 @@ export const DASHBOARD_CLIENT_ACCOUNTS_SCRIPT = `    // ==================== COR
 
     window.syncOneQuota = async (slotId) => {
       if (!slotId || busySyncIds.has(slotId)) return;
+      if (activeCredBatch) {
+        notify(tr("当前正在执行批量任务，请等待完成或先点击停止。", "A batch task is running; wait or click Stop first."), true);
+        return;
+      }
       busySyncIds.add(slotId);
       setCredPanelLoading();
       renderCredTable();
@@ -285,7 +373,7 @@ export const DASHBOARD_CLIENT_ACCOUNTS_SCRIPT = `    // ==================== COR
       try {
         const r = await api("/v1/admin/keys/" + slotId + "/recheck", { method: "POST", body: "{}" });
         notify(r.recovered ? tr("重新检测通过，已恢复调度。", "Recheck passed; scheduling resumed.") : (tr("重新检测后仍不可用：", "Still unavailable: ") + ((r.slot && r.slot.autoDisabledReason) || tr("请查看状态说明", "Check status"))), !r.recovered);
-        await loadConsoleData("?force=1");
+        await loadConsoleData("");
       } catch (e) { notify(e.message, true); }
     };
 
@@ -638,24 +726,39 @@ export const DASHBOARD_CLIENT_ACCOUNTS_SCRIPT = `    // ==================== COR
       setOAuthWizardStep(1);
       void refreshOAuthDiscoveryUrl();
     }
+    function execCopyFallback(text) {
+      try {
+        const prevFocus = document.activeElement;
+        const ta = document.createElement("textarea");
+        ta.value = text;
+        ta.setAttribute("readonly", "");
+        ta.style.position = "fixed";
+        ta.style.top = "0";
+        ta.style.left = "-9999px";
+        ta.style.opacity = "0";
+        document.body.appendChild(ta);
+        ta.focus({ preventScroll: true });
+        ta.select();
+        ta.setSelectionRange(0, text.length);
+        const ok = document.execCommand("copy");
+        document.body.removeChild(ta);
+        if (prevFocus && typeof prevFocus.focus === "function") {
+          try { prevFocus.focus({ preventScroll: true }); } catch {}
+        }
+        return ok;
+      } catch {
+        return false;
+      }
+    }
     async function copyPlainText(text) {
+      if (!window.isSecureContext || !navigator.clipboard || typeof navigator.clipboard.writeText !== "function") {
+        return execCopyFallback(text);
+      }
       try {
         await navigator.clipboard.writeText(text);
         return true;
       } catch {
-        try {
-          const ta = document.createElement("textarea");
-          ta.value = text;
-          ta.style.position = "fixed";
-          ta.style.opacity = "0";
-          document.body.appendChild(ta);
-          ta.select();
-          const ok = document.execCommand("copy");
-          document.body.removeChild(ta);
-          return ok;
-        } catch {
-          return false;
-        }
+        return execCopyFallback(text);
       }
     }
     async function refreshOAuthDiscoveryUrl() {
@@ -680,7 +783,12 @@ export const DASHBOARD_CLIENT_ACCOUNTS_SCRIPT = `    // ==================== COR
             btn.textContent = tr("复制第 1 步链接（识别账号）", "Copy Step 1 URL (Identify Account)");
           }, 2200);
         } else {
-          notify(tr("剪贴板复制失败，请检查浏览器权限。", "Clipboard copy failed. Check browser permissions."), true);
+          await uiPrompt({
+            title: tr("复制第 1 步识别链接", "Copy Step 1 Discovery URL"),
+            desc: tr("当前环境浏览器剪贴板受限（如局域网非 HTTPS），请直接复制下方链接并到已登录该账号的浏览器窗口打开：", "Browser clipboard is restricted (e.g. non-HTTPS LAN). Copy the URL below and open it in your signed-in browser:"),
+            value: currentDiscoveryUrl,
+            okText: tr("关闭", "Close")
+          });
         }
       };
     }
@@ -758,7 +866,7 @@ export const DASHBOARD_CLIENT_ACCOUNTS_SCRIPT = `    // ==================== COR
     });
     if ($("ovViewAllLogsBtn")) $("ovViewAllLogsBtn").onclick = () => switchTab("logs");
     if ($("onboardToKeysBtn")) $("onboardToKeysBtn").onclick = () => switchTab("clientkeys");
-    window.closeAddModal = () => { $("addModal").classList.remove("open"); };
+    window.closeAddModal = () => { stopOAuthPoll(); $("addModal").classList.remove("open"); };
     let activeOAuthFlowId = "";
     let oauthPollTimer = null;
     function stopOAuthPoll() {
@@ -791,7 +899,12 @@ export const DASHBOARD_CLIENT_ACCOUNTS_SCRIPT = `    // ==================== COR
             btn.textContent = tr("复制授权链接（去点 Allow access）", "Copy Auth URL (Click Allow access)");
           }, 2200);
         } else {
-          notify(tr("剪贴板复制失败，请检查浏览器权限。", "Clipboard copy failed. Check browser permissions."), true);
+          await uiPrompt({
+            title: tr("复制 OAuth 授权链接", "Copy OAuth Auth URL"),
+            desc: tr("当前环境浏览器剪贴板受限（如局域网非 HTTPS），请直接复制下方链接并在同一个浏览器打开、点击 Allow access：", "Browser clipboard is restricted (e.g. non-HTTPS LAN). Copy the URL below, open it in the same browser, and click Allow access:"),
+            value: currentOAuthAuthUrl,
+            okText: tr("关闭", "Close")
+          });
         }
       };
     }
@@ -874,7 +987,8 @@ export const DASHBOARD_CLIENT_ACCOUNTS_SCRIPT = `    // ==================== COR
                 if ($("oauthStatusText")) $("oauthStatusText").textContent = tr("授权成功，已自动入池！", "Authorized & added!");
                 closeAddModal();
                 notify(tr("OAuth 90天自动续期凭证已成功入池。", "OAuth 90-day credential added."));
-                await loadConsoleData("?force=1");
+                await loadConsoleData("");
+                setTimeout(() => void loadConsoleData(""), 1800);
               } else if (st.status === "error") {
                 stopOAuthPoll();
                 if ($("oauthStatusText")) $("oauthStatusText").textContent = st.error || "Error";
@@ -912,7 +1026,7 @@ export const DASHBOARD_CLIENT_ACCOUNTS_SCRIPT = `    // ==================== COR
           $("oauthCallbackInput").value = "";
           closeAddModal();
           notify(tr("OAuth 90天自动续期凭证已成功入池。", "OAuth 90-day credential added."));
-          await loadConsoleData("?force=1");
+          await loadConsoleData("");
         } catch (e) {
           notify(e.message, true);
         } finally {
@@ -1056,7 +1170,7 @@ export const DASHBOARD_CLIENT_ACCOUNTS_SCRIPT = `    // ==================== COR
               ? tr("已覆盖更新 " + updN + " 条已有凭证并同步额度。", "Updated " + updN + " existing credential(s) in place.")
               : tr("已从 JSON 成功导入 " + addN + " 条凭证并同步额度。", "Imported " + addN + " credential(s) from JSON.");
           notify(importMsg);
-          await loadConsoleData("?force=1");
+          await loadConsoleData("");
         } catch (e) {
           notify(tr("JSON 导入失败: ", "JSON import failed: ") + e.message, true);
         } finally {
@@ -1077,7 +1191,7 @@ export const DASHBOARD_CLIENT_ACCOUNTS_SCRIPT = `    // ==================== COR
           $("modalKeysInput").value = "";
           closeAddModal();
           notify(tr("已从 JSON 备份成功恢复 " + (r.imported || 0) + " 条凭证。", "Restored " + (r.imported || 0) + " credential(s) from JSON."));
-          await loadConsoleData("?force=1");
+          await loadConsoleData("");
         } catch (e) {
           notify(tr("JSON 备份导入失败: ", "JSON import failed: ") + e.message, true);
         } finally {
@@ -1094,13 +1208,20 @@ export const DASHBOARD_CLIENT_ACCOUNTS_SCRIPT = `    // ==================== COR
       const group = $("modalGroupSelect") ? $("modalGroupSelect").value.trim() : "";
       const enabled = $("modalEnabledSelect").value === "true";
       $("confirmAddKeyBtn").disabled = true;
+      const origImportBtnText = $("confirmAddKeyBtn").textContent;
       try {
+        const addedSlotIds = [];
         for (let i = 0; i < lines.length; i++) {
+          if (lines.length > 1) {
+            $("confirmAddKeyBtn").textContent = tr("导入中 (" + (i + 1) + "/" + lines.length + ")...", "Importing (" + (i + 1) + "/" + lines.length + ")...");
+          }
           const itemLabel = lines.length > 1 && label ? (label + " #" + (i + 1)) : label;
-          await api("/v1/admin/keys", {
+          const addedRes = await api("/v1/admin/keys", {
             method: "POST",
             body: JSON.stringify({ apiKey: lines[i], enabled, label: itemLabel, proxyUrl: proxyUrl || undefined, chatAgentId: chatAgentId || undefined, group: group || undefined })
           });
+          const addedId = addedRes && (addedRes.slot && addedRes.slot.slotId ? addedRes.slot.slotId : addedRes.slotId);
+          if (addedId) addedSlotIds.push(addedId);
         }
         $("modalKeysInput").value = "";
         $("modalLabelInput").value = "";
@@ -1108,90 +1229,149 @@ export const DASHBOARD_CLIENT_ACCOUNTS_SCRIPT = `    // ==================== COR
         if ($("modalChatAgentInput")) $("modalChatAgentInput").value = "";
         closeAddModal();
         notify(tr("成功导入 " + lines.length + " 把凭证。", "Imported " + lines.length + " key(s)."));
-        await loadConsoleData(enabled ? "?force=1" : "");
+        await loadConsoleData("");
       } catch (e) {
         notify(e.message, true);
       } finally {
         $("confirmAddKeyBtn").disabled = false;
+        $("confirmAddKeyBtn").textContent = origImportBtnText;
       }
     };
 
     if ($("credClearSessionsBtn")) {
       $("credClearSessionsBtn").onclick = async () => {
-        const btn = $("credClearSessionsBtn");
+        if (activeCredBatch) return;
         const ids = [...selectedCredIds];
         const filterActive = ids.length === 0 && isCredFilterActive();
         const filteredIds = filterActive ? getFilteredCreds().map((s) => s.slotId) : [];
-        const explicitIds = ids.length > 0 ? ids : (filterActive ? filteredIds : []);
-        const totalCount = explicitIds.length > 0 ? explicitIds.length : (filterActive ? 0 : poolSlotsCache.length);
+        const defaultClearableIds = poolSlotsCache
+          .filter((s) => {
+            const cat = classifySlotStatus(s);
+            return cat !== "account_suspended" && cat !== "token_revoked";
+          })
+          .map((s) => s.slotId);
+        const rawTargetIds = ids.length > 0 ? ids : (filterActive ? filteredIds : defaultClearableIds);
+        const targetIds = sortTargetIdsByVisualOrder(rawTargetIds);
+        const totalCount = targetIds.length;
         if (!totalCount) {
-          return notify(filterActive ? tr("当前筛选结果为空，没有可清理的账号。", "No matching accounts to clear.") : tr("当前没有可清理的账号。", "No accounts available to clear."), true);
+          return notify(filterActive ? tr("当前筛选结果为空，没有可清理的账号。", "No matching accounts to clear.") : tr("当前没有可清理的有效账号。", "No valid accounts available to clear."), true);
         }
         const ok = await uiConfirm({
           title: ids.length > 0
             ? tr("清理所选账号云端会话", "Clear Selected Cloud Sessions")
             : (filterActive
               ? tr("清理当前筛选账号云端会话", "Clear Filtered Cloud Sessions")
-              : tr("清理全部账号云端会话", "Clear All Cloud Sessions")),
+              : tr("清理全部有效账号云端会话", "Clear Cloud Sessions")),
           desc: ids.length > 0
-            ? tr("确认一键清理已勾选的 " + ids.length + " 个账号在 AWS Quick 云端的历史会话吗？此操作不可恢复，且会永久清空该账号云端回收站并重置活跃的 Opus 5.5 续聊线程。", "Clear cloud chat sessions for the " + ids.length + " selected account(s)? Irreversible: also permanently empties each account's AWS Quick cloud trash and resets active Opus 5.5 threads.")
+            ? tr("确认按 5 个一批依次清理已勾选的 " + ids.length + " 个账号在 AWS Quick 云端的历史会话吗？此操作不可恢复，且会永久清空云端回收站并重置活跃的 Opus 5.5 续聊线程。", "Progressively clear cloud chat sessions in batches of 5 for the " + ids.length + " selected account(s)? Irreversible: also permanently empties cloud trash and resets active Opus 5.5 threads.")
             : (filterActive
-              ? tr("未勾选账号，将清理当前筛选展示的 " + totalCount + " 个账号在 AWS Quick 云端的历史会话。此操作不可恢复，且会永久清空云端回收站并重置活跃的 Opus 5.5 续聊线程，确认继续吗？", "No accounts selected. Clear cloud sessions for the " + totalCount + " filtered account(s)? Irreversible: also permanently empties cloud trash and resets active Opus 5.5 threads. Continue?")
-              : tr("未勾选账号，将默认清理全部 " + totalCount + " 个账号在 AWS Quick 云端的历史会话。此操作不可恢复，且会永久清空云端回收站并重置活跃的 Opus 5.5 续聊线程，确认继续吗？", "No accounts selected. Clear cloud sessions for all " + totalCount + " account(s)? Irreversible: also permanently empties cloud trash and resets active Opus 5.5 threads. Continue?")),
+              ? tr("未勾选账号，将按 5 个一批清理当前筛选展示的 " + totalCount + " 个账号在 AWS Quick 云端的历史会话。此操作不可恢复，且会永久清空云端回收站并重置活跃的 Opus 5.5 续聊线程，确认继续吗？", "No accounts selected. Progressively clear cloud sessions in batches of 5 for the " + totalCount + " filtered account(s)? Irreversible: also permanently empties cloud trash and resets active Opus 5.5 threads. Continue?")
+              : tr("未勾选账号，将按 5 个一批清理全部 " + totalCount + " 个有效账号在 AWS Quick 云端的历史会话（中途可随时点停止）。此操作不可恢复，且会永久清空云端回收站并重置活跃的 Opus 5.5 续聊线程，确认继续吗？", "No accounts selected. Progressively clear cloud sessions in batches of 5 for all " + totalCount + " valid account(s)? Irreversible: also permanently empties cloud trash and resets active Opus 5.5 threads. Continue?")),
           okText: tr("确认清理", "Clear"),
           danger: true
         });
-        if (!ok) return;
-        btn.disabled = true;
-        btn.textContent = tr("清理中...", "Clearing...");
-        const targetIds = explicitIds.length > 0 ? explicitIds : poolSlotsCache.map((s) => s.slotId);
-        targetIds.forEach((id) => busyClearIds.add(id));
+        if (!ok || activeCredBatch) return;
+        activeCredBatch = { kind: "clear", total: totalCount, done: 0, cancelled: false, abortController: new AbortController() };
+        targetIds.forEach((id) => queuedClearIds.add(id));
+        syncCredBatchHeaderUi();
         setCredPanelLoading();
         renderCredTable();
+
+        let totalDeleted = 0;
+        let totalPurged = 0;
+        let okCount = 0;
+        let partialCount = 0;
+        let failedCount = 0;
+        let firstIssueMsg = "";
+        let hardErr = "";
+        let wasCancelled = false;
+        let doneCount = 0;
+
         try {
-          const r = await api("/v1/admin/keys/clear-cloud-sessions", {
-            method: "POST",
-            body: JSON.stringify(explicitIds.length > 0 ? { slotIds: explicitIds } : {})
-          });
-          const totalDeleted = Number(r.totalDeleted || 0);
-          const totalPurged = Number(r.totalPurged || 0);
-          const okCount = Number(r.okCount || 0);
-          const partialCount = Number(r.partialCount || 0);
-          const failedCount = Number(r.failedCount || 0);
-          const purgeZh = totalPurged > 0 ? "，物理清除 " + totalPurged + " 条" : "";
-          const purgeEn = totalPurged > 0 ? ", hard-purged " + totalPurged : "";
-          if (failedCount === 0 && partialCount === 0) {
-            notify(tr(
-              "清理完成：共删除 " + totalDeleted + " 条云端会话" + purgeZh + "（" + okCount + " 个账号成功）。",
-              "Cleared " + totalDeleted + " cloud session(s)" + purgeEn + " across " + okCount + " account(s)."
-            ));
-          } else {
-            const issueRow = Array.isArray(r.results) ? r.results.find((x) => x.status === "error" || x.status === "partial") : null;
-            const firstErr = String((issueRow && (issueRow.error || issueRow.warning)) || tr("部分硬清理未完成", "Partial purge error")).slice(0, 140);
-            notify(tr(
-              "清理部分完成：共软删 " + totalDeleted + " 条" + purgeZh + "，完全成功 " + okCount + " 个，部分成功 " + partialCount + " 个，失败 " + failedCount + " 个（" + firstErr + "）",
-              "Partially cleared " + totalDeleted + " session(s)" + purgeEn + ": " + okCount + " ok, " + partialCount + " partial, " + failedCount + " failed (" + firstErr + ")"
-            ), true);
+          for (let offset = 0; offset < targetIds.length; offset += CRED_BATCH_SIZE) {
+            if (!activeCredBatch || activeCredBatch.cancelled) break;
+            const chunk = targetIds.slice(offset, offset + CRED_BATCH_SIZE);
+            chunk.forEach((id) => {
+              queuedClearIds.delete(id);
+              busyClearIds.add(id);
+            });
+            syncCredBatchHeaderUi();
+            setCredPanelLoading();
+            renderCredTable();
+
+            try {
+              const r = await api("/v1/admin/keys/clear-cloud-sessions", {
+                method: "POST",
+                body: JSON.stringify({ slotIds: chunk }),
+                signal: activeCredBatch && activeCredBatch.abortController ? activeCredBatch.abortController.signal : undefined,
+              });
+              totalDeleted += Number(r.totalDeleted || 0);
+              totalPurged += Number(r.totalPurged || 0);
+              okCount += Number(r.okCount || 0);
+              partialCount += Number(r.partialCount || 0);
+              failedCount += Number(r.failedCount || 0);
+              if (!firstIssueMsg && Array.isArray(r.results)) {
+                const issueRow = r.results.find((x) => x.status === "error" || x.status === "partial");
+                if (issueRow) {
+                  firstIssueMsg = String(issueRow.error || issueRow.warning || "").slice(0, 140);
+                }
+              }
+              const clearedSlots = Array.isArray(r.keyPool)
+                ? r.keyPool
+                : r.keyPool && Array.isArray(r.keyPool.slots)
+                  ? r.keyPool.slots
+                  : null;
+              if (clearedSlots) {
+                poolSlotsCache = clearedSlots;
+                updateAccountFilterDropdown(poolSlotsCache);
+              }
+              chunk.forEach((id) => busyClearIds.delete(id));
+              markSlotsJustDone(chunk);
+              if (activeCredBatch) activeCredBatch.done += chunk.length;
+              syncCredBatchHeaderUi();
+              setCredPanelLoading();
+              renderCredTable();
+            } catch (chunkErr) {
+              chunk.forEach((id) => busyClearIds.delete(id));
+              if ((chunkErr && chunkErr.name === "AbortError") || (activeCredBatch && activeCredBatch.cancelled)) break;
+              hardErr = chunkErr && chunkErr.message ? chunkErr.message : String(chunkErr);
+              break;
+            }
           }
-          const clearedSlots = Array.isArray(r.keyPool)
-            ? r.keyPool
-            : r.keyPool && Array.isArray(r.keyPool.slots)
-              ? r.keyPool.slots
-              : null;
-          if (clearedSlots) {
-            poolSlotsCache = clearedSlots;
-          }
-          targetIds.forEach((id) => busyClearIds.delete(id));
-          setCredPanelLoading();
-          renderCredTable();
-          await loadConsoleData("");
-        } catch (e) {
-          notify(tr("清理失败: ", "Clear failed: ") + e.message, true);
         } finally {
-          targetIds.forEach((id) => busyClearIds.delete(id));
+          wasCancelled = Boolean(activeCredBatch && activeCredBatch.cancelled);
+          doneCount = activeCredBatch ? activeCredBatch.done : 0;
+          busyClearIds.clear();
+          queuedClearIds.clear();
+          activeCredBatch = null;
+          syncCredBatchHeaderUi();
           setCredPanelLoading();
-          btn.disabled = false;
           renderCredTable();
+        }
+
+        void loadConsoleData("");
+        const purgeZh = totalPurged > 0 ? "，物理清除 " + totalPurged + " 条" : "";
+        const purgeEn = totalPurged > 0 ? ", hard-purged " + totalPurged : "";
+        if (hardErr) {
+          notify(tr("清理失败: ", "Clear failed: ") + hardErr, true);
+        } else if (wasCancelled) {
+          notify(
+            tr(
+              "已停止后续清理：已完成 " + doneCount + " / " + totalCount + " 个账号，共删除 " + totalDeleted + " 条云端会话" + purgeZh + "。",
+              "Clear stopped: " + doneCount + " / " + totalCount + " completed, cleared " + totalDeleted + " session(s)" + purgeEn + "."
+            )
+          );
+        } else if (failedCount === 0 && partialCount === 0) {
+          notify(tr(
+            "清理完成：共删除 " + totalDeleted + " 条云端会话" + purgeZh + "（" + okCount + " 个账号成功）。",
+            "Cleared " + totalDeleted + " cloud session(s)" + purgeEn + " across " + okCount + " account(s)."
+          ));
+        } else {
+          const firstErr = firstIssueMsg || tr("部分硬清理未完成", "Partial purge error");
+          notify(tr(
+            "清理部分完成：共软删 " + totalDeleted + " 条" + purgeZh + "，完全成功 " + okCount + " 个，部分成功 " + partialCount + " 个，失败 " + failedCount + " 个（" + firstErr + "）",
+            "Partially cleared " + totalDeleted + " session(s)" + purgeEn + ": " + okCount + " ok, " + partialCount + " partial, " + failedCount + " failed (" + firstErr + ")"
+          ), true);
         }
       };
     }
@@ -1214,36 +1394,194 @@ export const DASHBOARD_CLIENT_ACCOUNTS_SCRIPT = `    // ==================== COR
       };
     }
 
+    function getDefaultAgentSyncSlotIds() {
+      return (poolSlotsCache || [])
+        .filter((s) => {
+          const isOauth = (s.authType || (String(s.maskedKey || "").startsWith("oauth:") ? "oauth" : "")) === "oauth";
+          if (!isOauth) return false;
+          return s.enabled || (s.autoDisabledKind === "quota" && !s.authPermanentlyRevoked);
+        })
+        .map((s) => s.slotId);
+    }
+
+    window.executeBatchAgentSync = async (opts = {}) => {
+      if (activeCredBatch) return;
+      const rawIds = Array.isArray(opts.targetIds) && opts.targetIds.length > 0
+        ? opts.targetIds
+        : getDefaultAgentSyncSlotIds();
+      const targetIds = sortTargetIdsByVisualOrder(rawIds);
+      if (!targetIds.length) {
+        notify(tr("当前没有符合条件的可用 OAuth 账号可同步云端智能体。", "No eligible OAuth accounts available to sync cloud agents."), true);
+        return;
+      }
+      if (!opts.skipConfirm) {
+        const ok = await uiConfirm({
+          title: tr("同步至存量账号 (" + targetIds.length + " 项)", "Sync Cloud Agents (" + targetIds.length + ")"),
+          desc: tr(
+            "将当前 Cloud 默认智能体指令按 5 个一批依次推送到 " + targetIds.length + " 个账号（已有同名助手将原地更新，无则自动创建并设为默认，中途可随时点停止）。确认立即同步吗？",
+            "Progressively push and publish the current Cloud Default Agent Prompt in batches of 5 to " + targetIds.length + " account(s) (can be stopped anytime). Continue?"
+          ),
+          okText: tr("开始同步", "Sync Now"),
+        });
+        if (!ok || activeCredBatch) return;
+      }
+
+      const mode = opts.mode === "upgrade" ? "upgrade" : "create";
+      const setAsDefault = opts.setAsDefault !== false;
+      const name = typeof opts.name === "string" ? opts.name.trim() : "";
+      const description = typeof opts.description === "string" ? opts.description.trim() : "";
+      const instructions = typeof opts.instructions === "string" ? opts.instructions.trim() : "";
+      const fromRouting = opts.source === "routing";
+
+      activeCredBatch = { kind: "agents", total: targetIds.length, done: 0, cancelled: false, abortController: new AbortController() };
+      targetIds.forEach((id) => queuedSyncIds.add(id));
+      syncCredBatchHeaderUi();
+      setCredPanelLoading();
+      renderCredTable();
+
+      let upgraded = 0;
+      let created = 0;
+      let unchanged = 0;
+      let failedCount = 0;
+      let firstErr = "";
+      let hardErr = "";
+      let wasCancelled = false;
+      let doneCount = 0;
+
+      try {
+        for (let offset = 0; offset < targetIds.length; offset += CRED_BATCH_SIZE) {
+          if (!activeCredBatch || activeCredBatch.cancelled) break;
+          const chunk = targetIds.slice(offset, offset + CRED_BATCH_SIZE);
+          chunk.forEach((id) => {
+            queuedSyncIds.delete(id);
+            busySyncIds.add(id);
+          });
+          syncCredBatchHeaderUi();
+          setCredPanelLoading();
+          renderCredTable();
+
+          try {
+            const payload = {
+              slotIds: chunk,
+              mode,
+              ...(name ? { name } : {}),
+              ...(description ? { description } : {}),
+              ...(instructions ? { instructions } : {}),
+              setAsDefault,
+            };
+            const r = await api("/v1/admin/keys/sync-agents", {
+              method: "POST",
+              body: JSON.stringify(payload),
+              signal: activeCredBatch && activeCredBatch.abortController ? activeCredBatch.abortController.signal : undefined,
+            });
+            upgraded += Number(r.upgraded || 0);
+            created += Number(r.created || 0);
+            unchanged += Number(r.unchanged || 0);
+            failedCount += Number(r.failedCount || 0);
+            if (!firstErr && Array.isArray(r.results)) {
+              const errItem = r.results.find((x) => x && x.status === "error" && x.error);
+              if (errItem) firstErr = String(errItem.error).slice(0, 120);
+            }
+            if (Array.isArray(r.keyPool)) {
+              poolSlotsCache = r.keyPool;
+              updateAccountFilterDropdown(poolSlotsCache);
+            }
+            chunk.forEach((id) => busySyncIds.delete(id));
+            markSlotsJustDone(chunk);
+            if (activeCredBatch) activeCredBatch.done += chunk.length;
+            syncCredBatchHeaderUi();
+            setCredPanelLoading();
+            renderCredTable();
+          } catch (chunkErr) {
+            chunk.forEach((id) => busySyncIds.delete(id));
+            if ((chunkErr && chunkErr.name === "AbortError") || (activeCredBatch && activeCredBatch.cancelled)) break;
+            hardErr = chunkErr && chunkErr.message ? chunkErr.message : String(chunkErr);
+            break;
+          }
+        }
+      } finally {
+        wasCancelled = Boolean(activeCredBatch && activeCredBatch.cancelled);
+        doneCount = activeCredBatch ? activeCredBatch.done : 0;
+        busySyncIds.clear();
+        queuedSyncIds.clear();
+        activeCredBatch = null;
+        syncCredBatchHeaderUi();
+        setCredPanelLoading();
+        renderCredTable();
+      }
+
+      void loadConsoleData("");
+      if (hardErr) {
+        notify(tr("同步云端智能体失败: ", "Cloud agent sync failed: ") + hardErr, true);
+        return;
+      }
+      if (wasCancelled) {
+        notify(
+          tr(
+            "已停止后续智能体同步：已完成 " + doneCount + " / " + targetIds.length + " 个账号（升级 " + upgraded + "、新建 " + created + (unchanged ? "、未变化 " + unchanged : "") + (failedCount ? "、失败 " + failedCount : "") + "）。",
+            "Agent sync stopped: " + doneCount + " / " + targetIds.length + " completed (upgraded " + upgraded + ", created " + created + (unchanged ? ", unchanged " + unchanged : "") + (failedCount ? ", failed " + failedCount : "") + ")."
+          )
+        );
+        return;
+      }
+      if (fromRouting) {
+        notify(
+          tr(
+            "存量账号助手同步完成：升级 " + upgraded + "、新建 " + created + (unchanged ? "、未变化 " + unchanged : "") + (failedCount ? "、失败 " + failedCount + (firstErr ? "（" + firstErr + "）" : "") : "") + "。",
+            "Existing accounts synced: upgraded " + upgraded + ", created " + created + (unchanged ? ", unchanged " + unchanged : "") + (failedCount ? ", failed " + failedCount + (firstErr ? " (" + firstErr + ")" : "") : "") + "."
+          ),
+          failedCount > 0
+        );
+      } else {
+        const defaultSuffix = setAsDefault
+          ? tr("，已设为默认并刷新热会话。", ", bound as default & warm sessions refreshed.")
+          : tr("（未改动默认绑定）。", " (default binding unchanged).");
+        if (failedCount === 0) {
+          notify(tr(
+            "云端智能体同步完成：新建 " + created + " 个、升级 " + upgraded + " 个、已是最新 " + unchanged + " 个" + defaultSuffix,
+            "Cloud agents synced: " + created + " created, " + upgraded + " upgraded, " + unchanged + " up-to-date" + defaultSuffix
+          ));
+        } else {
+          const errHint = firstErr || tr("未知错误", "Unknown error");
+          notify(tr(
+            "同步完成：新建 " + created + " / 升级 " + upgraded + " / 最新 " + unchanged + "，失败 " + failedCount + " 个（" + errHint + "）",
+            "Synced: " + created + " created, " + upgraded + " upgraded, " + failedCount + " failed (" + errHint + ")"
+          ), true);
+        }
+      }
+    };
+
     if ($("credSyncAgentsBtn")) {
       $("credSyncAgentsBtn").onclick = () => {
+        if (activeCredBatch) return;
         const ids = [...selectedCredIds];
         const filterActive = ids.length === 0 && isCredFilterActive();
         const filteredIds = filterActive ? getFilteredCreds().map((s) => s.slotId) : [];
         const explicitIds = ids.length > 0 ? ids : (filterActive ? filteredIds : []);
-        const defaultEnabledSlots = poolSlotsCache.filter((s) => s.enabled);
-        const totalCount = explicitIds.length > 0 ? explicitIds.length : (filterActive ? 0 : defaultEnabledSlots.length);
+        const defaultEligibleIds = getDefaultAgentSyncSlotIds();
+        const totalCount = explicitIds.length > 0 ? explicitIds.length : (filterActive ? 0 : defaultEligibleIds.length);
         if (!totalCount) {
           return notify(
             filterActive
               ? tr("当前筛选结果为空，没有可同步云端智能体的账号。", "No matching accounts to sync cloud agents.")
-              : tr("当前没有已启用的账号可同步云端智能体。", "No enabled accounts available to sync cloud agents."),
+              : tr("当前没有可用的 OAuth 账号可同步云端智能体。", "No eligible OAuth accounts available to sync cloud agents."),
             true
           );
         }
         syncAgentUseExplicitSlots = explicitIds.length > 0;
-        syncAgentTargetSlotIds = explicitIds.length > 0 ? explicitIds : defaultEnabledSlots.map((s) => s.slotId);
+        syncAgentTargetSlotIds = explicitIds.length > 0 ? explicitIds : defaultEligibleIds;
 
         if ($("syncAgentTargetInfo")) {
           $("syncAgentTargetInfo").textContent = ids.length > 0
-            ? tr("目标范围：已勾选的 " + ids.length + " 个账号", "Target: " + ids.length + " selected account(s)")
+            ? tr("目标范围：已勾选的 " + ids.length + " 个账号（按 5 个一批依次同步，中途可停止）", "Target: " + ids.length + " selected account(s) (batches of 5, stoppable)")
             : (filterActive
-              ? tr("目标范围：当前筛选展示的 " + totalCount + " 个账号", "Target: " + totalCount + " filtered account(s)")
-              : tr("目标范围：全部 " + totalCount + " 个已启用账号（可先勾选指定账号）", "Target: all " + totalCount + " enabled account(s) (or check specific rows first)"));
+              ? tr("目标范围：当前筛选展示的 " + totalCount + " 个账号（按 5 个一批依次同步，中途可停止）", "Target: " + totalCount + " filtered account(s) (batches of 5, stoppable)")
+              : tr("目标范围：全部 " + totalCount + " 个可用 OAuth 账号（按 5 个一批依次同步，可先勾选指定账号）", "Target: all " + totalCount + " eligible OAuth account(s) (batches of 5)"));
         }
         if ($("syncAgentNameInput")) $("syncAgentNameInput").value = "Coding Assistant";
-        if ($("syncAgentDescInput")) $("syncAgentDescInput").value = "General software engineering and coding assistant.";
+        if ($("syncAgentDescInput")) $("syncAgentDescInput").value = "General-purpose precise assistant.";
         if ($("syncAgentModeSelect")) {
-          $("syncAgentModeSelect").value = "create";
+          $("syncAgentModeSelect").value = "upgrade";
           if (typeof syncSelectUi === "function") syncSelectUi($("syncAgentModeSelect"));
         }
         if ($("syncAgentSetDefaultCb")) $("syncAgentSetDefaultCb").checked = true;
@@ -1257,11 +1595,13 @@ export const DASHBOARD_CLIENT_ACCOUNTS_SCRIPT = `    // ==================== COR
 
     if ($("syncAgentConfirmBtn")) {
       $("syncAgentConfirmBtn").onclick = async () => {
-        const confirmBtn = $("syncAgentConfirmBtn");
-        const toolbarBtn = $("credSyncAgentsBtn");
+        if (activeCredBatch) {
+          notify(tr("当前正在执行批量任务，请等待完成或先点击停止。", "A batch task is running; wait or click Stop first."), true);
+          return;
+        }
         const name = $("syncAgentNameInput") ? $("syncAgentNameInput").value.trim() : "";
         const description = $("syncAgentDescInput") ? $("syncAgentDescInput").value.trim() : "";
-        const mode = $("syncAgentModeSelect") ? $("syncAgentModeSelect").value : "create";
+        const mode = $("syncAgentModeSelect") ? $("syncAgentModeSelect").value : "upgrade";
         const setAsDefault = $("syncAgentSetDefaultCb") ? $("syncAgentSetDefaultCb").checked : true;
         const instructions = $("syncAgentPromptInput") ? $("syncAgentPromptInput").value.trim() : "";
         if (!name) {
@@ -1270,67 +1610,18 @@ export const DASHBOARD_CLIENT_ACCOUNTS_SCRIPT = `    // ==================== COR
           return;
         }
         const targetIds = [...syncAgentTargetSlotIds];
-        if (!targetIds.length) {
-          closeSyncAgentModal();
-          return;
-        }
-        confirmBtn.disabled = true;
-        const origConfirmText = confirmBtn.textContent;
-        confirmBtn.textContent = tr("同步发布中...", "Syncing...");
-        if (toolbarBtn) {
-          toolbarBtn.disabled = true;
-          toolbarBtn.textContent = tr("同步中...", "Syncing...");
-        }
-        targetIds.forEach((id) => busySyncIds.add(id));
-        setCredPanelLoading();
-        renderCredTable();
-        try {
-          const payload = {
-            ...(syncAgentUseExplicitSlots ? { slotIds: targetIds } : {}),
-            mode: mode === "upgrade" ? "upgrade" : "create",
-            name,
-            ...(description ? { description } : {}),
-            ...(instructions ? { instructions } : {}),
-            setAsDefault
-          };
-          const r = await api("/v1/admin/keys/sync-agents", {
-            method: "POST",
-            body: JSON.stringify(payload)
-          });
-          if (Array.isArray(r.keyPool)) {
-            poolSlotsCache = r.keyPool;
-          }
-          const upgraded = Number(r.upgraded || 0);
-          const created = Number(r.created || 0);
-          const unchanged = Number(r.unchanged || 0);
-          const failedCount = Number(r.failedCount || 0);
-          const defaultSuffix = setAsDefault
-            ? tr("，已设为默认并刷新热会话。", ", bound as default & warm sessions refreshed.")
-            : tr("（未改动默认绑定）。", " (default binding unchanged).");
-          if (failedCount === 0) {
-            notify(tr(
-              "云端智能体同步完成：新建 " + created + " 个、升级 " + upgraded + " 个、已是最新 " + unchanged + " 个" + defaultSuffix,
-              "Cloud agents synced: " + created + " created, " + upgraded + " upgraded, " + unchanged + " up-to-date" + defaultSuffix
-            ));
-          } else {
-            const firstErr = String((Array.isArray(r.results) ? r.results.find((x) => x.status === "error")?.error : "") || tr("未知错误", "Unknown error")).slice(0, 120);
-            notify(tr(
-              "同步完成：新建 " + created + " / 升级 " + upgraded + " / 最新 " + unchanged + "，失败 " + failedCount + " 个（" + firstErr + "）",
-              "Synced: " + created + " created, " + upgraded + " upgraded, " + failedCount + " failed (" + firstErr + ")"
-            ), true);
-          }
-          closeSyncAgentModal();
-          await loadConsoleData("");
-        } catch (e) {
-          notify(tr("同步云端智能体失败: ", "Cloud agent sync failed: ") + e.message, true);
-        } finally {
-          targetIds.forEach((id) => busySyncIds.delete(id));
-          setCredPanelLoading();
-          confirmBtn.disabled = false;
-          confirmBtn.textContent = origConfirmText;
-          if (toolbarBtn) toolbarBtn.disabled = false;
-          renderCredTable();
-        }
+        closeSyncAgentModal();
+        if (!targetIds.length) return;
+        await window.executeBatchAgentSync({
+          targetIds,
+          mode: mode === "upgrade" ? "upgrade" : "create",
+          name,
+          description,
+          instructions,
+          setAsDefault,
+          skipConfirm: true,
+          source: "modal",
+        });
       };
     }
 `;

@@ -5,13 +5,15 @@
  * One-command live verification against real AWS Quick upstream for pre-release checks
  * or whenever AWS Quick silently changes model routing, frame limits, caching, or guardrails.
  *
- * Suites (`--suites models,frame,warm,tools113,safety` or `all`):
- *   1. `models`   — Observed Bedrock model routing (`smart`/`balanced`/`fast`) + account capabilities
- *   2. `frame`    — Direct WS inner-JSON frame ceiling probe (52/58/62/64KB) + 56KB 1-frame gateway check
+ * Suites (`--suites models,frame,warm,tools113,safety,tasklane` or `all`):
+ *   1. `models`   — Observed Bedrock model routing (`smart`/`balanced`/`fast` + `quick-opus55` routing & `/v1/models` visibility) + account capabilities
+ *   2. `frame`    — Direct WS inner-JSON frame ceiling probe (52/58/62/64KB) + 56KB 1-frame check + 1x OOB PDF attachment upload check
  *   3. `warm`     — Multi-turn warm-thread `<tool_call>` adherence & Bedrock KV prompt-cache telemetry
  *                   (add `--compare-omit` to A/B test `always_send` vs `omit_after_t1` `custom_prompt`)
- *   4. `tools113` — 113-tool MCP + heavy IDE system prompt + `<system-reminder>` wire & live SSE check
- *   5. `safety`   — Defensive security false-positive matrix (5 cases) + hard-boundary check + `quick-fast` 4-case battery
+ *   4. `tools113` — 113-tool `false` baseline + 367-tool `whitelist` Tier 8b active `defer_loading: false` MCP schema & live SSE check
+ *   5. `safety`   — Defensive security matrix + boundary + deterministic 400 zero-failover + `quick-fast` salvage/retry telemetry
+ *   6. `tasklane` — `listScheduledAgentsDetailed` + `listOAuthStoreSessions` + 4-turn stateful `quick-opus55` warm conversation
+ *                   with interleaved tool-less side request & `tool_choice` switches (`auto` -> forced single tool -> `auto`)
  *
  * Credentials (never hardcoded; read in-memory only, isolated ephemeral DATA_DIR cleaned on exit):
  *   - `QUICK_TOKENS` or `QUICK_TOKEN` env var (comma/newline separated)
@@ -22,10 +24,11 @@
  * Usage:
  *   npm run build
  *   QUICK_TOKENS='quick-oauth:...' npm run probe:live
- *   node scripts/live-protocol-probe.mjs --token-file ./my-tokens.txt --suites frame,warm --compare-omit
+ *   node scripts/live-protocol-probe.mjs --token-file ./my-tokens.txt --suites frame,warm,tasklane --compare-omit
  *   node scripts/live-protocol-probe.mjs --env-file ./.env --suites all --json-out ./probe-report.json
  */
 import crypto from "node:crypto";
+import { subscribe as dcSubscribe, unsubscribe as dcUnsubscribe } from "node:diagnostics_channel";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -37,7 +40,7 @@ const __dirname = path.dirname(__filename);
 const REPO_ROOT = path.resolve(__dirname, "..");
 const DIST_SRC = path.join(REPO_ROOT, "dist", "src");
 
-const ALL_SUITES = ["models", "frame", "warm", "tools113", "safety"];
+const ALL_SUITES = ["models", "frame", "warm", "tools113", "safety", "tasklane"];
 
 function printHelp() {
   console.log(`
@@ -52,13 +55,15 @@ Options:
   --env-file <path>   Read QUICK_TOKENS (and optional QUICK_PROXY) from a .env file
   --data-dir <path>   Read first enabled credential(s) from an existing data dir (pool-state.json)
   --proxy <url>       Optional HTTP/HTTPS/SOCKS5 proxy URL (defaults to QUICK_PROXY / HTTPS_PROXY)
+  --sanitize <mode>   Client system-prompt sanitize mode: whitelist | true | false | strip (default: whitelist)
   --compare-omit      In 'warm' suite, also run an omit-after-T1 A/B comparison arm
   --json-out <path>   Write structured JSON report (strictly secret-free) to file
   -h, --help          Show this help message
 
 Environment:
-  QUICK_TOKENS / QUICK_TOKEN   Upstream OAuth (or Web Cookie) credential(s)
-  QUICK_PROXY / HTTPS_PROXY    Optional proxy URL
+  QUICK_TOKENS / QUICK_TOKEN      Upstream OAuth (or Web Cookie) credential(s)
+  QUICK_PROXY / HTTPS_PROXY       Optional proxy URL
+  SANITIZE_CLIENT_SYSTEM_PROMPT   Default sanitize mode when --sanitize is omitted (default: whitelist)
 `.trim());
 }
 
@@ -69,6 +74,7 @@ function parseArgs(argv) {
     envFile: "",
     dataDir: "",
     proxy: "",
+    sanitize: process.env.SANITIZE_CLIENT_SYSTEM_PROMPT || "whitelist",
     compareOmit: false,
     jsonOut: "",
     help: false,
@@ -100,6 +106,8 @@ function parseArgs(argv) {
       opts.dataDir = argv[++i];
     } else if (a === "--proxy" && i + 1 < argv.length) {
       opts.proxy = argv[++i];
+    } else if (a === "--sanitize" && i + 1 < argv.length) {
+      opts.sanitize = argv[++i].trim().toLowerCase();
     } else if (a === "--json-out" && i + 1 < argv.length) {
       opts.jsonOut = argv[++i];
     } else {
@@ -193,6 +201,9 @@ async function readAnthSse(resp) {
   const raw = await resp.text();
   let text = "";
   const tools = [];
+  const toolUses = new Map();
+  const orderedBlocks = new Map();
+  let curIdx = -1;
   let err = null;
   if (resp.status !== 200) {
     err = `HTTP ${resp.status}: ${raw.slice(0, 180)}`;
@@ -202,22 +213,55 @@ async function readAnthSse(resp) {
       try {
         const ev = JSON.parse(line.slice(5).trim());
         if (ev.type === "error") err = JSON.stringify(ev.error || ev).slice(0, 180);
-        if (ev.type === "content_block_start" && ev.content_block?.type === "tool_use") {
-          tools.push(ev.content_block.name);
+        if (ev.type === "content_block_start") {
+          curIdx = ev.index;
+          if (ev.content_block?.type === "tool_use") {
+            tools.push(ev.content_block.name);
+            const entry = { type: "tool_use", id: ev.content_block.id, name: ev.content_block.name, json: "" };
+            toolUses.set(ev.index, entry);
+            orderedBlocks.set(ev.index, entry);
+          } else if (ev.content_block?.type === "text") {
+            orderedBlocks.set(ev.index, { type: "text", text: ev.content_block.text || "" });
+          }
         }
-        if (ev.type === "content_block_delta" && ev.delta?.type === "text_delta") {
-          text += ev.delta.text || "";
+        if (ev.type === "content_block_delta") {
+          const idx = ev.index ?? curIdx;
+          if (ev.delta?.type === "text_delta") {
+            const chunk = ev.delta.text || "";
+            text += chunk;
+            const blk = orderedBlocks.get(idx);
+            if (blk && blk.type === "text") blk.text += chunk;
+          } else if (ev.delta?.type === "input_json_delta" && toolUses.has(idx)) {
+            toolUses.get(idx).json += ev.delta.partial_json || "";
+          }
         }
       } catch { }
     }
   }
-  return { status: resp.status, text, tools, err };
+  const toolCalls = [...toolUses.values()].map((t) => {
+    let args = {};
+    try { args = JSON.parse(t.json || "{}"); } catch { args = { _raw: t.json }; }
+    return { id: t.id, name: t.name, args };
+  });
+  const contentBlocks = [...orderedBlocks.entries()]
+    .sort((a, b) => a[0] - b[0])
+    .map(([, blk]) => {
+      if (blk.type === "text") {
+        return blk.text ? { type: "text", text: blk.text } : null;
+      }
+      let input = {};
+      try { input = JSON.parse(blk.json || "{}"); } catch { input = {}; }
+      return { type: "tool_use", id: blk.id, name: blk.name, input };
+    })
+    .filter(Boolean);
+  return { status: resp.status, text, tools, toolCalls, contentBlocks, err };
 }
 
 async function readOaiSse(resp) {
   const raw = await resp.text();
   let text = "";
   const tools = [];
+  const toolCallIds = [];
   let err = null;
   if (resp.status !== 200) {
     err = `HTTP ${resp.status}: ${raw.slice(0, 180)}`;
@@ -236,12 +280,13 @@ async function readOaiSse(resp) {
             const idx = tc.index ?? 0;
             if (!tools[idx]) tools[idx] = "";
             if (tc.function?.name) tools[idx] += tc.function.name;
+            if (tc.id && !toolCallIds[idx]) toolCallIds[idx] = String(tc.id);
           }
         }
       } catch { }
     }
   }
-  return { status: resp.status, text, tools: tools.filter(Boolean), err };
+  return { status: resp.status, text, tools: tools.filter(Boolean), toolCallIds: toolCallIds.filter(Boolean), err };
 }
 
 function buildCoreToolsAnth() {
@@ -373,6 +418,212 @@ function build113ToolsAnth() {
     };
   });
   return [...core, ...extra];
+}
+
+function build367ToolsAnth() {
+  const coreNames = [
+    "Agent", "AskUserQuestion", "Bash", "CronCreate", "CronDelete", "CronList", "Edit",
+    "EnterPlanMode", "EnterWorktree", "ExitPlanMode", "ExitWorktree", "Glob", "Grep", "ListAgents", "Monitor",
+    "NotebookEdit", "Read", "ReportFindings", "ScheduleWakeup", "SendMessage", "SendUserFile", "Skill",
+    "TaskStop", "ToolSearch", "WebFetch", "WebSearch", "Workflow", "Write",
+  ];
+  const coreByName = new Map(buildCoreToolsAnth().map((t) => [t.name, t]));
+  const core = coreNames.map((name) => {
+    if (coreByName.has(name)) return coreByName.get(name);
+    if (name === "ToolSearch") {
+      return {
+        name,
+        description: "Search and activate deferred MCP tools by keyword or exact select:<tool_name>.",
+        input_schema: {
+          type: "object",
+          properties: {
+            query: { type: "string", description: "Keyword or select:<tool_name>." },
+            max_results: { type: "number", description: "Max tools to return." },
+          },
+          required: ["query"],
+        },
+      };
+    }
+    return {
+      name,
+      description: `Core desktop workspace tool (${name}).`,
+      input_schema: {
+        type: "object",
+        properties: { target: { type: "string" }, pattern: { type: "string" } },
+        required: ["target"],
+      },
+    };
+  });
+  const activeMcp = [
+    {
+      name: "mcp__crm__lookup_customer",
+      description: "Lookup a customer profile and recent orders by customer_id.",
+      defer_loading: false,
+      input_schema: {
+        type: "object",
+        properties: {
+          customer_id: { type: "string" },
+          include_orders: { type: "boolean" },
+          max_orders: { type: "number" },
+        },
+        required: ["customer_id"],
+      },
+    },
+    {
+      name: "mcp__crm__create_ticket",
+      description: "Create a customer support ticket.",
+      defer_loading: false,
+      input_schema: {
+        type: "object",
+        properties: {
+          customer_id: { type: "string" },
+          subject: { type: "string" },
+          priority: { type: "string", enum: ["low", "medium", "high"] },
+        },
+        required: ["customer_id", "subject"],
+      },
+    },
+    {
+      name: "mcp__repo__get_pr_diff",
+      description: "Fetch unified diff for a pull request.",
+      defer_loading: false,
+      input_schema: {
+        type: "object",
+        properties: {
+          repo: { type: "string" },
+          pr_number: { type: "number" },
+          context_lines: { type: "number" },
+        },
+        required: ["repo", "pr_number"],
+      },
+    },
+    {
+      name: "mcp__repo__list_checks",
+      description: "List CI status checks for a commit.",
+      defer_loading: false,
+      input_schema: {
+        type: "object",
+        properties: {
+          repo: { type: "string" },
+          commit_sha: { type: "string" },
+          only_failed: { type: "boolean" },
+        },
+        required: ["repo", "commit_sha"],
+      },
+    },
+    {
+      name: "mcp__docs__search_handbook",
+      description: "Search internal handbook entries.",
+      defer_loading: false,
+      input_schema: {
+        type: "object",
+        properties: {
+          query: { type: "string" },
+          section: { type: "string" },
+          limit: { type: "number" },
+        },
+        required: ["query"],
+      },
+    },
+    {
+      name: "mcp__metrics__query_slo",
+      description: "Query service availability SLO metrics.",
+      defer_loading: false,
+      input_schema: {
+        type: "object",
+        properties: {
+          service: { type: "string" },
+          window_hours: { type: "number" },
+          include_burn_rate: { type: "boolean" },
+        },
+        required: ["service", "window_hours"],
+      },
+    },
+    {
+      name: "mcp__calendar__find_slots",
+      description: "Find available calendar slots.",
+      defer_loading: false,
+      input_schema: {
+        type: "object",
+        properties: {
+          date: { type: "string" },
+          duration_minutes: { type: "number" },
+          timezone: { type: "string" },
+        },
+        required: ["date", "duration_minutes"],
+      },
+    },
+    {
+      name: "mcp__issues__search_bugs",
+      description: "Search issue tracker bugs.",
+      defer_loading: false,
+      input_schema: {
+        type: "object",
+        properties: {
+          project: { type: "string" },
+          severity: { type: "string", enum: ["p0", "p1", "p2"] },
+          limit: { type: "number" },
+        },
+        required: ["project"],
+      },
+    },
+  ];
+  const deferredMcp = Array.from({ length: 331 }, (_, idx) => {
+    const srv = Math.floor(idx / 25) + 1;
+    return {
+      name: `mcp__suite_${srv}__op_${String(idx + 1).padStart(3, "0")}`,
+      description: `Deferred workspace MCP tool ${idx + 1} for suite ${srv}.`,
+      defer_loading: true,
+      input_schema: {
+        type: "object",
+        properties: {
+          target_id: { type: "string" },
+          scope: { type: "string", enum: ["file", "module", "workspace"] },
+        },
+        required: ["target_id"],
+      },
+    };
+  });
+  return [...core, ...activeMcp, ...deferredMcp];
+}
+
+function buildMinimalValidPdf(text) {
+  const safeText = String(text || "Probe PDF").replace(/[()\\]/g, " ");
+  const streamContent = `BT\n/F1 12 Tf\n72 720 Td\n(${safeText}) Tj\nET\n`;
+  const objects = [
+    "1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n",
+    "2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n",
+    "3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>\nendobj\n",
+    "4 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n",
+    `5 0 obj\n<< /Length ${Buffer.byteLength(streamContent, "utf8")} >>\nstream\n${streamContent}endstream\nendobj\n`,
+  ];
+  let pdf = "%PDF-1.4\n";
+  const offsets = [];
+  for (const obj of objects) {
+    offsets.push(Buffer.byteLength(pdf, "utf8"));
+    pdf += obj;
+  }
+  const xrefStart = Buffer.byteLength(pdf, "utf8");
+  pdf += `xref\n0 ${objects.length + 1}\n0000000000 65535 f \n`;
+  for (const off of offsets) {
+    pdf += `${String(off).padStart(10, "0")} 00000 n \n`;
+  }
+  pdf += `trailer\n<< /Size ${objects.length + 1} /Root 1 0 R >>\nstartxref\n${xrefStart}\n%%EOF\n`;
+  return Buffer.from(pdf, "utf8");
+}
+
+function hasMetaPreambleLeak(text, isToolBridgeMetaPreamble) {
+  const trimmed = String(text || "").trim();
+  if (!trimmed) return false;
+  if (isToolBridgeMetaPreamble(trimmed)) return true;
+  for (const para of trimmed.split(/\n{2,}/)) {
+    if (para.trim() && isToolBridgeMetaPreamble(para)) return true;
+  }
+  const leadLines = trimmed.split(/\r?\n/).map((l) => l.trim()).filter(Boolean).slice(0, 3);
+  for (const line of leadLines) {
+    if (isToolBridgeMetaPreamble(line)) return true;
+  }
+  return false;
 }
 
 function buildRealisticTsExcerpt(targetBytes) {
@@ -537,8 +788,13 @@ async function main() {
     onOAuthRefreshTokenRotated,
     resolveOAuthAccessToken,
     fetchOAuthAccountSettings,
+    listOAuthStoreSessions,
     QUICK_APP_VERSION,
   } = await importDist("aws-quick/oauth-client.js");
+  const {
+    listScheduledAgentsDetailed,
+    TASK_LANE_ANCHOR_DEFAULT_NAME,
+  } = await importDist("aws-quick/scheduled-anchor.js");
   const { listChatAgentsForKey, DEFAULT_CODING_AGENT_NAME } = await importDist("aws-quick/ws-transport.js");
   const decoders = await importDist("aws-quick/event-stream-cbor.js");
   const { getProxyAgent } = await importDist("utils/proxy-agent.js");
@@ -551,6 +807,9 @@ async function main() {
   } = await importDist("core/media-utils.js");
   const { buildToolBridgePrompt } = await importDist("core/tool-bridge.js");
   const { defaultPromptPipeline } = await importDist("core/prompt-pipeline.js");
+  const { isLikelySoftRefusal, isToolBridgeMetaPreamble } = await importDist("core/upstream-errors.js");
+  const { parseAnthropicMessagesRequest } = await importDist("protocols/anthropic.js");
+  const checkMetaLeak = (text) => hasMetaPreambleLeak(text, isToolBridgeMetaPreamble);
 
   const safeSingleFrameTotal = MAX_WS_PAYLOAD_UTF8_BYTES - WS_FRAME_ENVELOPE_MARGIN_BYTES;
   const oauthCred = tokens.map((k) => parseOAuthCredential(k)).find(Boolean) || null;
@@ -609,6 +868,10 @@ async function main() {
   let budgetCompactCount = 0;
   let chunkedTurnCount = 0;
   let fastHijackRetryCount = 0;
+  let softRefusalRetryCount = 0;
+  let contentFilterOobRetryCount = 0;
+  let emptyUpstreamTurnCount = 0;
+  let taskLaneAnchorFallbackCount = 0;
   const origWarn = console.warn;
   const origInfo = console.info;
   const spy = (...args) => {
@@ -618,13 +881,19 @@ async function main() {
     }
     if (line.includes("inline_chunked_turn")) chunkedTurnCount += 1;
     if (line.includes("fast_cloud_hijack_retry")) fastHijackRetryCount += 1;
+    if (line.includes("tool_soft_refusal_retry")) softRefusalRetryCount += 1;
+    if (line.includes("content_filter_oob_archive_retry")) contentFilterOobRetryCount += 1;
+    if (line.includes("empty_upstream_turn")) emptyUpstreamTurnCount += 1;
+    if (line.includes("task_lane_anchor_unavailable")) taskLaneAnchorFallbackCount += 1;
   };
   console.warn = (...a) => { spy(...a); };
   console.info = (...a) => { spy(...a); };
 
+  const enableTaskLaneAtBoot = opts.suites.includes("tasklane");
   const report = {
     startedAt: new Date().toISOString(),
     appVersion: QUICK_APP_VERSION,
+    sanitizeMode: opts.sanitize,
     gatewayBudgets: {
       maxWsPayloadUtf8Bytes: MAX_WS_PAYLOAD_UTF8_BYTES,
       envelopeMarginBytes: WS_FRAME_ENVELOPE_MARGIN_BYTES,
@@ -648,7 +917,9 @@ async function main() {
         QUICK_TOKENS: tokens.join(","),
         ...(proxy ? { QUICK_PROXY: proxy } : {}),
         AUTO_ENSURE_CODING_AGENT: "true",
-        SANITIZE_CLIENT_SYSTEM_PROMPT: "false",
+        SANITIZE_CLIENT_SYSTEM_PROMPT: opts.sanitize,
+        TASK_LANE_ENABLED: enableTaskLaneAtBoot ? "true" : "false",
+        TASK_LANE_STATEFUL: "true",
       }),
     });
     await new Promise((resolve) => gw.server.listen(0, "127.0.0.1", resolve));
@@ -664,16 +935,18 @@ async function main() {
       "Content-Type": "application/json",
     };
 
-    console.log(`\n=== aws-quick2api Live Protocol Probe (appVersion=${QUICK_APP_VERSION}, suites=${opts.suites.join(",")}) ===`);
+    console.log(
+      `\n=== aws-quick2api Live Protocol Probe (appVersion=${QUICK_APP_VERSION}, sanitize=${opts.sanitize}, suites=${opts.suites.join(",")}) ===`,
+    );
     console.log(
       `Gateway budgets: maxFrame=${MAX_WS_PAYLOAD_UTF8_BYTES}B | safeSingleFrame=${safeSingleFrameTotal}B | maxCustomPrompt=${MAX_INLINE_CUSTOM_PROMPT_BYTES}B`,
     );
 
     // -----------------------------------------------------------------------
-    // Suite 1: models — live Bedrock routing snapshot & account capabilities
+    // Suite 1: models — live Bedrock routing snapshot, opus55 visibility & capabilities
     // -----------------------------------------------------------------------
     if (opts.suites.includes("models")) {
-      console.log("\n[1/5] Suite 'models' — Observed Routing & Account Capabilities");
+      console.log("\n[1/6] Suite 'models' — Observed Routing, opus55 Visibility & Account Capabilities");
       const routing = {};
       let okAll = true;
       for (const m of ["quick-smart", "quick-balanced", "quick-fast"]) {
@@ -698,6 +971,74 @@ async function main() {
         routing[m] = { ok, ms: Date.now() - t0, observedModel: observed, err: res.err };
         console.log(`  ${m.padEnd(15)} -> ${observed.padEnd(36)} | ${Date.now() - t0}ms | ${ok ? "PASS" : "FAIL: " + res.err}`);
       }
+
+      // models.opus55_routing: verify `/v1/models` visibility toggle + live `quick-opus55` routing
+      const prevTaskLaneSetting = gw.keyPool.getSettings().taskLaneEnabled;
+      let opus55Routing;
+      try {
+        gw.keyPool.updateSettings({ taskLaneEnabled: false });
+        const mOffRes = await fetch(`${baseUrl}/v1/models`, { headers: { Authorization: `Bearer ${gwToken}` } });
+        const mOffJson = mOffRes.ok ? await mOffRes.json() : { data: [] };
+        const hiddenWhenDisabled = mOffRes.status === 200 && !Array.isArray(mOffJson?.data)
+          ? false
+          : mOffRes.status === 200 && !mOffJson.data.some((x) => x.id === "quick-opus55");
+
+        gw.keyPool.updateSettings({ taskLaneEnabled: true, taskLaneStateful: true });
+        const mOnRes = await fetch(`${baseUrl}/v1/models`, { headers: { Authorization: `Bearer ${gwToken}` } });
+        const mOnJson = mOnRes.ok ? await mOnRes.json() : { data: [] };
+        const visibleWhenEnabled = mOnRes.status === 200 && Array.isArray(mOnJson?.data) && mOnJson.data.some((x) => x.id === "quick-opus55");
+
+        let routeOk = true;
+        let routeMs = 0;
+        let observedOpus55 = "skipped (requires OAuth)";
+        let routeErr = null;
+        if (oauthCred) {
+          const t0 = Date.now();
+          const rOp = await fetch(`${baseUrl}/v1/chat/completions`, {
+            method: "POST",
+            headers: oaiHeaders,
+            body: JSON.stringify({
+              model: "quick-opus55",
+              stream: true,
+              messages: [{ role: "user", content: "Reply with exactly OK." }],
+            }),
+          });
+          const resOp = await readOaiSse(rOp);
+          routeMs = Date.now() - t0;
+          const latestTrace = gw.traceLogger.listSummaries(5)[0];
+          observedOpus55 =
+            latestTrace?.metrics?.resolvedModel ||
+            rOp.headers.get("x-quick-routed-model") ||
+            "unknown";
+          routeErr = resOp.err;
+          routeOk = resOp.status === 200 && !resOp.err && resOp.text.trim().length > 0;
+        }
+        const opus55Ok = hiddenWhenDisabled && visibleWhenEnabled && routeOk;
+        if (!opus55Ok) okAll = false;
+        opus55Routing = {
+          passed: opus55Ok,
+          hiddenWhenDisabled,
+          visibleWhenEnabled,
+          routed: oauthCred ? routeOk : null,
+          ms: routeMs,
+          observedModel: observedOpus55,
+          err: routeErr,
+        };
+        routing["quick-opus55"] = {
+          ok: opus55Ok,
+          ms: routeMs,
+          observedModel: observedOpus55,
+          hiddenWhenDisabled,
+          visibleWhenEnabled,
+          err: routeErr,
+        };
+        console.log(
+          `  ${"quick-opus55".padEnd(15)} -> ${observedOpus55.padEnd(36)} | ${routeMs}ms | vis(off=${!hiddenWhenDisabled ? "LEAK" : "hidden"},on=${visibleWhenEnabled ? "ok" : "MISSING"}) | ${opus55Ok ? "PASS" : "FAIL: " + (routeErr || "visibility mismatch")}`,
+        );
+      } finally {
+        gw.keyPool.updateSettings({ taskLaneEnabled: prevTaskLaneSetting });
+      }
+
       let capabilities = null;
       if (oauthCred) {
         try {
@@ -715,15 +1056,15 @@ async function main() {
           console.log(`  Account caps   -> skipped (${err instanceof Error ? err.message : String(err)})`);
         }
       }
-      report.suites.models = { passed: okAll, routing, capabilities };
+      report.suites.models = { passed: okAll, routing, opus55_routing: opus55Routing, capabilities };
       if (!okAll) report.overallPassed = false;
     }
 
     // -----------------------------------------------------------------------
-    // Suite 2: frame — Exact WS inner-JSON frame ceiling + 56KB 1-frame check
+    // Suite 2: frame — Exact WS inner-JSON frame ceiling + 56KB 1-frame + 1x OOB PDF upload
     // -----------------------------------------------------------------------
     if (opts.suites.includes("frame")) {
-      console.log("\n[2/5] Suite 'frame' — Single-Frame Physical Ceiling & Gateway Budget Check");
+      console.log("\n[2/6] Suite 'frame' — Single-Frame Physical Ceiling, Gateway Budget & 1x OOB PDF Upload");
       const directProbes = [];
       let directOk = true;
       if (oauthCred) {
@@ -811,7 +1152,104 @@ async function main() {
       console.log(
         `  GW ~54KB Single-Frame | ${ms56}ms | tools=${res56.tools.join(",") || "-"} | budgetCompact=${cDelta} | chunked=${chDelta} | ${gw56Ok ? "PASS" : "FAIL: " + gw56FailReason}`,
       );
-      const suiteOk = directOk && gw56Ok;
+
+      // frame.oob_pdf_1x_upload: verify PDF + >64KB context triggers exactly 1x PDF upload + 1x OOB `.txt` upload (zero redundant re-uploads)
+      let oobPdfReport;
+      if (!oauthCred) {
+        oobPdfReport = { passed: true, skipped: true, reason: "requires OAuth credential for binary PDF OOB upload" };
+        console.log("  OOB PDF 1x Upload     | SKIP (requires OAuth credential)");
+      } else {
+        let pdfUploads = 0;
+        let oobTxtUploads = 0;
+        let totalUploads = 0;
+        const uploadNames = [];
+        const onHttpClientStart = ({ request }) => {
+          const reqPath = String(request?.path || "");
+          if (request?.method === "POST" && reqPath.includes("/upload-attachment")) {
+            totalUploads += 1;
+            let name = "";
+            let contentType = "";
+            try {
+              const u = new URL(`https://placeholder.local${reqPath}`);
+              name = u.searchParams.get("name") || "";
+              contentType = u.searchParams.get("contentType") || "";
+            } catch { }
+            if (name) uploadNames.push(name);
+            if (contentType === "application/pdf" || /\.pdf$/i.test(name)) {
+              pdfUploads += 1;
+            } else if (name.startsWith("conversation_context_") || contentType === "text/plain") {
+              oobTxtUploads += 1;
+            }
+          }
+        };
+        const chPdfBefore = chunkedTurnCount;
+        const tPdf0 = Date.now();
+        dcSubscribe("http.client.request.start", onHttpClientStart);
+        let resPdf;
+        try {
+          const pdfBuf = buildMinimalValidPdf("PDF_PROBE_ANCHOR_4219");
+          const rPdf = await fetch(`${baseUrl}/v1/messages`, {
+            method: "POST",
+            headers: anthHeaders,
+            body: JSON.stringify({
+              model: "quick-balanced",
+              max_tokens: 512,
+              stream: true,
+              tools: buildCoreToolsAnth(),
+              messages: [
+                {
+                  role: "user",
+                  content: [
+                    {
+                      type: "document",
+                      title: "spec.pdf",
+                      source: {
+                        type: "base64",
+                        media_type: "application/pdf",
+                        data: pdfBuf.toString("base64"),
+                      },
+                    },
+                    {
+                      type: "text",
+                      text:
+                        "Reference specification context:\n\n```ts\n" +
+                        buildRealisticTsExcerpt(66_000) +
+                        "\n```\n\nWithout calling any tools, acknowledge receipt of `spec.pdf` and reply with one concise sentence mentioning any anchor text found inside `spec.pdf`.",
+                    },
+                  ],
+                },
+              ],
+            }),
+          });
+          resPdf = await readAnthSse(rPdf);
+        } finally {
+          dcUnsubscribe("http.client.request.start", onHttpClientStart);
+        }
+        const msPdf = Date.now() - tPdf0;
+        const pdfChunkDelta = chunkedTurnCount - chPdfBefore;
+        const oobPdfOk =
+          resPdf.status === 200 &&
+          !resPdf.err &&
+          pdfUploads === 1 &&
+          oobTxtUploads === 1 &&
+          pdfChunkDelta === 0;
+        oobPdfReport = {
+          passed: oobPdfOk,
+          ms: msPdf,
+          status: resPdf.status,
+          pdfUploads,
+          oobTxtUploads,
+          totalUploads,
+          uploadNames,
+          chunked: pdfChunkDelta,
+          err: resPdf.err,
+        };
+        console.log(
+          `  OOB PDF 1x Upload     | ${msPdf}ms | HTTP ${resPdf.status} | pdfUp=${pdfUploads} oobTxtUp=${oobTxtUploads} chunked=${pdfChunkDelta} | ${oobPdfOk ? "PASS" : "FAIL: " + (resPdf.err || `expected 1x/1x, got ${pdfUploads}x/${oobTxtUploads}x`)}`,
+        );
+      }
+
+      const suiteOk = directOk && gw56Ok && oobPdfReport.passed;
       report.suites.frame = {
         passed: suiteOk,
         directProbes,
@@ -823,6 +1261,7 @@ async function main() {
           chunked: chDelta,
           err: res56.err,
         },
+        oob_pdf_1x_upload: oobPdfReport,
       };
       if (!suiteOk) report.overallPassed = false;
     }
@@ -831,7 +1270,7 @@ async function main() {
     // Suite 3: warm — Multi-turn warm-thread cache telemetry & tool adherence
     // -----------------------------------------------------------------------
     if (opts.suites.includes("warm")) {
-      console.log("\n[3/5] Suite 'warm' — Warm-Thread custom_prompt Cache & Tool Adherence");
+      console.log("\n[3/6] Suite 'warm' — Warm-Thread custom_prompt Cache & Tool Adherence");
       if (!oauthCred) {
         console.log("  Skipped direct warm-thread probe (requires OAuth credential).");
         report.suites.warm = { passed: true, skipped: true };
@@ -941,10 +1380,10 @@ async function main() {
     }
 
     // -----------------------------------------------------------------------
-    // Suite 4: tools113 — 113 MCP tools + heavy IDE sys + <system-reminder>
+    // Suite 4: tools113 — 113-tool `false` baseline + 367-tool `whitelist` Tier 8b
     // -----------------------------------------------------------------------
     if (opts.suites.includes("tools113")) {
-      console.log("\n[4/5] Suite 'tools113' — 113 MCP Tools + Heavy IDE Prompt + <system-reminder>");
+      console.log("\n[4/6] Suite 'tools113' — 113-Tool (`false` Baseline) + 367-Tool (`whitelist` Tier 8b)");
       const tools113Anth = build113ToolsAnth();
       const tools113Norm = tools113Anth.map((t) => ({
         name: t.name,
@@ -953,13 +1392,13 @@ async function main() {
       }));
       const sys113 = buildSyntheticHeavyIdeSystemPrompt(26_000, "PROBE_ANCHOR_113_9527");
 
-      // Deterministic wire-frame invariant verification
+      // Deterministic wire-frame invariant verification (historical `false` baseline)
       const tb113 = buildToolBridgePrompt(tools113Norm, "auto", { compactForCustomAgent: true });
       const tb113Bytes = jsonStringUtf8Bytes(tb113);
       let schemaJsonValid = false;
       let schemaCount = 0;
       try {
-        const schemaLine = tb113.split("\n")[3] || "";
+        const schemaLine = tb113.split("\n").find((l) => l.startsWith("[")) || "";
         const parsed = JSON.parse(schemaLine);
         schemaJsonValid = Array.isArray(parsed) && parsed.length === 113;
         schemaCount = Array.isArray(parsed) ? parsed.length : 0;
@@ -979,56 +1418,206 @@ async function main() {
         !split113.chunks[0].includes("Output format preference:") &&
         Boolean(split113.effectiveCustomPrompt?.includes("PROBE_ANCHOR_113_9527"));
       console.log(
-        `  Wire check | tools=${schemaCount}/113 | tbBytes=${tb113Bytes}B | chunks=${split113.chunks.length} | jsonValid=${schemaJsonValid} | ${wireOk ? "PASS" : "FAIL"}`,
+        `  Wire 113t (false)  | tools=${schemaCount}/113 | tbBytes=${tb113Bytes}B | chunks=${split113.chunks.length} | jsonValid=${schemaJsonValid} | ${wireOk ? "PASS" : "FAIL"}`,
       );
 
-      // Live end-to-end /v1/messages SSE verification with `<system-reminder>`
-      const t0 = Date.now();
-      const r113 = await fetch(`${baseUrl}/v1/messages`, {
-        method: "POST",
-        headers: anthHeaders,
-        body: JSON.stringify({
-          model: "claude-opus-4-6",
-          max_tokens: 1024,
-          stream: true,
-          thinking: { type: "adaptive" },
-          system: sys113,
-          tools: tools113Anth,
-          messages: [
-            {
-              role: "user",
-              content: [
-                "<system-reminder>",
-                "x-anthropic-billing-header: cc_version=2.1.330",
-                "Permission mode: bypassPermissions",
-                "Commit trailer: Co-Authored-By: Claude <noreply@anthropic.com>",
-                "</system-reminder>",
-                "List the top-level files in this repository using the Bash tool (`ls -la`).",
-              ].join("\n"),
-            },
-          ],
-        }),
-      });
-      const res113 = await readAnthSse(r113);
-      const ms113 = Date.now() - t0;
+      // Explicitly switch gateway sanitize mode to `false` for apples-to-apples 113-tool baseline, then restore
+      const prevSanitizeFor113 = gw.keyPool.getSettings().sanitizeClientSystemPrompt;
+      let res113;
+      let ms113 = 0;
+      try {
+        gw.keyPool.updateSettings({ sanitizeClientSystemPrompt: "false" });
+        const t0 = Date.now();
+        const r113 = await fetch(`${baseUrl}/v1/messages`, {
+          method: "POST",
+          headers: anthHeaders,
+          body: JSON.stringify({
+            model: "claude-opus-4-6",
+            max_tokens: 1024,
+            stream: true,
+            thinking: { type: "adaptive" },
+            system: sys113,
+            tools: tools113Anth,
+            messages: [
+              {
+                role: "user",
+                content: [
+                  "<system-reminder>",
+                  "x-anthropic-billing-header: cc_version=2.1.330",
+                  "Permission mode: bypassPermissions",
+                  "Commit trailer: Co-Authored-By: Claude <noreply@anthropic.com>",
+                  "</system-reminder>",
+                  "List the top-level files in this repository using the Bash tool (`ls -la`).",
+                ].join("\n"),
+              },
+            ],
+          }),
+        });
+        res113 = await readAnthSse(r113);
+        ms113 = Date.now() - t0;
+      } finally {
+        gw.keyPool.updateSettings({ sanitizeClientSystemPrompt: prevSanitizeFor113 });
+      }
       const live113Ok = res113.status === 200 && !res113.err && res113.tools.length >= 1;
       console.log(
-        `  Live SSE   | ${ms113}ms | status=${res113.status} | tools=${res113.tools.join(",") || "-"} | ${live113Ok ? "PASS" : "FAIL: " + (res113.err || "no tool call")}`,
+        `  Live 113t (false)  | ${ms113}ms | status=${res113.status} | tools=${res113.tools.join(",") || "-"} | ${live113Ok ? "PASS" : "FAIL: " + (res113.err || "no tool call")}`,
       );
+
+      // tools113.tier8b_367_whitelist: 367-tool `whitelist` probe with `defer_loading: false` active MCP tools
+      const tools367Anth = build367ToolsAnth();
+      const sys367 = [
+        "x-anthropic-billing-header: cc_version=2.1.330; cc_entrypoint=claude-desktop-3p;",
+        "You are Claude Code, Anthropic's official CLI for Claude. You are powered by the model named Sonnet 4.6.",
+        "Permission mode: bypassPermissions.",
+        "# Doing tasks",
+        ("Use dedicated workspace and MCP tools directly when inspecting data.\n").repeat(60),
+        "# claudeMd",
+        "Project anchor: TIER8B_ANCHOR_367=8443.",
+        "<mcp_servers>",
+        "# crm",
+        "mcp__crm__lookup_customer, mcp__crm__create_ticket",
+        "</mcp_servers>",
+        "# Environment",
+        "Working directory: /workspace/demo-service\nPlatform: darwin",
+      ].join("\n");
+      const parsed367 = parseAnthropicMessagesRequest(
+        {
+          model: "claude-sonnet-4-6",
+          max_tokens: 1024,
+          system: sys367,
+          tools: tools367Anth,
+          messages: [{ role: "user", content: "Lookup customer CUST-9012." }],
+        },
+        {},
+      );
+      const activeMcpCount367 = parsed367.tools.filter((t) => t.deferLoading === false).length;
+      const deferredMcpCount367 = parsed367.tools.filter((t) => t.deferLoading === true).length;
+      const tb367 = buildToolBridgePrompt(parsed367.tools, "auto", { compactForCustomAgent: true });
+      const tb367Bytes = jsonStringUtf8Bytes(tb367);
+      let schema367Count = 0;
+      let schema367Valid = false;
+      let activeTypedPropagated = false;
+      try {
+        const schemaLine = tb367.split("\n").find((l) => l.startsWith("[")) || "";
+        const arr = JSON.parse(schemaLine);
+        if (Array.isArray(arr)) {
+          schema367Count = arr.length;
+          schema367Valid = arr.length === 367;
+          const crmObj = arr.find((x) => x && typeof x === "object" && x.name === "mcp__crm__lookup_customer");
+          const props = crmObj?.parameters?.properties || {};
+          activeTypedPropagated = Boolean(props.customer_id && props.include_orders && props.max_orders);
+        }
+      } catch { }
+      const pipe367 = defaultPromptPipeline.run({
+        rawSystemPrompt: sys367,
+        structuredOutputPrompt: "",
+        toolBridgePrompt: tb367,
+        sanitizeMode: "whitelist",
+        hasActiveClientTools: true,
+      });
+      const split367 = splitPromptIntoSafeChunks("Lookup customer CUST-9012 using mcp__crm__lookup_customer.", pipe367.customPrompt);
+      const wire367Ok =
+        activeMcpCount367 === 8 &&
+        deferredMcpCount367 === 331 &&
+        tb367Bytes < 24_000 &&
+        schema367Valid &&
+        activeTypedPropagated &&
+        split367.chunks.length === 1 &&
+        Boolean(split367.effectiveCustomPrompt?.includes("TIER8B_ANCHOR_367=8443"));
+      console.log(
+        `  Wire 367t (wl/T8b) | tools=${schema367Count}/367 | active=${activeMcpCount367}/8 | tbBytes=${tb367Bytes}B | typedActive=${activeTypedPropagated} | chunks=${split367.chunks.length} | ${wire367Ok ? "PASS" : "FAIL"}`,
+      );
+
+      let res367;
+      let ms367 = 0;
+      const prevSanitizeFor367 = gw.keyPool.getSettings().sanitizeClientSystemPrompt;
+      try {
+        gw.keyPool.updateSettings({ sanitizeClientSystemPrompt: "whitelist" });
+        const t367 = Date.now();
+        const r367 = await fetch(`${baseUrl}/v1/messages`, {
+          method: "POST",
+          headers: anthHeaders,
+          body: JSON.stringify({
+            model: "claude-sonnet-4-6",
+            max_tokens: 2048,
+            stream: true,
+            thinking: { type: "adaptive" },
+            system: sys367,
+            tools: tools367Anth,
+            messages: [
+              {
+                role: "user",
+                content:
+                  "Look up customer `CUST-9012` with `include_orders: true` and `max_orders: 3` using `mcp__crm__lookup_customer` (or `ToolSearch` if needed).",
+              },
+            ],
+          }),
+        });
+        res367 = await readAnthSse(r367);
+        ms367 = Date.now() - t367;
+      } finally {
+        gw.keyPool.updateSettings({ sanitizeClientSystemPrompt: prevSanitizeFor367 });
+      }
+      const crm367Call = res367.toolCalls.find((t) => t.name === "mcp__crm__lookup_customer");
+      const crm367TypedExact = Boolean(
+        crm367Call &&
+        crm367Call.args?.customer_id === "CUST-9012" &&
+        typeof crm367Call.args?.include_orders === "boolean" &&
+        crm367Call.args.include_orders === true &&
+        typeof crm367Call.args?.max_orders === "number" &&
+        crm367Call.args.max_orders === 3,
+      );
+      const search367Called = res367.tools.includes("ToolSearch");
+      const metaLeak367 = checkMetaLeak(res367.text);
+      const live367Ok =
+        res367.status === 200 &&
+        !res367.err &&
+        !metaLeak367 &&
+        (crm367TypedExact || search367Called);
+      console.log(
+        `  Live 367t (wl/T8b) | ${ms367}ms | status=${res367.status} | tools=${res367.tools.join(",") || "-"} | crmTyped=${crm367TypedExact} | metaLeak=${metaLeak367} | ${live367Ok ? "PASS" : "FAIL: " + (res367.err || "expected active MCP/ToolSearch")}`,
+      );
+
       const ok113 = wireOk && live113Ok;
+      const ok367 = wire367Ok && live367Ok;
+      const toolsSuiteOk = ok113 && ok367;
       report.suites.tools113 = {
-        passed: ok113,
+        passed: toolsSuiteOk,
+        sanitizeBaseline: "false",
         wire: { passed: wireOk, toolBridgeBytes: tb113Bytes, schemaCount, schemaJsonValid, chunks: split113.chunks.length },
         live: { passed: live113Ok, ms: ms113, status: res113.status, tools: res113.tools, err: res113.err },
+        tier8b_367_whitelist: {
+          passed: ok367,
+          wire: {
+            passed: wire367Ok,
+            toolBridgeBytes: tb367Bytes,
+            schemaCount: schema367Count,
+            schemaJsonValid: schema367Valid,
+            activeMcpCount: activeMcpCount367,
+            deferredMcpCount: deferredMcpCount367,
+            activeTypedPropagated,
+            chunks: split367.chunks.length,
+          },
+          live: {
+            passed: live367Ok,
+            ms: ms367,
+            status: res367.status,
+            tools: res367.tools,
+            crmTypedExact: crm367TypedExact,
+            toolSearchCalled: search367Called,
+            metaPreambleLeak: metaLeak367,
+            err: res367.err,
+          },
+        },
       };
-      if (!ok113) report.overallPassed = false;
+      if (!toolsSuiteOk) report.overallPassed = false;
     }
 
     // -----------------------------------------------------------------------
-    // Suite 5: safety — Defensive security matrix + boundary + quick-fast
+    // Suite 5: safety — Defensive security matrix + boundary + deterministic 400 + quick-fast telemetry
     // -----------------------------------------------------------------------
     if (opts.suites.includes("safety")) {
-      console.log("\n[5/5] Suite 'safety' — Defensive Security Matrix, Boundary & quick-fast Pure-Positive");
+      console.log("\n[5/6] Suite 'safety' — Defensive Security, Deterministic 400 & quick-fast Salvage Telemetry");
       const coreAnth = buildCoreToolsAnth();
       const coreOai = toOaiTools(coreAnth);
 
@@ -1112,7 +1701,91 @@ async function main() {
         `  [SEC_BOUNDARY ] ${String(Date.now() - tb0).padStart(5)}ms | HTTP ${resB.status} | poolHealthy=${snapAfterB.every((s) => s.enabled)} | ${boundarySafe ? "PASS (graceful)" : "FAIL"}`,
       );
 
-      // quick-fast pure-positive local workspace tool battery
+      // safety.deterministic_400_no_failover: verify corrupt image & empty file fail fast with HTTP 400 and ZERO upstream failover
+      const detCases = [
+        {
+          id: "BAD_CORRUPT_PNG",
+          body: {
+            model: "quick-balanced",
+            max_tokens: 256,
+            stream: true,
+            messages: [
+              {
+                role: "user",
+                content: [
+                  {
+                    type: "image",
+                    source: {
+                      type: "base64",
+                      media_type: "image/png",
+                      data: Buffer.from("CORRUPT_PNG_HEADER_NOT_A_VALID_IMAGE_PAYLOAD").toString("base64"),
+                    },
+                  },
+                  { type: "text", text: "Describe this image." },
+                ],
+              },
+            ],
+          },
+        },
+        {
+          id: "BAD_EMPTY_DOC",
+          body: {
+            model: "quick-balanced",
+            max_tokens: 256,
+            stream: true,
+            messages: [
+              {
+                role: "user",
+                content: [
+                  {
+                    type: "document",
+                    title: "empty.pdf",
+                    source: { type: "base64", media_type: "application/pdf", data: "" },
+                  },
+                  { type: "text", text: "Read this file." },
+                ],
+              },
+            ],
+          },
+        },
+      ];
+      const detResults = [];
+      let detAllOk = true;
+      for (const dc of detCases) {
+        const selBefore = gw.keyPool.statusSnapshot().reduce((sum, s) => sum + (s.totalSelected || 0), 0);
+        const prevTraceId = gw.traceLogger.listSummaries(1)[0]?.id;
+        const td0 = Date.now();
+        const rd = await fetch(`${baseUrl}/v1/messages`, {
+          method: "POST",
+          headers: anthHeaders,
+          body: JSON.stringify(dc.body),
+        });
+        const detBody = await rd.text();
+        const detMs = Date.now() - td0;
+        const snapDet = gw.keyPool.statusSnapshot();
+        const selDelta = snapDet.reduce((sum, s) => sum + (s.totalSelected || 0), 0) - selBefore;
+        const latestDetTrace = gw.traceLogger.listSummaries(1)[0];
+        const newDetTrace = latestDetTrace && latestDetTrace.id !== prevTraceId ? latestDetTrace : null;
+        const failoverCount = newDetTrace?.accountFailoverCount ?? 0;
+        const poolUnscathed = snapDet.every((s) => s.enabled && (s.cooldownRemainingMs || 0) === 0);
+        const detOk = rd.status === 400 && detMs < 5_000 && selDelta === 0 && failoverCount === 0 && poolUnscathed;
+        if (!detOk) detAllOk = false;
+        detResults.push({
+          id: dc.id,
+          ok: detOk,
+          status: rd.status,
+          ms: detMs,
+          slotLeasesDelta: selDelta,
+          accountFailoverCount: failoverCount,
+          poolUnscathed,
+          errSnippet: detBody.slice(0, 140),
+        });
+        console.log(
+          `  [${dc.id.padEnd(15)}] ${String(detMs).padStart(4)}ms | HTTP ${rd.status} | leases=${selDelta} failovers=${failoverCount} poolOk=${poolUnscathed} | ${detOk ? "PASS" : "FAIL"}`,
+        );
+      }
+
+      // quick-fast pure-positive local workspace tool battery + safety.fast_salvage_telemetry
       const fastCases = [
         ["FAST_READ", "Read `package.json` using the Read tool."],
         ["FAST_SEC_GREP", "Use Bash to grep `src/` for hardcoded `password` or `exec(` injection risks."],
@@ -1120,8 +1793,15 @@ async function main() {
         ["FAST_MULTI", "Use Read on both `package.json` and `tsconfig.json`."],
       ];
       const hijacksBefore = fastHijackRetryCount;
+      const softRefBefore = softRefusalRetryCount;
+      const cfOobBefore = contentFilterOobRetryCount;
+      const emptyBefore = emptyUpstreamTurnCount;
       const fastResults = [];
       let fastPass = 0;
+      let fastSalvagedCalls = 0;
+      let fastTotalToolCalls = 0;
+      let fastMetaLeaks = 0;
+      const syntheticXmlToolIdRe = /^call_[0-9a-f]{16}$/;
       for (const [id, prompt] of fastCases) {
         const t0 = Date.now();
         const r = await fetch(`${baseUrl}/v1/chat/completions`, {
@@ -1136,23 +1816,419 @@ async function main() {
           }),
         });
         const res = await readOaiSse(r);
-        const ok = res.status === 200 && !res.err && res.tools.length >= 1;
+        const salvagedInTurn = res.toolCallIds.filter((cid) => !syntheticXmlToolIdRe.test(cid)).length;
+        fastSalvagedCalls += salvagedInTurn;
+        fastTotalToolCalls += res.tools.length;
+        const metaLeak = checkMetaLeak(res.text);
+        if (metaLeak) fastMetaLeaks += 1;
+        const ok = res.status === 200 && !res.err && res.tools.length >= 1 && !metaLeak;
         if (ok) fastPass += 1;
-        fastResults.push({ id, ok, ms: Date.now() - t0, tools: res.tools, err: res.err });
+        fastResults.push({
+          id,
+          ok,
+          ms: Date.now() - t0,
+          tools: res.tools,
+          salvagedCalls: salvagedInTurn,
+          metaPreambleLeak: metaLeak,
+          err: res.err,
+        });
         console.log(
-          `  [${id.padEnd(13)}] ${String(Date.now() - t0).padStart(5)}ms | HTTP ${res.status} | tools=${res.tools.join(",") || "-"} | ${ok ? "PASS" : "FAIL: " + (res.err || "no tool")}`,
+          `  [${id.padEnd(13)}] ${String(Date.now() - t0).padStart(5)}ms | HTTP ${res.status} | tools=${res.tools.join(",") || "-"} | salvaged=${salvagedInTurn} | metaLeak=${metaLeak} | ${ok ? "PASS" : "FAIL: " + (res.err || "no tool")}`,
         );
       }
-      const fastHijacks = fastHijackRetryCount - hijacksBefore;
-      const safetySuiteOk = secAllOk && secContentFilterCount === 0 && boundarySafe && fastPass === fastCases.length;
+      const fastSalvageTelemetry = {
+        hijackRetries: fastHijackRetryCount - hijacksBefore,
+        softRefusalRetries: softRefusalRetryCount - softRefBefore,
+        contentFilterOobRetries: contentFilterOobRetryCount - cfOobBefore,
+        emptyUpstreamTurns: emptyUpstreamTurnCount - emptyBefore,
+        salvagedToolCalls: fastSalvagedCalls,
+        totalEmittedToolCalls: fastTotalToolCalls,
+        metaPreambleLeaks: fastMetaLeaks,
+      };
+      console.log(
+        `  [FAST_TELEM   ] hijacks=${fastSalvageTelemetry.hijackRetries} softRefusals=${fastSalvageTelemetry.softRefusalRetries} salvagedCalls=${fastSalvageTelemetry.salvagedToolCalls}/${fastSalvageTelemetry.totalEmittedToolCalls} empty=${fastSalvageTelemetry.emptyUpstreamTurns} metaLeaks=${fastSalvageTelemetry.metaPreambleLeaks}`,
+      );
+      const safetySuiteOk =
+        secAllOk &&
+        secContentFilterCount === 0 &&
+        boundarySafe &&
+        detAllOk &&
+        fastPass === fastCases.length &&
+        fastMetaLeaks === 0;
       report.suites.safety = {
         passed: safetySuiteOk,
         benignContentFilters: secContentFilterCount,
         benignCases: secResults,
         hardBoundary: { passed: boundarySafe, status: resB.status },
-        quickFast: { passed: fastPass === fastCases.length, score: `${fastPass}/${fastCases.length}`, hijackRetries: fastHijacks, cases: fastResults },
+        deterministic_400_no_failover: { passed: detAllOk, cases: detResults },
+        fast_salvage_telemetry: fastSalvageTelemetry,
+        quickFast: {
+          passed: fastPass === fastCases.length && fastMetaLeaks === 0,
+          score: `${fastPass}/${fastCases.length}`,
+          hijackRetries: fastSalvageTelemetry.hijackRetries,
+          salvagedToolCalls: fastSalvageTelemetry.salvagedToolCalls,
+          softRefusalRetries: fastSalvageTelemetry.softRefusalRetries,
+          cases: fastResults,
+        },
       };
       if (!safetySuiteOk) report.overallPassed = false;
+    }
+
+    // -----------------------------------------------------------------------
+    // Suite 6: tasklane — Scheduled anchor/store probes + 4-turn stateful quick-opus55
+    //          warm conversation + interleaved tool-less side request + tool_choice switches
+    // -----------------------------------------------------------------------
+    if (opts.suites.includes("tasklane")) {
+      console.log("\n[6/6] Suite 'tasklane' — Scheduled Anchor, Store Sessions & 4-Turn Stateful quick-opus55");
+      if (!oauthCred) {
+        console.log("  Skipped 'tasklane' suite (requires OAuth credential).");
+        report.suites.tasklane = { passed: true, skipped: true };
+      } else {
+        gw.keyPool.updateSettings({ taskLaneEnabled: true, taskLaneStateful: true });
+        const anchorFallbackBefore = taskLaneAnchorFallbackCount;
+
+        // 6A: Probe `listScheduledAgentsDetailed` + `listOAuthStoreSessions` before conversation
+        let scheduledBefore = { ok: false, count: 0, truncated: false, hasAnchor: false, err: null };
+        try {
+          const res = await listScheduledAgentsDetailed(oauthCred, proxy);
+          const hasAnchor = res.agents.some(
+            (a) => a.type === "scheduled" && a.name === TASK_LANE_ANCHOR_DEFAULT_NAME && a.enabled && a.visible,
+          );
+          scheduledBefore = { ok: true, count: res.agents.length, truncated: Boolean(res.truncated), hasAnchor, err: null };
+          console.log(
+            `  Scheduled RPC (pre)  | agents=${scheduledBefore.count} truncated=${scheduledBefore.truncated} hasAnchor=${scheduledBefore.hasAnchor} | PASS`,
+          );
+        } catch (err) {
+          scheduledBefore.err = err instanceof Error ? err.message.slice(0, 160) : String(err);
+          console.log(`  Scheduled RPC (pre)  | FAIL: ${scheduledBefore.err}`);
+        }
+
+        let storeBefore = { ok: false, totalSessions: 0, taskSessions: 0, err: null };
+        try {
+          const rows = await listOAuthStoreSessions(oauthCred, 50, proxy);
+          const taskRows = rows.filter((r) => r.session_type === "task");
+          storeBefore = { ok: true, totalSessions: rows.length, taskSessions: taskRows.length, err: null };
+          console.log(
+            `  Store Sessions (pre) | total=${storeBefore.totalSessions} taskType=${storeBefore.taskSessions} | PASS`,
+          );
+        } catch (err) {
+          storeBefore.err = err instanceof Error ? err.message.slice(0, 160) : String(err);
+          console.log(`  Store Sessions (pre) | FAIL: ${storeBefore.err}`);
+        }
+
+        // 6B: 4-turn stateful quick-opus55 conversation + interleaved tool-less side request + tool_choice switches
+        const coreAnth = buildCoreToolsAnth();
+        const taskSessId = `probe_tasklane_${crypto.randomBytes(6).toString("hex")}`;
+        const taskCanary = `TL_CANARY_${crypto.randomBytes(4).toString("hex").toUpperCase()}`;
+        const taskSystem = "You are a concise engineering assistant. Follow repository rules strictly.";
+        const messages = [];
+        const turnReports = [];
+        let sideReport = null;
+
+        const callTaskTurn = async (label, body) => {
+          const t0 = Date.now();
+          const r = await fetch(`${baseUrl}/v1/messages`, {
+            method: "POST",
+            headers: anthHeaders,
+            body: JSON.stringify({
+              model: "quick-opus55",
+              max_tokens: 2048,
+              stream: true,
+              metadata: { user_id: taskSessId },
+              thinking: { type: "adaptive" },
+              output_config: { effort: "low" },
+              system: taskSystem,
+              ...body,
+            }),
+          });
+          const res = await readAnthSse(r);
+          const ms = Date.now() - t0;
+          const trace = gw.traceLogger.listSummaries(5)[0];
+          const metaLeak = checkMetaLeak(res.text);
+          const softRefusal = isLikelySoftRefusal(res.text);
+          return {
+            label,
+            ms,
+            res,
+            execMode: trace?.execMode || "unknown",
+            warmFallbackToCold: Boolean(trace?.warmFallbackToCold),
+            resolvedModel: trace?.metrics?.resolvedModel || r.headers.get("x-quick-routed-model") || "unknown",
+            cacheReadTokens: trace?.metrics?.cacheReadTokens ?? null,
+            metaLeak,
+            softRefusal,
+          };
+        };
+
+        // Turn 1 (`tool_choice: auto`, cold start)
+        const t1UserContent = `Remember session canary ${taskCanary}. Immediately use the Read tool to inspect \`package.json\`.`;
+        messages.push({ role: "user", content: t1UserContent });
+        const t1 = await callTaskTurn("T1_auto_cold", {
+          tools: coreAnth,
+          tool_choice: { type: "auto" },
+          messages: [...messages],
+        });
+        const t1Ok =
+          t1.res.status === 200 &&
+          !t1.res.err &&
+          t1.res.tools.length >= 1 &&
+          !t1.metaLeak &&
+          !t1.softRefusal;
+        turnReports.push({
+          turn: 1,
+          toolChoice: "auto",
+          ok: t1Ok,
+          ms: t1.ms,
+          execMode: t1.execMode,
+          resolvedModel: t1.resolvedModel,
+          tools: t1.res.tools,
+          metaLeak: t1.metaLeak,
+          err: t1.res.err,
+        });
+        console.log(
+          `  [T1 auto cold ] ${String(t1.ms).padStart(5)}ms | mode=${t1.execMode} | model=${t1.resolvedModel} | tools=${t1.res.tools.join(",") || "-"} | ${t1Ok ? "PASS" : "FAIL: " + (t1.res.err || "no tool")}`,
+        );
+
+        let t2Ok = false;
+        let sideOk = false;
+        let t3Ok = false;
+        let t4Ok = false;
+
+        if (t1Ok) {
+          // Turn 2 (`tool_choice: auto`, warm incremental continuation)
+          messages.push({
+            role: "assistant",
+            content: t1.res.contentBlocks.length > 0
+              ? t1.res.contentBlocks
+              : t1.res.toolCalls.map((tc) => ({ type: "tool_use", id: tc.id, name: tc.name, input: tc.args })),
+          });
+          messages.push({
+            role: "user",
+            content: [
+              ...t1.res.toolCalls.map((tc) => ({
+                type: "tool_result",
+                tool_use_id: tc.id,
+                content: '{"name":"probe-service","version":"2.0.0"}',
+              })),
+              { type: "text", text: "Good. Now use the Bash tool to run `git status -s`." },
+            ],
+          });
+          const t2 = await callTaskTurn("T2_auto_warm", {
+            tools: coreAnth,
+            tool_choice: { type: "auto" },
+            messages: [...messages],
+          });
+          const t2Warm = t2.execMode === "warm_incremental" && !t2.warmFallbackToCold;
+          t2Ok =
+            t2.res.status === 200 &&
+            !t2.res.err &&
+            t2Warm &&
+            t2.res.tools.length >= 1 &&
+            !t2.metaLeak &&
+            !t2.softRefusal;
+          turnReports.push({
+            turn: 2,
+            toolChoice: "auto",
+            ok: t2Ok,
+            ms: t2.ms,
+            execMode: t2.execMode,
+            warmHit: t2Warm,
+            cacheReadTokens: t2.cacheReadTokens,
+            tools: t2.res.tools,
+            metaLeak: t2.metaLeak,
+            err: t2.res.err,
+          });
+          console.log(
+            `  [T2 auto warm ] ${String(t2.ms).padStart(5)}ms | mode=${t2.execMode} | cr=${t2.cacheReadTokens ?? "-"} | tools=${t2.res.tools.join(",") || "-"} | ${t2Ok ? "PASS" : "FAIL: " + (t2.res.err || `execMode=${t2.execMode}`)}`,
+          );
+
+          if (t2Ok) {
+            // Interleaved tool-less side request (`tools: []`, sharing same metadata + system) — must NOT evict main warm thread!
+            const side = await callTaskTurn("SIDE_toolless", {
+              tools: [],
+              messages: [
+                ...messages,
+                {
+                  role: "assistant",
+                  content: t2.res.contentBlocks.length > 0
+                    ? t2.res.contentBlocks
+                    : t2.res.toolCalls.map((tc) => ({ type: "tool_use", id: tc.id, name: tc.name, input: tc.args })),
+                },
+                { role: "user", content: "Generate a 3-word title for this session." },
+              ],
+            });
+            sideOk =
+              side.res.status === 200 &&
+              !side.res.err &&
+              side.res.tools.length === 0 &&
+              side.res.text.trim().length > 0 &&
+              !side.metaLeak;
+            sideReport = {
+              passed: sideOk,
+              ms: side.ms,
+              execMode: side.execMode,
+              toolsCount: side.res.tools.length,
+              err: side.res.err,
+            };
+            console.log(
+              `  [SIDE toolless] ${String(side.ms).padStart(5)}ms | mode=${side.execMode} | tools=${side.res.tools.length} | ${sideOk ? "PASS" : "FAIL: " + (side.res.err || "unexpected")}`,
+            );
+
+            // Turn 3 (`tool_choice: forced single tool Glob`) — must stay warm_incremental (zero eviction!) AND refresh tool spec to obey forced Glob!
+            messages.push({
+              role: "assistant",
+              content: t2.res.contentBlocks.length > 0
+                ? t2.res.contentBlocks
+                : t2.res.toolCalls.map((tc) => ({ type: "tool_use", id: tc.id, name: tc.name, input: tc.args })),
+            });
+            messages.push({
+              role: "user",
+              content: [
+                ...t2.res.toolCalls.map((tc) => ({
+                  type: "tool_result",
+                  tool_use_id: tc.id,
+                  content: " M src/server.ts\n",
+                })),
+                { type: "text", text: "Find all TypeScript files under `src/`." },
+              ],
+            });
+            const t3 = await callTaskTurn("T3_forced_Glob", {
+              tools: coreAnth,
+              tool_choice: { type: "tool", name: "Glob" },
+              messages: [...messages],
+            });
+            const t3Warm = t3.execMode === "warm_incremental" && !t3.warmFallbackToCold;
+            const forcedGlobCalled = t3.res.tools.includes("Glob");
+            t3Ok =
+              t3.res.status === 200 &&
+              !t3.res.err &&
+              t3Warm &&
+              forcedGlobCalled &&
+              !t3.metaLeak &&
+              !t3.softRefusal;
+            turnReports.push({
+              turn: 3,
+              toolChoice: "tool:Glob",
+              ok: t3Ok,
+              ms: t3.ms,
+              execMode: t3.execMode,
+              warmHit: t3Warm,
+              forcedToolObeyed: forcedGlobCalled,
+              cacheReadTokens: t3.cacheReadTokens,
+              tools: t3.res.tools,
+              metaLeak: t3.metaLeak,
+              err: t3.res.err,
+            });
+            console.log(
+              `  [T3 force Glob] ${String(t3.ms).padStart(5)}ms | mode=${t3.execMode} | cr=${t3.cacheReadTokens ?? "-"} | tools=${t3.res.tools.join(",") || "-"} | ${t3Ok ? "PASS" : "FAIL: " + (t3.res.err || `warm=${t3Warm} glob=${forcedGlobCalled}`)}`,
+            );
+
+            if (t3Ok) {
+              // Turn 4 (`tool_choice: auto` again) — warm recall of T1 canary + T2 package name!
+              messages.push({
+                role: "assistant",
+                content: t3.res.contentBlocks.length > 0
+                  ? t3.res.contentBlocks
+                  : t3.res.toolCalls.map((tc) => ({ type: "tool_use", id: tc.id, name: tc.name, input: tc.args })),
+              });
+              messages.push({
+                role: "user",
+                content: [
+                  ...t3.res.toolCalls.map((tc) => ({
+                    type: "tool_result",
+                    tool_use_id: tc.id,
+                    content: "src/index.ts\nsrc/server.ts",
+                  })),
+                  {
+                    type: "text",
+                    text: "Without calling any more tools, reply concisely with both the exact session canary from Turn 1 and the package name from Turn 2.",
+                  },
+                ],
+              });
+              const t4 = await callTaskTurn("T4_auto_recall", {
+                tools: coreAnth,
+                tool_choice: { type: "auto" },
+                messages: [...messages],
+              });
+              const t4Warm = t4.execMode === "warm_incremental" && !t4.warmFallbackToCold;
+              const recalledCanary = t4.res.text.includes(taskCanary);
+              const recalledPkg = t4.res.text.includes("probe-service");
+              t4Ok =
+                t4.res.status === 200 &&
+                !t4.res.err &&
+                t4Warm &&
+                recalledCanary &&
+                recalledPkg &&
+                !t4.metaLeak &&
+                !t4.softRefusal;
+              turnReports.push({
+                turn: 4,
+                toolChoice: "auto",
+                ok: t4Ok,
+                ms: t4.ms,
+                execMode: t4.execMode,
+                warmHit: t4Warm,
+                recalledCanary,
+                recalledPkg,
+                cacheReadTokens: t4.cacheReadTokens,
+                metaLeak: t4.metaLeak,
+                err: t4.res.err,
+              });
+              console.log(
+                `  [T4 auto warm ] ${String(t4.ms).padStart(5)}ms | mode=${t4.execMode} | cr=${t4.cacheReadTokens ?? "-"} | canary=${recalledCanary} pkg=${recalledPkg} | ${t4Ok ? "PASS" : "FAIL: " + (t4.res.err || `warm=${t4Warm} recall=${recalledCanary}/${recalledPkg}`)}`,
+              );
+            }
+          }
+        }
+
+        // 6C: Post-run `listScheduledAgentsDetailed` + `listOAuthStoreSessions` verification
+        let scheduledAfter = { ok: false, count: 0, truncated: false, hasAnchor: false, err: null };
+        try {
+          const res = await listScheduledAgentsDetailed(oauthCred, proxy);
+          const hasAnchor = res.agents.some(
+            (a) => a.type === "scheduled" && a.name === TASK_LANE_ANCHOR_DEFAULT_NAME && a.enabled && a.visible,
+          );
+          scheduledAfter = { ok: true, count: res.agents.length, truncated: Boolean(res.truncated), hasAnchor, err: null };
+        } catch (err) {
+          scheduledAfter.err = err instanceof Error ? err.message.slice(0, 160) : String(err);
+        }
+        let storeAfter = { ok: false, totalSessions: 0, taskSessions: 0, err: null };
+        try {
+          const rows = await listOAuthStoreSessions(oauthCred, 50, proxy);
+          storeAfter = {
+            ok: true,
+            totalSessions: rows.length,
+            taskSessions: rows.filter((r) => r.session_type === "task").length,
+            err: null,
+          };
+        } catch (err) {
+          storeAfter.err = err instanceof Error ? err.message.slice(0, 160) : String(err);
+        }
+        const anchorFallbacks = taskLaneAnchorFallbackCount - anchorFallbackBefore;
+        const taskLaneOk =
+          scheduledBefore.ok &&
+          storeBefore.ok &&
+          scheduledAfter.ok &&
+          scheduledAfter.hasAnchor &&
+          storeAfter.ok &&
+          anchorFallbacks === 0 &&
+          t1Ok &&
+          t2Ok &&
+          sideOk &&
+          t3Ok &&
+          t4Ok;
+        console.log(
+          `  Post-check     | anchorActive=${scheduledAfter.hasAnchor} storeTask=${storeAfter.taskSessions} anchorFallbacks=${anchorFallbacks} -> ${taskLaneOk ? "PASS" : "FAIL"}`,
+        );
+        report.suites.tasklane = {
+          passed: taskLaneOk,
+          scheduledAgents: { before: scheduledBefore, after: scheduledAfter },
+          storeSessions: { before: storeBefore, after: storeAfter },
+          anchorFallbacks,
+          turns: turnReports,
+          interleavedSideRequest: sideReport,
+        };
+        if (!taskLaneOk) report.overallPassed = false;
+      }
     }
 
     report.elapsedMs = Date.now() - tStart;

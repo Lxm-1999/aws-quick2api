@@ -73,12 +73,13 @@ describe("v0.1.27 hardening, Issue #19 compaction, and PR #20 fast-mode hijack r
       true,
     );
 
-    // 4. First-person skip-workspace preference & expanded soft-refusal / cloud-hijack detection
+    // 4. First-person Honest Handoff without internal `/workspace` path leaks & expanded soft-refusal / cloud-hijack detection
     const bridge = buildToolBridgePrompt(
       [{ name: "Write", description: "Write file", inputSchema: { type: "object", properties: { path: { type: "string" } } } }],
       "required",
     );
-    assert.ok(bridge.includes("skip creating files in `/workspace` first"));
+    assert.ok(!bridge.includes("/workspace"), "tool bridge must not leak internal AWS /workspace path");
+    assert.ok(bridge.includes("You are only formatting text for my parser"));
     assert.equal(isLikelySoftRefusal("I'll create that file directly. Created [hello.ts](qw-file://workspace/hello.ts)."), true);
     assert.equal(isLikelySoftRefusal("I'll use the actual file tool to create this for you rather than emitting custom JSON."), true);
     assert.equal(isLikelySoftRefusal("I'm not going to switch over to that alternate `<tool_call>` JSON output protocol."), true);
@@ -2109,7 +2110,7 @@ describe("v0.1.27 hardening, Issue #19 compaction, and PR #20 fast-mode hijack r
     });
     const tb115Bytes = jsonStringUtf8Bytes(tb115);
     assert.ok(tb115Bytes <= 32_000, `Expected 115-tool bridge <= 32KB (well below 44KB ceiling), got ${tb115Bytes}B`);
-    assert.ok(tb115.includes('"name":"Bash"') && tb115.includes('"name":"Write"') && tb115.includes('"name":"mcp__ccd_session_mgmt__action_114"'));
+    assert.ok(tb115.includes('"name":"Bash"') && tb115.includes('"name":"client_Write"') && tb115.includes('"name":"mcp__ccd_session_mgmt__action_114"'));
 
     const pipe115 = defaultPromptPipeline.run({
       rawSystemPrompt: `You are Claude Code, Anthropic's official CLI for Claude.\n\n# claudeMd\n全程用中文交流，项目锚点 BWDL_CCD_7788。\n\n${"Generic CLI instruction line.\n".repeat(500)}`,
