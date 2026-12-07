@@ -1130,9 +1130,27 @@ export const openAiChatAdapter: ProtocolAdapter = {
   formatSseErrorFrame: (err) => `data: ${JSON.stringify(formatOpenAiError(err))}\n\ndata: [DONE]\n\n`
 };
 
+function extractV4aSingleFileDiff(rawDiff: string, headerMatch: RegExpExecArray): string {
+  const afterHeader = rawDiff
+    .slice((headerMatch.index ?? 0) + headerMatch[0].length)
+    .replace(/^\r?\n/, "");
+  const termMatch = /^\*{3}\s+(?:End Patch|End of File|(?:Add|Update|Delete)\s+File:)/im.exec(afterHeader);
+  const body = termMatch ? afterHeader.slice(0, termMatch.index) : afterHeader;
+  return body.replace(/\r?\n$/, "");
+}
+
 function buildApplyPatchOperation(argsObject: Record<string, unknown>, argumentsJson: string): Record<string, unknown> {
   if (isRecord(argsObject.operation)) return argsObject.operation;
-  if (typeof argsObject.type === "string" && typeof argsObject.path === "string") return argsObject;
+  const V4A_HEADER_RE = /^\*{3}\s+(Add|Update|Delete)\s+File:\s*(.+?)\s*$/im;
+  if (typeof argsObject.type === "string" && typeof argsObject.path === "string") {
+    if (typeof argsObject.diff === "string") {
+      const wrappedHeader = V4A_HEADER_RE.exec(argsObject.diff);
+      if (wrappedHeader) {
+        return { ...argsObject, diff: extractV4aSingleFileDiff(argsObject.diff, wrappedHeader) };
+      }
+    }
+    return argsObject;
+  }
   const rawDiff =
     typeof argsObject.diff === "string"
       ? argsObject.diff
@@ -1146,15 +1164,19 @@ function buildApplyPatchOperation(argsObject: Record<string, unknown>, arguments
       ? argsObject.type
       : "update_file";
   let path = typeof argsObject.path === "string" ? argsObject.path.trim() : "";
-  if (!path && typeof rawDiff === "string") {
-    const v4aMatch = /^\*{3}\s+(Add|Update|Delete)\s+File:\s*(.+?)\s*$/im.exec(rawDiff);
+  let diffBody = typeof rawDiff === "string" ? rawDiff : "";
+  if (typeof rawDiff === "string") {
+    const v4aMatch = V4A_HEADER_RE.exec(rawDiff);
     if (v4aMatch) {
-      const verb = v4aMatch[1].toLowerCase();
-      opType = verb === "add" ? "create_file" : verb === "delete" ? "delete_file" : "update_file";
-      path = v4aMatch[2].trim();
+      if (!path) {
+        const verb = v4aMatch[1].toLowerCase();
+        opType = verb === "add" ? "create_file" : verb === "delete" ? "delete_file" : "update_file";
+        path = v4aMatch[2].trim();
+      }
+      diffBody = extractV4aSingleFileDiff(rawDiff, v4aMatch);
     }
   }
-  return opType === "delete_file" ? { type: opType, path } : { type: opType, path, diff: rawDiff };
+  return opType === "delete_file" ? { type: opType, path } : { type: opType, path, diff: diffBody };
 }
 
 export const openAiResponsesAdapter: ProtocolAdapter = {
@@ -1584,7 +1606,21 @@ export const openAiResponsesAdapter: ProtocolAdapter = {
         ? streamErr
         : new GatewayError(streamErr instanceof Error ? streamErr.message : String(streamErr), 502, "upstream_error");
       yield* closeOpen();
-      yield* closeOpenTool();
+      if (openTool) {
+        // Never emit `function_call_arguments.done` or `output_item.done (status: "completed")`
+        // for a truncated/failed tool call; mark it incomplete so clients never execute partial args.
+        const cur = openTool;
+        openTool = null;
+        output[cur.outputIndex] = {
+          id: cur.id,
+          type: "function_call",
+          call_id: cur.callId,
+          name: cur.wireName,
+          ...cur.nsField,
+          status: "incomplete",
+          arguments: cur.args,
+        };
+      }
       yield sse("response.failed", {
         response: baseResponse("failed", output, {
           error: { code: gwErr.code, message: gwErr.message },

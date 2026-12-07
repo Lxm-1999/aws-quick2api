@@ -5696,8 +5696,10 @@ describe("v0.1.30 Red-Team P0/P1 comprehensive hardening regressions", () => {
     const apJson = (await openAiResponsesAdapter.collectJson(apEvents(), apTurn)) as { output: Array<{ type: string; operation?: Record<string, unknown> }> };
     assert.equal(apJson.output[0]?.operation?.type, "create_file");
     assert.equal(apJson.output[0]?.operation?.path, "src/new-util.ts");
+    assert.equal(apJson.output[0]?.operation?.diff, "+export const ok = true;", "create_file diff must strip V4A Begin/Add/End Patch envelope");
     assert.equal(apJson.output[1]?.operation?.type, "update_file");
     assert.equal(apJson.output[1]?.operation?.path, "src/app.ts");
+    assert.equal(apJson.output[1]?.operation?.diff, "@@\n-a\n+b", "update_file diff must strip V4A Begin/Update/End Patch envelope");
     assert.equal(apJson.output[2]?.operation?.type, "delete_file");
     assert.equal(apJson.output[2]?.operation?.path, "src/old.ts");
     assert.equal("diff" in (apJson.output[2]?.operation ?? {}), false, "delete_file operation must not emit dummy diff");
@@ -5705,6 +5707,8 @@ describe("v0.1.30 Red-Team P0/P1 comprehensive hardening regressions", () => {
     let apSse = "";
     for await (const chunk of openAiResponsesAdapter.streamSse(apEvents(), apTurn)) apSse += chunk;
     assert.ok(apSse.includes('"type":"create_file","path":"src/new-util.ts"'), "SSE apply_patch_call must parse Add File path");
+    assert.ok(apSse.includes('"diff":"+export const ok = true;"'), "SSE apply_patch_call diff.done must emit envelope-free diff body");
+    assert.ok(!apSse.includes("*** Begin Patch") && !apSse.includes("*** End Patch"), "SSE apply_patch_call must not leak V4A outer envelope");
     assert.ok(apSse.includes('"type":"delete_file","path":"src/old.ts"'), "SSE apply_patch_call must parse Delete File path");
 
     // 5. Salvage cloud-sandbox blacklist blocks snake_case cloud tools while allowing client Bash/Write
@@ -5731,7 +5735,7 @@ describe("v0.1.30 Red-Team P0/P1 comprehensive hardening regressions", () => {
     const wss = new WebSocketServer({ port: 0, host: "127.0.0.1" });
     await new Promise<void>((r) => wss.once("listening", () => r()));
     const wsPort = (wss.address() as { port: number }).port;
-    let scenario: "truncated_write" | "hard_guardrail" = "truncated_write";
+    let scenario: "truncated_write" | "truncated_write_zero_args" | "hard_guardrail" = "truncated_write";
     let userMsgCount = 0;
     const sendCloud = (ws: InstanceType<typeof WebSocket>, frame: Record<string, unknown>) => {
       const b64 = Buffer.from(JSON.stringify(frame), "utf8").toString("base64");
@@ -5767,6 +5771,13 @@ describe("v0.1.30 Red-Team P0/P1 comprehensive hardening regressions", () => {
             payload: { delta: '<tool_call>{"name":"client_Write","arguments":{"file_path":"prod.ts","content":"const unfinished =' },
           });
           sendCloud(ws, { type: "message_complete", thread_id: tid, payload: {} });
+        } else if (scenario === "truncated_write_zero_args") {
+          sendCloud(ws, {
+            type: "text_delta",
+            thread_id: tid,
+            payload: { delta: '<tool_call>{"name":"client_Write","arguments":{' },
+          });
+          sendCloud(ws, { type: "turn_aborted", thread_id: tid, payload: {} });
         } else {
           sendCloud(ws, {
             type: "guardrail_blocked",
@@ -5819,6 +5830,31 @@ describe("v0.1.30 Red-Team P0/P1 comprehensive hardening regressions", () => {
         }),
       });
       assert.equal(rTrunc.status, 502, "mid-string truncated Write must fail with 502 to protect client files");
+
+      // (a.2) Streaming POST /v1/responses truncated tool call MUST NOT emit function_call_arguments.done or output_item.done(completed)
+      for (const truncCase of ["truncated_write", "truncated_write_zero_args"] as const) {
+        scenario = truncCase;
+        const rRespTrunc = await fetch(`http://127.0.0.1:${httpPort}/v1/responses`, {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            Authorization: "Bearer sk-aq-sealmaster0123456789abcdef012",
+          },
+          body: JSON.stringify({
+            model: "quick-balanced",
+            stream: true,
+            tools: [{ type: "function", name: "Write", parameters: { type: "object", properties: { file_path: { type: "string" }, content: { type: "string" } } } }],
+            input: "Write prod.ts",
+          }),
+        });
+        const sseTruncBody = await rRespTrunc.text();
+        assert.ok(sseTruncBody.includes("event: response.failed"), `${truncCase}: streaming /v1/responses must emit response.failed`);
+        assert.ok(sseTruncBody.includes('"code":"upstream_truncated_tool_call"'), `${truncCase}: response.failed must surface upstream_truncated_tool_call`);
+        assert.ok(!sseTruncBody.includes("event: response.function_call_arguments.done"), `${truncCase}: truncated stream must NEVER emit function_call_arguments.done`);
+        assert.ok(!sseTruncBody.includes("event: response.output_item.done"), `${truncCase}: truncated stream must NEVER emit output_item.done`);
+        assert.ok(!sseTruncBody.includes('"status":"completed"'), `${truncCase}: truncated tool call must NEVER be marked status:completed`);
+        assert.ok(sseTruncBody.includes('"status":"incomplete"'), `${truncCase}: aborted openTool must be recorded as status:incomplete in response.failed`);
+      }
 
       // (b) Hard BUILT_IN guardrail on >20KB prompt must NOT retry via OOB archive AND must preserve usedDefaultSystemAgent on trace
       scenario = "hard_guardrail";
