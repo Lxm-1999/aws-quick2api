@@ -201,6 +201,7 @@ docker compose pull && docker compose up -d
 | `UPDATE_CHECK_REPO` | `kuk-888/aws-quick2api` | 管理台新版本提示仓库（设为 `off` 关闭） |
 | `DISABLE_SELF_UPDATE` | `false` | 设为 `true` 可彻底禁用 Web 管理台一键热更新与回滚接口 |
 | `TASK_LANE_ENABLED` / `TASK_LANE_STATEFUL` / `TASK_LANE_AUTO_CLEANUP` | `false` / `true` / `true` | 实验性 Opus 5.5 任务流通道（`quick-opus55`，支持管理台实时热切换；默认关闭，关闭时目录隐藏且拦截调用）。开启后按账号维护 1 个命名锚点任务（`TASK_LANE_ANCHOR_NAME`，默认 `q2a-opus-anchor`），热会话默认闲置 30 分钟（`TASK_LANE_IDLE_TTL_MS=1800000`）自动软删并硬清；**注意：开启自动清理会调用账号级清理接口并同步清空该账号在官方端的云端回收站**，具体底层模型与可用性由 AWS Quick 上游策略决定 |
+| `GATEWAY_POWERSHELL_ENABLED` / `GATEWAY_POWERSHELL_TIMEOUT_MS` | `true` / `120000` | 网关内置 `run_powershell` 工具，仅在 Windows 网关主机上生效：由网关在本机执行模型发出的 PowerShell 命令并把真实输出回灌给模型（输出做密钥脱敏，单条输出上限 16000 字符）。**注意：该工具不拦截任何命令，持有网关令牌的客户端即可在网关主机上执行任意命令**，不希望开放时设为 `false`。超时为单条命令的执行时限（毫秒，默认 `120000`，下限 `1000`），超时会结束整个进程树 |
 
 ---
 
