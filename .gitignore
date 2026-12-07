@@ -35,3 +35,8 @@ data/
 .DS_Store
 Thumbs.db
 *-star
+
+# Local redeploy leftovers
+dist-old-*/
+tmp-*.sh
+tmp-*.txt
