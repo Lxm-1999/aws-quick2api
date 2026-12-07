@@ -306,7 +306,26 @@ export function wrapWithGatewayToolLoop<TTurn extends { tools?: readonly { name?
       // loop is the only thing that would keep going, so it must respect the request's abort signal.
       if (currentTurn.signal?.aborted) return;
       const roundEvents: GatewayStreamEvent[] = [];
-      for await (const ev of options.createEvents(currentTurn)) roundEvents.push(ev);
+      try {
+        for await (const ev of options.createEvents(currentTurn)) roundEvents.push(ev);
+      } catch (err) {
+        // The round failed after emitting events (e.g. a truncated tool call). Buffering must not hide
+        // them: with nothing delivered the protocol adapter sees a bare error and answers a plain HTTP
+        // 502 instead of its in-stream failure frame. Replay what the client may see (never the
+        // gateway's own calls), then rethrow.
+        const ownIds = new Set<string>(
+          roundEvents.flatMap((ev) => (ev.type === "tool_call_start" && isGatewayTool(ev.name) ? [ev.id] : [])),
+        );
+        for (const ev of roundEvents) {
+          if (isToolCallEvent(ev)) {
+            const clientPart = clientToolEvent(ev, isGatewayTool, ownIds);
+            if (clientPart) yield clientPart;
+            continue;
+          }
+          yield ev;
+        }
+        throw err;
+      }
 
       const calls = collectToolCallsFromEvents(roundEvents);
       if (calls.length === 0) {
