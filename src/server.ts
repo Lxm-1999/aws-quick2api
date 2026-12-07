@@ -683,6 +683,7 @@ export function createGatewayServer(options: GatewayServerOptions): GatewayServe
     let routedModel: string | undefined;
     let ttftMs: number | undefined;
     let status = 200;
+    let errorMessage: string | undefined;
     let completed = false;
     let logged = false;
     const finish = () => {
@@ -723,6 +724,7 @@ export function createGatewayServer(options: GatewayServerOptions): GatewayServe
         ...(trace && trace.transcriptTotalChars > 0 ? { transcriptTotalChars: trace.transcriptTotalChars } : {}),
         ok: status < 400,
         status,
+        ...(errorMessage ? { errorMessage } : {}),
         durationMs: Date.now() - info.meta.startedAt,
         ...(ttftMs !== undefined ? { ttftMs } : {}),
         protocol: info.protocol,
@@ -760,11 +762,14 @@ export function createGatewayServer(options: GatewayServerOptions): GatewayServe
       completed = true;
     } catch (err) {
       completed = true;
-      status = mapSdkError(err).status;
+      const gwErr = mapSdkError(err);
+      status = gwErr.status;
+      errorMessage = redactSecrets(String(gwErr.message || "")).slice(0, 300) || undefined;
       throw err;
     } finally {
       if (!completed && status === 200) {
         status = 499;
+        errorMessage = "Client disconnected before stream completed";
       }
       // Also covers a client that disconnects mid-stream (generator return()).
       finish();

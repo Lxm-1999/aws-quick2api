@@ -39,6 +39,8 @@ export interface LedgerRecord {
   accountFailoverCount?: number;
   ok: boolean;
   status: number;
+  /** Redacted, length-capped failure reason for non-2xx requests (never prompt or output text). */
+  errorMessage?: string;
   durationMs: number;
   ttftMs?: number;
   execMode?: string;

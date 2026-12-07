@@ -688,7 +688,7 @@ export const DASHBOARD_CLIENT_CORE_SCRIPT = `    function applyTheme(t) {
         : row.isError
           ? (Number(row.httpStatus) === 499
             ? '<span class="status-line" style="color:var(--fg-muted);" title="' + esc(tr("客户端主动断开连接（如测活探针首包断连或取消生成），非网关故障", "Client closed connection early (e.g. health probe or user cancelled), not a gateway error")) + '"><span class="dot dot-off"></span>499</span>'
-            : '<span class="status-line" style="color:var(--err);"><span class="dot dot-err"></span>' + esc(String(row.httpStatus || "ERR")) + '</span>')
+            : '<span class="status-line" style="color:var(--err);"' + (row.errorMessage ? ' title="' + esc(row.errorMessage) + '"' : '') + '><span class="dot dot-err"></span>' + esc(String(row.httpStatus || "ERR")) + '</span>')
           : '<span class="status-line"><span class="dot dot-ok"></span>' + esc(String(row.httpStatus || 200)) + '</span>';
 
       const routedShort = row.routedModel ? String(row.routedModel).replace(/^us\\.anthropic\\./, "") : "";
@@ -854,6 +854,7 @@ export const DASHBOARD_CLIENT_CORE_SCRIPT = `    function applyTheme(t) {
           isRunning: false,
           isError: !r.ok,
           httpStatus: r.status,
+          errorMessage: typeof r.errorMessage === "string" ? r.errorMessage : "",
           requestedModel: r.model,
           routedModel: r.routedModel,
           protocol: r.protocol,

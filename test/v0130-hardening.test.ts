@@ -2077,6 +2077,34 @@ describe("v0.1.30 Red-Team P0/P1 comprehensive hardening regressions", () => {
       assert.equal(r.thinkingEffort, "high");
       assert.equal(r.cacheWriteTokens, 1_200);
       assert.equal(r.accountGroup, "prod");
+      assert.equal(r.errorMessage, undefined);
+
+      // Failed request: redacted, capped errorMessage survives flush + reload; successful rows carry none
+      const failFile = path.join(tmpDir, "usage-ledger-fail.json");
+      const f1 = new UsageLedger(failFile, true);
+      f1.record({
+        at: Date.now(),
+        model: "quick-smart",
+        key: "demo-key",
+        ip: "127.0.0.1",
+        account: "acct@example.com",
+        ok: false,
+        status: 502,
+        errorMessage: "upstream content_filter after 2 failovers",
+        durationMs: 1200,
+        protocol: "anthropic-messages",
+        stream: true,
+        inputTokens: 0,
+        cacheReadTokens: 0,
+        outputTokens: 0,
+      });
+      f1.flush();
+      const f2 = new UsageLedger(failFile, true);
+      const fr = f2.overview("today").recent[0]!;
+      assert.equal(fr.ok, false);
+      assert.equal(fr.status, 502);
+      assert.equal(fr.errorMessage, "upstream content_filter after 2 failovers");
+      assert.equal(f2.overview("today").totals.errors, 1);
     } finally {
       rmSync(tmpDir, { recursive: true, force: true });
     }

@@ -49,6 +49,7 @@ export const DASHBOARD_CLIENT_VIEWS_SCRIPT = `    // ==================== REQUES
           isRunning: r.status === "running",
           isError: r.status === "error",
           httpStatus: r.status === "error" ? r.httpStatus : 200,
+          errorMessage: r.status === "error" && typeof r.errorMessage === "string" ? r.errorMessage : "",
           requestedModel: r.requestedModel,
           routedModel: m.resolvedModel,
           protocol: r.protocol,
