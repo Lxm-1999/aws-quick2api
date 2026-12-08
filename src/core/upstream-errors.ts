@@ -29,7 +29,7 @@ export function classifyUpstreamError(finalErr: GatewayError): {
   // and `SOCKS5 username/password authentication failed` never permanently disable a healthy AWS account.
   // Never match `Unexpected server response: 401/403/429` here so WS 401 triggers OAuth refresh & WS 429 triggers rate-limit backoff.
   const isExplicitProxyOrNetErr =
-    /proxy connect failed|socks5.*(?:authentication|handshake|connect)|econnrefused|econnreset|etimedout|socket hang up|unexpected server response:\s*(?:5\d\d|407|408)|websocket closed \(1006\)|opening handshake has timed out/i.test(lower);
+    /proxy connect failed|socks5.*(?:authentication|handshake|connect)|econnrefused|econnreset|etimedout|socket hang up|no event within|unexpected server response:\s*(?:5\d\d|407|408)|websocket closed \(1006\)|opening handshake has timed out/i.test(lower);
   const isExplicitOverloadErr =
     finalErr.status === 529 ||
     finalErr.code === "overloaded" ||

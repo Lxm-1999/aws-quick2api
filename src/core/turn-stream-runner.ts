@@ -298,7 +298,40 @@ export async function* runTurnStream(
   let chunkAdvanceTimer: NodeJS.Timeout | null = null;
   let idleTimer: NodeJS.Timeout | null = null;
   let standbyLivenessTimer: NodeJS.Timeout | null = null;
+  let firstEventWatchdog: NodeJS.Timeout | null = null;
   const idleTimeoutMs = runIdleTimeoutMs > 0 ? runIdleTimeoutMs : 0;
+  // Task lane only: if upstream emits no content/lifecycle event at all after a segment is sent (keepalive/status
+  // frames do not count), fail with a failover-eligible 502 instead of waiting out the idle timeout (25 min in prod;
+  // a 504 never fails over). Measured legit first events: <= ~75s; an observed stuck turn took 448s. `0` disables.
+  const firstEventTimeoutMs = params.allowTaskStreamScope
+    ? Math.max(0, Number(process.env.TASK_LANE_FIRST_EVENT_TIMEOUT_MS ?? 150_000) || 0)
+    : 0;
+  const clearFirstEventWatchdog = () => {
+    if (firstEventWatchdog) {
+      clearTimeout(firstEventWatchdog);
+      firstEventWatchdog = null;
+    }
+  };
+  const armFirstEventWatchdog = () => {
+    if (!firstEventTimeoutMs || ended) return;
+    clearFirstEventWatchdog();
+    firstEventWatchdog = setTimeout(() => {
+      firstEventWatchdog = null;
+      if (ended) return;
+      ended = true;
+      clearAllStreamTimers();
+      push({
+        type: "__error",
+        error: new GatewayError(
+          `AWS Quick upstream produced no event within ${Math.round(firstEventTimeoutMs / 1000)}s (socket hang up)`,
+          502,
+          "upstream_error",
+        ),
+      });
+      safeCloseRawWs(ws);
+    }, firstEventTimeoutMs);
+    firstEventWatchdog.unref?.();
+  };
 
   const clearPing = () => {
     if (pingTimer) {
@@ -340,6 +373,7 @@ export async function* runTurnStream(
     clearAuxTimers();
     clearIdleTimer();
     clearStandbyLivenessTimer();
+    clearFirstEventWatchdog();
   };
   const touchIdleTimer = () => {
     if (!idleTimeoutMs || ended) return;
@@ -1177,6 +1211,7 @@ export async function* runTurnStream(
       onFinalChunkDispatched?.();
     }
     touchIdleTimer();
+    armFirstEventWatchdog();
     const frame = buildOutboundChatFrame({
       chunkText,
       msgId,
@@ -1510,6 +1545,9 @@ export async function* runTurnStream(
       }
 
       proto.observeTransport(ev);
+      if (evType !== "keepalive" && evType !== "status" && evType !== "_transport_setup_ok") {
+        clearFirstEventWatchdog();
+      }
 
       if (evType === "tree_sync" || evType === "tree_delta") {
         if (frameGuard.applyTreeSync(payload, evThreadId)) {
