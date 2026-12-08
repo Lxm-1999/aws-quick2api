@@ -37,6 +37,8 @@ export const MAX_HIGHRES_RAW_BYTES = 8 * 1024 * 1024;
 export const OAUTH_DIRECT_IMAGE_MIMES = new Set(["image/png", "image/jpeg"]);
 export const MAX_REMOTE_IMAGE_REDIRECTS = 3;
 export const MAX_WS_RECV_BUF_BYTES = 16 * 1024 * 1024;
+import { buildSessionProgressDigest, isProgressDigestEnabled } from "./progress-digest.js";
+
 // AWS Quick enforces a 65,536-byte (64 KiB) ceiling on the inner `user_message` UTF-8 JSON
 // (empirically verified: 64,006 B passes, 66,054 B fails). Budgeting 62,000 B with a 2,400 B
 // envelope margin yields 59,600 B of safe single-frame text + custom_prompt capacity (+28% over
@@ -102,13 +104,19 @@ export function buildOutOfBandContextPrompt(
   }
 
   const useExplicitHint = Boolean(openingHintSource && openingHintSource.trim());
+  // Cold replays: spend up to 25% (<=1.8K chars) of the inline window on a deterministic digest of the
+  // middle turns (latest todo list / edited files / recent asks) so mid-session state survives the cut.
+  const progressDigest =
+    !isIncremental && maxInlineChars >= 1_500 && isProgressDigestEnabled()
+      ? buildSessionProgressDigest(fullPrompt, Math.min(1_800, Math.floor(maxInlineChars * 0.25)))
+      : "";
   // On multi-turn cold replays where `openingHintSource` holds only the latest user turn, reserve
   // a compact slice for Turn 1 (`[Session start]`) so initial project goals/constants stay immediately visible inline.
   const sessionStartBudget =
     useExplicitHint && !isIncremental && maxInlineChars >= 900
       ? Math.min(1_200, Math.floor(maxInlineChars * 0.22))
       : 0;
-  const remainingInlineBudget = Math.max(0, maxInlineChars - sessionStartBudget);
+  const remainingInlineBudget = Math.max(0, maxInlineChars - sessionStartBudget - progressDigest.length);
   const headBudget = Math.min(1_100, Math.floor(remainingInlineBudget * 0.32));
   const tailBudget = Math.max(0, remainingInlineBudget - headBudget);
 
@@ -176,6 +184,9 @@ export function buildOutOfBandContextPrompt(
   const bodyParts: string[] = [];
   if (sessionStartSnippet) {
     bodyParts.push(`[Session start]\n${sessionStartSnippet}`, "...");
+  }
+  if (progressDigest) {
+    bodyParts.push(progressDigest, "...");
   }
   if (includeHead) {
     if (headMergedContiguously) {
