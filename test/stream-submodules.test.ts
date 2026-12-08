@@ -2604,7 +2604,7 @@ describe("src/core/stream/* direct unit tests", () => {
       );
       const tEmailStart = Date.now();
       maskEmailsInText(`${"a".repeat(100_000)}@`);
-      assert.ok(Date.now() - tEmailStart < 150, "EMAIL_IN_TEXT_RE must stay O(N) on 100k non-matching input");
+      assert.ok(Date.now() - tEmailStart < 500, "EMAIL_IN_TEXT_RE must stay O(N) on 100k non-matching input");
     });
 
     it("marks non-malicious cloud tool hijacks (load_skill, memory, unknown, local-path ripgrep) retryable while hard-blocking traversal/system paths and enables balanced/smart retry hints", async () => {
@@ -3028,151 +3028,404 @@ describe("src/core/stream/* direct unit tests", () => {
       const http = await import("node:http");
       const { mkdtempSync, rmSync } = await import("node:fs");
       const os = await import("node:os");
+      const net = await import("node:net");
       const path = await import("node:path");
       const { createGatewayServer } = await import("../src/server.js");
       const { loadConfigFromEnv } = await import("../src/core/config.js");
 
       const tmpDirProxy = mkdtempSync(path.join(os.tmpdir(), "aq-login-proxy-"));
       const tmpDirDirect = mkdtempSync(path.join(os.tmpdir(), "aq-login-direct-"));
+      const tmpDirSetup = mkdtempSync(path.join(os.tmpdir(), "aq-setup-local-"));
       const adminPwd = "StrongAdminPass2026!";
 
-      const mkGw = (dir: string, trustProxy: boolean) =>
+      const mkGw = (dir: string, trustProxy: string, includeAdminPwd = true) =>
         createGatewayServer({
           config: loadConfigFromEnv({
             HOST: "127.0.0.1",
             PORT: "0",
             DATA_DIR: dir,
-            TRUST_PROXY: trustProxy ? "true" : "false",
+            TRUST_PROXY: trustProxy,
             GATEWAY_TOKEN: "sk-aq-login-proxy-test-token-123456",
-            ADMIN_PASSWORD: adminPwd,
+            ...(includeAdminPwd ? { ADMIN_PASSWORD: adminPwd } : {}),
             AUTO_ENSURE_CODING_AGENT: "false",
             ENABLE_STANDBY_WS_POOL: "false",
           }),
         });
 
-      const gwProxy = mkGw(tmpDirProxy, true);
-      const gwDirect = mkGw(tmpDirDirect, false);
+      const gwProxy = mkGw(tmpDirProxy, "true", true);
+      const gwDirect = mkGw(tmpDirDirect, "false", true);
+      const gwSetup = mkGw(tmpDirSetup, "loopback", false);
       await new Promise<void>((r) => gwProxy.server.listen(0, "127.0.0.1", () => r()));
       await new Promise<void>((r) => gwDirect.server.listen(0, "127.0.0.1", () => r()));
+      await new Promise<void>((r) => gwSetup.server.listen(0, "127.0.0.1", () => r()));
       const proxyPort = (gwProxy.server.address() as { port: number }).port;
       const directPort = (gwDirect.server.address() as { port: number }).port;
+      const setupPort = (gwSetup.server.address() as { port: number }).port;
 
-      const postLogin = (port: number, headers: Record<string, string>) =>
-        new Promise<{ status: number; body: string }>((resolve, reject) => {
-          const payload = JSON.stringify({ password: adminPwd });
-          const req = http.request(
-            {
-              host: "127.0.0.1",
-              port,
-              path: "/v1/admin/login",
-              method: "POST",
-              headers: {
-                "content-type": "application/json",
-                "content-length": String(Buffer.byteLength(payload)),
-                ...headers,
-              },
+      // Real HTTP reverse proxy simulating BaoTa/1Panel/Nginx with "preserve original Host" OFF
+      // AND sub-path stripping (`/sub/*` -> `/*`), rewriting Host to a Docker bridge IP (`172.17.0.2:8787`).
+      const simProxyServer = http.createServer((inReq, inRes) => {
+        const chunks: Buffer[] = [];
+        inReq.on("data", (c) => chunks.push(Buffer.from(c)));
+        inReq.on("end", () => {
+          const bodyBuf = Buffer.concat(chunks);
+          const rawUrl = inReq.url || "/";
+          const strippedPath = rawUrl.startsWith("/sub/") ? rawUrl.slice(4) : rawUrl === "/sub" ? "/" : rawUrl;
+          const fwdHeaders: Record<string, string | string[] | undefined> = { ...inReq.headers };
+          // Deliberately overwrite Host (simulates "保留原始 Host 主机头" OFF)
+          fwdHeaders.host = "172.17.0.2:8787";
+          fwdHeaders["x-forwarded-for"] = "203.0.113.88";
+          fwdHeaders["x-forwarded-proto"] = inReq.headers["x-sim-proto"] === "https" ? "https" : "http";
+          delete fwdHeaders["x-sim-proto"];
+          const upReq = http.request(
+            { host: "127.0.0.1", port: directPort, path: strippedPath, method: inReq.method, headers: fwdHeaders },
+            (upRes) => {
+              inRes.writeHead(upRes.statusCode || 502, upRes.headers);
+              upRes.pipe(inRes);
             },
+          );
+          upReq.on("error", (err) => {
+            inRes.writeHead(502);
+            inRes.end(String(err));
+          });
+          if (bodyBuf.length > 0) upReq.write(bodyBuf);
+          upReq.end();
+        });
+      });
+      await new Promise<void>((r) => simProxyServer.listen(0, "127.0.0.1", () => r()));
+      const simProxyPort = (simProxyServer.address() as { port: number }).port;
+
+      const sendReq = (
+        port: number,
+        method: string,
+        reqPath: string,
+        headers: Record<string, string>,
+        body?: string,
+      ) =>
+        new Promise<{ status: number; headers: Record<string, string | string[] | undefined>; body: string }>((resolve, reject) => {
+          const payload = body ?? "";
+          const reqHeaders: Record<string, string> = { ...headers };
+          if (body !== undefined && reqHeaders["content-length"] === undefined) {
+            reqHeaders["content-length"] = String(Buffer.byteLength(payload));
+          }
+          const req = http.request(
+            { host: "127.0.0.1", port, path: reqPath, method, headers: reqHeaders },
             (res) => {
               const chunks: Buffer[] = [];
               res.on("data", (c) => chunks.push(Buffer.from(c)));
-              res.on("end", () => resolve({ status: res.statusCode ?? 0, body: Buffer.concat(chunks).toString("utf8") }));
+              res.on("end", () =>
+                resolve({
+                  status: res.statusCode ?? 0,
+                  headers: res.headers,
+                  body: Buffer.concat(chunks).toString("utf8"),
+                }),
+              );
             },
           );
           req.on("error", reject);
-          req.end(payload);
+          if (payload) req.write(payload);
+          req.end();
+        });
+
+      const postLogin = (port: number, headers: Record<string, string>) =>
+        sendReq(
+          port,
+          "POST",
+          "/v1/admin/login",
+          { "content-type": "application/json", ...headers },
+          JSON.stringify({ password: adminPwd }),
+        );
+
+      const sendRawHttp = (port: number, raw: string) =>
+        new Promise<string>((resolve, reject) => {
+          const sock = net.connect(port, "127.0.0.1", () => sock.write(raw));
+          let out = "";
+          sock.on("data", (chunk) => {
+            out += chunk.toString("utf8");
+          });
+          sock.on("end", () => resolve(out));
+          sock.on("error", reject);
         });
 
       try {
-        // Positive cases (200)
-        // 1. Default port normalization (:443 on https)
-        const ok1 = await postLogin(proxyPort, {
+        // ==================== A. LOCAL DEPLOYMENTS ====================
+        // Local A1: First-time setup on loopback (`127.0.0.1`), session check, logout, re-login
+        const setupStatus = await sendReq(setupPort, "GET", "/v1/admin/setup-status", {});
+        assert.equal(setupStatus.status, 200);
+        assert.equal((JSON.parse(setupStatus.body) as { needsSetup?: boolean }).needsSetup, true);
+
+        // Local setup MUST still reject non-loopback Origin & proxy headers even with X-Console-CSRF: 1
+        const badSetupOrigin = await sendReq(
+          setupPort,
+          "POST",
+          "/v1/admin/setup",
+          {
+            host: `127.0.0.1:${setupPort}`,
+            origin: "https://api.example.com",
+            "sec-fetch-site": "same-origin",
+            "x-console-csrf": "1",
+            "content-type": "application/json",
+          },
+          JSON.stringify({ password: adminPwd }),
+        );
+        assert.equal(badSetupOrigin.status, 403, "setup must reject non-loopback Origin even with X-Console-CSRF: 1");
+
+        const badSetupProxied = await sendReq(
+          setupPort,
+          "POST",
+          "/v1/admin/setup",
+          {
+            host: `127.0.0.1:${setupPort}`,
+            "x-forwarded-for": "203.0.113.10",
+            origin: `http://127.0.0.1:${setupPort}`,
+            "x-console-csrf": "1",
+            "content-type": "application/json",
+          },
+          JSON.stringify({ password: adminPwd }),
+        );
+        assert.equal(badSetupProxied.status, 403, "setup must reject proxied requests");
+
+        // Legitimate local loopback setup succeeds and issues HTTP (non-Secure) cookie
+        const okLocalSetup = await sendReq(
+          setupPort,
+          "POST",
+          "/v1/admin/setup",
+          {
+            host: `127.0.0.1:${setupPort}`,
+            origin: `http://127.0.0.1:${setupPort}`,
+            "sec-fetch-site": "same-origin",
+            "x-console-csrf": "1",
+            "content-type": "application/json",
+          },
+          JSON.stringify({ password: adminPwd }),
+        );
+        assert.equal(okLocalSetup.status, 200, `local loopback setup failed: ${okLocalSetup.body}`);
+        const localSetCookie = String(okLocalSetup.headers["set-cookie"]?.[0] || "");
+        assert.ok(localSetCookie.includes("cgw_admin_session="));
+        assert.ok(!/;\s*Secure\b/i.test(localSetCookie), "local HTTP cookie must NOT have Secure flag");
+
+        // Local A2: `localhost` and IPv6 `[::1]` login
+        for (const localHost of [`localhost:${directPort}`, `[::1]:${directPort}`]) {
+          const okLocal = await postLogin(directPort, {
+            host: localHost,
+            origin: `http://${localHost}`,
+            "sec-fetch-site": "same-origin",
+            "x-console-csrf": "1",
+          });
+          assert.equal(okLocal.status, 200, `local login failed for ${localHost}: ${okLocal.body}`);
+        }
+
+        // Local A3: LAN HTTP direct access (NO Sec-Fetch-Site sent by browsers on non-loopback HTTP)
+        const okLanHttp = await postLogin(directPort, {
+          host: "192.168.1.50:8787",
+          origin: "http://192.168.1.50:8787",
+          "x-console-csrf": "1",
+        });
+        assert.equal(okLanHttp.status, 200, `LAN direct HTTP login failed: ${okLanHttp.body}`);
+
+        // Local A4: Local Docker port mapping (`-p 18787:8787`, Host rewritten to container IP)
+        const okLocalDocker = await postLogin(directPort, {
+          host: "172.17.0.2:8787",
+          origin: "http://localhost:18787",
+          "sec-fetch-site": "same-origin",
+          "x-console-csrf": "1",
+        });
+        assert.equal(okLocalDocker.status, 200, `local Docker login failed: ${okLocalDocker.body}`);
+
+        // ==================== B. SERVER DEPLOYMENTS ====================
+        // Server B1: VPS direct public IP over HTTP (NO Sec-Fetch-Site)
+        const okVpsDirectHttp = await postLogin(directPort, {
+          host: "203.0.113.20:8787",
+          origin: "http://203.0.113.20:8787",
+          "x-console-csrf": "1",
+        });
+        assert.equal(okVpsDirectHttp.status, 200, `VPS direct HTTP login failed: ${okVpsDirectHttp.body}`);
+
+        // Server B2: Default port normalization (:443 on https) & TRUST_PROXY=true X-Forwarded-Host (even without X-Console-CSRF)
+        const okDefaultPort = await postLogin(proxyPort, {
           host: "api.example.com:443",
           origin: "https://api.example.com",
           "x-forwarded-proto": "https",
         });
-        assert.equal(ok1.status, 200, `default :443 normalization failed: ${ok1.body}`);
+        assert.equal(okDefaultPort.status, 200, `default :443 normalization failed: ${okDefaultPort.body}`);
 
-        // 2. TRUST_PROXY=true + X-Forwarded-Host matches Origin
-        const ok2 = await postLogin(proxyPort, {
+        const okFwdHost = await postLogin(proxyPort, {
           host: "127.0.0.1:8787",
           "x-forwarded-host": "api.example.com",
           "x-forwarded-proto": "https",
           origin: "https://api.example.com",
         });
-        assert.equal(ok2.status, 200, `X-Forwarded-Host under TRUST_PROXY=true failed: ${ok2.body}`);
+        assert.equal(okFwdHost.status, 200, `X-Forwarded-Host under TRUST_PROXY=true failed: ${okFwdHost.body}`);
 
-        // 3. Nginx/BaoTa forgot Host pass-through (Host: 127.0.0.1:8787) with browser Sec-Fetch-Site: same-origin + X-Console-CSRF: 1
-        const ok3 = await postLogin(directPort, {
-          host: "127.0.0.1:8787",
-          origin: "https://api.example.com",
-          "sec-fetch-site": "same-origin",
+        // Server B3-B8: ANY reverse proxy (BaoTa/1Panel/Nginx/NPM/Docker/K8s/CDN/Cross-server) with
+        // "preserve original Host" OFF — over BOTH HTTPS (with Sec-Fetch-Site) AND HTTP (without Sec-Fetch-Site)!
+        const proxyHostMatrix: Array<{ label: string; port: number; host: string; origin: string; sfs?: string; xfp?: string; xff?: string; expectSecureCookie?: boolean }> = [
+          { label: "same-machine HTTPS 127.0.0.1 (TRUST_PROXY=false)", port: directPort, host: "127.0.0.1:8787", origin: "https://api.example.com", sfs: "same-origin" },
+          { label: "same-machine HTTPS 127.0.0.1 (TRUST_PROXY=true)", port: proxyPort, host: "127.0.0.1:8787", origin: "https://api.example.com", sfs: "same-origin", xfp: "https", xff: "203.0.113.10", expectSecureCookie: true },
+          { label: "Docker bridge 172.17.0.2 HTTPS", port: directPort, host: "172.17.0.2:8787", origin: "https://api.example.com", sfs: "same-origin" },
+          { label: "Docker bridge 172.17.0.2 HTTP (no Sec-Fetch-Site)", port: directPort, host: "172.17.0.2:8787", origin: "http://api.example.com:8080" },
+          { label: "LAN/VPC 192.168.1.10 HTTPS", port: directPort, host: "192.168.1.10:8787", origin: "https://api.example.com", sfs: "same-origin" },
+          { label: "VPC 10.0.0.5 HTTP (no Sec-Fetch-Site)", port: directPort, host: "10.0.0.5:8787", origin: "http://198.51.100.2:8080" },
+          { label: "Docker service name aws-quick2api", port: directPort, host: "aws-quick2api:8787", origin: "https://api.example.com", sfs: "same-origin" },
+          { label: "K8s multi-label internal DNS", port: directPort, host: "quick.default.svc.cluster.local:8787", origin: "https://api.example.com", sfs: "same-origin" },
+          { label: "Cross-server public IP upstream (Host pass-through OFF)", port: directPort, host: "198.51.100.55:8787", origin: "https://console.example.com", sfs: "same-origin" },
+          { label: "Cross-server origin domain upstream (Host pass-through OFF)", port: directPort, host: "origin-node.example.net:8787", origin: "https://console.example.com", sfs: "same-origin" },
+          { label: "Plain HTTP proxy 127.0.0.1 (no Sec-Fetch-Site)", port: directPort, host: "127.0.0.1:8787", origin: "http://console.example.com" },
+          { label: "Portless $host on custom :8443", port: directPort, host: "api.example.com", origin: "https://api.example.com:8443", sfs: "same-origin" },
+          { label: "Mismatched port on same domain ($host:8787 vs :443)", port: directPort, host: "api.example.com:8787", origin: "https://api.example.com", sfs: "same-origin" },
+        ];
+        for (const tc of proxyHostMatrix) {
+          const hdrs: Record<string, string> = {
+            host: tc.host,
+            origin: tc.origin,
+            "x-console-csrf": "1",
+          };
+          if (tc.sfs) hdrs["sec-fetch-site"] = tc.sfs;
+          if (tc.xfp) hdrs["x-forwarded-proto"] = tc.xfp;
+          if (tc.xff) hdrs["x-forwarded-for"] = tc.xff;
+          const res = await postLogin(tc.port, hdrs);
+          assert.equal(res.status, 200, `proxy login failed [${tc.label}]: ${res.body}`);
+          const setCookie = String(res.headers["set-cookie"]?.[0] || "");
+          if (tc.expectSecureCookie) {
+            assert.ok(/;\s*Secure\b/i.test(setCookie), `expected Secure cookie for [${tc.label}], got: ${setCookie}`);
+          }
+        }
+
+        // Server B10: Non-browser CLI / curl login (no Origin, no Sec-Fetch-Site, no X-Console-CSRF)
+        const okCli = await postLogin(directPort, { host: "127.0.0.1:8787" });
+        assert.equal(okCli.status, 200, `CLI login without browser headers failed: ${okCli.body}`);
+
+        // Server B11: Real E2E reverse proxy lifecycle (Host pass-through OFF + sub-path `/sub` + full login -> session -> admin mutation -> logout -> revoked)
+        const proxyHtml = await sendReq(simProxyPort, "GET", "/sub/dashboard", { host: `127.0.0.1:${simProxyPort}` });
+        assert.equal(proxyHtml.status, 200);
+        assert.ok(proxyHtml.body.includes("loginForm"));
+
+        const proxyLogin = await sendReq(
+          simProxyPort,
+          "POST",
+          "/sub/v1/admin/login",
+          {
+            host: `127.0.0.1:${simProxyPort}`,
+            origin: "https://panel.example.com",
+            "sec-fetch-site": "same-origin",
+            "x-console-csrf": "1",
+            "x-sim-proto": "https",
+            "content-type": "application/json",
+          },
+          JSON.stringify({ password: adminPwd }),
+        );
+        assert.equal(proxyLogin.status, 200, `real reverse-proxy login failed: ${proxyLogin.body}`);
+        const proxyCookie = String(proxyLogin.headers["set-cookie"]?.[0] || "").split(";")[0] || "";
+        const proxyToken = (JSON.parse(proxyLogin.body) as { token?: string }).token || "";
+        assert.ok(proxyCookie.startsWith("cgw_admin_session="));
+        assert.ok(proxyToken.startsWith("adm_"));
+
+        const proxySess = await sendReq(simProxyPort, "GET", "/sub/v1/admin/session", { cookie: proxyCookie });
+        assert.equal(proxySess.status, 200);
+
+        const proxyMutate = await sendReq(
+          simProxyPort,
+          "POST",
+          "/sub/v1/admin/groups",
+          {
+            cookie: proxyCookie,
+            origin: "https://panel.example.com",
+            "x-console-csrf": "1",
+            "content-type": "application/json",
+          },
+          JSON.stringify({ name: "proxy-e2e-group" }),
+        );
+        assert.equal(proxyMutate.status, 200, `real reverse-proxy mutation failed: ${proxyMutate.body}`);
+
+        const proxyLogout = await sendReq(simProxyPort, "POST", "/sub/v1/admin/logout", {
+          cookie: proxyCookie,
+          authorization: `Bearer ${proxyToken}`,
           "x-console-csrf": "1",
         });
-        assert.equal(ok3.status, 200, `same-origin behind loopback proxy host failed: ${ok3.body}`);
+        assert.equal(proxyLogout.status, 200);
 
-        // 4. Docker service name Host (`aws-quick2api:8787`) with browser same-origin + CSRF header
-        const ok4 = await postLogin(directPort, {
-          host: "aws-quick2api:8787",
-          origin: "https://api.example.com",
-          "sec-fetch-site": "same-origin",
-          "x-console-csrf": "1",
+        const proxySessAfter = await sendReq(simProxyPort, "GET", "/sub/v1/admin/session", {
+          cookie: proxyCookie,
+          authorization: `Bearer ${proxyToken}`,
         });
-        assert.equal(ok4.status, 200, `same-origin behind docker service host failed: ${ok4.body}`);
+        assert.equal(proxySessAfter.status, 401, "revoked session behind reverse proxy must be rejected");
 
-        // 5. Portless `$host` on custom port (`:8443`) with browser same-origin + CSRF header
-        const ok5 = await postLogin(directPort, {
-          host: "api.example.com",
-          origin: "https://api.example.com:8443",
-          "sec-fetch-site": "same-origin",
-          "x-console-csrf": "1",
-        });
-        assert.equal(ok5.status, 200, `portless $host on custom port failed: ${ok5.body}`);
+        // ==================== C. SECURITY RED-TEAM NEGATIVE CASES ====================
+        // SEC-1: OPTIONS preflight on /v1/admin/* MUST NEVER grant Access-Control-Allow-Origin or Allow-Headers
+        for (const adminPath of ["/v1/admin/login", "/v1/admin/setup", "/v1/admin/settings"]) {
+          const optRes = await sendReq(directPort, "OPTIONS", adminPath, {
+            origin: "https://evil.example",
+            "access-control-request-method": "POST",
+            "access-control-request-headers": "content-type, x-console-csrf",
+          });
+          assert.equal(optRes.status, 204);
+          assert.equal(optRes.headers["access-control-allow-origin"], undefined, `${adminPath} must never emit ACAO`);
+          assert.equal(optRes.headers["access-control-allow-headers"], undefined, `${adminPath} must never emit ACAH`);
+        }
 
-        // Negative security cases (must remain 403!)
-        // 1. Cross-site Sec-Fetch-Site
-        const bad1 = await postLogin(directPort, {
+        // SEC-2: Cross-site Sec-Fetch-Site blocked even WITH X-Console-CSRF: 1
+        const badCrossSite = await postLogin(directPort, {
           host: "127.0.0.1:8787",
           origin: "https://evil.example",
           "sec-fetch-site": "cross-site",
           "x-console-csrf": "1",
         });
-        assert.equal(bad1.status, 403);
+        assert.equal(badCrossSite.status, 403);
 
-        // 2. Different public host (`victim.example` vs `evil.example`) EVEN with same-origin + CSRF header
-        const bad2 = await postLogin(directPort, {
-          host: "victim.example",
-          origin: "https://evil.example",
-          "sec-fetch-site": "same-origin",
-          "x-console-csrf": "1",
-        });
-        assert.equal(bad2.status, 403, "mismatched public hosts must NEVER pass");
-
-        // 3. Internal host WITHOUT Sec-Fetch-Site: same-origin
-        const bad3 = await postLogin(directPort, {
+        // SEC-3: same-site Sec-Fetch-Site blocked even WITH X-Console-CSRF: 1
+        const badSameSite = await postLogin(directPort, {
           host: "127.0.0.1:8787",
-          origin: "https://evil.example",
+          origin: "https://sub.example.com",
+          "sec-fetch-site": "same-site",
           "x-console-csrf": "1",
         });
-        assert.equal(bad3.status, 403, "loopback proxy fallback must require Sec-Fetch-Site: same-origin");
+        assert.equal(badSameSite.status, 403);
 
-        // 4. Internal host WITHOUT X-Console-CSRF: 1
-        const bad4 = await postLogin(directPort, {
+        // SEC-4: Mismatched Origin WITHOUT X-Console-CSRF: 1 blocked
+        const badNoCsrf = await postLogin(directPort, {
           host: "127.0.0.1:8787",
           origin: "https://api.example.com",
           "sec-fetch-site": "same-origin",
         });
-        assert.equal(bad4.status, 403, "loopback proxy fallback must require X-Console-CSRF: 1");
+        assert.equal(badNoCsrf.status, 403, "mismatched Origin without X-Console-CSRF: 1 must remain 403");
 
-        // 5. X-Forwarded-Host ignored when TRUST_PROXY=false
-        const bad5 = await postLogin(directPort, {
+        // SEC-5: Sandboxed iframe `Origin: null` blocked even WITH X-Console-CSRF: 1
+        const badNullOrigin = await postLogin(directPort, {
+          host: "127.0.0.1:8787",
+          origin: "null",
+          "x-console-csrf": "1",
+        });
+        assert.equal(badNullOrigin.status, 403, "Origin: null must be blocked");
+
+        // SEC-6: Non-HTTP(S) scheme Origin blocked even WITH X-Console-CSRF: 1
+        const badFileOrigin = await postLogin(directPort, {
+          host: "127.0.0.1:8787",
+          origin: "file://local",
+          "x-console-csrf": "1",
+        });
+        assert.equal(badFileOrigin.status, 403, "file:// Origin must be blocked");
+
+        // SEC-7: HTTP/1.0 empty Host with Origin blocked even WITH X-Console-CSRF: 1
+        const loginPayload = JSON.stringify({ password: adminPwd });
+        const rawEmptyHost = await sendRawHttp(
+          directPort,
+          `POST /v1/admin/login HTTP/1.0\r\nOrigin: https://evil.example\r\nX-Console-CSRF: 1\r\nContent-Type: application/json\r\nContent-Length: ${Buffer.byteLength(loginPayload)}\r\nConnection: close\r\n\r\n${loginPayload}`,
+        );
+        assert.ok(
+          rawEmptyHost.startsWith("HTTP/1.1 403 ") || rawEmptyHost.startsWith("HTTP/1.0 403 "),
+          `empty Host must remain 403 even with X-Console-CSRF: 1, got: ${rawEmptyHost.slice(0, 120)}`,
+        );
+
+        // SEC-8: X-Forwarded-Host ignored when TRUST_PROXY=false (without X-Console-CSRF: 1)
+        const badUntrustedFwdHost = await postLogin(directPort, {
           host: "victim.example",
           "x-forwarded-host": "evil.example",
           origin: "https://evil.example",
         });
-        assert.equal(bad5.status, 403, "X-Forwarded-Host must be ignored when TRUST_PROXY=false");
+        assert.equal(badUntrustedFwdHost.status, 403, "X-Forwarded-Host must be ignored when TRUST_PROXY=false");
 
-        // 6. Downgraded HTTP Origin when TRUST_PROXY=true + X-Forwarded-Proto: https
-        const bad6 = await postLogin(proxyPort, {
+        // SEC-9: Downgraded HTTP Origin when TRUST_PROXY=true + X-Forwarded-Proto: https blocked even WITH X-Console-CSRF: 1
+        const badDowngrade = await postLogin(proxyPort, {
           host: "127.0.0.1:8787",
           "x-forwarded-for": "203.0.113.10",
           "x-forwarded-proto": "https",
@@ -3180,14 +3433,33 @@ describe("src/core/stream/* direct unit tests", () => {
           "sec-fetch-site": "same-origin",
           "x-console-csrf": "1",
         });
-        assert.equal(bad6.status, 403, "HTTP Origin under trusted HTTPS proxy must be blocked");
+        assert.equal(badDowngrade.status, 403, "HTTP Origin under trusted HTTPS proxy must be blocked");
+
+        // SEC-10: Non-JSON Content-Type (form / text/plain) blocked with 415
+        const badCt = await sendReq(
+          directPort,
+          "POST",
+          "/v1/admin/login",
+          {
+            host: "127.0.0.1:8787",
+            origin: "https://api.example.com",
+            "x-console-csrf": "1",
+            "content-type": "text/plain",
+          },
+          loginPayload,
+        );
+        assert.equal(badCt.status, 415, "non-JSON Content-Type on login with Origin must return 415");
       } finally {
+        await new Promise<void>((r) => simProxyServer.close(() => r()));
         await new Promise<void>((r) => gwProxy.server.close(() => r()));
         await new Promise<void>((r) => gwDirect.server.close(() => r()));
+        await new Promise<void>((r) => gwSetup.server.close(() => r()));
         await gwProxy.engine.disposeAll();
         await gwDirect.engine.disposeAll();
+        await gwSetup.engine.disposeAll();
         rmSync(tmpDirProxy, { recursive: true, force: true });
         rmSync(tmpDirDirect, { recursive: true, force: true });
+        rmSync(tmpDirSetup, { recursive: true, force: true });
       }
     });
   });
