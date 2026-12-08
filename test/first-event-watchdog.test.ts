@@ -158,6 +158,31 @@ describe("task-lane first-event watchdog", () => {
     }
   });
 
+  it("is not disarmed by task lifecycle frames (task_created / task_list_update / runs_updated)", async () => {
+    const prev = process.env.TASK_LANE_FIRST_EVENT_TIMEOUT_MS;
+    process.env.TASK_LANE_FIRST_EVENT_TIMEOUT_MS = "400";
+    try {
+      const frames = [
+        await encodeMockServerOut({ type: "task_created", payload: {} }),
+        await encodeMockServerOut({ type: "task_list_update", payload: {} }),
+        await encodeMockServerOut({ type: "runs_updated", payload: {} }),
+      ];
+      const ws = await makeWs((w) => {
+        setTimeout(() => {
+          for (const f of frames) w.emit("message", f);
+        }, 50);
+      });
+      const { error, elapsedMs } = await drive(ws, { taskLane: true, idleMs: 20_000 });
+      assert.ok(error instanceof GatewayError, `expected GatewayError, got ${String(error)}`);
+      assert.equal(error.status, 502);
+      assert.match(error.message, /no event within/);
+      assert.ok(elapsedMs < 5_000, `watchdog must still fire despite lifecycle frames (took ${elapsedMs}ms)`);
+    } finally {
+      if (prev === undefined) delete process.env.TASK_LANE_FIRST_EVENT_TIMEOUT_MS;
+      else process.env.TASK_LANE_FIRST_EVENT_TIMEOUT_MS = prev;
+    }
+  });
+
   it("is inactive outside the task lane", async () => {
     const prev = process.env.TASK_LANE_FIRST_EVENT_TIMEOUT_MS;
     process.env.TASK_LANE_FIRST_EVENT_TIMEOUT_MS = "300";

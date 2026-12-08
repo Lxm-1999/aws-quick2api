@@ -70,6 +70,31 @@ import { computeWarmSystemPromptTag, type WarmSessionPool } from "./warm-session
 
 export { parseRoutedModelThinkingMode, type RoutedModelThinkingMode };
 
+// Events that prove the upstream is actually producing (or has ended) the turn. Only these disarm the task-lane
+// first-event watchdog; every other frame (task_created, task_started, task_list_update, runs_updated, tree_*, ...)
+// is lifecycle/metadata and can keep arriving on a stuck turn.
+const FIRST_EVENT_REAL_OUTPUT = new Set<string>([
+  "text_delta",
+  "text_complete",
+  "thinking_start",
+  "thinking_delta",
+  "thinking_complete",
+  "tool_start",
+  "tool_call",
+  "tool_arguments",
+  "tool_progress",
+  "tool_result",
+  "tool_error",
+  "turn_usage",
+  "message_complete",
+  "stream_ended",
+  "turn_aborted",
+  "session_end",
+  "error",
+  "guardrail_blocked",
+  "guardrail_intervention",
+]);
+
 function safeCloseRawWs(sock: WebSocket): void {
   sock.on("error", () => {});
   try {
@@ -1551,14 +1576,9 @@ export async function* runTurnStream(
       proto.observeTransport(ev);
       // Metadata/"still waiting" frames prove the socket is alive, not that the model is producing: a stuck task-lane
       // turn keeps receiving them with zero output, so they must not disarm the first-event watchdog.
-      const firstEventNeutral =
-        evType === "keepalive" ||
-        evType === "status" ||
-        evType === "_transport_setup_ok" ||
-        evType === "tree_sync" ||
-        evType === "tree_delta" ||
-        evType === "message_start" ||
-        evType === "task_wait_progress";
+      // Allow-list, not block-list: live traffic showed stuck turns also receive task_created / task_list_update /
+      // runs_updated / task_completed with zero output, so only real model output or a turn terminator may disarm it.
+      const firstEventNeutral = !FIRST_EVENT_REAL_OUTPUT.has(evType);
       if (firstEventWatchdog) {
         if (firstEventNeutral) {
           if (!firstEventNeutralSeen.has(evType)) {
