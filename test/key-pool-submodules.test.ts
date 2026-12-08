@@ -2570,10 +2570,16 @@ describe("src/core/key-pool/* direct unit tests", () => {
         s.activeInflight = 0;
         notifySlotWaitersAvailable(h.ctx.slotWaiters, s, 1);
       }, 20);
-      const lease1 = await w1;
+      // w1/w2 are symmetric: whichever cooldown timer fires first wins the single slot; the other
+      // can only proceed after that lease is released, so release the winner before awaiting the loser.
+      const winner = await Promise.race([
+        w1.then((l) => ({ l, other: w2 })),
+        w2.then((l) => ({ l, other: w1 })),
+      ]);
+      const lease1 = winner.l;
       assert.equal(lease1.slotId, "starve01");
       lease1.release();
-      const lease2 = await w2;
+      const lease2 = await winner.other;
       const elapsed = Date.now() - t0;
       assert.equal(lease2.slotId, "starve01");
       assert.ok(elapsed < 1_000, `second waiter must not starve for 15s (elapsed=${elapsed}ms)`);
