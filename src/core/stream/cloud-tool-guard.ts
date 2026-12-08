@@ -1031,7 +1031,7 @@ export class CloudToolGuard {
         return {
           action: "block",
           toolName: norm,
-          reason: `Blocked cloud file tool '${norm}' attempting to access a path outside this session's attachments. / 检测到越界访问非本会话附件路径，已安全拦截 '${norm}'。`,
+          reason: `Blocked cloud file tool '${norm}' attempting to access a path outside this session's attachments (path=${JSON.stringify(candidate.slice(0, 160))}). / 检测到越界访问非本会话附件路径，已安全拦截 '${norm}'。`,
           reasonKind: "path_violation",
           retryablePlainChat: false,
           retryableClientToolHijack: innocentLocalRepoPath,
