@@ -17,6 +17,11 @@ export function resolveAdminLang(req: http.IncomingMessage): AdminLang {
 
 const EXACT_ZH: Record<string, string> = {
   "Missing CSRF header.": "缺少 CSRF 安全请求头（X-Console-CSRF）。",
+  "Cross-site login request blocked.": "已拦截跨站登录请求，请从当前管理台页面重新登录。",
+  "Cross-origin login request blocked.": "已拦截跨域登录请求，请从当前管理台页面重新登录。",
+  "Cross-site setup request blocked.": "已拦截跨站初始化请求，请在本机浏览器打开管理台完成初始化。",
+  "Cross-origin setup request blocked.": "已拦截跨域初始化请求，请在本机浏览器打开管理台完成初始化。",
+  "First-time admin setup is only allowed from localhost (127.0.0.1 / ::1). For remote servers, configure ADMIN_PASSWORD in .env before starting.": "首次管理员初始化仅允许从本机（127.0.0.1 / ::1）访问。远程服务器部署请先在 .env 中配置 ADMIN_PASSWORD 后重启服务。",
   "Admin console is disabled: set ADMIN_PASSWORD in .env and restart.": "管理后台已禁用：请在 .env 中设置 ADMIN_PASSWORD 并重启服务。",
   "Unauthorized: administrator credentials required.": "未授权：请先登录管理员后台。",
   "Admin authentication required.": "未授权：请先登录管理员后台。",

@@ -58,25 +58,12 @@ export async function tryHandleAdminAuthPublicRoutes(
     }
   };
 
-  const isInternalUpstreamProxyHost = (rawHost: string): boolean => {
-    const clean = rawHost.trim().toLowerCase();
-    if (!clean) return false;
-    try {
-      const h = new URL(`http://${clean}`).hostname.toLowerCase();
-      if (h === "127.0.0.1" || h === "localhost" || h === "::1" || h === "[::1]") return true;
-      return !h.includes(".") && !h.includes(":") && /^[a-z0-9][a-z0-9-]{0,62}$/.test(h);
-    } catch {
-      return false;
-    }
-  };
-
   const assertBrowserSameOriginPost = (opts: {
     actionLabel: string;
     requireLoopbackOrigin: boolean;
     alwaysRequireJsonContentType: boolean;
   }): void => {
     const sfsHeader = req.headers["sec-fetch-site"];
-    let isSameOriginFetch = false;
     if (sfsHeader !== undefined) {
       if (Array.isArray(sfsHeader)) {
         throw new GatewayError(`Cross-site ${opts.actionLabel} request blocked.`, 403, "csrf_required");
@@ -85,7 +72,6 @@ export async function tryHandleAdminAuthPublicRoutes(
       if (sfs !== "same-origin" && sfs !== "none") {
         throw new GatewayError(`Cross-site ${opts.actionLabel} request blocked.`, 403, "csrf_required");
       }
-      isSameOriginFetch = sfs === "same-origin";
     }
     const originHeader = req.headers.origin;
     const reqHost = typeof req.headers.host === "string" ? req.headers.host.trim().toLowerCase() : "";
@@ -118,17 +104,22 @@ export async function tryHandleAdminAuthPublicRoutes(
           const directHostMatch =
             Boolean(normalizedReqHost) &&
             (uHost === normalizedReqHost || (Boolean(normalizedFwdHost) && uHost === normalizedFwdHost));
-          // Behind Nginx/BaoTa/1Panel/Docker reverse proxies that forget `proxy_set_header Host $http_host;`
-          // (sending `127.0.0.1:8787`, single-label container name, or portless `$host`), allow login ONLY when
-          // the browser supplies BOTH the unforgeable `Sec-Fetch-Site: same-origin` header AND the custom
-          // `X-Console-CSRF: 1` header (plus JSON Content-Type enforced below).
-          const verifiedProxySameOrigin =
+          // Browser CSRF defense for reverse-proxied `/v1/admin/login`:
+          // Requests carrying BOTH the custom non-CORS-safelisted header `X-Console-CSRF: 1` AND
+          // `Content-Type: application/json` (enforced below) force a browser CORS preflight (`OPTIONS`)
+          // on any cross-origin call — and `/v1/admin/*` NEVER emits `Access-Control-Allow-Origin`.
+          // Combined with the `Sec-Fetch-Site` check above (which blocks `cross-site` / `same-site`
+          // even if an external proxy misconfigures CORS) and `protoOk` (which blocks HTTPS downgrade),
+          // trusting `X-Console-CSRF: 1` + JSON without forcing `Origin.host === req.headers.host`
+          // allows login over BOTH HTTP (where browsers omit `Sec-Fetch-Site`) and HTTPS behind ANY
+          // reverse proxy (Nginx/BaoTa/1Panel/Docker/NPM/CDN/cross-server) even when "preserve original
+          // Host header" is disabled. First-time `/v1/admin/setup` (`requireLoopbackOrigin: true`)
+          // remains strictly loopback + direct Host-matched.
+          const verifiedConsoleCsrfPost =
             !opts.requireLoopbackOrigin &&
             Boolean(reqHost) &&
-            isSameOriginFetch &&
-            req.headers["x-console-csrf"] === "1" &&
-            (isInternalUpstreamProxyHost(reqHost) || h === normalizedReqHost);
-          originOk = hostAllowed && protoOk && (directHostMatch || verifiedProxySameOrigin);
+            req.headers["x-console-csrf"] === "1";
+          originOk = hostAllowed && protoOk && (directHostMatch || verifiedConsoleCsrfPost);
         } catch {
           originOk = false;
         }
