@@ -1,25 +1,14 @@
-import net from "node:net";
+import { GatewayError } from "../core/types.js";
+import { assertSafeWsHost } from "./host-policy.js";
 import { parseOAuthCredential, type OAuthCredential } from "./oauth-client.js";
 import { OutpostHandle } from "./outpost-client.js";
 import { parseWebCurlOrCredential, type WebCookieCredential } from "./web-client.js";
 
+export { assertSafeWsHost };
+
 let sharedOutpost: OutpostHandle | null = null;
 let startingPromise: Promise<OutpostHandle> | null = null;
 let outpostLockChain: Promise<void> = Promise.resolve();
-
-const ALLOWED_WS_HOST_RE = /^(?:[a-z0-9-]+\.)+(?:plato\.ai\.aws\.dev|quick\.aws\.com|quicksight\.aws\.amazon\.com|aws\.dev)$/i;
-
-/**
- * Validates that an upstream AWS Quick WebSocket/API host belongs to an official AWS Quick domain.
- * Prevents SSRF / Bearer JWT exfiltration via crafted `wsHost|jwt` or JSON credentials.
- */
-export function assertSafeWsHost(rawHost: string | undefined): string {
-  const host = (rawHost || "").trim().toLowerCase().replace(/\.$/, "");
-  if (!host || host.length > 253 || net.isIP(host) || !ALLOWED_WS_HOST_RE.test(host)) {
-    throw new Error(`Blocked untrusted AWS Quick wsHost: "${rawHost || ""}"`);
-  }
-  return host;
-}
 
 export async function getSharedOutpost(): Promise<OutpostHandle> {
   if (sharedOutpost) {
@@ -95,13 +84,19 @@ export function parseQuickCredential(rawKey: string): {
   if (isLocalOutpostKey(trimmed)) {
     return { mode: "outpost" };
   }
-  const oauthCred = parseOAuthCredential(trimmed);
-  if (oauthCred) {
+  if (trimmed.startsWith("oauth:")) {
+    const oauthCred = parseOAuthCredential(trimmed);
+    if (!oauthCred) {
+      throw new GatewayError("Malformed `oauth:` credential payload.", 400, "invalid_api_key");
+    }
     return { mode: "oauth", oauth: oauthCred };
   }
   const webCred = parseWebCurlOrCredential(trimmed);
   if (webCred) {
     return { mode: "web", web: webCred };
+  }
+  if (trimmed.startsWith("web:")) {
+    throw new GatewayError("Malformed `web:` credential payload.", 400, "invalid_api_key");
   }
   if (trimmed.startsWith("{")) {
     try {

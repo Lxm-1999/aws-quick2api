@@ -1,5 +1,6 @@
 import type { OAuthCredential } from "../aws-quick/oauth-client.js";
 import type { GatewayLane, ModelSelection } from "../aws-quick/types.js";
+import type { ThreadAttachmentRef } from "./stream/cloud-tool-guard.js";
 import type { ParsedProtocolTurn } from "./types.js";
 
 /**
@@ -32,6 +33,7 @@ export interface ExecutionLanePrepareInput {
 export interface ExecutionLaneTurnCompletedMeta {
   emittedToolCallsCount?: number;
   responseText?: string;
+  attachmentRefs?: ThreadAttachmentRef[];
 }
 
 /**
@@ -44,6 +46,8 @@ export interface ExecutionLaneTurnHandle {
   readonly incremental: boolean;
   readonly allowTaskStreamScope: boolean;
   readonly customPrompt: string | null;
+  /** Verified attachment references uploaded on earlier turn(s) of this warm lane thread. */
+  readonly threadAttachments?: ThreadAttachmentRef[];
   /**
    * When set, `finalizePromptChunksAndOutOfBandText` folds `effectiveCustomPrompt` into the final
    * WS message chunk (after OOB `.txt` offloading & multi-chunk splitting) and clears `effectiveCustomPrompt`

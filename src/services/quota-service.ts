@@ -10,8 +10,7 @@ import {
 } from "../aws-quick/oauth-client.js";
 import { parseQuickCredential, withSharedOutpostLock } from "../aws-quick/outpost-singleton.js";
 import { fetchWebProfileUsage, listWebCloudSessions } from "../aws-quick/web-client.js";
-import { maskSecretKey } from "../core/key-pool.js";
-import { redactSecrets } from "../utils/hash.js";
+import { maskSecretKey, redactSecrets } from "../utils/hash.js";
 
 export interface QuickPlanQuotaView {
   membershipType: string;

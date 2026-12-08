@@ -187,7 +187,7 @@ export class RequestTraceLogger {
       httpStatus: 200,
       protocol,
       stream: turn.stream,
-      requestedModel: turn.requestedModel,
+      requestedModel: String(turn.requestedModel || "").slice(0, 256),
       ...(clientKeyMeta?.keyId ? { clientKeyId: clientKeyMeta.keyId } : {}),
       ...(clientKeyMeta?.keyName ? { clientKeyName: clientKeyMeta.keyName } : {}),
       ...(clientKeyMeta?.accountGroup ? { accountGroup: clientKeyMeta.accountGroup } : {}),
@@ -204,7 +204,7 @@ export class RequestTraceLogger {
       outputChars: 0,
       messageCount: countMessages(turn.rawBody),
       imageCount: turn.images.length,
-      toolNames: turn.tools.map((t) => t.name),
+      toolNames: turn.tools.slice(0, 512).map((t) => String(t.name || "").slice(0, 128)),
       fingerprint: {
         ...(conversation ? { conversation } : {}),
         ...(priorPrefix ? { priorPrefix } : {}),
@@ -356,7 +356,7 @@ export class RequestTraceLogger {
     rec.status = "error";
     rec.httpStatus = httpStatus;
     rec.durationMs = Date.now() - rec.startedAtMs;
-    rec.errorMessage = redactSecrets(errorMessage).slice(0, 300);
+    rec.errorMessage = redactSecrets(String(errorMessage || "").slice(0, 2048)).slice(0, 300);
     this.schedulePersist();
   }
 

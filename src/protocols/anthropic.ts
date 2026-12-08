@@ -381,8 +381,8 @@ export function parseAnthropicMessagesRequest(
   if (body.max_tokens === undefined || body.max_tokens === null) {
     throw new GatewayError("`max_tokens` is required.", 400, "invalid_request_error", "max_tokens");
   }
-  if (typeof body.max_tokens !== "number" || !Number.isInteger(body.max_tokens) || body.max_tokens < 1) {
-    throw new GatewayError("`max_tokens` must be a positive integer.", 400, "invalid_request_error", "max_tokens");
+  if (typeof body.max_tokens !== "number" || !Number.isInteger(body.max_tokens) || body.max_tokens < 1 || body.max_tokens > 1_000_000) {
+    throw new GatewayError("`max_tokens` must be an integer between 1 and 1000000.", 400, "invalid_request_error", "max_tokens");
   }
   const structuredOutputPrompt = isRecord(body.output_config)
     ? buildStructuredOutputBridgePrompt(body.output_config.format, "output_config.format")
@@ -395,6 +395,7 @@ export function parseAnthropicMessagesRequest(
   const rawSystemPrompt = flattenAnthropicSystem(body.system);
   const leadingSystemParts: string[] = rawSystemPrompt ? [rawSystemPrompt] : [];
   const midConversationSystemParts: string[] = [];
+  const initialMidSystemParts: string[] = [];
   const perTurnSystemParts: string[] = [];
   let sawNonSystemTurn = false;
   let sawAssistantTurn = false;
@@ -451,7 +452,9 @@ export function parseAnthropicMessagesRequest(
         midConversationSystemParts.push(extractedSys);
         if (!sawNonSystemTurn) {
           leadingSystemParts.push(extractedSys);
-        } else if (sawAssistantTurn) {
+        } else if (!sawAssistantTurn) {
+          initialMidSystemParts.push(extractedSys);
+        } else {
           perTurnSystemParts.push(extractedSys);
         }
       }
@@ -615,6 +618,8 @@ export function parseAnthropicMessagesRequest(
   ];
   const systemPrompt = combinedSystemParts.length > 0 ? combinedSystemParts.join("\n\n") : undefined;
   const systemPromptStable = leadingSystemParts.join("\n\n");
+  const dedupedInitialMidParts = dedupeSupersededMidSystemNotices(initialMidSystemParts);
+  const systemPromptInitialMid = dedupedInitialMidParts.length > 0 ? dedupedInitialMidParts.join("\n\n") : undefined;
   const dedupedPerTurnSystemParts = dedupeSupersededMidSystemNotices(perTurnSystemParts);
   const systemPromptPerTurn = dedupedPerTurnSystemParts.length > 0 ? dedupedPerTurnSystemParts.join("\n\n") : undefined;
 
@@ -638,10 +643,11 @@ export function parseAnthropicMessagesRequest(
     items
   });
 
+  const affinitySystemPrompt = [systemPromptStable, systemPromptInitialMid].filter(Boolean).join("\n\n");
   const conversationKey = deriveConversationAffinityKey({
     headers,
     rawBody,
-    systemPrompt: sawNonSystemTurn ? systemPromptStable : (systemPromptStable || systemPrompt),
+    systemPrompt: sawNonSystemTurn ? affinitySystemPrompt : (affinitySystemPrompt || systemPrompt),
     firstUserText: extractFirstUserTurnText(items)
   });
 
@@ -651,6 +657,7 @@ export function parseAnthropicMessagesRequest(
     ...(conversationKey ? { conversationKey } : {}),
     ...(systemPrompt ? { systemPrompt } : {}),
     systemPromptStable,
+    ...(systemPromptInitialMid ? { systemPromptInitialMid } : {}),
     ...(systemPromptPerTurn ? { systemPromptPerTurn } : {}),
     ...(structuredOutputPrompt ? { structuredOutputPrompt } : {}),
     fullTranscriptText,
@@ -693,10 +700,11 @@ const USAGE_WATERMARK_TTL_MS = 60 * 60 * 1000;
 function watermarkKeyForTurn(turn: ParsedProtocolTurn): string | undefined {
   const convKey = turn.conversationKey?.trim();
   if (!convKey) return undefined;
+  const scope = turn.scope?.trim() || "";
   const canonicalModel =
     resolveKnownModelId(turn.requestedModel, { taskLaneEnabled: turn.taskLaneEnabled }) ??
     turn.requestedModel.trim().toLowerCase();
-  return `${convKey}|${canonicalModel}`;
+  return `${scope}|${convKey}|${canonicalModel}`;
 }
 
 function peekAnthropicStartInputTokens(turn: ParsedProtocolTurn): number {

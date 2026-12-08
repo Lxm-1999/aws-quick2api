@@ -327,6 +327,8 @@ export function extractWhitelistClientSystemPrompt(systemPrompt: string): {
     { openRe: /<workspace_rules>/gi, closePrefix: "</workspace_rules>", maxChars: 12000 },
     { openRe: /<cursor_rules_context>/gi, closePrefix: "</cursor_rules_context>", maxChars: 12000 },
     { openRe: /<custom_instructions>/gi, closePrefix: "</custom_instructions>", maxChars: 12000 },
+    { openRe: /<hermes_memory>/gi, closePrefix: "</hermes_memory>", maxChars: 8000 },
+    { openRe: /<memory_context>/gi, closePrefix: "</memory_context>", maxChars: 8000 },
     {
       openRe: /<RULE\[[^\]]{0,512}\]>/gi,
       closePrefix: "</rule",

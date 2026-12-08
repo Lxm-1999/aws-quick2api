@@ -17,6 +17,7 @@ import type {
   ExecutionLaneTurnCompletedMeta,
   ExecutionLaneTurnHandle,
 } from "./execution-lanes.js";
+import type { ThreadAttachmentRef } from "./stream/cloud-tool-guard.js";
 import { buildWarmTaskToolIndexReminder } from "./tool-bridge.js";
 import type { ToolChoiceMode } from "./types.js";
 import { isLikelySoftRefusal, stripCodeAndQuotesForRefusalCheck } from "./upstream-errors.js";
@@ -84,6 +85,8 @@ export interface TaskLanePlan {
   accountGeneration: number;
   /** Previous thread id replaced by this cold replay (if any). */
   retiredThreadId?: string;
+  /** Verified attachment references from earlier completed turns on this stateful thread. */
+  threadAttachments?: ThreadAttachmentRef[];
 }
 
 interface ThreadState {
@@ -98,6 +101,7 @@ interface ThreadState {
   retireMeta?: unknown;
   /** priorAssistantTurns at the cold replay that created this thread; per-thread cap compares against `priorTurns - baseTurns`. */
   baseTurns?: number;
+  attachmentRefs?: ThreadAttachmentRef[];
 }
 
 export interface TaskLanePlanParams {
@@ -329,13 +333,18 @@ export class TaskLaneRegistry {
     const gen = this.generation;
     const acctGen = this.getAccountGeneration(params.accountKey);
 
-    // Incognito OR concurrent collision on the same key: allocate a one-shot ephemeral thread
-    // so two in-flight requests can never interleave or clobber each other's thread state.
-    if (params.incognito || this.inflightKeys.has(key)) {
+    // Incognito, missing conversationKey (e.g. image/file-only turns with no text anchor), OR
+    // concurrent collision on the same key: allocate a one-shot ephemeral thread so two callers
+    // can never share or clobber an "anon" or in-flight thread state.
+    if (params.incognito || !params.conversationKey?.trim() || this.inflightKeys.has(key)) {
       console.info(
         JSON.stringify({
           event: "task_lane_ephemeral",
-          reason: params.incognito ? "incognito" : "inflightCollision",
+          reason: params.incognito
+            ? "incognito"
+            : !params.conversationKey?.trim()
+              ? "noConversationKey"
+              : "inflightCollision",
           priorTurns,
         }),
       );
@@ -394,6 +403,7 @@ export class TaskLaneRegistry {
         expectedNextPriorTurns: priorTurns + 1,
         generation: gen,
         accountGeneration: this.getAccountGeneration(state.accountKey),
+        ...(state.attachmentRefs && state.attachmentRefs.length > 0 ? { threadAttachments: state.attachmentRefs } : {}),
       };
     }
 
@@ -467,7 +477,7 @@ export class TaskLaneRegistry {
     toolSignature?: string,
     now = Date.now(),
     expectedAccountGeneration?: number,
-    toolSpecMeta?: { sentFullToolSpec?: boolean; drifted?: boolean },
+    toolSpecMeta?: { sentFullToolSpec?: boolean; drifted?: boolean; attachmentRefs?: ThreadAttachmentRef[] },
   ): boolean {
     if (expectedGeneration !== this.generation) return false;
     if (!nextPrefixHashes.length) return false;
@@ -483,6 +493,10 @@ export class TaskLaneRegistry {
     const nextTurnsSinceToolSpec = toolSpecMeta?.sentFullToolSpec
       ? 1
       : (prev.turnsSinceToolSpec ?? 0) + 1;
+    const nextAttachmentRefs =
+      toolSpecMeta?.attachmentRefs && toolSpecMeta.attachmentRefs.length > 0
+        ? toolSpecMeta.attachmentRefs
+        : prev.attachmentRefs;
     const updated: ThreadState = {
       threadId,
       expectedNextPriorTurns: priorTurns + 1,
@@ -494,6 +508,7 @@ export class TaskLaneRegistry {
       accountKey: prev.accountKey,
       retireMeta: prev.retireMeta,
       baseTurns: prev.baseTurns,
+      ...(nextAttachmentRefs && nextAttachmentRefs.length > 0 ? { attachmentRefs: nextAttachmentRefs } : {}),
     };
     this.setState(key, updated);
     this.prune();
@@ -872,6 +887,7 @@ export class TaskLaneStrategy implements ExecutionLaneStrategy {
         incremental: plan.incremental,
         allowTaskStreamScope: true,
         customPrompt: laneCustomPrompt,
+        ...(plan.threadAttachments && plan.threadAttachments.length > 0 ? { threadAttachments: plan.threadAttachments } : {}),
         ...(inlineCustomPromptMode ? { inlineCustomPromptMode } : {}),
         overridePromptText: input.overridePromptText,
         onTurnCompleted: (nextPrefixHashes, meta?: ExecutionLaneTurnCompletedMeta) => {
@@ -897,7 +913,11 @@ export class TaskLaneStrategy implements ExecutionLaneStrategy {
               toolSignature,
               undefined,
               plan.accountGeneration,
-              { sentFullToolSpec, drifted },
+              {
+                sentFullToolSpec,
+                drifted,
+                ...(meta?.attachmentRefs && meta.attachmentRefs.length > 0 ? { attachmentRefs: meta.attachmentRefs } : {}),
+              },
             );
           } else {
             completed = true;

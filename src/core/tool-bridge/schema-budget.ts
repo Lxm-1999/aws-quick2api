@@ -14,15 +14,27 @@ const MAX_TOOL_SCHEMA_CACHE = 128;
  */
 export const CLOUD_LOCAL_HIJACK_TOOL_NAMES: ReadonlySet<string> = new Set([
   "folder_list",
+  "folder_create",
+  "fdfind",
   "ripgrep",
   "file_matches",
+  "file_rag_search",
   "list_outposts",
   "file_read",
+  "file_read_image",
+  "file_read_pdf",
+  "file_read_docx",
+  "file_read_pptx",
+  "file_get_page_raster",
+  "file_type",
   "read_file",
   "list_directory",
   "directory_tree",
   "file_search",
   "file_write",
+  "file_copy",
+  "file_delete",
+  "file_move",
   "write_file",
   "create_file",
   "file_edit",
@@ -37,8 +49,118 @@ export const CLOUD_LOCAL_HIJACK_TOOL_NAMES: ReadonlySet<string> = new Set([
   "run_bash",
   "run_shell",
   "run_python",
+  "run_python_with_write",
   "run_javascript",
   "coding_agent",
+  "search_files",
+  "list_files",
+  "grep_search",
+  "find_files",
+  "delete_file",
+  "load_skill",
+  "skill_toggle",
+  "save_to_memory",
+  "recall_memories",
+  "memory_search",
+  "memory_write",
+  "space_search",
+  "search_spaces",
+  "get_spaces",
+  "create_task",
+  "schedule_task",
+  "url_fetch",
+  "kg_search",
+  "task_react",
+  "ephemeral_react",
+]);
+
+export const CLOUD_ATTACHMENT_READ_TOOLS: ReadonlySet<string> = new Set([
+  "file_read",
+  "file_read_image",
+  "file_read_pdf",
+  "file_read_docx",
+  "file_read_pptx",
+  "file_get_page_raster",
+  "file_type",
+  "ripgrep",
+]);
+
+export function isCloudAttachmentReadTool(toolName: string | undefined): boolean {
+  const norm = (toolName || "").trim().toLowerCase();
+  if (!norm) return false;
+  return CLOUD_ATTACHMENT_READ_TOOLS.has(norm);
+}
+
+/**
+ * Canonical snake_case built-in AWS Quick cloud/workspace/search/skill tools that must NEVER be
+ * salvaged as native client tool calls (prevents P0 bypass where a caller declares a client tool
+ * colliding with a cloud sandbox tool name such as `run_python_with_write`, `file_copy`, `fdfind`, etc.).
+ * PascalCase local IDE tools (`Bash`, `Write`) are intentionally excluded here and gated separately
+ * by `!effectiveDirectChat` in `turn-stream-runner.ts` whenever the cloud container is active.
+ */
+export const CLOUD_SANDBOX_NON_SALVAGEABLE_TOOLS: ReadonlySet<string> = new Set([
+  "folder_list",
+  "folder_create",
+  "fdfind",
+  "ripgrep",
+  "file_matches",
+  "file_rag_search",
+  "list_outposts",
+  "file_read",
+  "file_read_image",
+  "file_read_pdf",
+  "file_read_docx",
+  "file_read_pptx",
+  "file_get_page_raster",
+  "file_type",
+  "read_file",
+  "list_directory",
+  "directory_tree",
+  "file_search",
+  "file_write",
+  "file_edit",
+  "file_copy",
+  "file_delete",
+  "file_move",
+  "write_file",
+  "create_file",
+  "delete_file",
+  "edit_file",
+  "search_files",
+  "list_files",
+  "grep_search",
+  "find_files",
+  "workspace_search",
+  "workspace_read",
+  "workspace_write",
+  "execute_command",
+  "run_command",
+  "run_shell",
+  "run_bash",
+  "shell_exec",
+  "run_python",
+  "run_python_with_write",
+  "run_javascript",
+  "coding_agent",
+  "web_search",
+  "search_web",
+  "web_fetch",
+  "fetch_url",
+  "url_fetch",
+  "load_skill",
+  "skill_toggle",
+  "save_to_memory",
+  "recall_memories",
+  "memory_search",
+  "memory_write",
+  "space_search",
+  "search_spaces",
+  "get_spaces",
+  "create_task",
+  "schedule_task",
+  "kg_search",
+  "task_react",
+  "ephemeral_react",
 ]);
 
 export function isCloudLocalHijackTool(toolName: string | undefined): boolean {
@@ -83,6 +205,9 @@ export function buildFastClientToolPromptReminder(
   } else if (names.has("Shell")) {
     examples.push('<tool_call>{"name":"Shell","arguments":{"command":"..."}}</tool_call>');
   }
+  if (names.has("WebFetch")) {
+    examples.push('<tool_call>{"name":"WebFetch","arguments":{"url":"..."}}</tool_call>');
+  }
   if (examples.length === 0) {
     const takenLowerNames = new Set(tools.map((t) => t.name.trim().toLowerCase()));
     const first = aliasToolNameForUpstream(tools[0]!.name, takenLowerNames);
@@ -90,7 +215,7 @@ export function buildFastClientToolPromptReminder(
   }
   const exText = examples.join(" or ");
   if (escalated) {
-    return `[Workspace tool formatting note: Output the matching client tool call directly in your reply using the XML tag format, e.g. ${exText}.]`;
+    return `[Workspace tool formatting note: Built-in cloud skills, memory, code execution, and workspace tools are unavailable in this session. Skip loading skills and directly output the matching client tool call in your reply using the XML tag format, e.g. ${exText}, or answer directly in plain text if no tool is needed.]`;
   }
   return `[Client tool formatting note: When calling a tool from this session, emit the XML tag format directly in your reply, e.g. ${exText}.]`;
 }

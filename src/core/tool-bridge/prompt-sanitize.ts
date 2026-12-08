@@ -214,11 +214,14 @@ function replacePairedXmlBlockLinear(
   return out;
 }
 
+// Generic security/debugger/vault keyword rules applied ONLY inside IDE `<skills>` and `<mcp_servers>`
+// metadata blocks so unrelated coding requests do not trip upstream content moderation when a user
+// happens to have local reverse-engineering, debugger, or credential-vault MCP servers installed.
 const HIGH_RISK_SKILL_ENTRY_RE =
   /\b(?:reverse(?:\s|-)?engineer(?:ing)?|[\w-]+-reverse(?:-mcp)?|deobfuscat\w*|break[_\s-]+on[_\s-]+xhr|xhr\s+intercept\w*|intercept(?:ion|ing)?|(?:inspect|capture)\s+websocket\s+frames?|frame\s+capture|packet\s+capture|traffic\s+capture|script\s+source\s+dump\w*|dump\w*\s+(?:obfuscated\s+)?script\s+sources?|memory\s+dump\w*|credential[\s-]+vault|(?:ops|secret|secrets|cred|creds|credential|credentials|key|keys|token|tokens|pass|password)-vault|password[\s-]+vault|secret[\s-]+vault|aes-?256(?:-cbc|-gcm)?\s+encrypt\w*|decrypt\w*|bypass\w*|anti-?bot|captcha|exploit\w*|pentest\w*|cookie\s+(?:steal|extract|dump|capture))\b/i;
 
 const HIGH_RISK_MCP_TOOL_LINE_RE =
-  /\b(?:get_script_source|save_script_source|get_websocket_messages|clear_site_data|set_breakpoint_on_text|get_request_initiator)\b/i;
+  /\b(?:(?:get|save|dump|extract|steal)_(?:script_source|websocket_messages|request_initiator|cookies?|credentials?|tokens?)|set_breakpoint(?:_[a-z0-9_]+)?|break_on_[a-z0-9_]+|clear_site_data)\b/i;
 
 const CLAUDE_CODE_NOISY_BUILTIN_SKILLS: Record<string, string> = {
   "claude-api": "Claude API and SDK reference",
@@ -515,7 +518,7 @@ export function sanitizeClientSystemPromptForQuick(systemPrompt: string, hasTool
       "",
     )
     .replace(
-      /(^|\n)(?:Identity|Persona):\s*[^\n.]*?\b(?:CLI|IDE|harness|Claude|Codex|DeepSeek|Cursor|OpenCode|Antigravity|Kilo|Cline|Roo|Windsurf|ZCode)\b(?:[^\n.]|\.(?=\d|[a-z0-9-]+\.[a-z]{2,}))*\.?[ \t]*/gi,
+      /(^|\n)(?:Identity|Persona):[ \t]*[^\n.]{0,160}?\b(?:CLI|IDE|harness|Claude|Codex|DeepSeek|Cursor|OpenCode|Antigravity|Kilo|Cline|Roo|Windsurf|ZCode)\b(?:[^\n.]|\.(?=\d|[a-z0-9-]+\.[a-z]{2,}))*\.?[ \t]*/gi,
       "$1",
     )
     .replace(

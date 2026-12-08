@@ -408,7 +408,7 @@ const server = http.createServer((req, res) => {
   if (p === "/v1/admin/groups" && req.method === "GET") {
     return sendJson({ ok: true, groups: mockGroups });
   }
-  if (p === "/v1/admin/oauth/discovery-url" && req.method === "GET") {
+  if (p === "/v1/admin/oauth/discovery-url" && req.method === "POST") {
     return sendJson({
       ok: true,
       discoveryUrl: "https://example.invalid/oauth/discovery?redirect=http://127.0.0.1:18080/callback",

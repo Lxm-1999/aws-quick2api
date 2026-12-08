@@ -3,6 +3,12 @@ export class GatewayError extends Error {
   readonly code: string;
   readonly param?: string;
   retryAfter?: number;
+  isHardGuardrail?: boolean;
+  oauthAlreadyRefreshed?: boolean;
+  retryablePlainChat?: boolean;
+  cloudToolName?: string;
+  reasonKind?: string;
+  allow?: string;
 
   constructor(message: string, status = 500, code = "internal_error", param?: string, retryAfter?: number) {
     super(message);
@@ -13,6 +19,18 @@ export class GatewayError extends Error {
     if (typeof retryAfter === "number" && Number.isFinite(retryAfter) && retryAfter > 0) {
       this.retryAfter = Math.ceil(retryAfter);
     }
+  }
+
+  /** Clones this error with a new message while preserving all typed metadata fields. */
+  withMessage(nextMessage: string): GatewayError {
+    const cloned = new GatewayError(nextMessage, this.status, this.code, this.param, this.retryAfter);
+    if (this.isHardGuardrail !== undefined) cloned.isHardGuardrail = this.isHardGuardrail;
+    if (this.oauthAlreadyRefreshed !== undefined) cloned.oauthAlreadyRefreshed = this.oauthAlreadyRefreshed;
+    if (this.retryablePlainChat !== undefined) cloned.retryablePlainChat = this.retryablePlainChat;
+    if (this.cloudToolName !== undefined) cloned.cloudToolName = this.cloudToolName;
+    if (this.reasonKind !== undefined) cloned.reasonKind = this.reasonKind;
+    if (this.allow !== undefined) cloned.allow = this.allow;
+    return cloned;
   }
 }
 
@@ -104,6 +122,8 @@ export interface ParsedProtocolTurn {
   systemPrompt?: string;
   /** Leading/top-level system instructions before the first user/assistant message (excludes mid-conversation notices for stable Task Lane thread keys). */
   systemPromptStable?: string;
+  /** Turn-1 mid-conversation `system`/`developer` instructions placed after the first user turn and before the first assistant reply (included in session-isolation hashes without bypassing mid-system prompt handling). */
+  systemPromptInitialMid?: string;
   /** New mid-conversation `system`/`developer` notices appended after the last assistant turn (delivered incrementally on stateful Task Lane continuations). */
   systemPromptPerTurn?: string;
   /** Gateway-generated JSON/JSON-Schema constraint bridged from `response_format` / `text.format` / `output_config.format` (preserved even when `SANITIZE_CLIENT_SYSTEM_PROMPT=strip`). */
@@ -234,6 +254,19 @@ export interface GatewayConfig {
   autoDisableExhaustedKeys: boolean;
   /** Privacy mode: when true, enables native AWS Quick incognito mode (default true). */
   incognitoMode: boolean;
+  /**
+   * Security boundary (V11): when false (default), blocks AWS Quick's built-in cloud workspace sandbox tools
+   * (`run_python`, `folder_list`, `fdfind`, `file_rag_search`, cross-session `file_read`, etc.) across all lanes
+   * while strictly allowlisting public `web_search` and current-thread attachment readers (`file_read_image`, etc.).
+   * Set `ALLOW_CLOUD_SANDBOX_TOOLS=true` ONLY on trusted single-user private instances.
+   */
+  allowCloudSandboxTools?: boolean;
+  /**
+   * Per-slot streaming upstream account PII redactor (`REDACT_UPSTREAM_ACCOUNT_PII`, default true):
+   * dynamically redacts the currently leased upstream AWS Quick account's `email`, 12-digit `accountId`,
+   * and high-distinctiveness `name` from assistant text/thinking/tool arguments (with caller-echo exemption).
+   */
+  redactUpstreamAccountPii?: boolean;
   /** Experimental Opus 5.5 task-stream lane toggle (`TASK_LANE_ENABLED`, default false; hot-reloadable). */
   taskLaneEnabled?: boolean;
   /** Opus 5.5 stateful warm-session toggle (`TASK_LANE_STATEFUL`, default true; hot-reloadable). */

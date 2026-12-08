@@ -410,12 +410,12 @@ function resolveStructuredOptionsAndValidate(body: Record<string, unknown>): str
       "n"
     );
   }
-  // Length caps cannot be honoured, but malformed values still deserve the same 400 the official API gives.
+  // Length caps cannot be honoured, but malformed or absurd values still deserve a strict 400.
   for (const key of ["max_tokens", "max_completion_tokens", "max_output_tokens"] as const) {
     const v = body[key];
     if (v === undefined || v === null) continue;
-    if (typeof v !== "number" || !Number.isInteger(v) || v < 1) {
-      throw new GatewayError(`\`${key}\` must be a positive integer.`, 400, "invalid_request_error", key);
+    if (typeof v !== "number" || !Number.isInteger(v) || v < 1 || v > 1_000_000) {
+      throw new GatewayError(`\`${key}\` must be an integer between 1 and 1000000.`, 400, "invalid_request_error", key);
     }
   }
   return structuredPrompt;
@@ -447,6 +447,7 @@ export function parseChatCompletionsRequest(
 
   const systemParts: string[] = [];
   const leadingSystemParts: string[] = [];
+  const initialMidSystemParts: string[] = [];
   const perTurnSystemParts: string[] = [];
   let sawNonSystemTurn = false;
   let sawAssistantTurn = false;
@@ -467,7 +468,9 @@ export function parseChatCompletionsRequest(
         systemParts.push(trimmedSys);
         if (!sawNonSystemTurn) {
           leadingSystemParts.push(trimmedSys);
-        } else if (sawAssistantTurn) {
+        } else if (!sawAssistantTurn) {
+          initialMidSystemParts.push(trimmedSys);
+        } else {
           perTurnSystemParts.push(trimmedSys);
         }
       }
@@ -566,6 +569,8 @@ export function parseChatCompletionsRequest(
   ];
   const systemJoined = dedupedChatSystemParts.join("\n\n");
   const systemPromptStable = leadingSystemParts.join("\n\n");
+  const dedupedInitialMidChatParts = dedupeSupersededMidSystemNotices(initialMidSystemParts);
+  const systemPromptInitialMid = dedupedInitialMidChatParts.length > 0 ? dedupedInitialMidChatParts.join("\n\n") : undefined;
   const dedupedChatPerTurnParts = dedupeSupersededMidSystemNotices(perTurnSystemParts);
   const systemPromptPerTurn = dedupedChatPerTurnParts.length > 0 ? dedupedChatPerTurnParts.join("\n\n") : undefined;
   const toolSig = buildToolNamesSignature(toolChoice === "none" ? [] : tools);
@@ -607,10 +612,11 @@ export function parseChatCompletionsRequest(
     idx -= 1;
   }
 
+  const affinitySystemPrompt = [systemPromptStable, systemPromptInitialMid].filter(Boolean).join("\n\n");
   const conversationKey = deriveConversationAffinityKey({
     headers,
     rawBody: body,
-    systemPrompt: sawNonSystemTurn ? systemPromptStable : (systemPromptStable || systemJoined),
+    systemPrompt: sawNonSystemTurn ? affinitySystemPrompt : (affinitySystemPrompt || systemJoined),
     firstUserText: extractFirstUserTurnText(items)
   });
 
@@ -620,6 +626,7 @@ export function parseChatCompletionsRequest(
     ...(conversationKey ? { conversationKey } : {}),
     ...(systemJoined ? { systemPrompt: systemJoined } : {}),
     systemPromptStable,
+    ...(systemPromptInitialMid ? { systemPromptInitialMid } : {}),
     ...(systemPromptPerTurn ? { systemPromptPerTurn } : {}),
     ...(structuredPrompt ? { structuredOutputPrompt: structuredPrompt } : {}),
     fullTranscriptText,
@@ -671,6 +678,7 @@ export function parseResponsesRequest(
   const takenToolLowerNames = new Set(parsedCustomTools.map((t) => t.name.trim().toLowerCase()));
   const systemParts: string[] = [];
   const leadingSystemParts: string[] = [];
+  const initialMidSystemParts: string[] = [];
   const perTurnSystemParts: string[] = [];
   let sawNonSystemTurn = false;
   let sawAssistantTurn = false;
@@ -862,7 +870,9 @@ export function parseResponsesRequest(
           systemParts.push(trimmedSys);
           if (!sawNonSystemTurn) {
             leadingSystemParts.push(trimmedSys);
-          } else if (sawAssistantTurn) {
+          } else if (!sawAssistantTurn) {
+            initialMidSystemParts.push(trimmedSys);
+          } else {
             perTurnSystemParts.push(trimmedSys);
           }
         }
@@ -911,6 +921,8 @@ export function parseResponsesRequest(
   ];
   const systemJoined = dedupedRespSystemParts.join("\n\n");
   const systemPromptStable = leadingSystemParts.join("\n\n");
+  const dedupedInitialMidRespParts = dedupeSupersededMidSystemNotices(initialMidSystemParts);
+  const systemPromptInitialMid = dedupedInitialMidRespParts.length > 0 ? dedupedInitialMidRespParts.join("\n\n") : undefined;
   const dedupedRespPerTurnParts = dedupeSupersededMidSystemNotices(perTurnSystemParts);
   const systemPromptPerTurn = dedupedRespPerTurnParts.length > 0 ? dedupedRespPerTurnParts.join("\n\n") : undefined;
   const fullTranscriptText =
@@ -923,10 +935,11 @@ export function parseResponsesRequest(
     toolNamesSignature: toolSig,
     items
   });
+  const affinitySystemPrompt = [systemPromptStable, systemPromptInitialMid].filter(Boolean).join("\n\n");
   const conversationKey = deriveConversationAffinityKey({
     headers,
     rawBody: body,
-    systemPrompt: sawNonSystemTurn ? systemPromptStable : (systemPromptStable || systemJoined),
+    systemPrompt: sawNonSystemTurn ? affinitySystemPrompt : (affinitySystemPrompt || systemJoined),
     firstUserText: extractFirstUserTurnText(items)
   });
   return {
@@ -935,6 +948,7 @@ export function parseResponsesRequest(
     ...(conversationKey ? { conversationKey } : {}),
     ...(systemJoined ? { systemPrompt: systemJoined } : {}),
     systemPromptStable,
+    ...(systemPromptInitialMid ? { systemPromptInitialMid } : {}),
     ...(systemPromptPerTurn ? { systemPromptPerTurn } : {}),
     ...(structuredPrompt ? { structuredOutputPrompt: structuredPrompt } : {}),
     fullTranscriptText,

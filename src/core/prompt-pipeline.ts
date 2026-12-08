@@ -547,7 +547,7 @@ export function applyTransientFastRetryHint(
   opts: { agentMode: string; hasActiveClientTools: boolean; isInternalHelperCall: boolean; isHijackRetry: boolean },
 ): string {
   if (!basePrompt || !opts.isHijackRetry) return basePrompt;
-  if (opts.agentMode !== "fast" || !opts.hasActiveClientTools || opts.isInternalHelperCall) {
+  if (!opts.hasActiveClientTools || opts.isInternalHelperCall) {
     return basePrompt;
   }
   const cleanBase = stripTransientRetryHint(basePrompt);

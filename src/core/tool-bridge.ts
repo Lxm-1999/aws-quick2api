@@ -21,9 +21,12 @@ export {
   buildFastClientToolPromptReminder,
   buildToolBridgePrompt,
   buildWarmTaskToolIndexReminder,
+  CLOUD_ATTACHMENT_READ_TOOLS,
   CLOUD_LOCAL_HIJACK_TOOL_NAMES,
+  CLOUD_SANDBOX_NON_SALVAGEABLE_TOOLS,
   formatHistoryToolCall,
   hasLocalWorkspaceTools,
+  isCloudAttachmentReadTool,
   isCloudLocalHijackTool,
   isLikelyCloudToolHijackReply,
 } from "./tool-bridge/schema-budget.js";

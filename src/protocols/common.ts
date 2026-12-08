@@ -30,12 +30,22 @@ export function dedupeSupersededMidSystemNotices(parts: readonly string[]): stri
   const ENV_META_LINE_RE =
     /^(?:[-*]\s+)?(?:cwd|pwd|working\s+directory|primary\s+working\s+directory|root|workspace|repo(?:sitory)?|branch|git\s+branch|git\s+status|commit|os|os\s+version|platform|shell|date|today(?:'s)?\s+date|time|timezone|node|python|active\s+file|current\s+file|open\s+files?|cursor(?:\s+line)?|selection|editor|ide|model|session|user|home|path|env(?:ironment)?)\s*:/i;
 
+  const stripOuterSystemReminder = (trimmed: string): string => {
+    const low = trimmed.toLowerCase();
+    if (
+      (low.startsWith("<system-reminder>") || low.startsWith("<system_reminder>")) &&
+      (low.endsWith("</system-reminder>") || low.endsWith("</system_reminder>")) &&
+      trimmed.length >= 35
+    ) {
+      return trimmed.slice(17, trimmed.length - 18).trim();
+    }
+    return trimmed;
+  };
+
   const isPureTokenBudgetNotice = (trimmed: string): boolean => {
     if (trimmed.length > 600 || STANDING_DIRECTIVE_RE.test(trimmed)) return false;
-    // Strip optional outer `<system-reminder>` wrapper first so pure token reminders inside it still match cleanly.
-    const unwrapped = trimmed
-      .replace(/^<system[-_]reminder>\s*([\s\S]*?)\s*<\/system[-_]reminder>$/i, "$1")
-      .trim();
+    // Strip optional outer `<system-reminder>` wrapper in O(N) without backtracking regexes.
+    const unwrapped = stripOuterSystemReminder(trimmed);
     if (!unwrapped) return false;
     if (/^<(total_tokens|budget:token_budget)\b[^>]*>[\s\S]*<\/\1>$/i.test(unwrapped)) {
       return true;
@@ -94,9 +104,7 @@ export function dedupeSupersededMidSystemNotices(parts: readonly string[]): stri
 
   const isPureTodoReminderNotice = (trimmed: string): boolean => {
     if (trimmed.length > 600 || STANDING_DIRECTIVE_RE.test(trimmed)) return false;
-    const unwrapped = trimmed
-      .replace(/^<system[-_]reminder>\s*([\s\S]*?)\s*<\/system[-_]reminder>$/i, "$1")
-      .trim();
+    const unwrapped = stripOuterSystemReminder(trimmed);
     if (!unwrapped || unwrapped.includes("\n\n")) return false;
     const lines = unwrapped
       .split(/\r?\n/)
@@ -434,5 +442,9 @@ export function requireModelField(body: Record<string, unknown>): string {
   if (typeof body.model !== "string" || !body.model.trim()) {
     throw new GatewayError("`model` is required.", 400, "invalid_request_error", "model");
   }
-  return body.model.trim();
+  const model = body.model.trim();
+  if (model.length > 256) {
+    throw new GatewayError("`model` must be 256 characters or fewer.", 400, "invalid_request_error", "model");
+  }
+  return model;
 }

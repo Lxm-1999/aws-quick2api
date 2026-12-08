@@ -236,15 +236,21 @@ export function clientIpOf(
       }
     }
 
+    const allowCfPreHopFallback =
+      policy === "cloudflare" || policy === "all" || policy === "true" || policy === "1";
+
     if (externalEdgeHop) {
       if (checkBlockList(CLOUDFLARE_CIDRS, externalEdgeHop)) {
         const validCf = readValidCfHeader();
         if (validCf) return validCf;
-        // If `CF-Connecting-IP` was stripped by an intermediate proxy, check the hop right before Cloudflare in XFF.
-        const cfIdx = rawTokens.length - parsedRightToLeft.length;
-        if (cfIdx > 0) {
-          const clientBeforeCf = normalizeCandidateIp(rawTokens[cfIdx - 1]);
-          if (clientBeforeCf) return clientBeforeCf;
+        // If `CF-Connecting-IP` was stripped by an intermediate proxy, check the hop right before Cloudflare in XFF
+        // only when Cloudflare proxy peeling is explicitly authorized by `TRUST_PROXY`.
+        if (allowCfPreHopFallback) {
+          const cfIdx = rawTokens.length - parsedRightToLeft.length;
+          if (cfIdx > 0) {
+            const clientBeforeCf = normalizeCandidateIp(rawTokens[cfIdx - 1]);
+            if (clientBeforeCf) return clientBeforeCf;
+          }
         }
       }
       return policy === "cloudflare" ? fallbackPeer : externalEdgeHop;
@@ -260,7 +266,9 @@ export function clientIpOf(
   const realRaw = Array.isArray(realIp) ? realIp[0] : realIp;
   const validReal = normalizeCandidateIp(realRaw);
   if (validReal) {
-    if (checkBlockList(CLOUDFLARE_CIDRS, validReal)) {
+    const allowCfOnRealIp =
+      policy === "cloudflare" || policy === "all" || policy === "true" || policy === "1";
+    if (allowCfOnRealIp && checkBlockList(CLOUDFLARE_CIDRS, validReal)) {
       const validCf = readValidCfHeader();
       if (validCf) return validCf;
     }
@@ -285,15 +293,20 @@ export class AuthFailureThrottle {
     return i ? list.slice(i) : list;
   }
 
+  /** Returns true when this IP is currently locked out (prunes expired timestamps without throwing). */
+  isLockedOut(ip: string, now = Date.now()): boolean {
+    const mine = this.prune(this.perIp.get(ip) ?? [], now);
+    if (mine.length) this.perIp.set(ip, mine); else this.perIp.delete(ip);
+    return mine.length >= this.maxPerIp;
+  }
+
   /** Throws 429 when this IP is over its failure budget. One attacker can never lock out other IPs. */
   assertAllowed(ip: string, now = Date.now()): void {
     const mine = this.prune(this.perIp.get(ip) ?? [], now);
     if (mine.length) this.perIp.set(ip, mine); else this.perIp.delete(ip);
     if (mine.length >= this.maxPerIp) {
       const retry = Math.max(1, Math.ceil((mine[0]! + this.windowMs - now) / 1000));
-      const err = new GatewayError("Too many failed attempts. Try again later.", 429, "rate_limit_exceeded");
-      (err as GatewayError & { retryAfter?: number }).retryAfter = retry;
-      throw err;
+      throw new GatewayError("Too many failed attempts. Try again later.", 429, "rate_limit_exceeded", undefined, retry);
     }
   }
 
@@ -329,6 +342,7 @@ export function isDirectLoopbackRequest(req: http.IncomingMessage): boolean {
   for (const h of FORWARDED_PROXY_HEADERS) {
     if (req.headers[h]) return false;
   }
+  if (Array.isArray(req.headers.host)) return false;
   const hostHeader = typeof req.headers.host === "string" ? req.headers.host.trim().toLowerCase() : "";
   if (hostHeader) {
     const hostWithoutPort = hostHeader.startsWith("[")
@@ -342,7 +356,7 @@ export function isDirectLoopbackRequest(req: http.IncomingMessage): boolean {
   return Boolean(normPeer && checkBlockList(LOOPBACK_CIDRS, normPeer));
 }
 
-function isSocketPeerTrustedForForwardedProto(req: http.IncomingMessage, trustProxy: TrustProxyPolicy): boolean {
+export function isSocketPeerTrustedForForwardedProto(req: http.IncomingMessage, trustProxy: TrustProxyPolicy = "loopback"): boolean {
   const normPeer = normalizeCandidateIp(req.socket?.remoteAddress);
   if (!normPeer) return false;
   const rawPolicy = (trustProxy || "loopback").trim();
@@ -369,7 +383,9 @@ export function requestIsHttps(
   if (sock?.encrypted) return true;
   if (!isSocketPeerTrustedForForwardedProto(req, trustProxy)) return false;
   const proto = req.headers["x-forwarded-proto"];
-  const protoVal = (Array.isArray(proto) ? proto[0] : proto)?.split(",")[0]?.trim().toLowerCase();
+  const rawProtoStr = Array.isArray(proto) ? proto[proto.length - 1] : proto;
+  const protoParts = typeof rawProtoStr === "string" ? rawProtoStr.split(",") : [];
+  const protoVal = protoParts.length > 0 ? protoParts[protoParts.length - 1]?.trim().toLowerCase() : undefined;
   if (protoVal !== "https") return false;
   return Boolean(req.headers["x-forwarded-for"] || req.headers["x-real-ip"] || req.headers["cf-connecting-ip"]);
 }
@@ -384,10 +400,13 @@ export class AdminAuthManager {
   private readonly envFilePath?: string;
   private readonly envBootstrapPasswordHash: string;
   private readonly passwordFilePath?: string;
+  private readonly revokedSessionsFilePath?: string;
   private readonly trustProxy: TrustProxyPolicy;
   readonly throttle = new AuthFailureThrottle();
   /** Bearer attempts against admin routes are counted apart from the login form, so API-client probing cannot lock the admin out. */
   readonly bearerThrottle = new AuthFailureThrottle();
+  /** Bounded server-side revocation table (`sha256(token) -> expMs`) persisted beside `admin-session.key` so logged-out 7-day tokens stay revoked across restarts. */
+  private readonly revokedSessions = new Map<string, number>();
 
   constructor(
     config: Pick<GatewayConfig, "adminPassword" | "envFilePath"> &
@@ -403,8 +422,10 @@ export class AdminAuthManager {
     // Random secret (never derived from the password) persisted beside state files so sessions survive restarts.
     this.secretFilePath = stateDir ? path.join(stateDir, "admin-session.key") : undefined;
     this.passwordFilePath = stateDir ? path.join(stateDir, "admin-password.json") : undefined;
+    this.revokedSessionsFilePath = stateDir ? path.join(stateDir, "admin-revoked-sessions.json") : undefined;
     this.loadPersistedPasswordIfCurrent();
     this.signingSecret = this.loadOrCreateSecret();
+    this.loadPersistedRevokedSessions();
   }
 
   private readonly secretFilePath?: string;
@@ -530,6 +551,8 @@ export class AdminAuthManager {
     }
     this.adminPassword = trimmed;
     this.signingSecret = this.rotateSecret();
+    this.revokedSessions.clear();
+    this.persistRevokedSessions();
     return this.issueSessionToken();
   }
 
@@ -540,19 +563,91 @@ export class AdminAuthManager {
     return this.updatePassword(newPassword);
   }
 
-  verifySignedSessionToken(token: string): boolean {
-    if (!token.startsWith("adm_")) return false;
+  private sessionRevocationKey(token: string): string {
+    return crypto.createHash("sha256").update(token, "utf8").digest("hex");
+  }
+
+  private pruneExpiredRevokedSessions(now = Date.now()): void {
+    for (const [k, expMs] of this.revokedSessions) {
+      if (expMs <= now) this.revokedSessions.delete(k);
+    }
+  }
+
+  private loadPersistedRevokedSessions(): void {
+    if (!this.revokedSessionsFilePath || !existsSync(this.revokedSessionsFilePath)) return;
+    try {
+      const parsed = JSON.parse(readFileSync(this.revokedSessionsFilePath, "utf8")) as unknown;
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return;
+      const now = Date.now();
+      for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
+        if (k === "__proto__" || k === "constructor" || k === "prototype") continue;
+        if (typeof v === "number" && Number.isFinite(v) && v > now) {
+          this.revokedSessions.set(k, v);
+          if (this.revokedSessions.size >= 4096) break;
+        }
+      }
+    } catch {
+      // Non-fatal: corrupt/unreadable revocation file falls back to empty table
+    }
+  }
+
+  private persistRevokedSessions(): void {
+    if (!this.revokedSessionsFilePath) return;
+    this.pruneExpiredRevokedSessions();
+    const dir = path.dirname(this.revokedSessionsFilePath);
+    const tmp = `${this.revokedSessionsFilePath}.${process.pid}.tmp`;
+    try {
+      mkdirSync(dir, { recursive: true, mode: 0o700 });
+      const obj: Record<string, number> = {};
+      for (const [k, expMs] of this.revokedSessions) obj[k] = expMs;
+      writeFileSync(tmp, `${JSON.stringify(obj)}\n`, { encoding: "utf8", mode: 0o600 });
+      try { chmodSync(tmp, 0o600); } catch { }
+      renameSync(tmp, this.revokedSessionsFilePath);
+    } catch {
+      try { unlinkSync(tmp); } catch { }
+    }
+  }
+
+  private parseVerifiedSessionExpMs(token: string | undefined): number | null {
+    if (!token || !token.startsWith("adm_")) return null;
     const body = token.slice(4);
     const lastDot = body.lastIndexOf(".");
-    if (lastDot <= 0) return false;
+    if (lastDot <= 0) return null;
     const payload = body.slice(0, lastDot);
     const sig = body.slice(lastDot + 1);
     const expectedSig = crypto.createHmac("sha256", this.signingSecret).update(payload).digest("base64url");
-    if (!safeStringEquals(sig, expectedSig)) return false;
+    if (!safeStringEquals(sig, expectedSig)) return null;
+    const expMs = Number(payload.split(".")[1]);
+    return Number.isFinite(expMs) && expMs > Date.now() ? expMs : null;
+  }
 
-    const parts = payload.split(".");
-    const expMs = Number(parts[1]);
-    return Number.isFinite(expMs) && expMs > Date.now();
+  revokeSessionToken(token: string | undefined): void {
+    const expMs = this.parseVerifiedSessionExpMs(token);
+    if (expMs === null || !token) return;
+    const now = Date.now();
+    if (this.revokedSessions.size >= 4096) {
+      this.pruneExpiredRevokedSessions(now);
+      while (this.revokedSessions.size >= 4096) {
+        const oldest = this.revokedSessions.keys().next().value;
+        if (oldest === undefined) break;
+        this.revokedSessions.delete(oldest);
+      }
+    }
+    this.revokedSessions.set(this.sessionRevocationKey(token), expMs);
+    this.persistRevokedSessions();
+  }
+
+  verifySignedSessionToken(token: string): boolean {
+    const expMs = this.parseVerifiedSessionExpMs(token);
+    if (expMs === null) return false;
+    const now = Date.now();
+    const revKey = this.sessionRevocationKey(token);
+    const revExp = this.revokedSessions.get(revKey);
+    if (revExp !== undefined) {
+      if (revExp > now) return false;
+      this.revokedSessions.delete(revKey);
+    }
+    return true;
   }
 
   extractSessionFromCookie(req: http.IncomingMessage): string {
@@ -621,7 +716,10 @@ export class AdminAuthManager {
 
     if (extractedToken) this.bearerThrottle.assertAllowed(ip);
 
-    if (extractedToken && safeStringEquals(extractedToken, this.adminPassword!)) return;
+    if (extractedToken && safeStringEquals(extractedToken, this.adminPassword!)) {
+      this.bearerThrottle.recordSuccess(ip);
+      return;
+    }
     if (extractedToken) this.bearerThrottle.recordFailure(ip);
     throw new GatewayError("Unauthorized: administrator credentials required.", 401, "authentication_error");
   }

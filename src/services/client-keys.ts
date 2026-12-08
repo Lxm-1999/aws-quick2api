@@ -4,7 +4,6 @@ import { chmod, mkdir, rename, unlink, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { normalizeAccountGroup } from "../core/key-pool.js";
 import { GatewayError, type GatewayConfig } from "../core/types.js";
-import { safeStringEquals } from "../utils/hash.js";
 import { normalizeBaseModelId } from "./model-access.js";
 import {
   resolveEffectiveCapabilityModelId,
@@ -54,6 +53,7 @@ interface InternalClientKey {
   id: string;
   name: string;
   token: string;
+  tokenSha256: Buffer;
   enabled: boolean;
   allowAllModels: boolean;
   allowedModels: Set<string>;
@@ -77,8 +77,12 @@ export type AuthenticatedClientIdentity =
     accountGroup: string | null;
   };
 
+function sha256Buffer(value: string): Buffer {
+  return crypto.createHash("sha256").update(value, "utf8").digest();
+}
+
 function sha256Hex(value: string): string {
-  return crypto.createHash("sha256").update(value).digest("hex");
+  return sha256Buffer(value).toString("hex");
 }
 
 function maskGatewayToken(tok: string): string {
@@ -202,6 +206,7 @@ export class ClientGatewayKeyManager {
               id: typeof rec.id === "string" && rec.id ? rec.id : `gk_${crypto.randomBytes(4).toString("hex")}`,
               name: typeof rec.name === "string" && rec.name.trim() ? rec.name.trim() : "Gateway Key",
               token,
+              tokenSha256: sha256Buffer(token),
               enabled: rec.enabled !== false,
               allowAllModels: rec.allowAllModels !== false,
               allowedModels: new Set(allowedList),
@@ -261,6 +266,7 @@ export class ClientGatewayKeyManager {
         id: `gk_${digest.slice(0, 8)}`,
         name: idx === 1 && !loadedFromFile ? "Default Gateway Key" : `Env Key #${idx}`,
         token: tok,
+        tokenSha256: sha256Buffer(tok),
         enabled: true,
         allowAllModels: true,
         allowedModels: new Set(),
@@ -367,9 +373,10 @@ export class ClientGatewayKeyManager {
 
   authenticateClient(clientToken: string, opts: { checkQuotaCap?: boolean } = {}): AuthenticatedClientIdentity {
     const trimmed = clientToken.trim();
+    const incomingHash = sha256Buffer(trimmed);
     let matchedManaged: InternalClientKey | undefined;
     for (const k of this.keys) {
-      if (safeStringEquals(k.token, trimmed)) {
+      if (crypto.timingSafeEqual(incomingHash, k.tokenSha256)) {
         matchedManaged = k;
       }
     }
@@ -557,6 +564,7 @@ export class ClientGatewayKeyManager {
       id: `gk_${crypto.randomBytes(8).toString("hex")}`,
       name,
       token,
+      tokenSha256: sha256Buffer(token),
       enabled: params.enabled !== false,
       allowAllModels,
       allowedModels: allowedSet,
