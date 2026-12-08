@@ -71,8 +71,6 @@ export interface TurnLeaseOptions {
   onRecoveryEvent?: (tag: TurnRecoveryEventTag) => void;
   overrideAgentMode?: "balanced";
   overrideThinkingEffort?: "low" | "off";
-  /** `thinking_only_retry` recovery: step an implicit (gateway-defaulted) non-off effort down; thinking stays on. */
-  stepDownThinkingEffort?: "medium" | "low";
   warmFallbackToCold?: boolean;
   editBranch?: TurnEditBranch;
 }

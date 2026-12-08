@@ -606,9 +606,8 @@ export async function* executeTurnWithPoolCore(
         }
 
         // Stage 4b: Upstream sometimes stops right after thinking (no text, no tool call). Continue the turn inside
-        // the gateway: retry up to twice on the same account on a fresh thread. A caller-pinned effort is preserved
-        // verbatim; a gateway-defaulted effort steps down (medium, then low) with thinking kept on. Only before any
-        // client answer text was streamed.
+        // the gateway: retry up to twice on the same account on a fresh thread, preserving the caller's thinking
+        // effort verbatim. Only before any client answer text was streamed.
         if (
           gwErr.code === "thinking_only_retry" &&
           thinkingOnlyRetryCount < 2 &&
@@ -630,7 +629,7 @@ export async function* executeTurnWithPoolCore(
               event: "thinking_only_retry",
               slotId: lease.slotId,
               attempt: thinkingOnlyRetryCount,
-              effort: thinkingOnlyRetryCount === 1 ? "medium_if_implicit" : "low_if_implicit",
+              effort: "preserved",
             }),
           );
           try {
@@ -642,7 +641,6 @@ export async function* executeTurnWithPoolCore(
               expectedWarmGeneration,
               forceColdReplay: true,
               overridePromptText: `${basePrompt}${continuationHint}`,
-              stepDownThinkingEffort: thinkingOnlyRetryCount === 1 ? "medium" : "low",
               suppressRoutedHeader: routedHeaderState.emitted,
               prependThinkingRetrySeparator: Boolean(turn.stream && hasEmittedThinking),
               onRecoveryEvent: recordRecoveryEvent,

@@ -51,7 +51,7 @@ export interface PreparedTurnPrompts {
 
 export function applySelectionRetryOverrides(
   resolvedSelection: ModelSelection,
-  turnOpts?: Pick<TurnLeaseOptions, "overrideAgentMode" | "overrideThinkingEffort" | "stepDownThinkingEffort">,
+  turnOpts?: Pick<TurnLeaseOptions, "overrideAgentMode" | "overrideThinkingEffort">,
 ): ModelSelection {
   let selection =
     turnOpts?.overrideAgentMode && resolvedSelection.agentMode === "fast"
@@ -69,20 +69,6 @@ export function applySelectionRetryOverrides(
     (!selection.thinkingEffort || selection.thinkingEffort === "off")
   ) {
     selection = { ...selection, thinkingEffort: turnOpts.overrideThinkingEffort };
-  }
-  // `thinking_only_retry`: repeating the same tier reproduces the same truncated turn, so step the tier down,
-  // including a model-name/body pinned one (e.g. `claude-opus-5-5-high`), which otherwise just fails the same way
-  // twice. Thinking stays on, `off` is never touched, and the step only ever lowers the tier (a `low` selection
-  // is never raised back to `medium`).
-  const effortRank: Record<string, number> = { off: 0, low: 1, medium: 2, high: 3, max: 4 };
-  if (
-    turnOpts?.stepDownThinkingEffort &&
-    selection.agentMode !== "fast" &&
-    selection.thinkingEffort &&
-    selection.thinkingEffort !== "off" &&
-    (effortRank[selection.thinkingEffort] ?? 0) > (effortRank[turnOpts.stepDownThinkingEffort] ?? 0)
-  ) {
-    selection = { ...selection, thinkingEffort: turnOpts.stepDownThinkingEffort };
   }
   return selection;
 }
