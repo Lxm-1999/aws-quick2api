@@ -174,7 +174,7 @@ export function buildTaskLaneEffortDirective(effort: string | undefined): string
     case "medium":
       return "推理保持简短：先快速定结论，再直接写答案，不要反复验证。";
     case "high":
-      return "推理要求：推理适度，只对关键步骤做一次验证，避免无谓的反复推敲。";
+      return "推理要求：先把问题和约束想清楚、确定方案再动手；关键步骤认真推导，给出最终答案前核对一次关键结论；避免与问题无关的发散论证；核对过程不必写进最终答案。";
     default:
       return "";
   }
@@ -864,7 +864,7 @@ export class TaskLaneStrategy implements ExecutionLaneStrategy {
       }
 
       // Make the effort tier effective: upstream ignores `thinking_effort` for reasoning length, so append a
-      // per-tier directive (every turn, incl. incremental) beside the user's latest turn. `max`/`off` add nothing.
+      // per-tier directive (every turn, incl. incremental) beside the user's latest turn. `off`/unknown add nothing.
       const effortDirective = isTaskLaneEffortDirectiveEnabled()
         ? buildTaskLaneEffortDirective(input.selection.thinkingEffort)
         : "";
