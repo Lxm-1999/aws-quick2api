@@ -1,9 +1,13 @@
 import crypto from "node:crypto";
 import http from "node:http";
 import WebSocket from "ws";
+import { redactSecrets, safeStringEquals } from "../utils/hash.js";
 import { fetchViaOptionalProxy, getProxyAgent, resolveEffectiveProxyUrl } from "../utils/proxy-agent.js";
 import { decodeCloudOutputFrame, drainEventStream, encodeCloudInputFrame } from "./event-stream-cbor.js";
+import { sanitizeAwsQuickWsHost } from "./host-policy.js";
 import type { CloudSessionMeta, QuickQuotaUsage } from "./types.js";
+
+export { sanitizeAwsQuickWsHost };
 
 export interface OAuthCredential {
   region: string;
@@ -61,16 +65,6 @@ const identityNegativeCache = new Map<string, number>();
 const IDENTITY_NEGATIVE_CACHE_TTL_MS = 60_000;
 const IDENTITY_WS_TIMEOUT_MS = 2_200;
 const IDENTITY_WS_PROXY_TIMEOUT_MS = 6_000;
-
-const AWS_QUICK_WSHOST_RE = /^(?:[a-z0-9-]+\.)+(?:plato\.ai\.aws\.dev|quick\.aws\.com|quicksight\.aws\.amazon\.com)$/i;
-
-export function sanitizeAwsQuickWsHost(raw: string): string {
-  const host = raw.trim().replace(/^https?:\/\//i, "").replace(/\/.*$/, "").replace(/:443$/, "").trim();
-  if (!host || !AWS_QUICK_WSHOST_RE.test(host)) {
-    throw new Error(`Invalid AWS Quick host: ${host || "(empty)"}`);
-  }
-  return host;
-}
 
 export function closeAllOAuthServers(): void {
   if (activeDiscoveryServer) {
@@ -350,6 +344,12 @@ export function buildOAuthDiscoveryUrl(
       try {
         const reqUrl = new URL(req.url || "/", `http://127.0.0.1:${port}`);
         if (reqUrl.pathname === "/callback" && (reqUrl.searchParams.has("issuerUrl") || reqUrl.searchParams.has("tenantUrl"))) {
+          const cbNonce = (reqUrl.searchParams.get("nonce") || reqUrl.searchParams.get("state") || "").trim();
+          if (!cbNonce || !safeStringEquals(cbNonce, nonce)) {
+            res.writeHead(403, { "Content-Type": "text/plain; charset=utf-8" });
+            res.end("OAuth discovery nonce mismatch.");
+            return;
+          }
           // Close discovery server first so startOAuthPkceFlow can bind the same port cleanly
           try { srv.close(); } catch { }
           if (activeDiscoveryServer === srv) activeDiscoveryServer = null;
@@ -366,7 +366,7 @@ export function buildOAuthDiscoveryUrl(
         res.end("Waiting for AWS Quick discovery callback...");
       } catch (err) {
         res.writeHead(500, { "Content-Type": "text/plain; charset=utf-8" });
-        res.end(`OAuth discovery failed: ${err instanceof Error ? err.message : String(err)}`);
+        res.end(`OAuth discovery failed: ${redactSecrets(err instanceof Error ? err.message : String(err))}`);
       }
     });
     srv.once("error", () => {
@@ -418,6 +418,15 @@ export function parseOAuthDiscoveryCallback(rawUrl: string): {
     throw new Error(
       "Discovery URL is missing `issuerUrl` or `tenantUrl`. Make sure you copied the full http://localhost:18080/callback?... URL.",
     );
+  }
+  let parsedIssuer: URL;
+  try {
+    parsedIssuer = new URL(issuerUrl);
+  } catch {
+    throw new Error("Discovery URL contains an invalid `issuerUrl`.");
+  }
+  if (parsedIssuer.protocol !== "https:") {
+    throw new Error("Discovery `issuerUrl` must use https://.");
   }
   return {
     issuerUrl,
@@ -596,6 +605,15 @@ export async function startOAuthPkceFlow(params: {
       "Please paste the discovery callback URL (http://localhost:18080/callback?...) or provide issuerUrl & wsHost.",
     );
   }
+  let parsedIssuerUrl: URL;
+  try {
+    parsedIssuerUrl = new URL(issuerUrl);
+  } catch {
+    throw new Error("Invalid `issuerUrl`.");
+  }
+  if (parsedIssuerUrl.protocol !== "https:") {
+    throw new Error("OAuth `issuerUrl` must use https://.");
+  }
   const wsHost = sanitizeAwsQuickWsHost(wsHostRaw);
 
   // Bind a temporary local HTTP server for automatic browser callback (falls back to ephemeral port)
@@ -700,7 +718,7 @@ export async function startOAuthPkceFlow(params: {
       const reqUrl = new URL(req.url || "/", redirectUri);
       const code = reqUrl.searchParams.get("code");
       const cbState = reqUrl.searchParams.get("state");
-      if (!code || cbState !== flow.state) {
+      if (!code || !cbState || !safeStringEquals(cbState, flow.state)) {
         res.writeHead(400, { "Content-Type": "text/html; charset=utf-8" });
         res.end("<h3>Invalid OAuth callback (missing code or state mismatch).</h3>");
         return;
@@ -716,7 +734,7 @@ export async function startOAuthPkceFlow(params: {
     } catch (err) {
       callbackHandled = false;
       flow.status = "error";
-      flow.error = err instanceof Error ? err.message : String(err);
+      flow.error = redactSecrets(err instanceof Error ? err.message : String(err));
       res.writeHead(500, { "Content-Type": "text/html; charset=utf-8" });
       res.end(`<h3>Authorization failed: ${escapeHtml(flow.error)}</h3>`);
     }
@@ -762,7 +780,7 @@ export async function completeOAuthPkceCallback(
   if (code.includes("code=")) {
     const parsed = new URL(code.startsWith("http") ? code : `http://127.0.0.1/?${code.replace(/^\?/, "")}`);
     const cbState = parsed.searchParams.get("state");
-    if (!cbState || cbState !== flow.state) {
+    if (!cbState || !safeStringEquals(cbState, flow.state)) {
       throw new Error("OAuth state mismatch. Please paste the full callback URL from the current login attempt.");
     }
     code = parsed.searchParams.get("code") || "";
@@ -784,7 +802,7 @@ export function getOAuthFlowStatus(flowId: string): {
 } {
   const flow = activeFlows.get(flowId);
   if (!flow) return { status: "not_found" };
-  return { status: flow.status, ...(flow.error ? { error: flow.error } : {}) };
+  return { status: flow.status, ...(flow.error ? { error: redactSecrets(flow.error) } : {}) };
 }
 
 export interface OAuthRefreshRotationEvent {
@@ -1537,7 +1555,7 @@ export function normalizeOAuthUploadContentType(mimeType: string, filename?: str
     const mapped = ext ? AWS_QUICK_EXT_TO_MIME[ext] : undefined;
     if (mapped && AWS_QUICK_UPLOAD_ALLOWED_MIMES.has(mapped)) return mapped;
   }
-  return AWS_QUICK_UPLOAD_ALLOWED_MIMES.has(aliased) ? aliased : "text/plain";
+  return "text/plain";
 }
 
 export async function uploadOAuthBinaryAttachment(

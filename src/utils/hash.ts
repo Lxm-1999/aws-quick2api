@@ -15,16 +15,26 @@ const SECRET_REDACTION_PATTERNS: Array<[RegExp, string]> = [
   [/(\b(?:https?|socks5?h?):\/\/)([^:@\s/]+):([^\s/]+)@/gi, "$1***:***@"],
   [/(\b(?:https?|socks5?h?):\/\/)(?!\*\*\*(?::\*\*\*)?@)([^/@\s"']+)@/gi, "$1***@"],
   [
-    /\b(?!\*\*\*:\*\*\*@)([^:@\s/"']+):([^\s/"']+)@((?:localhost|(?:[A-Za-z0-9-]+\.)+[A-Za-z0-9-]+|\[[0-9a-fA-F:]+\]):\d{2,5})\b/gi,
+    /\b(?!\*\*\*:\*\*\*@)([^:@\s/"']{1,128}):([^:@\s/"']{1,256})@((?:localhost|(?:[A-Za-z0-9-]{1,63}\.){1,16}[A-Za-z0-9-]{1,63}|\[[0-9a-fA-F:]{2,45}\]):\d{2,5})\b/gi,
     "***:***@$3",
   ],
   [
-    /(?<![:/\w])((?:localhost|(?:[A-Za-z0-9-]+\.)+[A-Za-z0-9-]+|\[[0-9a-fA-F:]+\]):\d{2,5}):([^:\s/"',;]+):([^\s/"',;]+)/gi,
+    /(?<![:/\w])((?:localhost|(?:[A-Za-z0-9-]{1,63}\.){1,16}[A-Za-z0-9-]{1,63}|\[[0-9a-fA-F:]{2,45}\]):\d{2,5}):([^:\s/"',;]{1,128}):([^\s/"',;]{1,256})/gi,
     "$1:***:***",
   ],
 ];
 
-const EMAIL_IN_TEXT_RE = /([A-Za-z0-9._%+*'-]+)@([A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+)/g;
+const EMAIL_IN_TEXT_RE = /([A-Za-z0-9._%+*'-]{1,128})@([A-Za-z0-9-]{1,63}(?:\.[A-Za-z0-9-]{1,63}){1,16})/g;
+
+export function isValidRealEmail(raw: string | undefined): boolean {
+  const t = raw?.trim();
+  return Boolean(t && t.length <= 254 && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(t) && !t.includes("***"));
+}
+
+export function maskSecretKey(key: string): string {
+  if (key.length <= 12) return "***";
+  return `${key.slice(0, 8)}...${key.slice(-4)}`;
+}
 
 function maskSingleEmailParts(local: string, domain: string): string {
   if (!local || !domain || local.includes("***")) return `${local}@${domain}`;
@@ -101,7 +111,7 @@ export function computeConversationHash(parts: readonly string[]): string {
  * Used solely for conversation affinity & prefix-hash stability; never mutates outbound upstream prompts.
  */
 const VOLATILE_IDE_TAG_NAME_RE =
-  /^(?:system[-_]reminder|(?:user|ide|editor|workspace|cursor|client|session|environment|env|runtime|additional|git|tab|open_and_recently_viewed)[-_](?:info(?:rmation)?|context|details|metadata|status|files?|opened_file|state|reminder|commands?)|current_time|current_date|timestamp|datetime)$/;
+  /^(?:system[-_]reminder|(?:user|ide|editor|workspace|cursor|client|session|environment|env|runtime|additional|git|tab|open_and_recently_viewed)[-_](?:info(?:rmation)?|context|rules_context|details|metadata|status|files?|opened_file|state|reminder|commands?)|current_time|current_date|timestamp|datetime)$/;
 
 const MAX_TAG_ATTR_LEN = 160;
 
@@ -114,6 +124,7 @@ function stripTagBlocksLinear(
   input: string,
   matchesTagName: (lowerTagName: string) => boolean,
   replacement = "",
+  strippedTagsOut?: Set<string>,
 ): string {
   // Fast exit: balanced `<tag>...</tag>` cannot exist without `</`.
   if (!input || !input.includes("</")) return input;
@@ -227,6 +238,10 @@ function stripTagBlocksLinear(
 
     if (lt > lastEmit) out += input.slice(lastEmit, lt);
     if (replacement) out += replacement;
+    if (strippedTagsOut) {
+      const innerBody = input.slice(gt + 1, closeIdx);
+      strippedTagsOut.add(innerBody.trim().length > 0 ? tag : `${tag}:empty`);
+    }
     pos = closeIdx + tag.length + 3; // skip `</${tag}>`
     lastEmit = pos;
   }
@@ -294,14 +309,28 @@ function normalizeVolatileTimestamps(text: string): string {
  * header lines while preserving real user content (explicit `@file` attachments, pasted log timestamps/IDs,
  * and HTML/code tags). Falls back to trimmed raw text if nothing else remains.
  */
-export function normalizeUserTurnForHash(input: string): string {
-  if (!input) return "";
+export function normalizeUserTurnForHashWithTags(input: string): { text: string; tagSignature: string } {
+  if (!input) return { text: "", tagSignature: "" };
   const normalizedLf = input.includes("\r") ? input.replace(/\r\n/g, "\n") : input;
-  const stripped = stripTagBlocksLinear(normalizedLf, (tag) => VOLATILE_IDE_TAG_NAME_RE.test(tag))
+  const strippedTags = new Set<string>();
+  const stripped = stripTagBlocksLinear(
+    normalizedLf,
+    (tag) => VOLATILE_IDE_TAG_NAME_RE.test(tag),
+    "",
+    strippedTags,
+  )
     .replace(VOLATILE_CLOCK_LINE_RE, "<TIME_LINE>")
     .trim();
+  const tagSignature = strippedTags.size > 0 ? [...strippedTags].sort().join(",") : "";
   const substantive = stripped.includes("<TIME_LINE>") ? stripped.replace(/<TIME_LINE>/g, "").trim() : stripped;
-  return substantive ? stripped : normalizedLf.trim();
+  return {
+    text: substantive ? stripped : normalizedLf.trim(),
+    tagSignature,
+  };
+}
+
+export function normalizeUserTurnForHash(input: string): string {
+  return normalizeUserTurnForHashWithTags(input).text;
 }
 
 /**
@@ -344,7 +373,9 @@ function filesDigest(files: readonly NormalizedFile[]): string {
 export function normalizeSystemPromptForHash(systemPrompt: string): string {
   if (!systemPrompt) return "";
   const noIdeTags = stripTagBlocksLinear(systemPrompt, (tag) => VOLATILE_IDE_TAG_NAME_RE.test(tag), "<TS_BLOCK>");
-  return normalizeVolatileTimestamps(stripContextNotesLinear(noIdeTags)).trim();
+  return normalizeVolatileTimestamps(stripContextNotesLinear(noIdeTags))
+    .replace(/\b((?:active|open|pending|remaining)\s+todos?)\s*:\s*\d+\b/gi, "$1: <COUNT>")
+    .trim();
 }
 
 export interface HashableToolCallRef {
@@ -507,10 +538,13 @@ export function computeDialogPrefixHashes(params: {
       incrementalFiles = grpFiles;
     }
 
-    const hashText = normalizeUserTurnForHash(grpText);
+    const { text: hashText, tagSignature } = normalizeUserTurnForHashWithTags(grpText);
     const hashParts = isPureSingleUser
       ? [runningHash, `USER:${hashText}`, `IMG:${imagesDigest(grpImages)}`]
       : [runningHash, `INPUT:${hashText}`, `IMG:${imagesDigest(grpImages)}`];
+    if (tagSignature) {
+      hashParts.push(`VTAGS:${tagSignature}`);
+    }
     if (grpFiles.length > 0) {
       hashParts.push(`FILE:${filesDigest(grpFiles)}`);
     }

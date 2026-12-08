@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import { realpathSync } from "node:fs";
 import http from "node:http";
 import path from "node:path";
@@ -12,7 +13,7 @@ import {
   loadConfigFromEnv,
   loadDotEnv,
 } from "./core/config.js";
-import { QuickExecutionEngine, mapSdkError, type AgentFactory } from "./core/engine.js";
+import { QuickExecutionEngine, mapSdkError } from "./core/engine.js";
 import { UpstreamKeyPool } from "./core/key-pool.js";
 import { GatewayError, type GatewayConfig, type GatewayStreamEvent } from "./core/types.js";
 import {
@@ -54,7 +55,6 @@ import { tryHandleWebAdminRoute } from "./web/admin-routes.js";
 
 export interface GatewayServerOptions {
   config: GatewayConfig;
-  agentFactory?: AgentFactory;
   modelListFetcher?: (apiKey: string) => Promise<SDKModel[]>;
   quotaHttpFetcher?: typeof fetch;
   sessionRpcFetcher?: typeof fetch;
@@ -450,21 +450,46 @@ export function createGatewayServer(options: GatewayServerOptions): GatewayServe
   const getRuntimeTaskLaneEnabled = () => keyPool.getSettings().taskLaneEnabled;
   const clientKeys = new ClientGatewayKeyManager(config, { getTaskLaneEnabled: getRuntimeTaskLaneEnabled });
   const protocolAuthThrottle = new AuthFailureThrottle();
+  const protocolHighEntropyFailureThrottle = new AuthFailureThrottle(30, 15 * 60_000);
+  // Ephemeral per-process HMAC secret used to partition WarmSessionPool / TaskLane / SessionAffinity
+  // scopes across distinct client IPs sharing a public API key without persisting raw IPs in memory keys.
+  const scopeIpHmacKey = crypto.randomBytes(32);
+  const clientIpScopeTagOf = (ip: string): string =>
+    crypto.createHmac("sha256", scopeIpHmacKey).update(ip || "unknown").digest("hex").slice(0, 12);
+  const isHighEntropyClientToken = (raw: string): boolean => {
+    const trimmed = raw.trim();
+    if (trimmed.length < 24) return false;
+    return new Set(trimmed).size >= 10;
+  };
   const authenticateProtocolClient = (req: http.IncomingMessage, opts: { checkQuotaCap?: boolean } = {}) => {
     const ip = clientIpOf(req, config.trustProxy);
     const cred = extractClientCredential(req);
+    const ipLockedOut = protocolAuthThrottle.isLockedOut(ip);
+    if (ipLockedOut) {
+      // Prevent collateral NAT/shared-IP DoS against legitimate holders of high-entropy (>=24 char,
+      // >=10 unique chars, e.g. 128-bit `sk-aq-...`) keys while strictly blocking short/weak brute-force
+      // attempts and disabled/expired/quota-exceeded key enumeration — and NEVER clearing the IP lockout.
+      // A bounded secondary failure budget caps high-entropy probing from a locked IP to 30 misses / 15m.
+      if (!isHighEntropyClientToken(cred)) {
+        protocolAuthThrottle.assertAllowed(ip);
+      }
+      protocolHighEntropyFailureThrottle.assertAllowed(ip);
+      try {
+        return clientKeys.authenticateClient(cred, opts);
+      } catch {
+        protocolHighEntropyFailureThrottle.recordFailure(ip);
+        protocolAuthThrottle.assertAllowed(ip);
+        throw new GatewayError("Too many failed authentication attempts. Please retry later.", 429, "rate_limit_exceeded");
+      }
+    }
     try {
-      const auth = clientKeys.authenticateClient(cred, opts);
-      protocolAuthThrottle.recordSuccess(ip);
-      return auth;
+      // Never clear `protocolAuthThrottle` on a valid key hit so a holder of one valid sub-key
+      // cannot reset their IP's failed-auth counter every 7 guesses to brute-force sibling keys.
+      return clientKeys.authenticateClient(cred, opts);
     } catch (err) {
       const gwErr = mapSdkError(err);
       if (gwErr.status === 401) {
-        protocolAuthThrottle.assertAllowed(ip);
         protocolAuthThrottle.recordFailure(ip);
-      } else {
-        // Locked-out IPs must not probe disabled/expired/exhausted keys to enumerate key metadata.
-        protocolAuthThrottle.assertAllowed(ip);
       }
       throw err;
     }
@@ -477,7 +502,6 @@ export function createGatewayServer(options: GatewayServerOptions): GatewayServe
   const engine = new QuickExecutionEngine({
     config,
     usageTracker,
-    agentFactory: options.agentFactory,
     modelListFetcher: options.modelListFetcher
   });
   engine.seedObservedModels(
@@ -1039,12 +1063,16 @@ export function createGatewayServer(options: GatewayServerOptions): GatewayServe
             ? (body as { model?: unknown }).model
             : undefined;
         if (typeof rawCountModel === "string" && rawCountModel.trim()) {
+          const trimmedCountModel = rawCountModel.trim();
+          if (trimmedCountModel.length > 256) {
+            throw new GatewayError("`model` must be 256 characters or fewer.", 400, "invalid_request_error", "model");
+          }
           const taskLaneEnabled = keyPool.getSettings().taskLaneEnabled;
-          const canonicalModelId = resolveKnownModelId(rawCountModel, { taskLaneEnabled }) ?? rawCountModel;
+          const canonicalModelId = resolveKnownModelId(trimmedCountModel, { taskLaneEnabled }) ?? trimmedCountModel;
           await assertModelExists(canonicalModelId, clientAuth.accountGroup);
           const countBodyObj =
             body && typeof body === "object" && !Array.isArray(body) ? (body as Record<string, unknown>) : {};
-          const { selection: countSelection } = resolveModelSelection(rawCountModel, countBodyObj, undefined, {
+          const { selection: countSelection } = resolveModelSelection(trimmedCountModel, countBodyObj, undefined, {
             taskLaneEnabled,
           });
           enforceModelAccessWithAdaptiveFallback(clientAuth, canonicalModelId, countSelection);
@@ -1059,39 +1087,38 @@ export function createGatewayServer(options: GatewayServerOptions): GatewayServe
         const body = await readJsonBody(req, res, config.maxBodyBytes);
         const turn = protocolAdapter.parse(body, req.headers, abortController.signal);
         const clientKeyId = clientAuth.kind === "gateway_key" ? clientAuth.keyId : undefined;
-        turn.scope = clientKeyId ?? "master";
+        const reqClientIp = clientIpOf(req, config.trustProxy) || "unknown";
+        turn.scope = `${clientKeyId ?? "master"}:ip_${clientIpScopeTagOf(reqClientIp)}`;
         if (turn.conversationKey) turn.conversationKey = `${turn.scope}:${turn.conversationKey}`;
         const concurrencyLimit = clientKeyId ? clientKeys.concurrencyLimitFor(clientKeyId, config.clientKeyMaxConcurrent) : 0;
         const perIpConcurrencyLimit = clientKeyId ? clientKeys.perIpConcurrencyLimitFor(clientKeyId) : 0;
         const perIpBucketKey =
           clientKeyId && perIpConcurrencyLimit > 0
-            ? `${clientKeyId}\0${clientIpOf(req, config.trustProxy) || "unknown"}`
+            ? `${clientKeyId}\0${reqClientIp}`
             : "";
 
         // Atomic pre-checks before mutating any counter: 1) Per-IP concurrency -> 2) Key-wide concurrency.
         if (perIpBucketKey) {
           const activeIp = activeByClientKeyIp.get(perIpBucketKey) ?? 0;
           if (activeIp >= perIpConcurrencyLimit) {
-            throw Object.assign(
-              new GatewayError(
-                `Too many concurrent requests from your IP for this API key (limit ${perIpConcurrencyLimit} per IP).`,
-                429,
-                "ip_concurrency_limit_exceeded"
-              ),
-              { retryAfter: 3 }
+            throw new GatewayError(
+              `Too many concurrent requests from your IP for this API key (limit ${perIpConcurrencyLimit} per IP).`,
+              429,
+              "ip_concurrency_limit_exceeded",
+              undefined,
+              3,
             );
           }
         }
         if (clientKeyId && concurrencyLimit > 0) {
           const active = activeByClientKey.get(clientKeyId) ?? 0;
           if (active >= concurrencyLimit) {
-            throw Object.assign(
-              new GatewayError(
-                `Too many concurrent requests for this API key (limit ${concurrencyLimit}).`,
-                429,
-                "concurrency_limit_exceeded"
-              ),
-              { retryAfter: 2 }
+            throw new GatewayError(
+              `Too many concurrent requests for this API key (limit ${concurrencyLimit}).`,
+              429,
+              "concurrency_limit_exceeded",
+              undefined,
+              2,
             );
           }
         }

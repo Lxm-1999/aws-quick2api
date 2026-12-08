@@ -1,5 +1,8 @@
 import crypto from "node:crypto";
-import { normalizeSystemPromptForHash, normalizeUserTurnForHash } from "../utils/hash.js";
+import {
+  normalizeSystemPromptForHash,
+  normalizeUserTurnForHashWithTags,
+} from "../utils/hash.js";
 
 export interface AffinityBindingView {
   conversationKey: string;
@@ -20,6 +23,17 @@ interface InternalAffinityRecord {
   boundAtMs: number;
   lastHitAtMs: number;
   expiresAtMs: number;
+}
+
+const GENERIC_WEAK_SESSION_ID_RE =
+  /^(?:default|session|chat|main|test|demo|user|guest|admin|root|none|null|undefined|anonymous|anon|global|shared|public|client|conversation|thread|0+|1+)$/i;
+
+function isWeakExplicitSessionId(raw: string): boolean {
+  const trimmed = raw.trim();
+  if (trimmed.length < 16) return true;
+  if (GENERIC_WEAK_SESSION_ID_RE.test(trimmed)) return true;
+  const uniqueChars = new Set(trimmed.toLowerCase()).size;
+  return uniqueChars < 4;
 }
 
 function shortHash(prefix: string, raw: string): string {
@@ -53,53 +67,78 @@ export function deriveConversationAffinityKey(params: {
     const val = headers[h];
     const str = Array.isArray(val) ? val[0] : val;
     if (typeof str === "string" && str.trim()) {
-      return shortHash("hdr", str.trim());
+      const clean = str.trim();
+      return shortHash(isWeakExplicitSessionId(clean) ? "hdrw" : "hdr", clean);
     }
   }
 
   if (typeof rawBody.prompt_cache_key === "string" && rawBody.prompt_cache_key.trim()) {
-    return shortHash("pck", rawBody.prompt_cache_key.trim());
+    const clean = rawBody.prompt_cache_key.trim();
+    return shortHash(isWeakExplicitSessionId(clean) ? "pckw" : "pck", clean);
   }
 
   if (rawBody.metadata && typeof rawBody.metadata === "object" && !Array.isArray(rawBody.metadata)) {
     const meta = rawBody.metadata as Record<string, unknown>;
     for (const k of ["session_id", "conversation_id"]) {
       if (typeof meta[k] === "string" && (meta[k] as string).trim()) {
-        return shortHash("meta", (meta[k] as string).trim());
+        const clean = (meta[k] as string).trim();
+        return shortHash(isWeakExplicitSessionId(clean) ? "metaw" : "meta", clean);
       }
     }
     if (typeof meta.user_id === "string" && meta.user_id.trim()) {
       // Combine `metadata.user_id` with the first user turn anchor (stripping volatile IDE metadata
       // envelopes and timestamps) so multi-turn chats keep 100% warm_incremental stickiness while
       // separate windows and parallel subagents rotate cleanly.
+      // Classify weak/low-entropy `user_id` values as `metaw_` and bind `tagSig` so callers
+      // injecting `<system-reminder>` / `<workspace_context>` never collide with plain-chat turns.
+      const cleanUserId = meta.user_id.trim().replace(/\0/g, "");
+      const prefix = isWeakExplicitSessionId(cleanUserId) ? "metaw" : "meta";
       const rawFirst = (firstUserText || "").trim();
-      const effectiveFirst = normalizeUserTurnForHash(rawFirst) || rawFirst;
+      const { text: strippedFirst, tagSignature: tagSig } = normalizeUserTurnForHashWithTags(rawFirst);
+      const effectiveFirst = (strippedFirst || rawFirst).replace(/\0/g, "");
       if (effectiveFirst) {
-        return shortHash("meta", `${meta.user_id.trim()}\0${effectiveFirst.slice(0, 1024)}`);
+        const anchor = tagSig
+          ? `${cleanUserId}\0${effectiveFirst.slice(0, 1024)}\0vtags:${tagSig}`
+          : `${cleanUserId}\0${effectiveFirst.slice(0, 1024)}`;
+        return shortHash(prefix, anchor);
       }
-      return shortHash("meta", meta.user_id.trim());
+      return shortHash(prefix, cleanUserId);
     }
   }
 
   if (typeof rawBody.user === "string" && rawBody.user.trim()) {
     // Combine `user` + first message anchor so one user's separate chat windows don't collide unnecessarily,
     // while keeping the same chat window 100% sticky even when clients mutate dynamic system prompts or IDE metadata.
+    // Classify weak/low-entropy `user` values as `usrw_` and bind `tagSig` so callers injecting
+    // volatile IDE tags never share an affinity slot with plain-chat callers.
+    const cleanUser = rawBody.user.trim().replace(/\0/g, "");
+    const prefix = isWeakExplicitSessionId(cleanUser) ? "usrw" : "usr";
     const rawFirst = (firstUserText || "").trim();
-    const trimmedFirst = normalizeUserTurnForHash(rawFirst) || rawFirst;
-    const sysAnchor = trimmedFirst.length >= 16 ? "" : normalizeSystemPromptForHash(systemPrompt || "").slice(0, 512);
-    const anchor = `${rawBody.user.trim()}\0${sysAnchor}\0${trimmedFirst.slice(0, 1024)}`;
-    return shortHash("usr", anchor);
+    const { text: strippedFirst, tagSignature: tagSig } = normalizeUserTurnForHashWithTags(rawFirst);
+    const trimmedFirst = (strippedFirst || rawFirst).replace(/\0/g, "");
+    const sysAnchor =
+      trimmedFirst.length >= 16 ? "" : normalizeSystemPromptForHash(systemPrompt || "").slice(0, 512).replace(/\0/g, "");
+    const anchor = tagSig
+      ? `${cleanUser}\0${sysAnchor}\0${trimmedFirst.slice(0, 1024)}\0vtags:${tagSig}`
+      : `${cleanUser}\0${sysAnchor}\0${trimmedFirst.slice(0, 1024)}`;
+    return shortHash(prefix, anchor);
   }
 
   const rawFirstImplicit = (firstUserText || "").trim();
-  const strippedFirstImplicit = normalizeUserTurnForHash(rawFirstImplicit);
-  const trimmedFirst = strippedFirstImplicit || rawFirstImplicit;
+  const { text: strippedFirstImplicit, tagSignature: implicitTagSig } =
+    normalizeUserTurnForHashWithTags(rawFirstImplicit);
+  const trimmedFirst = (strippedFirstImplicit || rawFirstImplicit).replace(/\0/g, "");
   if (trimmedFirst) {
     // When the first user message is substantive (>= 16 chars), anchor on it alone so dynamic
     // system prompt edits (timestamps, memory lists, todo states in Witan/Agent clients)
     // never break account stickiness or warm thread reuse.
-    const sysAnchor = trimmedFirst.length >= 16 ? "" : normalizeSystemPromptForHash(systemPrompt || "").slice(0, 512);
-    const anchor = `${sysAnchor}\0${trimmedFirst.slice(0, 1024)}`;
+    // Bind `implicitTagSig` so callers injecting `<system-reminder>` / `<workspace_context>` never
+    // share an `anc_` slot with plain-chat callers sharing the same visible Turn-1 greeting.
+    const sysAnchor =
+      trimmedFirst.length >= 16 ? "" : normalizeSystemPromptForHash(systemPrompt || "").slice(0, 512).replace(/\0/g, "");
+    const anchor = implicitTagSig
+      ? `${sysAnchor}\0${trimmedFirst.slice(0, 1024)}\0vtags:${implicitTagSig}`
+      : `${sysAnchor}\0${trimmedFirst.slice(0, 1024)}`;
     return shortHash("anc", anchor);
   }
 

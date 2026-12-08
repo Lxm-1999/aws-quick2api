@@ -38,6 +38,7 @@ export interface PersistedPoolState {
   keyGroups?: Record<string, string>;
   chatAgentId: string;
   keyChatAgentIds: Record<string, string>;
+  keyChatAgentAutoManaged?: Record<string, boolean>;
   keyAddedAt: Record<string, number>;
   keyAutoDisabled: Record<string, AutoDisabledState>;
   lbStrategy: LbStrategy;
@@ -73,6 +74,16 @@ function sanitizeStringRecord(raw: unknown): Record<string, string> {
   for (const [k, v] of Object.entries(raw)) {
     if (k === "__proto__" || k === "constructor" || k === "prototype") continue;
     if (typeof v === "string" && v.trim()) out[k] = v;
+  }
+  return out;
+}
+
+function sanitizeBooleanRecord(raw: unknown): Record<string, boolean> {
+  const out: Record<string, boolean> = Object.create(null);
+  if (!isPlainRecord(raw)) return out;
+  for (const [k, v] of Object.entries(raw)) {
+    if (k === "__proto__" || k === "constructor" || k === "prototype") continue;
+    if (typeof v === "boolean") out[k] = v;
   }
   return out;
 }
@@ -155,6 +166,9 @@ export function loadPoolStateFromDisk(stateFilePath: string): PersistedPoolState
       keyGroups: sanitizeStringRecord(parsed.keyGroups),
       chatAgentId: typeof parsed.chatAgentId === "string" ? parsed.chatAgentId : "",
       keyChatAgentIds: sanitizeStringRecord(parsed.keyChatAgentIds),
+      ...(isPlainRecord(parsed.keyChatAgentAutoManaged)
+        ? { keyChatAgentAutoManaged: sanitizeBooleanRecord(parsed.keyChatAgentAutoManaged) }
+        : {}),
       keyAddedAt: sanitizeNumberRecord(parsed.keyAddedAt),
       keyAutoDisabled: sanitizeAutoDisabledRecord(parsed.keyAutoDisabled),
       lbStrategy,
@@ -216,6 +230,7 @@ export class PoolStateWriter {
   private envMirrorChain: Promise<void> = Promise.resolve();
   private tmpSeq = 0;
   private writeEpoch = 0;
+  private asyncWriteInFlight = false;
   private envMirrorEpoch = 0;
   private writeCount = 0;
   private envMirrorWriteCount = 0;
@@ -282,24 +297,29 @@ export class PoolStateWriter {
     this.writeChain = this.writeChain
       .then(async () => {
         if (epoch !== this.writeEpoch) return;
-        await fsPromises.mkdir(dir, { recursive: true, mode: 0o700 });
-        await fsPromises.writeFile(tmpPath, json, { encoding: "utf8", mode: 0o600 });
+        this.asyncWriteInFlight = true;
         try {
-          await fsPromises.chmod(tmpPath, 0o600);
-        } catch {
-          // Non-POSIX filesystems
-        }
-        if (epoch !== this.writeEpoch) {
+          await fsPromises.mkdir(dir, { recursive: true, mode: 0o700 });
+          await fsPromises.writeFile(tmpPath, json, { encoding: "utf8", mode: 0o600 });
           try {
-            await fsPromises.unlink(tmpPath);
+            await fsPromises.chmod(tmpPath, 0o600);
           } catch {
-            // Ignore cleanup errors
+            // Non-POSIX filesystems
           }
-          return;
+          if (epoch !== this.writeEpoch) {
+            try {
+              await fsPromises.unlink(tmpPath);
+            } catch {
+              // Ignore cleanup errors
+            }
+            return;
+          }
+          await fsPromises.rename(tmpPath, this.filePath);
+          this.writeCount += 1;
+          this.lastError = null;
+        } finally {
+          this.asyncWriteInFlight = false;
         }
-        await fsPromises.rename(tmpPath, this.filePath);
-        this.writeCount += 1;
-        this.lastError = null;
       })
       .catch(async (err) => {
         try {
@@ -398,6 +418,31 @@ export class PoolStateWriter {
         renameSync(tmpPath, this.filePath);
         this.writeCount += 1;
         this.lastError = null;
+        // If a libuv async write was already mid-rename when flushSync ran, enqueue a trailing
+        // reconciliation write at the tail of writeChain so an older rename can never clobber `state`.
+        if (this.asyncWriteInFlight) {
+          const syncEpoch = this.writeEpoch;
+          this.writeChain = this.writeChain.then(async () => {
+            if (syncEpoch !== this.writeEpoch) return;
+            this.asyncWriteInFlight = true;
+            const reconcileTmp = `${this.filePath}.${process.pid}.${++this.tmpSeq}.reconcile.tmp`;
+            try {
+              await fsPromises.writeFile(reconcileTmp, json, { encoding: "utf8", mode: 0o600 });
+              try {
+                await fsPromises.chmod(reconcileTmp, 0o600);
+              } catch {
+                // Non-POSIX filesystems
+              }
+              await fsPromises.rename(reconcileTmp, this.filePath);
+            } catch {
+              try {
+                await fsPromises.unlink(reconcileTmp);
+              } catch { }
+            } finally {
+              this.asyncWriteInFlight = false;
+            }
+          });
+        }
       } catch (err) {
         try {
           unlinkSync(tmpPath);

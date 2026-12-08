@@ -108,7 +108,9 @@ export const DASHBOARD_CLIENT_ACCOUNTS_SCRIPT = `    // ==================== COR
     };
 
     $("logoutBtn").onclick = async () => {
-      await fetch(basePath + "/v1/admin/logout", { method: "POST", credentials: "same-origin", headers: { "X-Console-CSRF": "1" } }).catch(() => {});
+      const logoutHeaders = { "X-Console-CSRF": "1" };
+      if (sessionBearer) logoutHeaders["Authorization"] = "Bearer " + sessionBearer;
+      await fetch(basePath + "/v1/admin/logout", { method: "POST", credentials: "same-origin", headers: logoutHeaders }).catch(() => {});
       sessionBearer = "";
       sessionStorage.removeItem("cgw_session_bearer");
       showLoginGate();
@@ -763,7 +765,7 @@ export const DASHBOARD_CLIENT_ACCOUNTS_SCRIPT = `    // ==================== COR
     }
     async function refreshOAuthDiscoveryUrl() {
       try {
-        const d = await api("/v1/admin/oauth/discovery-url");
+        const d = await api("/v1/admin/oauth/discovery-url", { method: "POST" });
         currentDiscoveryUrl = d.discoveryUrl || "";
       } catch {}
     }

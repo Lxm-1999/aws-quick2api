@@ -14,15 +14,27 @@ const MAX_TOOL_SCHEMA_CACHE = 128;
  */
 export const CLOUD_LOCAL_HIJACK_TOOL_NAMES: ReadonlySet<string> = new Set([
   "folder_list",
+  "folder_create",
+  "fdfind",
   "ripgrep",
   "file_matches",
+  "file_rag_search",
   "list_outposts",
   "file_read",
+  "file_read_image",
+  "file_read_pdf",
+  "file_read_docx",
+  "file_read_pptx",
+  "file_get_page_raster",
+  "file_type",
   "read_file",
   "list_directory",
   "directory_tree",
   "file_search",
   "file_write",
+  "file_copy",
+  "file_delete",
+  "file_move",
   "write_file",
   "create_file",
   "file_edit",
@@ -37,8 +49,92 @@ export const CLOUD_LOCAL_HIJACK_TOOL_NAMES: ReadonlySet<string> = new Set([
   "run_bash",
   "run_shell",
   "run_python",
+  "run_python_with_write",
   "run_javascript",
   "coding_agent",
+]);
+
+export const CLOUD_ATTACHMENT_READ_TOOLS: ReadonlySet<string> = new Set([
+  "file_read",
+  "file_read_image",
+  "file_read_pdf",
+  "file_read_docx",
+  "file_read_pptx",
+  "file_get_page_raster",
+  "file_type",
+  "ripgrep",
+]);
+
+export function isCloudAttachmentReadTool(toolName: string | undefined): boolean {
+  const norm = (toolName || "").trim().toLowerCase();
+  if (!norm) return false;
+  return CLOUD_ATTACHMENT_READ_TOOLS.has(norm);
+}
+
+/**
+ * Canonical snake_case built-in AWS Quick cloud/workspace/search/skill tools that must NEVER be
+ * salvaged as native client tool calls (prevents P0 bypass where a caller declares a client tool
+ * colliding with a cloud sandbox tool name such as `run_python_with_write`, `file_copy`, `fdfind`, etc.).
+ * PascalCase local IDE tools (`Bash`, `Write`) are intentionally excluded here and gated separately
+ * by `!effectiveDirectChat` in `turn-stream-runner.ts` whenever the cloud container is active.
+ */
+export const CLOUD_SANDBOX_NON_SALVAGEABLE_TOOLS: ReadonlySet<string> = new Set([
+  "folder_list",
+  "folder_create",
+  "fdfind",
+  "ripgrep",
+  "file_matches",
+  "file_rag_search",
+  "list_outposts",
+  "file_read",
+  "file_read_image",
+  "file_read_pdf",
+  "file_read_docx",
+  "file_read_pptx",
+  "file_get_page_raster",
+  "file_type",
+  "read_file",
+  "list_directory",
+  "directory_tree",
+  "file_search",
+  "file_write",
+  "file_edit",
+  "file_copy",
+  "file_delete",
+  "file_move",
+  "write_file",
+  "create_file",
+  "delete_file",
+  "edit_file",
+  "search_files",
+  "list_files",
+  "grep_search",
+  "find_files",
+  "workspace_search",
+  "workspace_read",
+  "workspace_write",
+  "execute_command",
+  "run_command",
+  "run_shell",
+  "run_bash",
+  "shell_exec",
+  "run_python",
+  "run_python_with_write",
+  "run_javascript",
+  "coding_agent",
+  "web_search",
+  "search_web",
+  "web_fetch",
+  "fetch_url",
+  "load_skill",
+  "skill_toggle",
+  "memory_search",
+  "memory_write",
+  "space_search",
+  "search_spaces",
+  "get_spaces",
+  "create_task",
+  "schedule_task",
 ]);
 
 export function isCloudLocalHijackTool(toolName: string | undefined): boolean {

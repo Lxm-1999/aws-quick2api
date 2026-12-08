@@ -47,7 +47,10 @@ export interface ScheduledAgentRecord {
   model?: string;
   visible?: boolean;
   enabled?: boolean;
+  useMemory?: boolean;
   promptOverride?: string;
+  toolPolicyDefault?: string;
+  skillMode?: string;
 }
 
 export interface EnsuredScheduledAnchor {
@@ -162,6 +165,7 @@ export async function listScheduledAgentsDetailed(
       if (!rec) continue;
       const id = typeof rec.id === "string" ? rec.id.trim() : "";
       if (!id) continue;
+      const toolPolicyRec = asRecord(rec.tool_policy);
       out.push({
         id,
         name: typeof rec.name === "string" ? rec.name : undefined,
@@ -169,7 +173,10 @@ export async function listScheduledAgentsDetailed(
         model: typeof rec.model === "string" ? rec.model : undefined,
         visible: readBool(rec.visible),
         enabled: readBool(rec.enabled),
+        useMemory: readOptionalBool(rec.use_memory),
         promptOverride: typeof rec.prompt_override === "string" ? rec.prompt_override : undefined,
+        toolPolicyDefault: typeof toolPolicyRec?.default === "string" ? toolPolicyRec.default : undefined,
+        skillMode: typeof rec.skill_mode === "string" ? rec.skill_mode : undefined,
       });
     }
   }
@@ -312,30 +319,51 @@ export async function ensureScheduledAnchor(
 
     if (chosen) {
       const promptMatches = (chosen.promptOverride || "").trim() === targetPrompt;
-      const ok = chosen.visible === true && chosen.enabled === true && promptMatches;
+      const memoryDisabled = chosen.useMemory === false;
+      const toolPolicyHardened = chosen.toolPolicyDefault === undefined || chosen.toolPolicyDefault === "deny";
+      const skillModeHardened = chosen.skillMode === undefined || chosen.skillMode === "none";
+      const ok =
+        chosen.visible === true &&
+        chosen.enabled === true &&
+        promptMatches &&
+        memoryDisabled &&
+        toolPolicyHardened &&
+        skillModeHardened;
       if (ok) return { agentId: chosen.id, name: chosen.name || wanted, created: false, repaired: false };
       // If an admin hot-updated `TASK_LANE_ANCHOR_PROMPT` while `listScheduledAgents` was in flight,
-      // abort updating the cloud anchor with our stale `targetPrompt` so we never clobber the newer prompt.
+      // abort updating the cloud anchor with our stale `targetPrompt` so we never clobber the newer prompt
+      // (unless `use_memory` is not explicitly false or policy/skill hardening is missing, which must always be repaired).
       if (anchorCacheEpoch !== startEpoch) {
-        if (chosen.visible === true && chosen.enabled === true) {
+        if (chosen.visible === true && chosen.enabled === true && memoryDisabled && toolPolicyHardened && skillModeHardened) {
           return { agentId: chosen.id, name: chosen.name || wanted, created: false, repaired: false };
         }
       }
       const repaired = await updateAnchorAgent(cred, proxyUrl, chosen.id, {
         visible: true,
         enabled: true,
+        use_memory: false,
+        tool_policy: { rules: [], default: "deny" },
+        skill_mode: "none",
         prompt_override: targetPrompt,
       });
       if (repaired) {
         return { agentId: chosen.id, name: chosen.name || wanted, created: false, repaired: true };
       }
-      if (chosen.visible === true && chosen.enabled === true) {
+      if (chosen.visible === true && chosen.enabled === true && memoryDisabled && toolPolicyHardened && skillModeHardened) {
         // Prompt upgrade best-effort failed, but the anchor is still usable for this turn.
         // Evict cache so the next request retries the `prompt_override` upgrade cleanly.
         if (anchorCache.get(key) === pending) anchorCache.delete(key);
         return { agentId: chosen.id, name: chosen.name || wanted, created: false, repaired: false };
       }
-      throw new Error(`scheduled anchor ${chosen.id} exists but could not be made visible/enabled`);
+      throw new Error(
+        !memoryDisabled
+          ? chosen.useMemory === true
+            ? `scheduled anchor ${chosen.id} has use_memory=true and could not be disabled`
+            : `scheduled anchor ${chosen.id} has unverified use_memory (expected false) and could not be disabled`
+          : !toolPolicyHardened || !skillModeHardened
+            ? `scheduled anchor ${chosen.id} has non-deny tool_policy/skill_mode and could not be hardened`
+            : `scheduled anchor ${chosen.id} exists but could not be made visible/enabled`,
+      );
     }
 
     const createdId = await createAnchorAgent(cred, proxyUrl, wanted, targetPrompt);

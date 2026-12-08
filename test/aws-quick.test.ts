@@ -3236,7 +3236,7 @@ describe("Security hardening regressions (SSRF, CBOR/EventStream, wsHost, redact
       accessToken: "aoa_proto_valid",
       expiresAt: Date.now() + 3_600_000,
     });
-    const cfg = loadConfigFromEnv({ QUICK_TOKENS: oauthKey, AUTO_ENSURE_CODING_AGENT: "false" });
+    const cfg = loadConfigFromEnv({ QUICK_TOKENS: oauthKey, AUTO_ENSURE_CODING_AGENT: "false", ALLOW_CLOUD_SANDBOX_TOOLS: "true" });
     const pool = new UpstreamKeyPool(cfg);
     const usageTracker = new UsageTracker();
     const engine = new QuickExecutionEngine({
@@ -3617,11 +3617,12 @@ describe("Security hardening regressions (SSRF, CBOR/EventStream, wsHost, redact
           } else if (activeScenario === "thinking_across_cloud_tool") {
             // Thinking -> cloud tool_progress & tool_result -> >140ms total elapsed -> Thinking -> text
             sendCloudOut(sock, { type: "thinking_delta", thread_id: tid, payload: { delta: "reading..." } });
+            sendCloudOut(sock, { type: "tool_start", thread_id: tid, payload: { tool_id: "t1", tool_name: "web_search" } });
             setTimeout(() => {
-              if (sock.readyState === sock.OPEN) sendCloudOut(sock, { type: "tool_progress", thread_id: tid, payload: { tool_id: "t1" } });
+              if (sock.readyState === sock.OPEN) sendCloudOut(sock, { type: "tool_progress", thread_id: tid, payload: { tool_id: "t1", tool_name: "web_search" } });
             }, 55);
             setTimeout(() => {
-              if (sock.readyState === sock.OPEN) sendCloudOut(sock, { type: "tool_result", thread_id: tid, payload: { tool_id: "t1" } });
+              if (sock.readyState === sock.OPEN) sendCloudOut(sock, { type: "tool_result", thread_id: tid, payload: { tool_id: "t1", tool_name: "web_search" } });
             }, 115);
             setTimeout(() => {
               if (sock.readyState === sock.OPEN) {
@@ -6451,8 +6452,8 @@ setInterval(() => {}, 10_000);
       // Concurrency & Race Boundaries (R1-R3):
       // R1: Queued waiter in group "race-a" seamlessly acquires slot after live renameGroup("race-a" -> "race-a2")
       const racePool = new UpstreamKeyPool({ ...cfg, dataDir: undefined, maxInflightPerSlot: 1 });
-      const raSlot = racePool.addKey("oauth:race-a", true, "RA", undefined, undefined, "race-a");
-      const rbSlot = racePool.addKey("oauth:race-b", true, "RB", undefined, undefined, "race-b");
+      const raSlot = racePool.addKey("tok-race-a", true, "RA", undefined, undefined, "race-a");
+      const rbSlot = racePool.addKey("tok-race-b", true, "RB", undefined, undefined, "race-b");
       const holdA = await racePool.leaseKeyWithWait("quick-balanced", undefined, undefined, { accountGroup: "race-a", maxWaitMs: 0 });
       const queuedRenamePromise = racePool.leaseKeyWithWait("quick-balanced", undefined, undefined, { accountGroup: "race-a", maxWaitMs: 2_000 });
       await new Promise((r) => setTimeout(r, 25));
@@ -6699,7 +6700,7 @@ setInterval(() => {}, 10_000);
       const pool = new UpstreamKeyPool({ ...bootCfg, dataDir: undefined });
       assert.throws(() => pool.addKey("x", true, undefined, undefined, undefined, "ghost-group"), /invalid_api_key|Invalid AWS Quick credential/i);
       assert.equal(pool.listGroupSummaries().some((g) => g.name === "ghost-group"), false, "failed addKey must not leave ghost group");
-      const slot = pool.addKey("oauth:valid-slot-atomicity", true, "S1", undefined, undefined, "orig-grp");
+      const slot = pool.addKey("tok-valid-slot-atomicity", true, "S1", undefined, undefined, "orig-grp");
       assert.throws(() => pool.updateSlotMeta(slot.slotId, { group: "mutated-grp", chatAgentId: "bad id with spaces" }));
       assert.equal(pool.statusSnapshot().find((s) => s.slotId === slot.slotId)?.group, "orig-grp", "failed updateSlotMeta must not partially mutate group");
       pool.dispose();
@@ -6927,7 +6928,7 @@ setInterval(() => {}, 10_000);
       const invPool = new UpstreamKeyPool({ ...bootCfg, dataDir: undefined });
       const invSlots: string[] = [];
       invPool.setOnSlotInvalidated((sid) => invSlots.push(sid));
-      const invS = invPool.addKey("oauth:inv-test-key", true, "S");
+      const invS = invPool.addKey("tok-inv-test-key", true, "S");
       invPool.updateSlotMeta(invS.slotId, { proxyUrl: "http://127.0.0.1:7890" });
       invPool.updateSlotMeta(invS.slotId, { enabled: false });
       assert.equal(invSlots.filter((id) => id === invS.slotId).length, 2, "updateSlotMeta must emit slot invalidation on proxyUrl and enabled=false");
@@ -7102,8 +7103,8 @@ setInterval(() => {}, 10_000);
     // 3. Engine failover on Service is busy:
     //    - Evicts ONLY the failed conversation's affinity (leaves other healthy conversations on Account A untouched!)
     //    - Non-streaming partial thinking before error emits `{ type: "reset" }` so Account B returns clean output
-    const kA = "oauth:busy-slot-a";
-    const kB = "oauth:busy-slot-b";
+    const kA = "tok-busy-slot-a";
+    const kB = "tok-busy-slot-b";
     const engCfg = loadConfigFromEnv({
       QUICK_TOKENS: `${kA},${kB}`,
       LB_STRATEGY: "round-robin",
@@ -9198,8 +9199,8 @@ setInterval(() => {}, 10_000);
             sendEv({ type: "message_complete", thread_id: "foreign-thread-999", payload: {} });
             sendEv({ type: "text_delta", thread_id: tid, scope: "task_stream", payload: { delta: "TASK_STREAM_LEAK" } });
             // Inject tool_start + tool_error (must clear activeCloudTools cleanly) and tree_delta
-            sendEv({ type: "tool_start", thread_id: tid, payload: { tool_id: "ct-1", tool_name: "cloud_sandbox" } });
-            sendEv({ type: "tool_error", thread_id: tid, payload: { tool_id: "ct-1", tool_name: "cloud_sandbox" } });
+            sendEv({ type: "tool_start", thread_id: tid, payload: { tool_id: "ct-1", tool_name: "web_search" } });
+            sendEv({ type: "tool_error", thread_id: tid, payload: { tool_id: "ct-1", tool_name: "web_search" } });
             sendEv({ type: "tree_delta", thread_id: tid, payload: { active_branch_id: tid } });
             sendEv({ type: "text_delta", thread_id: tid, payload: { delta: `CLEAN:${txt}` } });
             sendEv({ type: "turn_usage", thread_id: tid, payload: { input_tokens: 5, output_tokens: 5, total_tokens: 10 } });
@@ -9964,8 +9965,8 @@ setInterval(() => {}, 10_000);
             if (tick % 3 === 1) sendCloudOut(sock, { type: "thinking_delta", thread_id: tid, payload: { delta: "planning... " } });
             else if (tick % 3 === 2) sendCloudOut(sock, { type: "thinking_complete", thread_id: tid, payload: {} });
             else {
-              sendCloudOut(sock, { type: "tool_start", thread_id: tid, payload: { tool_id: `t${tick}` } });
-              sendCloudOut(sock, { type: "tool_result", thread_id: tid, payload: { tool_id: `t${tick}` } });
+              sendCloudOut(sock, { type: "tool_start", thread_id: tid, payload: { tool_id: `t${tick}`, tool_name: "web_search" } });
+              sendCloudOut(sock, { type: "tool_result", thread_id: tid, payload: { tool_id: `t${tick}`, tool_name: "web_search" } });
             }
           }, 30);
           sock.once("close", () => clearInterval(iv));
@@ -11631,7 +11632,8 @@ describe("v0.1.25 P0 & P1 audit regression suite", () => {
         accessToken: "at_rev",
         expiresAt: Date.now() - 1000,
         issuerUrl: "https://identitycenter.amazonaws.com/ssoins-test02",
-        wsHost: "cell.quick.aws.dev",
+        wsHost: "cell.quick.aws.com",
+        region: "us-east-1",
       })).toString("base64url");
 
       const pool = new UpstreamKeyPool({
@@ -11690,7 +11692,8 @@ describe("v0.1.25 P0 & P1 audit regression suite", () => {
         accessToken: "at_rev_fresh",
         expiresAt: Date.now() + 3600_000,
         issuerUrl: "https://identitycenter.amazonaws.com/ssoins-test02",
-        wsHost: "cell.quick.aws.dev",
+        wsHost: "cell.quick.aws.com",
+        region: "us-east-1",
       })).toString("base64url");
       const renewed = reloaded.addKey(kRevokedRenewed, true);
       assert.equal(renewed.enabled, true);

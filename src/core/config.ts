@@ -257,6 +257,8 @@ export function loadConfigFromEnv(
     sessionAffinityTtlMs: parseIntEnv(env.SESSION_AFFINITY_TTL_MS, 60 * 60 * 1000) || 60 * 60 * 1000,
     autoDisableExhaustedKeys: parseBoolEnv(env.AUTO_DISABLE_EXHAUSTED_KEYS, true),
     incognitoMode: parseBoolEnv(env.INCOGNITO, true),
+    allowCloudSandboxTools: parseBoolEnv(env.ALLOW_CLOUD_SANDBOX_TOOLS, false),
+    redactUpstreamAccountPii: parseBoolEnv(env.REDACT_UPSTREAM_ACCOUNT_PII, true),
     taskLaneEnabled: parseBoolEnv(env.TASK_LANE_ENABLED, false),
     taskLaneStateful: parseBoolEnv(env.TASK_LANE_STATEFUL, true),
     envFilePath,

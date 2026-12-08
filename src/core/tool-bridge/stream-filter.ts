@@ -17,6 +17,7 @@ import {
   XML_STRAY_CLOSING_PREFIX_RE,
   XML_VALID_TOOL_NAME_RE,
 } from "./json-repair.js";
+import { CLOUD_SANDBOX_NON_SALVAGEABLE_TOOLS } from "./schema-budget.js";
 import {
   type FenceState,
   isInsideOpenFence,
@@ -315,11 +316,7 @@ export class StreamingToolCallFilter {
   canSalvageNativeTool(rawName: string | undefined): boolean {
     const trimmed = (rawName || "").trim();
     if (!trimmed || !this.allowedToolNames || this.allowedToolNames.size === 0) return false;
-    if (
-      /^(?:folder_list|list_outposts|ripgrep|file_matches|file_read|file_write|file_edit|file_search|workspace_search|workspace_read|workspace_write|run_python|run_javascript|coding_agent|read_file|write_file|edit_file|create_file|delete_file|search_files|list_files|list_directory|execute_command|run_command|run_shell|run_bash|shell_exec|grep_search|find_files|web_search|web_fetch)$/i.test(
-        trimmed,
-      )
-    ) {
+    if (CLOUD_SANDBOX_NON_SALVAGEABLE_TOOLS.has(trimmed.toLowerCase())) {
       return false;
     }
     return this.isToolAllowed(trimmed);

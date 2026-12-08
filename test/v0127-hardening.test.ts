@@ -2652,6 +2652,16 @@ describe("v0.1.27 hardening, Issue #19 compaction, and PR #20 fast-mode hijack r
         }) as unknown as import("ws").default;
       },
     });
+    const engineOptIn = new QuickExecutionEngine({
+      config: { ...cfg, autoEnsureCodingAgent: false, allowCloudSandboxTools: true },
+      usageTracker: new UsageTracker(),
+      webSocketFactory: (wsUrl: string, opts?: Record<string, unknown>) => {
+        const u = new URL(wsUrl);
+        return new WsClient(`ws://127.0.0.1:${port}${u.pathname}${u.search}`, {
+          headers: (opts?.headers as Record<string, string>) || {},
+        }) as unknown as import("ws").default;
+      },
+    });
     try {
       const turn = parseChatCompletionsRequest({
         model: "quick-smart",
@@ -2659,13 +2669,29 @@ describe("v0.1.27 hardening, Issue #19 compaction, and PR #20 fast-mode hijack r
         tools: [{ type: "function", function: { name: "list_files", parameters: { type: "object", properties: {} } } }],
         messages: [{ role: "user", content: "Inspect repository files" }],
       });
+      // Default V11 security posture: mid-stream cloud `folder_list` MUST be blocked with 403 `cloud_tool_blocked`
+      // BEFORE post-tool text ("Done inspecting.") can reach the client (never raw 502 `cloud_tool_hijack`).
+      let blockedOut = "";
+      let blockedErr: unknown;
+      try {
+        for await (const ev of engine.executeTurnWithPool(turn, pool)) {
+          if (ev.type === "text") blockedOut += ev.text;
+        }
+      } catch (err) {
+        blockedErr = err;
+      }
+      assert.ok(blockedErr instanceof GatewayError && blockedErr.status === 403 && blockedErr.code === "cloud_tool_blocked");
+      assert.ok(!blockedOut.includes("Done inspecting."), "post-tool text must never leak after mid-stream cloud tool block");
+
+      // Opt-in single-user mode (`allowCloudSandboxTools: true`) still completes gracefully without raw cloud_tool_hijack.
       let textOut = "";
-      for await (const ev of engine.executeTurnWithPool(turn, pool)) {
+      for await (const ev of engineOptIn.executeTurnWithPool(turn, pool)) {
         if (ev.type === "text") textOut += ev.text;
       }
-      assert.ok(textOut.includes("Done inspecting."), "must complete gracefully instead of throwing raw cloud_tool_hijack mid-stream");
+      assert.ok(textOut.includes("Done inspecting."), "opt-in mode must complete gracefully instead of throwing raw cloud_tool_hijack mid-stream");
     } finally {
       await engine.disposeAll();
+      await engineOptIn.disposeAll();
       await new Promise<void>((res) => wss.close(() => server.close(() => res())));
     }
   });

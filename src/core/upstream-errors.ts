@@ -41,12 +41,13 @@ export function classifyUpstreamError(finalErr: GatewayError): {
   const isDeterministicFilterOrValidationText =
     !isSessionLifecycleErr &&
     !isExplicitOidcOrAuthText &&
-    /(?:\b(?:guardrail_blocked|guardrail_intervention|content_filter(?:ed)?|validationexception|invalidrequest(?:exception)?|invalidparametervalue|badrequest(?:exception)?|bad_request|inputtoolong(?:exception)?|blocked\s+by\s+guardrail|built_in)\b|\binvalid_request(?!_error)\b)/i.test(
+    /(?:\b(?:guardrail_blocked|guardrail_intervention|content_filter(?:ed)?|validationexception|invalidrequest(?:exception)?|invalidparametervalue|badrequest(?:exception)?|bad_request|inputtoolong(?:exception)?|blocked\s+by\s+guardrail|built_in|dlp\s+policy)\b|\binvalid_request(?!_error)\b)/i.test(
       lower,
     );
   const isClientOrFilterErr =
     !isSessionLifecycleErr &&
     (isDeterministicFilterOrValidationText ||
+      finalErr.code === "cloud_tool_blocked" ||
       (finalErr.status === 400 &&
         (finalErr.code === "content_filter" ||
           finalErr.code === "content_filtered" ||

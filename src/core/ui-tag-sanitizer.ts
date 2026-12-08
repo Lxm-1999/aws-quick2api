@@ -450,9 +450,10 @@ export class StreamingUiTagSanitizer {
             : -1;
 
         let partialCitIdx = -1;
-        const citTail = PARTIAL_HEX_CITATION_TAIL_RE.exec(this.buf);
+        const citWinStart = Math.max(0, this.buf.length - 128);
+        const citTail = PARTIAL_HEX_CITATION_TAIL_RE.exec(this.buf.slice(citWinStart));
         if (citTail) {
-          partialCitIdx = citTail.index;
+          partialCitIdx = citWinStart + citTail.index;
         } else {
           const wsTail = TRAILING_HORIZONTAL_WS_RE.exec(this.buf);
           if (wsTail) partialCitIdx = wsTail.index;

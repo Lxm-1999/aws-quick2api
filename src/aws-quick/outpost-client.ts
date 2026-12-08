@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { QUICK_APP_VERSION, QUICK_DESKTOP_USER_AGENT } from './oauth-client.js';
-import { assertSafeWsHost } from './outpost-singleton.js';
+import { assertSafeWsHost } from './host-policy.js';
 import type { CloudSessionMeta, QuickQuotaUsage } from './types.js';
 
 const OUTPOST_SURFACE_TYPE =

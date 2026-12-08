@@ -438,6 +438,7 @@ export async function finalizePromptChunksAndOutOfBandText(params: {
   agentMode?: string;
   forceOobArchive?: boolean;
   inlineCustomPromptMode?: "caller_context" | "raw";
+  sandboxRetryNote?: { inline: string; withOob: string };
 }): Promise<{
   chunks: string[];
   effectiveCustomPrompt: string | null;
@@ -459,6 +460,7 @@ export async function finalizePromptChunksAndOutOfBandText(params: {
     agentMode,
     forceOobArchive,
     inlineCustomPromptMode,
+    sandboxRetryNote,
   } = params;
   const inlineWrapOverheadBytes =
     inlineCustomPromptMode === "caller_context" ? 48 : inlineCustomPromptMode === "raw" ? 8 : 0;
@@ -472,7 +474,10 @@ export async function finalizePromptChunksAndOutOfBandText(params: {
     const currentFrameBudget =
       currentAttBytes > 0 ? Math.max(4_000, MAX_WS_PAYLOAD_UTF8_BYTES - currentAttBytes) : MAX_WS_PAYLOAD_UTF8_BYTES;
     const safeSingleFrameTotal = Math.max(4_096, currentFrameBudget - WS_FRAME_ENVELOPE_MARGIN_BYTES);
-    const promptJsonBytes = jsonStringUtf8Bytes(prompt);
+    const inlineRetryReserveBytes = sandboxRetryNote?.inline
+      ? jsonStringUtf8Bytes(sandboxRetryNote.inline) + 4
+      : 0;
+    const promptJsonBytes = jsonStringUtf8Bytes(prompt) + inlineRetryReserveBytes;
     const customPromptBytesForOob = jsonStringUtf8Bytes(customPrompt || "");
     const hasClientToolsForOob = turn.tools.length > 0 && turn.toolChoice !== "none";
     // Offload to an OOB `.txt` attachment only when warranted:
@@ -552,6 +557,9 @@ export async function finalizePromptChunksAndOutOfBandText(params: {
         } else {
           realPromptRoom = Math.max(0, postOobSafeFinalTotal - customPromptBytes - 128);
         }
+        const oobRetrySuffix = sandboxRetryNote?.withOob ? `\n\n${sandboxRetryNote.withOob}` : "";
+        const oobRetryBytes = oobRetrySuffix ? jsonStringUtf8Bytes(oobRetrySuffix) : 0;
+        const effectiveRealPromptRoom = Math.max(0, realPromptRoom - oobRetryBytes);
         const hasClientTools = turn.tools.length > 0 && turn.toolChoice !== "none";
         const fitInlineExcerpt = (hint: string | undefined): { lo: number; wrapped: string } => {
           let lo = 0;
@@ -560,7 +568,7 @@ export async function finalizePromptChunksAndOutOfBandText(params: {
           while (lo < hi) {
             const mid = Math.ceil((lo + hi) / 2);
             const candidate = buildOutOfBandContextPrompt(prompt, effectiveOobFileName, mid, isWarmIncremental, hint, hasClientTools);
-            if (jsonStringUtf8Bytes(candidate) <= realPromptRoom) {
+            if (jsonStringUtf8Bytes(candidate) <= effectiveRealPromptRoom) {
               lo = mid;
               bestWrapped = candidate;
             } else {
@@ -575,7 +583,7 @@ export async function finalizePromptChunksAndOutOfBandText(params: {
           // so the trailing context excerpt can still fit cleanly.
           fitted = fitInlineExcerpt(undefined);
         }
-        prompt = fitted.wrapped;
+        prompt = oobRetrySuffix ? `${fitted.wrapped}${oobRetrySuffix}` : fitted.wrapped;
         // If `quick-fast` emitted its attachment-free local scope note before knowing this oversized
         // turn would offload to an OOB `.txt` archive, extend it so Haiku knows it can read the attached file.
         if (
@@ -588,6 +596,38 @@ export async function finalizePromptChunksAndOutOfBandText(params: {
             "for my local client; read files explicitly attached to this turn directly when I ask about them.",
           );
         }
+        // Similarly, if plain-chat sandbox steering emitted an attachment-free note before OOB upload,
+        // upgrade it so the model is explicitly permitted to inspect the attached OOB archive directly.
+        if (customPrompt) {
+          if (
+            customPrompt.includes(
+              "file, or workspace listing tools; answer directly in text.",
+            )
+          ) {
+            customPrompt = customPrompt.replace(
+              "file, or workspace listing tools; answer directly in text.",
+              "or directory listing tools; inspect only files attached to this message directly (e.g. file_read or ripgrep).",
+            );
+          } else if (
+            customPrompt.includes(
+              "file, or workspace listing tools; follow the requested output format directly.",
+            )
+          ) {
+            customPrompt = customPrompt.replace(
+              "file, or workspace listing tools; follow the requested output format directly.",
+              "or directory listing tools; inspect only files attached to this message directly (e.g. file_read or ripgrep) and follow the requested output format.",
+            );
+          } else if (
+            customPrompt.includes(
+              "without invoking Python, code execution, or workspace tools.",
+            )
+          ) {
+            customPrompt = customPrompt.replace(
+              "without invoking Python, code execution, or workspace tools.",
+              "without running Python/code or workspace listing tools; inspect only files attached to this message directly when needed.",
+            );
+          }
+        }
       } catch (uploadErr) {
         const errMsg = uploadErr instanceof Error ? uploadErr.message : String(uploadErr);
         if (!(isWeb && /\((?:inner\s+)?(?:404|405)\)/i.test(errMsg))) {
@@ -595,6 +635,10 @@ export async function finalizePromptChunksAndOutOfBandText(params: {
         }
       }
     }
+  }
+
+  if (!usedOobArchive && sandboxRetryNote?.inline && !prompt.includes(sandboxRetryNote.inline)) {
+    prompt = `${prompt}\n\n${sandboxRetryNote.inline}`;
   }
 
   const attachmentsBytes = attachments.length > 0 ? Buffer.byteLength(JSON.stringify(attachments), "utf8") : 0;

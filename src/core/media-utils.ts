@@ -6,6 +6,8 @@ import net from "node:net";
 import sharp from "sharp";
 import type { QuickFileAttachment } from "../aws-quick/oauth-client.js";
 import { redactSecrets } from "../utils/hash.js";
+import { isPrivateOrReservedIp } from "../utils/ip-safety.js";
+import { sanitizeAttachmentFilename } from "./stream/cloud-tool-guard.js";
 import { GatewayError, type NormalizedFile, type NormalizedImage } from "./types.js";
 
 export interface QuickImageAttachment {
@@ -344,7 +346,8 @@ export function tryDecodeSmallInlineTextFile(
   if (buf.includes(0x00)) return null;
   try {
     const text = FATAL_UTF8_DECODER.decode(buf);
-    return `[DOCUMENT filename="${filename}"]:\n${text}\n[/DOCUMENT]`;
+    const safeName = sanitizeAttachmentFilename(filename, "attached_file");
+    return `[DOCUMENT filename="${safeName}"]:\n${text}\n[/DOCUMENT]`;
   } catch {
     return null;
   }
@@ -672,7 +675,7 @@ export async function resolveNormalizedFiles(
     if (buf.byteLength > MAX_REMOTE_IMAGE_BYTES) {
       throw new GatewayError(`Attached file '${f.filename}' exceeds 10 MB limit.`, 400, "payload_too_large");
     }
-    return { filename: f.filename, mimeType, buf };
+    return { filename: sanitizeAttachmentFilename(f.filename, "attached_file"), mimeType, buf };
   });
   return mapped.filter((item): item is { filename: string; mimeType: string; buf: Buffer } => item !== null);
 }
@@ -773,106 +776,7 @@ export function appendWsRecvBuf(
   return recvBuf.length === 0 ? chunk : (Buffer.concat([recvBuf, chunk]) as Buffer<ArrayBuffer>);
 }
 
-function isPrivateOrReservedIpv4(ip: string): boolean {
-  const parts = ip.split(".").map((s) => Number(s));
-  if (parts.length !== 4 || parts.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return true;
-  const [a, b] = parts as [number, number, number, number];
-  if (a === 0 || a === 10 || a === 127) return true;
-  if (a === 169 && b === 254) return true; // link-local & cloud metadata (169.254.169.254)
-  if (a === 172 && b >= 16 && b <= 31) return true;
-  if (a === 192 && b === 168) return true;
-  if (a === 100 && b >= 64 && b <= 127) return true; // CGNAT
-  if (a === 192 && b === 0 && (parts[2] === 0 || parts[2] === 2)) return true; // IETF protocol / TEST-NET-1
-  if (a === 198 && (b === 18 || b === 19)) return true; // benchmark
-  if (a === 198 && b === 51 && parts[2] === 100) return true; // TEST-NET-2
-  if (a === 203 && b === 0 && parts[2] === 113) return true; // TEST-NET-3
-  if (a >= 224) return true; // multicast / reserved
-  return false;
-}
-
-/**
- * Expands any valid IPv6 literal (including `::` shorthand, zone IDs, and embedded dotted-quad IPv4)
- * into its canonical 8 × 16-bit integer groups.
- */
-function parseIpv6ToGroups(raw: string): number[] | null {
-  const withoutZone = raw.split("%")[0]!.toLowerCase();
-  let normalized = withoutZone;
-  const lastColon = normalized.lastIndexOf(":");
-  if (lastColon >= 0 && normalized.slice(lastColon + 1).includes(".")) {
-    const ipv4Tail = normalized.slice(lastColon + 1);
-    if (!net.isIPv4(ipv4Tail)) return null;
-    const octets = ipv4Tail.split(".").map((s) => Number(s));
-    const hi = ((octets[0]! << 8) | octets[1]!).toString(16);
-    const lo = ((octets[2]! << 8) | octets[3]!).toString(16);
-    normalized = `${normalized.slice(0, lastColon + 1)}${hi}:${lo}`;
-  }
-  const halves = normalized.split("::");
-  if (halves.length > 2) return null;
-  const left = halves[0] ? halves[0].split(":").filter(Boolean) : [];
-  const right = halves.length === 2 && halves[1] ? halves[1].split(":").filter(Boolean) : [];
-  const missing = 8 - (left.length + right.length);
-  if (halves.length === 1 && missing !== 0) return null;
-  if (halves.length === 2 && missing < 1) return null;
-  const full = [...left, ...Array<string>(missing).fill("0"), ...right];
-  if (full.length !== 8) return null;
-  const groups: number[] = [];
-  for (const g of full) {
-    if (!/^[0-9a-f]{1,4}$/.test(g)) return null;
-    groups.push(parseInt(g, 16));
-  }
-  return groups;
-}
-
-function groupsToIpv4(hi: number, lo: number): string {
-  return `${(hi >> 8) & 0xff}.${hi & 0xff}.${(lo >> 8) & 0xff}.${lo & 0xff}`;
-}
-
-export function isPrivateOrReservedIp(raw: string): boolean {
-  const ip = raw.trim().toLowerCase().replace(/^\[|\]$/g, "");
-  if (net.isIPv4(ip)) return isPrivateOrReservedIpv4(ip);
-  if (net.isIPv6(ip)) {
-    const g = parseIpv6ToGroups(ip);
-    if (!g) return true;
-    const [g0, g1, g2, g3, g4, g5, g6, g7] = g as [number, number, number, number, number, number, number, number];
-    const allZero = g0 === 0 && g1 === 0 && g2 === 0 && g3 === 0 && g4 === 0 && g5 === 0 && g6 === 0 && g7 === 0;
-    const isLoopback = g0 === 0 && g1 === 0 && g2 === 0 && g3 === 0 && g4 === 0 && g5 === 0 && g6 === 0 && g7 === 1;
-    if (allZero || isLoopback) return true;
-    // IPv4-mapped ::ffff:0:0/96 (covers both dotted ::ffff:127.0.0.1 and WHATWG hex ::ffff:7f00:1)
-    if (g0 === 0 && g1 === 0 && g2 === 0 && g3 === 0 && g4 === 0 && g5 === 0xffff) {
-      return isPrivateOrReservedIpv4(groupsToIpv4(g6, g7));
-    }
-    // IPv4-compatible ::/96 (deprecated RFC 4291, e.g. ::7f00:1)
-    if (g0 === 0 && g1 === 0 && g2 === 0 && g3 === 0 && g4 === 0 && g5 === 0) {
-      return isPrivateOrReservedIpv4(groupsToIpv4(g6, g7));
-    }
-    // IPv4-translated ::ffff:0:0:0/96 (RFC 2765)
-    if (g0 === 0 && g1 === 0 && g2 === 0 && g3 === 0 && g4 === 0xffff && g5 === 0) {
-      return isPrivateOrReservedIpv4(groupsToIpv4(g6, g7));
-    }
-    // NAT64 well-known 64:ff9b::/96 & local-use 64:ff9b:1::/48
-    if (g0 === 0x0064 && g1 === 0xff9b && ((g2 === 0 && g3 === 0 && g4 === 0 && g5 === 0) || g2 === 0x0001)) {
-      return true;
-    }
-    // 6to4 2002::/16 (embeds IPv4 in g1..g2)
-    if (g0 === 0x2002) {
-      return isPrivateOrReservedIpv4(groupsToIpv4(g1, g2));
-    }
-    // Teredo 2001:0000::/32 (tunneling)
-    if (g0 === 0x2001 && g1 === 0x0000) return true;
-    // Discard 0100::/64
-    if (g0 === 0x0100 && g1 === 0 && g2 === 0 && g3 === 0) return true;
-    // Documentation 2001:db8::/32
-    if (g0 === 0x2001 && g1 === 0x0db8) return true;
-    // ULA fc00::/7
-    if ((g0 & 0xfe00) === 0xfc00) return true;
-    // Link-local fe80::/10 & deprecated site-local fec0::/10
-    if ((g0 & 0xffc0) === 0xfe80 || (g0 & 0xffc0) === 0xfec0) return true;
-    // Multicast ff00::/8
-    if ((g0 & 0xff00) === 0xff00) return true;
-    return false;
-  }
-  return true;
-}
+export { isPrivateOrReservedIp };
 
 export async function assertSafeRemoteImageUrl(rawUrl: string): Promise<{
   parsed: URL;

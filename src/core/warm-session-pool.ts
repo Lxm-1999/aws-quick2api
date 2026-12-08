@@ -3,15 +3,22 @@ import WebSocket from "ws";
 import { resolveOAuthAccessToken } from "../aws-quick/oauth-client.js";
 import { parseQuickCredential } from "../aws-quick/outpost-singleton.js";
 import type { QuickFrameDecoder, QuickFrameEncoder } from "../aws-quick/ws-transport.js";
+import type { UpstreamAccountIdentity } from "./stream/account-pii-redactor.js";
+import type { ThreadAttachmentRef } from "./stream/cloud-tool-guard.js";
 import { normalizeSystemPromptForHash } from "../utils/hash.js";
 
 export function computeWarmSystemPromptTag(
   systemPromptStable?: string,
   systemPrompt?: string,
   structuredOutputPrompt?: string,
+  systemPromptInitialMid?: string,
 ): string {
   const baseSys = systemPromptStable !== undefined ? systemPromptStable : (systemPrompt || "");
-  const combined = [normalizeSystemPromptForHash(baseSys), (structuredOutputPrompt || "").trim()]
+  const combined = [
+    normalizeSystemPromptForHash(baseSys),
+    systemPromptInitialMid ? normalizeSystemPromptForHash(systemPromptInitialMid) : "",
+    (structuredOutputPrompt || "").trim(),
+  ]
     .filter(Boolean)
     .join("\0");
   if (!combined) return "";
@@ -50,6 +57,7 @@ export interface StandbyWsHandle {
   appVersion: string;
   surfaceName: "web" | "desktop";
   actorArn?: string;
+  connectedIdentity?: UpstreamAccountIdentity;
 }
 
 export interface SharedHandleMeta {
@@ -58,6 +66,7 @@ export interface SharedHandleMeta {
   appVersion: string;
   surfaceName: "web" | "desktop";
   actorArn?: string;
+  connectedIdentity?: UpstreamAccountIdentity;
 }
 
 interface InternalStandbyEntry extends StandbyWsHandle {
@@ -113,6 +122,8 @@ interface WarmThreadEntry {
   lastUserMessageId?: string;
   /** True when prior turn(s) on this thread uploaded cloud attachments (keeps `direct_chat: false` on warm follow-ups). */
   hasAttachments?: boolean;
+  /** Exact metadata-only attachment allowlist uploaded on prior turn(s) of this thread (for V11 `CloudToolGuard`). */
+  attachmentRefs?: ThreadAttachmentRef[];
 }
 
 export interface WarmLookupResult {
@@ -124,6 +135,8 @@ export interface WarmLookupResult {
   editOriginalMessageId?: string;
   /** True when earlier turn(s) on this warm thread already uploaded cloud attachments. */
   hasThreadAttachments?: boolean;
+  /** Verified attachment references belonging exclusively to earlier turn(s) on this warm thread. */
+  threadAttachments?: ThreadAttachmentRef[];
 }
 
 /**
@@ -145,7 +158,8 @@ export class WarmSessionPool {
   private readonly primaryBySlot = new Map<string, SharedSlotWs>();
   /** Optional overflow standby WS per slot (used only when primary is already active/busy). */
   private readonly standbyBySlot = new Map<string, InternalStandbyEntry>();
-  private readonly standbyPendingSlots = new Set<string>();
+  private readonly standbyPendingTokens = new Map<string, number>();
+  private nextStandbyClaimToken = 0;
   private readonly standbyPendingCancels = new Map<string, () => void>();
   private readonly activeWsBySlot = new Map<string, number>();
   private readonly evictSettlingUntilBySlot = new Map<string, number>();
@@ -270,6 +284,136 @@ export class WarmSessionPool {
     }
   }
 
+  /**
+   * Unified idle WebSocket watchdog shared across Primary Shared WS, Overflow Standby WS,
+   * and Auxiliary Parked WS: manages ping/pong liveness, 12m OAuth `token_refresh` (re-parsing
+   * live credentials so rotated refresh tokens take effect immediately), and idle TTL expiry.
+   */
+  private attachIdleWatchdog(opts: {
+    ws: WebSocket;
+    outpostId: string;
+    encodeFrame: QuickFrameEncoder;
+    pingIntervalMs: number;
+    idleTtlMs: number;
+    getApiKey: () => string | undefined;
+    getProxyUrl: () => string | undefined;
+    getLastAckSeq?: () => string | undefined;
+    isStillActive: () => boolean;
+    onDead: (reason: StandbyRemovalReason) => void;
+  }): ParkedWsHandle {
+    const { ws, outpostId, encodeFrame, pingIntervalMs, idleTtlMs, getApiKey, getProxyUrl, getLastAckSeq, isStillActive, onDead } = opts;
+    const onIdleClose = () => onDead("closed");
+    const onIdleError = () => onDead("error");
+    let missedPongs = 0;
+    const onIdleMessage = () => {
+      missedPongs = 0;
+    };
+    const onIdlePong = () => {
+      missedPongs = 0;
+    };
+
+    const pingTimer = setInterval(() => {
+      if (ws.readyState !== WebSocket.OPEN || !isStillActive()) {
+        if (ws.readyState !== WebSocket.OPEN) onDead("closed");
+        return;
+      }
+      if (missedPongs >= 2) {
+        try {
+          ws.terminate();
+        } catch { }
+        onDead("pong_timeout");
+        return;
+      }
+      missedPongs += 1;
+      try {
+        ws.ping();
+        const ack = getLastAckSeq?.();
+        ws.send(
+          encodeFrame({
+            type: "ping",
+            payload: { timestamp: Date.now(), ...(ack ? { ack } : {}) },
+          }),
+        );
+      } catch {
+        onDead("error");
+      }
+    }, pingIntervalMs);
+    pingTimer.unref?.();
+
+    let tokenRefreshTimer: NodeJS.Timeout | undefined;
+    const resolveLiveOAuth = () => {
+      const raw = getApiKey();
+      if (!raw) return undefined;
+      try {
+        const parsed = parseQuickCredential(raw);
+        return parsed.mode === "oauth" ? parsed.oauth : undefined;
+      } catch {
+        return undefined;
+      }
+    };
+    if (resolveLiveOAuth()) {
+      let handleRef: ParkedWsHandle | undefined;
+      tokenRefreshTimer = setInterval(() => {
+        if (ws.readyState !== WebSocket.OPEN || !isStillActive()) {
+          if (ws.readyState !== WebSocket.OPEN) onDead("closed");
+          return;
+        }
+        const liveOAuth = resolveLiveOAuth();
+        if (!liveOAuth) return;
+        const myTimer = tokenRefreshTimer;
+        void resolveOAuthAccessToken(liveOAuth, false, getProxyUrl())
+          .then(({ accessToken }) => {
+            if (ws.readyState === WebSocket.OPEN && isStillActive() && (!handleRef || handleRef.tokenRefreshTimer === myTimer)) {
+              // Live-verified on Cloud OAuth `/streaming/quickwork-chat-bidirectional-stream`:
+              // MUST use `encodeFrame` (`rawInputEvent`), as raw JSON text immediately closes the Cloud WS (1000).
+              ws.send(encodeFrame({ type: "token_refresh", token: accessToken }));
+            }
+          })
+          .catch(() => {
+            if (isStillActive() && (!handleRef || handleRef.tokenRefreshTimer === myTimer)) {
+              onDead("token_refresh_failed");
+            }
+          });
+      }, PARKED_WS_TOKEN_REFRESH_MS);
+      tokenRefreshTimer.unref?.();
+      const idleTimer = setTimeout(() => onDead("expired"), idleTtlMs);
+      idleTimer.unref?.();
+      ws.on("close", onIdleClose);
+      ws.on("error", onIdleError);
+      ws.on("message", onIdleMessage);
+      ws.on("pong", onIdlePong);
+      handleRef = {
+        ws,
+        outpostId,
+        pingTimer,
+        idleTimer,
+        tokenRefreshTimer,
+        onIdleClose,
+        onIdleError,
+        onIdleMessage,
+        onIdlePong,
+      };
+      return handleRef;
+    }
+
+    const idleTimer = setTimeout(() => onDead("expired"), idleTtlMs);
+    idleTimer.unref?.();
+    ws.on("close", onIdleClose);
+    ws.on("error", onIdleError);
+    ws.on("message", onIdleMessage);
+    ws.on("pong", onIdlePong);
+    return {
+      ws,
+      outpostId,
+      pingTimer,
+      idleTimer,
+      onIdleClose,
+      onIdleError,
+      onIdleMessage,
+      onIdlePong,
+    };
+  }
+
   private attachPrimaryIdleWatchdog(shared: SharedSlotWs): void {
     if (shared.idle) {
       const prev = shared.idle;
@@ -285,91 +429,26 @@ export class WarmSessionPool {
       return;
     }
 
-    const onIdleClose = () => this.handlePrimaryDead(shared, "closed", true);
-    const onIdleError = () => this.handlePrimaryDead(shared, "error", true);
-    let missedPongs = 0;
-    const onIdleMessage = () => {
-      missedPongs = 0;
-    };
-    const onIdlePong = () => {
-      missedPongs = 0;
-    };
-
     const hasWarmThreads = this.countWarmEntriesForSharedWs(shared.wsId) > 0;
     const pingIntervalMs = hasWarmThreads ? 25_000 : 15_000;
-    const pingTimer = setInterval(() => {
-      if (ws.readyState !== WebSocket.OPEN || shared.borrowed || shared.deadHandled) {
-        if (ws.readyState !== WebSocket.OPEN) this.handlePrimaryDead(shared, "closed", true);
-        return;
-      }
-      if (missedPongs >= 2) {
-        try {
-          ws.terminate();
-        } catch { }
-        this.handlePrimaryDead(shared, "pong_timeout", true);
-        return;
-      }
-      missedPongs += 1;
-      try {
-        ws.ping();
-        ws.send(
-          encodeFrame({
-            type: "ping",
-            payload: { timestamp: Date.now(), ...(shared.lastAckSeq ? { ack: shared.lastAckSeq } : {}) },
-          }),
-        );
-      } catch {
-        this.handlePrimaryDead(shared, "error", true);
-      }
-    }, pingIntervalMs);
-    pingTimer.unref?.();
-
-    let tokenRefreshTimer: NodeJS.Timeout | undefined;
-    const parsedForRefresh = shared.apiKey ? parseQuickCredential(shared.apiKey) : undefined;
-    if (parsedForRefresh?.mode === "oauth" && parsedForRefresh.oauth) {
-      const oauthCred = parsedForRefresh.oauth;
-      tokenRefreshTimer = setInterval(() => {
-        if (ws.readyState !== WebSocket.OPEN || shared.borrowed || shared.deadHandled) {
-          if (ws.readyState !== WebSocket.OPEN) this.handlePrimaryDead(shared, "closed", true);
-          return;
-        }
-        void resolveOAuthAccessToken(oauthCred, false, shared.proxyUrl)
-          .then(({ accessToken }) => {
-            if (ws.readyState === WebSocket.OPEN && !shared.borrowed && !shared.deadHandled) {
-              // Live-verified on Cloud OAuth `/streaming/quickwork-chat-bidirectional-stream`:
-              // MUST use `encodeFrame` (`rawInputEvent`), as raw JSON text immediately closes the Cloud WS (1000).
-              ws.send(encodeFrame({ type: "token_refresh", token: accessToken }));
-            }
-          })
-          .catch(() => {
-            this.handlePrimaryDead(shared, "token_refresh_failed", true);
-          });
-      }, PARKED_WS_TOKEN_REFRESH_MS);
-      tokenRefreshTimer.unref?.();
-    }
-
-    const idleTtl = hasWarmThreads
+    const idleTtlMs = hasWarmThreads
       ? this.computeParkedWsIdleTtlMs(shared.apiKey, shared.proxyUrl)
       : this.standbyTtlMs;
-    const idleTimer = setTimeout(() => this.handlePrimaryDead(shared, "expired", true), idleTtl);
-    idleTimer.unref?.();
 
-    ws.on("close", onIdleClose);
-    ws.on("error", onIdleError);
-    ws.on("message", onIdleMessage);
-    ws.on("pong", onIdlePong);
-
-    shared.idle = {
+    let idleHandle: ParkedWsHandle | undefined;
+    idleHandle = this.attachIdleWatchdog({
       ws,
       outpostId,
-      pingTimer,
-      idleTimer,
-      tokenRefreshTimer,
-      onIdleClose,
-      onIdleError,
-      onIdleMessage,
-      onIdlePong,
-    };
+      encodeFrame,
+      pingIntervalMs,
+      idleTtlMs,
+      getApiKey: () => shared.apiKey,
+      getProxyUrl: () => shared.proxyUrl,
+      getLastAckSeq: () => shared.lastAckSeq,
+      isStillActive: () => !shared.borrowed && !shared.deadHandled && shared.idle === idleHandle,
+      onDead: (reason) => this.handlePrimaryDead(shared, reason, true),
+    });
+    shared.idle = idleHandle;
   }
 
   private borrowSharedWs(shared: SharedSlotWs): StandbyWsHandle {
@@ -465,6 +544,14 @@ export class WarmSessionPool {
         }
       }
     } else {
+      const pendingCancels = Array.from(this.standbyPendingCancels.values());
+      this.standbyPendingCancels.clear();
+      this.standbyPendingTokens.clear();
+      for (const cancelFn of pendingCancels) {
+        try {
+          cancelFn();
+        } catch { }
+      }
       for (const [sid, primary] of Array.from(this.primaryBySlot.entries())) {
         if (primary.borrowed) {
           primary.deadHandled = true;
@@ -557,14 +644,22 @@ export class WarmSessionPool {
       standby.slotId = newSlotId;
       this.standbyBySlot.set(newSlotId, standby);
     }
-    if (this.standbyPendingSlots.delete(oldSlotId)) {
-      this.standbyPendingSlots.add(newSlotId);
+    const pendingToken = this.standbyPendingTokens.get(oldSlotId);
+    if (pendingToken !== undefined) {
+      this.standbyPendingTokens.delete(oldSlotId);
+      if (!this.standbyPendingTokens.has(newSlotId)) {
+        this.standbyPendingTokens.set(newSlotId, pendingToken);
+      }
     }
     const cancelFn = this.standbyPendingCancels.get(oldSlotId);
     if (cancelFn) {
       this.standbyPendingCancels.delete(oldSlotId);
       if (!this.standbyPendingCancels.has(newSlotId)) {
         this.standbyPendingCancels.set(newSlotId, cancelFn);
+      } else {
+        try {
+          cancelFn();
+        } catch { }
       }
     }
     const active = this.activeWsBySlot.get(oldSlotId);
@@ -754,25 +849,34 @@ export class WarmSessionPool {
     );
   }
 
-  tryClaimStandbyDial(rawSlotId: string): boolean {
+  /** Claims exclusive standby dial ownership for `rawSlotId` and returns a monotonic token (> 0), or 0 if already claimed. */
+  claimStandbyDial(rawSlotId: string): number {
     const slotId = this.resolveSlotId(rawSlotId);
-    if (this.standbyPendingSlots.has(slotId)) return false;
-    this.standbyPendingSlots.add(slotId);
-    return true;
+    if (this.standbyPendingTokens.has(slotId)) return 0;
+    const token = ++this.nextStandbyClaimToken;
+    this.standbyPendingTokens.set(slotId, token);
+    return token;
+  }
+
+  tryClaimStandbyDial(rawSlotId: string): boolean {
+    return this.claimStandbyDial(rawSlotId) > 0;
   }
 
   hasPendingStandbyDial(rawSlotId: string): boolean {
-    return this.standbyPendingSlots.has(this.resolveSlotId(rawSlotId));
+    return this.standbyPendingTokens.has(this.resolveSlotId(rawSlotId));
   }
 
-  registerStandbyCancel(rawSlotId: string, cancelFn: () => void): void {
-    this.standbyPendingCancels.set(this.resolveSlotId(rawSlotId), cancelFn);
+  registerStandbyCancel(rawSlotId: string, cancelFn: () => void, expectedToken?: number): void {
+    const slotId = this.resolveSlotId(rawSlotId);
+    if (expectedToken !== undefined && this.standbyPendingTokens.get(slotId) !== expectedToken) return;
+    this.standbyPendingCancels.set(slotId, cancelFn);
   }
 
   cancelPendingStandbyDial(rawSlotId: string): boolean {
     const slotId = this.resolveSlotId(rawSlotId);
+    const hadToken = this.standbyPendingTokens.delete(slotId);
     const cancelFn = this.standbyPendingCancels.get(slotId);
-    if (!cancelFn) return false;
+    if (!cancelFn) return hadToken;
     this.standbyPendingCancels.delete(slotId);
     try {
       cancelFn();
@@ -780,9 +884,10 @@ export class WarmSessionPool {
     return true;
   }
 
-  releaseStandbyDial(rawSlotId: string): void {
+  releaseStandbyDial(rawSlotId: string, expectedToken?: number): void {
     const slotId = this.resolveSlotId(rawSlotId);
-    this.standbyPendingSlots.delete(slotId);
+    if (expectedToken !== undefined && this.standbyPendingTokens.get(slotId) !== expectedToken) return;
+    this.standbyPendingTokens.delete(slotId);
     this.standbyPendingCancels.delete(slotId);
   }
 
@@ -903,84 +1008,23 @@ export class WarmSessionPool {
         this.onStandbyRemoved?.(activeSlotId, reason);
       }
     };
-    const onIdleClose = () => handleDeadStandby("closed");
-    const onIdleError = () => handleDeadStandby("error");
-    let missedPongs = 0;
-    const onIdleMessage = () => {
-      missedPongs = 0;
-    };
-    const onIdlePong = () => {
-      missedPongs = 0;
-    };
-
-    const pingTimer = setInterval(() => {
-      if (ws.readyState !== WebSocket.OPEN) {
-        handleDeadStandby("closed");
-        return;
-      }
-      if (missedPongs >= 2) {
-        try {
-          ws.terminate();
-        } catch { }
-        handleDeadStandby("pong_timeout");
-        return;
-      }
-      missedPongs += 1;
-      try {
-        ws.ping();
-        ws.send(encodeFrame({ type: "ping", payload: { timestamp: Date.now() } }));
-      } catch {
-        handleDeadStandby("error");
-      }
-    }, 15_000);
-    pingTimer.unref?.();
-
-    let tokenRefreshTimer: NodeJS.Timeout | undefined;
-    const parsedForRefresh = apiKey ? parseQuickCredential(apiKey) : undefined;
-    if (parsedForRefresh?.mode === "oauth" && parsedForRefresh.oauth) {
-      const oauthCred = parsedForRefresh.oauth;
-      tokenRefreshTimer = setInterval(() => {
-        if (ws.readyState !== WebSocket.OPEN || !entryRef || this.standbyBySlot.get(entryRef.slotId) !== entryRef) {
-          handleDeadStandby("closed");
-          return;
-        }
-        void resolveOAuthAccessToken(oauthCred, false, proxyUrl)
-          .then(({ accessToken }) => {
-            if (ws.readyState === WebSocket.OPEN && entryRef && this.standbyBySlot.get(entryRef.slotId) === entryRef) {
-              ws.send(encodeFrame({ type: "token_refresh", token: accessToken }));
-            }
-          })
-          .catch(() => {
-            handleDeadStandby("token_refresh_failed");
-          });
-      }, PARKED_WS_TOKEN_REFRESH_MS);
-      tokenRefreshTimer.unref?.();
-    }
-
-    const idleTimer = setTimeout(() => handleDeadStandby("expired"), this.standbyTtlMs);
-    idleTimer.unref?.();
-
-    ws.on("close", onIdleClose);
-    ws.on("error", onIdleError);
-    ws.on("message", onIdleMessage);
-    ws.on("pong", onIdlePong);
-
+    const parked = this.attachIdleWatchdog({
+      ws,
+      outpostId,
+      encodeFrame,
+      pingIntervalMs: 15_000,
+      idleTtlMs: this.standbyTtlMs,
+      getApiKey: () => apiKey,
+      getProxyUrl: () => proxyUrl,
+      isStillActive: () => Boolean(entryRef && !entryRef.deadHandled && this.standbyBySlot.get(entryRef.slotId) === entryRef),
+      onDead: handleDeadStandby,
+    });
     entryRef = {
       ...handle,
       slotId,
       isIncognito,
       deadHandled: false,
-      parked: {
-        ws,
-        outpostId,
-        pingTimer,
-        idleTimer,
-        tokenRefreshTimer,
-        onIdleClose,
-        onIdleError,
-        onIdleMessage,
-        onIdlePong,
-      },
+      parked,
     };
     this.standbyBySlot.set(slotId, entryRef);
     return true;
@@ -1118,9 +1162,9 @@ export class WarmSessionPool {
     systemPromptTag?: string,
   ): WarmLookupResult | undefined {
     const slotId = this.resolveSlotId(rawSlotId);
-    const hasExplicitSessionKey = Boolean(conversationKey) && !/(?:^|:)anc_/.test(conversationKey!);
-    const scopedPrefixHash =
-      !hasExplicitSessionKey && systemPromptTag ? `${prefixHash}:s:${systemPromptTag}` : prefixHash;
+    // Always bind `systemPromptTag` even when an explicit session header (`x-session-id`, etc.) is present
+    // so callers sharing a single sub-key and static client session ID cannot attach across distinct system prompts.
+    const scopedPrefixHash = systemPromptTag ? `${prefixHash}:s:${systemPromptTag}` : prefixHash;
     let matchedKey = this.warmKey(scope, conversationKey, slotId, isIncognito, scopedPrefixHash, chatAgentId);
     let hit = this.warmThreads.get(matchedKey);
     if (!hit) {
@@ -1141,6 +1185,7 @@ export class WarmSessionPool {
     const extraMeta = {
       ...(isEditMatch ? { editOriginalMessageId: hit.lastUserMessageId } : {}),
       ...(hit.hasAttachments ? { hasThreadAttachments: true } : {}),
+      ...(hit.attachmentRefs && hit.attachmentRefs.length > 0 ? { threadAttachments: hit.attachmentRefs } : {}),
     };
 
     if (Date.now() > hit.expiresAt) {
@@ -1279,6 +1324,7 @@ export class WarmSessionPool {
     lastAckSeq?: string;
     priority?: number;
     hasAttachments?: boolean;
+    attachmentRefs?: ThreadAttachmentRef[];
     systemPromptTag?: string;
   }): boolean {
     const {
@@ -1302,6 +1348,7 @@ export class WarmSessionPool {
       lastAckSeq,
       priority,
       hasAttachments,
+      attachmentRefs,
       systemPromptTag,
     } = params;
     const slotId = this.resolveSlotId(rawSlotId);
@@ -1310,13 +1357,12 @@ export class WarmSessionPool {
     if (expectedGeneration !== undefined && expectedGeneration !== this.getSlotGeneration(slotId)) {
       return false;
     }
-    const hasExplicitSessionKey = Boolean(conversationKey) && !/(?:^|:)anc_/.test(conversationKey!);
     const keys = Array.from(
       new Set(
         prefixHashes
           .filter(Boolean)
           .map((h) => {
-            const scoped = !hasExplicitSessionKey && systemPromptTag ? `${h}:s:${systemPromptTag}` : h;
+            const scoped = systemPromptTag ? `${h}:s:${systemPromptTag}` : h;
             return this.warmKey(scope, conversationKey, slotId, isIncognito, scoped, chatAgentId);
           }),
       ),
@@ -1373,6 +1419,7 @@ export class WarmSessionPool {
       siblingKeys: allKeys,
       ...(uniqueEditKey && lastUserMessageId ? { editKey: uniqueEditKey, lastUserMessageId } : {}),
       ...(hasAttachments ? { hasAttachments: true } : {}),
+      ...(attachmentRefs && attachmentRefs.length > 0 ? { attachmentRefs } : {}),
     };
 
     const existingPrimary = this.primaryBySlot.get(slotId);
@@ -1410,6 +1457,7 @@ export class WarmSessionPool {
       activeOnSlot + this.countIdleWsForSlot(slotId) <= 4
     ) {
       if (existingPrimary) this.handlePrimaryDead(existingPrimary, "closed", false);
+      const safeApiKey = apiKey && !this.slotIdAliases.has(rawSlotId) ? apiKey : undefined;
       const shared: SharedSlotWs = {
         wsId: ++this.nextWsId,
         slotId,
@@ -1424,8 +1472,9 @@ export class WarmSessionPool {
           appVersion: sharedHandleMeta.appVersion,
           surfaceName: sharedHandleMeta.surfaceName,
           ...(sharedHandleMeta.actorArn ? { actorArn: sharedHandleMeta.actorArn } : {}),
+          ...(sharedHandleMeta.connectedIdentity ? { connectedIdentity: sharedHandleMeta.connectedIdentity } : {}),
         },
-        apiKey,
+        apiKey: safeApiKey,
         proxyUrl,
         lastAckSeq,
         deadHandled: false,
@@ -1477,86 +1526,21 @@ export class WarmSessionPool {
           this.removeEntry(entry, false);
         }
       };
-
-      const onIdleClose = () => handleDeadIdleWs();
-      const onIdleError = () => handleDeadIdleWs();
-      let missedPongs = 0;
-      const onIdleMessage = () => {
-        missedPongs = 0;
-      };
-      const onIdlePong = () => {
-        missedPongs = 0;
-      };
-
-      const pingTimer = setInterval(() => {
-        if (ws.readyState !== WebSocket.OPEN) {
-          handleDeadIdleWs();
-          return;
-        }
-        if (missedPongs >= 2) {
-          try {
-            ws.terminate();
-          } catch { }
-          handleDeadIdleWs();
-          return;
-        }
-        missedPongs += 1;
-        try {
-          ws.ping();
-          ws.send(
-            encodeFrame({
-              type: "ping",
-              payload: { timestamp: Date.now(), ...(lastAckSeq ? { ack: lastAckSeq } : {}) },
-            }),
-          );
-        } catch {
-          handleDeadIdleWs();
-        }
-      }, 25_000);
-      pingTimer.unref?.();
-
-      let tokenRefreshTimer: NodeJS.Timeout | undefined;
-      const parsedForRefresh = apiKey ? parseQuickCredential(apiKey) : undefined;
-      if (parsedForRefresh?.mode === "oauth" && parsedForRefresh.oauth) {
-        const oauthCred = parsedForRefresh.oauth;
-        tokenRefreshTimer = setInterval(() => {
-          if (ws.readyState !== WebSocket.OPEN || !entry.parkedWs) {
-            handleDeadIdleWs();
-            return;
-          }
-          void resolveOAuthAccessToken(oauthCred, false, proxyUrl)
-            .then(({ accessToken }) => {
-              if (ws.readyState === WebSocket.OPEN && entry.parkedWs) {
-                ws.send(encodeFrame({ type: "token_refresh", token: accessToken }));
-              }
-            })
-            .catch(() => {
-              handleDeadIdleWs();
-            });
-        }, PARKED_WS_TOKEN_REFRESH_MS);
-        tokenRefreshTimer.unref?.();
-      }
-
-      const idleTtl = this.computeParkedWsIdleTtlMs(apiKey, proxyUrl);
-      const idleTimer = setTimeout(() => handleDeadIdleWs(), idleTtl);
-      idleTimer.unref?.();
-
-      ws.on("close", onIdleClose);
-      ws.on("error", onIdleError);
-      ws.on("message", onIdleMessage);
-      ws.on("pong", onIdlePong);
-
-      entry.parkedWs = {
+      const safeAuxApiKey = apiKey && !this.slotIdAliases.has(rawSlotId) ? apiKey : undefined;
+      let auxHandle: ParkedWsHandle | undefined;
+      auxHandle = this.attachIdleWatchdog({
         ws,
         outpostId: outpostId || "web0",
-        pingTimer,
-        idleTimer,
-        tokenRefreshTimer,
-        onIdleClose,
-        onIdleError,
-        onIdleMessage,
-        onIdlePong,
-      };
+        encodeFrame,
+        pingIntervalMs: 25_000,
+        idleTtlMs: this.computeParkedWsIdleTtlMs(safeAuxApiKey, proxyUrl),
+        getApiKey: () => safeAuxApiKey,
+        getProxyUrl: () => proxyUrl,
+        getLastAckSeq: () => lastAckSeq,
+        isStillActive: () => entry.parkedWs === auxHandle,
+        onDead: () => handleDeadIdleWs(),
+      });
+      entry.parkedWs = auxHandle;
       parkedSocket = true;
     }
 
@@ -1585,6 +1569,9 @@ export class WarmSessionPool {
         st.deadHandled = true;
         this.standbyBySlot.delete(sid);
         this.detachParkedWs(st.parked, true);
+        if (!this.hasLivePrimaryOrStandby(sid, st.isIncognito)) {
+          this.onStandbyRemoved?.(sid, "closed");
+        }
       }
     }
   }
@@ -1607,7 +1594,7 @@ export class WarmSessionPool {
       } catch { }
     }
     this.standbyPendingCancels.clear();
-    this.standbyPendingSlots.clear();
+    this.standbyPendingTokens.clear();
     this.slotIdAliases.clear();
   }
 
