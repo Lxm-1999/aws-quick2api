@@ -136,16 +136,56 @@ export const BUILTIN_CLIENT_PROFILES: readonly ClientProfile[] = [
     ],
     structuralMarkers: [/<mcp_servers>/i],
   },
+  {
+    id: "third-party-coding-agents",
+    label: "Third-Party Coding & Autonomous Agents (Hermes / OpenClaw / Trae / Aider / Goose / Zed / Amp)",
+    personaPatterns: [
+      `You are (?:Hermes(?:\\s+Agent)?|OpenClaw|Trae|Aider|Goose|Augment|Amp|Crush|Factory\\s+Droid)${GENERIC_PERSONA_SUFFIX}`,
+      "(?:你是|你作为|你的身份是)\\s*(?:Hermes(?:\\s*Agent)?|OpenClaw|Trae)\\b",
+    ],
+    brandPatterns: [
+      "Hermes\\s+Agent",
+      "OpenClaw",
+      "Trae\\s+(?:IDE|Builder|Agent)",
+      "Goose\\s+Agent",
+      "Augment\\s+Code",
+      "Factory\\s+Droid",
+    ],
+    ruleFilePatterns: [
+      "SOUL\\.md",
+      "USER\\.md",
+      "IDENTITY\\.md",
+      "TOOLS\\.md",
+      "\\.trae\\/rules",
+      "\\.goosehints",
+    ],
+    structuralMarkers: [
+      /<(?:available_skills|hermes_memory|agent_teams|delegate_task)\b/i,
+      /\b(?:browser_exec|delegate_task)\b/,
+    ],
+  },
 ];
 
 const COMMON_IDE_CORROBORATORS: readonly RegExp[] = [
   /^[ \t]*(?:[-*•][ \t]+)?(?:Working directory|Current working directory|Primary working directory):/im,
   /^Instructions from:[ \t]*\S+/im,
-  /^Contents of [^\n]{1,300}\b(?:CLAUDE|AGENTS|GEMINI|MEMORY|rules|copilot-instructions)/im,
+  /^Contents of [^\n]{1,300}\b(?:CLAUDE|AGENTS|GEMINI|MEMORY|SOUL|USER|IDENTITY|rules|copilot-instructions)/im,
   /^#{1,2}[ \t]+(?:Doing tasks|Using your tools|Output efficiency|Tone and style|Executing actions)[ \t]*$/im,
   /<workspace_context>/i,
   /<user_information>/i,
   /<custom_instructions>/i,
+];
+
+/**
+ * High-confidence coding-agent shell structural markers evaluated ONLY on oversized prompts
+ * (`>= 4,000` chars) so unknown third-party Go/Python/Browser coding agents (`>= 2` distinct hits)
+ * benefit from `whitelist_ide_diet` without ever touching short/medium bespoke business API prompts.
+ */
+const GENERIC_LARGE_CODING_AGENT_MARKERS: readonly RegExp[] = [
+  /^#{1,3}[ \t]+(?:Tools?[ \t]+(?:Usage|Guidelines|Definitions|Calling|Reference)|Available[ \t]+Tools|System[ \t]+Environment|Workspace[ \t]+(?:Rules|Context)|Task[ \t]+Management|Subagents?|File[ \t]+(?:Operations|Editing))[ \t]*$/im,
+  /<(?:available_skills|tool_definitions|agent_instructions|memory_context|session_context|system_info|skills_instructions)\b/i,
+  /\b(?:autonomous\s+coding\s+agent|software\s+engineering\s+agent|AI\s+coding\s+(?:assistant|agent))\b/i,
+  /^[ \t]*(?:[-*•][ \t]+)?(?:Operating System|OS Version|Default Shell|Platform|Workspace Root):/im,
 ];
 
 export class ClientProfileRegistry {
@@ -300,6 +340,23 @@ export class ClientProfileRegistry {
         let hm: RegExpExecArray | null;
         while ((hm = headerRe.exec(prose))) {
           if (ruleFileRe.test(hm[1] || "")) return true;
+        }
+      }
+    }
+    // Generic fallback for oversized (>=4KB) unknown third-party coding agents (e.g. custom Go/Python/Browser agents):
+    // require >=2 distinct coding-agent structural corroborators so bespoke business API prompts are never misclassified.
+    if (prose.length >= 4_000) {
+      let genericHits = hits;
+      for (const re of COMMON_IDE_CORROBORATORS) {
+        if (re.test(prose)) {
+          genericHits += 1;
+          if (genericHits >= 2) return true;
+        }
+      }
+      for (const re of GENERIC_LARGE_CODING_AGENT_MARKERS) {
+        if (re.test(prose)) {
+          genericHits += 1;
+          if (genericHits >= 2) return true;
         }
       }
     }

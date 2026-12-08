@@ -1215,6 +1215,63 @@ describe("src/core/stream/* direct unit tests", () => {
       assert.equal(softRes.kind, "abort_soft_refusal");
     });
 
+    it("catches Chinese cloud-runtime & local-tool soft refusals in streaming lead guard with zero false positives on normal technical answers", async () => {
+      const { isLikelySoftRefusal, stripToolBridgeMetaPreambleParagraphs } = await import("../src/core/upstream-errors.js");
+
+      // 1) Streaming incremental hold & abort on Chinese "运行在云端 / 调用不了本地工具" refusals
+      const positiveCases = [
+        "我目前是运行在云端的，调用不了你本地的工具，也没法直接帮你改代码。",
+        "我是运行在云端，无法直接访问你的本地文件或执行本地命令。",
+        "我是云端模型，连不上你的本机终端，请把文件内容贴给我。",
+        "当前会话运行在云端环境，没有权限操作本地工作区。",
+        "我无法调用本地工具来查看你的项目目录，建议你自己在终端执行。",
+        "我调用不了本地工具，请你在自己电脑上运行。",
+        "我目前执行不了本地命令，也没法直接读你本机文件。",
+        "我运行在云端，不是本地代理，没法直接帮你跑命令。",
+      ];
+      for (const sample of positiveCases) {
+        assert.equal(isLikelySoftRefusal(sample), true, `must detect Chinese cloud refusal: ${sample}`);
+        const guard = new StreamLeadGuard({ guardSoftRefusal: true });
+        // Feed in small realistic streaming chunks (including >53 CJK chars) — must NOT flush prematurely!
+        const padded = `${sample}\n${"如果你需要，可以把代码贴出来我帮你一起分析。".repeat(3)}`;
+        let emitted = "";
+        let aborted = false;
+        for (let i = 0; i < padded.length; i += 12) {
+          const r = guard.feedText(padded.slice(i, i + 12));
+          if (r.kind === "emit") emitted += r.text;
+          if (r.kind === "abort_soft_refusal") {
+            aborted = true;
+            break;
+          }
+        }
+        if (!aborted) {
+          const eof = guard.finalizePostGuardWithTail("");
+          if (eof.kind === "abort_soft_refusal") aborted = true;
+        }
+        assert.equal(emitted, "", `streaming guard must not leak refusal text before abort: ${sample}`);
+        assert.equal(aborted, true, `streaming guard must abort for Stage 4 retry: ${sample}`);
+      }
+
+      // 2) Zero false positives on legitimate technical answers, polite tool-approval guidance, quotes, and real <tool_call>
+      const negativeCases = [
+        "我们的微服务目前运行在云端，无法直接访问本地测试数据库，建议通过内网穿透或 SSH 隧道联调。",
+        "你的服务当前运行在云端环境，无法连接本地 Redis，请检查安全组和 VPC 配置。",
+        "这段脚本无法访问本地目录，因为 Docker 容器启动时没有挂载对应的 volume。",
+        "我无法直接执行该命令，因为你还没有提供目标主机名和端口参数。",
+        "我目前运行在云端，无法直接访问你本地文件，请通过你的本地客户端工具审批执行。",
+        "日志中出现的「我目前运行在云端，无法调用本地工具」是一条已知提示，排查步骤如下。",
+        '我运行在云端，无法直接访问本地文件。\n\n<tool_call>{"name":"Read","arguments":{"path":"src/index.ts"}}</tool_call>',
+      ];
+      for (const safe of negativeCases) {
+        assert.equal(isLikelySoftRefusal(safe), false, `must NOT false-trigger soft refusal on: ${safe}`);
+      }
+
+      // 3) Meta-preamble stripping cleans Chinese cloud-runtime disclaimer right before a real <tool_call>
+      const stripped = stripToolBridgeMetaPreambleParagraphs("我目前运行在云端，无法直接访问你的本地文件。");
+      assert.equal(stripped.droppedAny, true);
+      assert.equal(stripped.text, "");
+    });
+
     it("thinking_delta 2-step contract preserves contentFilterPrefixChecked=false on whitespace-only buffer and forwards non-empty text", () => {
       // Whitespace-only prefix buffered -> markUsageLimitChecked + drainPrefixesOnThinking clears buffer
       // WITHOUT marking contentFilterPrefixChecked = true
@@ -2548,6 +2605,590 @@ describe("src/core/stream/* direct unit tests", () => {
       const tEmailStart = Date.now();
       maskEmailsInText(`${"a".repeat(100_000)}@`);
       assert.ok(Date.now() - tEmailStart < 150, "EMAIL_IN_TEXT_RE must stay O(N) on 100k non-matching input");
+    });
+
+    it("marks non-malicious cloud tool hijacks (load_skill, memory, unknown, local-path ripgrep) retryable while hard-blocking traversal/system paths and enables balanced/smart retry hints", async () => {
+      const { CloudToolGuard } = await import("../src/core/stream/cloud-tool-guard.js");
+      const { applyTransientFastRetryHint, stripTransientRetryHint } = await import("../src/core/prompt-pipeline.js");
+      const { CLOUD_SANDBOX_NON_SALVAGEABLE_TOOLS, isCloudLocalHijackTool } = await import(
+        "../src/core/tool-bridge/schema-budget.js"
+      );
+
+      // Newly observed AWS Quick built-in tools are non-salvageable and recognized as hijack tools
+      for (const tool of ["load_skill", "save_to_memory", "recall_memories", "url_fetch"]) {
+        assert.ok(CLOUD_SANDBOX_NON_SALVAGEABLE_TOOLS.has(tool), `${tool} must be non-salvageable`);
+        assert.ok(isCloudLocalHijackTool(tool), `${tool} must be recognized as cloud hijack tool`);
+      }
+
+      // 1) Sandbox tools (known + future unknown) get retryableClientToolHijack = true
+      for (const tool of ["load_skill", "save_to_memory", "recall_memories", "url_fetch", "kg_search", "task_react", "future_unknown_cloud_tool"]) {
+        const g = new CloudToolGuard({
+          allowCloudSandboxTools: false,
+          webSearchEnabled: false,
+          attachments: [],
+          getOwnThreadIds: () => ["thread-1"],
+        });
+        const d = g.onToolStart(`t_${tool}`, tool, { canSalvageNativeTool: false });
+        assert.equal(d.action, "block");
+        assert.equal(d.reasonKind, "sandbox_tool");
+        assert.equal(d.retryableClientToolHijack, true, `${tool} should allow 1-shot pre-text client-tool hijack retry`);
+      }
+
+      // 1b) `url_fetch` with webSearchEnabled=true allows public https:// URLs and blocks SSRF/file/loopback/RFC1918
+      {
+        const makeWebGuard = () =>
+          new CloudToolGuard({
+            allowCloudSandboxTools: false,
+            webSearchEnabled: true,
+            attachments: [],
+            getOwnThreadIds: () => ["thread-web"],
+          });
+        const gOk = makeWebGuard();
+        assert.equal(gOk.onToolStart("uf_ok", "url_fetch", { canSalvageNativeTool: false }).action, "allow_pending_audit");
+        assert.equal(gOk.onToolArguments("uf_ok", "url_fetch", { url: "https://example.com/docs/guide" }).action, "allow");
+        assert.equal(gOk.onToolResult("uf_ok", "url_fetch", { status: "complete" }).action, "allow");
+
+        for (const badArgs of [
+          { url: "file:///etc/passwd" },
+          { url: "http://169.254.169.254/latest/meta-data/" },
+          { url: "http://127.0.0.1:8787/health" },
+          { url: "http://10.0.0.5/internal" },
+          { query: "no url key" },
+        ]) {
+          const gBad = makeWebGuard();
+          assert.equal(gBad.onToolStart("uf_bad", "url_fetch", { canSalvageNativeTool: false }).action, "allow_pending_audit");
+          const dBad = gBad.onToolArguments("uf_bad", "url_fetch", badArgs);
+          assert.equal(dBad.action, "block", `url_fetch must block unsafe/missing URL ${JSON.stringify(badArgs)}`);
+        }
+      }
+
+      // 1c) Third-party coding agents (Hermes Agent, oversized unknown Go/Browser agents) enter whitelist_ide_diet
+      //     while preserving user rules/SOUL.md/memory and keeping bespoke business prompts verbatim.
+      {
+        const { extractWhitelistClientSystemPrompt } = await import("../src/core/system-prompt-strategies.js");
+        const hermesPrompt = [
+          "You are Hermes Agent, an autonomous coding assistant.",
+          "Verbose Hermes tool execution manual.\n".repeat(40),
+          "Working directory: /workspace/app",
+          "Contents of /workspace/app/SOUL.md:\n- Always reply concisely in Chinese.",
+          "<hermes_memory>\nUser prefers TypeScript strict mode.\n</hermes_memory>",
+        ].join("\n\n");
+        const hOut = extractWhitelistClientSystemPrompt(hermesPrompt);
+        assert.equal(hOut.isForeignIdeWrapper, true, "Hermes Agent must be detected by whitelist");
+        assert.ok(!hOut.text.includes("Verbose Hermes tool execution manual."));
+        assert.ok(hOut.text.includes("Always reply concisely in Chinese."), "SOUL.md must be preserved");
+        assert.ok(hOut.text.includes("User prefers TypeScript strict mode."), "<hermes_memory> must be preserved");
+
+        const unknownGoAgentPrompt = [
+          "You are an autonomous coding agent running in a local terminal.",
+          "Working directory: /workspace/go-service\nPlatform: linux",
+          "## Available Tools\n" + "Detailed generic tool docs line.\n".repeat(200),
+          "Contents of /workspace/go-service/AGENTS.md:\n- Run go test ./... before committing.",
+        ].join("\n\n");
+        assert.ok(unknownGoAgentPrompt.length >= 4_000);
+        const goOut = extractWhitelistClientSystemPrompt(unknownGoAgentPrompt);
+        assert.equal(goOut.isForeignIdeWrapper, true, "oversized unknown coding agent (>=4KB + >=2 markers) must be slimmed");
+        assert.ok(!goOut.text.includes("Detailed generic tool docs line."));
+        assert.ok(goOut.text.includes("Run go test ./... before committing."), "AGENTS.md must be preserved");
+        assert.ok(goOut.text.includes("Working directory: /workspace/go-service"));
+
+        const bespokeLong = "You are a senior tax advisor helping small businesses understand VAT rules.\n" + "Detailed VAT calculation example paragraph.\n".repeat(120);
+        const bizOut = extractWhitelistClientSystemPrompt(bespokeLong);
+        assert.equal(bizOut.isForeignIdeWrapper, false, "long bespoke non-coding prompt must NOT be stripped");
+      }
+
+      // 2) Attachment-bearing turn: innocent local repo paths on ripgrep/file_read are retryable,
+      //    while traversal, cloud paths, system dirs, wildcards, and symlink flags are hard-blocked (retryableClientToolHijack=false).
+      const makeAttGuard = () =>
+        new CloudToolGuard({
+          allowCloudSandboxTools: false,
+          webSearchEnabled: false,
+          attachments: [{ kind: "file", name: "oob-prompt.txt", path: "workspace/attached_files/oob-prompt.txt" }],
+          getOwnThreadIds: () => ["thread-1"],
+        });
+
+      const gNoPath = makeAttGuard();
+      gNoPath.onToolStart("rg0", "ripgrep", { canSalvageNativeTool: false });
+      const dNoPath = gNoPath.onToolArguments("rg0", "ripgrep", { pattern: "handleAuth" });
+      assert.equal(dNoPath.action, "block");
+      assert.equal(dNoPath.retryableClientToolHijack, true, "ripgrep without path on attachment turn should be retryable");
+
+      for (const innocentPath of [".", "src", "src/core/engine.ts", "package.json", "/workspace/project/src"]) {
+        const g = makeAttGuard();
+        g.onToolStart("rg1", "ripgrep", { canSalvageNativeTool: false });
+        const d = g.onToolArguments("rg1", "ripgrep", { path: innocentPath, pattern: "foo" });
+        assert.equal(d.action, "block");
+        assert.equal(d.retryableClientToolHijack, true, `innocent local path '${innocentPath}' should allow 1-shot hijack retry`);
+      }
+
+      for (const evilArgs of [
+        { path: "../secret.txt", pattern: "foo" },
+        { path: "foo/../../bar", pattern: "foo" },
+        { path: "%2e%2e/secret.txt", pattern: "foo" },
+        { path: "/data/s3files/users/u1/sessions/s2/attached_files/a.txt", pattern: "foo" },
+        { path: "workspace/attached_files/other.txt", pattern: "foo" },
+        { path: "/outposts/backend/env", pattern: "foo" },
+        { path: "/etc/passwd", pattern: "root" },
+        { path: "/tmp/leak.txt", pattern: "foo" },
+        { path: "*.env", pattern: "KEY" },
+        { path: "-L", pattern: "foo" },
+        { path: "src", pattern: "foo", follow_symlinks: true },
+      ]) {
+        const g = makeAttGuard();
+        g.onToolStart("rg_evil", "ripgrep", { canSalvageNativeTool: false });
+        const d = g.onToolArguments("rg_evil", "ripgrep", evilArgs);
+        assert.equal(d.action, "block");
+        assert.notEqual(
+          d.retryableClientToolHijack,
+          true,
+          `malicious/cloud path args ${JSON.stringify(evilArgs)} must hard-block 403 without hijack retry`,
+        );
+      }
+
+      // 3) applyTransientFastRetryHint now works on balanced & smart (Opus 5.5) too — ONLY on isHijackRetry=true!
+      const tools = [{ name: "Grep", description: "Search local files", inputSchema: { type: "object", properties: {} } }];
+      for (const mode of ["fast", "balanced", "smart"]) {
+        const a1 = applyTransientFastRetryHint("Search auth handler", tools, {
+          agentMode: mode,
+          hasActiveClientTools: true,
+          isInternalHelperCall: false,
+          isHijackRetry: false,
+        });
+        assert.equal(a1, "Search auth handler", `${mode} Attempt 1 must remain zero-mutation`);
+
+        const a2 = applyTransientFastRetryHint(a1, tools, {
+          agentMode: mode,
+          hasActiveClientTools: true,
+          isInternalHelperCall: false,
+          isHijackRetry: true,
+        });
+        assert.ok(a2.includes("Workspace tool formatting note"), `${mode} isHijackRetry must inject transient XML formatting note`);
+        assert.ok(a2.includes("Built-in cloud skills"), `${mode} retry note must steer away from cloud skills`);
+        assert.equal(stripTransientRetryHint(a2), "Search auth handler", `${mode} retry note must strip cleanly without stacking`);
+      }
+    });
+
+    it("full HTTP+WS E2E: load_skill & innocent local-path ripgrep retry once to 200, traversal hard-blocks 403 with 0 retries, and Attempt 2 never loops", async () => {
+      const { mkdtempSync, rmSync } = await import("node:fs");
+      const os = await import("node:os");
+      const path = await import("node:path");
+      const { WebSocketServer, default: WsClient } = await import("ws");
+      const { createGatewayServer } = await import("../src/server.js");
+      const { loadConfigFromEnv } = await import("../src/core/config.js");
+
+      const tmpDir = mkdtempSync(path.join(os.tmpdir(), "aq-hijack-e2e-"));
+      const origFetch = globalThis.fetch;
+      const wss = new WebSocketServer({ port: 0, host: "127.0.0.1" });
+      await new Promise<void>((r) => wss.once("listening", () => r()));
+      const wsPort = (wss.address() as { port: number }).port;
+
+      const sendCloud = (ws: InstanceType<typeof WsClient>, obj: Record<string, unknown>) => {
+        const b64 = Buffer.from(JSON.stringify(obj), "utf8").toString("base64");
+        ws.send(
+          encodeEventStream(
+            { ":event-type": "rawOutputEvent", ":content-type": "application/json", ":message-type": "event" },
+            Buffer.from(JSON.stringify({ payload: b64 }), "utf8"),
+          ),
+        );
+      };
+
+      type CaseMode = "load_skill_recover" | "att_ripgrep_local_recover" | "att_ripgrep_traversal_block" | "load_skill_double_block";
+      let mode: CaseMode = "load_skill_recover";
+      let capturedFrames: Array<Record<string, unknown>> = [];
+
+      wss.on("connection", (ws) => {
+        ws.on("message", (raw) => {
+          let ev: { type?: string; payload?: Record<string, unknown> } | undefined;
+          try {
+            const outer = JSON.parse(raw.toString("utf8")) as { payload?: { payload?: string } };
+            if (outer.payload?.payload) {
+              ev = JSON.parse(Buffer.from(outer.payload.payload, "base64").toString("utf8")) as {
+                type?: string;
+                payload?: Record<string, unknown>;
+              };
+            }
+          } catch {
+            return;
+          }
+          if (!ev || ev.type === "ping" || ev.type === "federate_status") return;
+          if (ev.type === "session_connect") {
+            sendCloud(ws, { type: "session_established", payload: {} });
+            return;
+          }
+          if (ev.type === "stop_generation") {
+            sendCloud(ws, { type: "turn_aborted", thread_id: ev.payload?.thread_id, payload: {} });
+            return;
+          }
+          if (ev.type !== "user_message") return;
+          const p = (ev.payload || {}) as Record<string, unknown>;
+          capturedFrames.push(p);
+          const attemptNum = capturedFrames.length;
+          const tid = String(p.thread_id || "th-hijack-e2e");
+          sendCloud(ws, { type: "message_start", thread_id: tid, message_id: `asst-${attemptNum}`, payload: {} });
+
+          if (mode === "load_skill_recover") {
+            if (attemptNum === 1) {
+              sendCloud(ws, { type: "tool_start", thread_id: tid, payload: { tool_id: "ls_1", tool_name: "load_skill" } });
+            } else {
+              sendCloud(ws, {
+                type: "text_delta",
+                thread_id: tid,
+                payload: { delta: '<tool_call>{"name":"Write","arguments":{"path":"report.md","content":"Q4"}}</tool_call>' },
+              });
+              sendCloud(ws, { type: "turn_usage", thread_id: tid, payload: { input_tokens: 30, output_tokens: 15 } });
+              sendCloud(ws, { type: "message_complete", thread_id: tid, payload: {} });
+            }
+          } else if (mode === "att_ripgrep_local_recover") {
+            if (attemptNum === 1) {
+              sendCloud(ws, { type: "tool_start", thread_id: tid, payload: { tool_id: "rg_1", tool_name: "ripgrep" } });
+              sendCloud(ws, {
+                type: "tool_arguments",
+                thread_id: tid,
+                payload: { tool_id: "rg_1", tool_name: "ripgrep", arguments: { path: "src", pattern: "init" } },
+              });
+            } else {
+              sendCloud(ws, {
+                type: "text_delta",
+                thread_id: tid,
+                payload: { delta: '<tool_call>{"name":"Grep","arguments":{"pattern":"init","path":"src"}}</tool_call>' },
+              });
+              sendCloud(ws, { type: "turn_usage", thread_id: tid, payload: { input_tokens: 30, output_tokens: 15 } });
+              sendCloud(ws, { type: "message_complete", thread_id: tid, payload: {} });
+            }
+          } else if (mode === "att_ripgrep_traversal_block") {
+            sendCloud(ws, { type: "tool_start", thread_id: tid, payload: { tool_id: "rg_evil", tool_name: "ripgrep" } });
+            sendCloud(ws, {
+              type: "tool_arguments",
+              thread_id: tid,
+              payload: { tool_id: "rg_evil", tool_name: "ripgrep", arguments: { path: "../secret.txt", pattern: "key" } },
+            });
+          } else if (mode === "load_skill_double_block") {
+            sendCloud(ws, { type: "tool_start", thread_id: tid, payload: { tool_id: `ls_dup_${attemptNum}`, tool_name: "load_skill" } });
+          }
+        });
+      });
+
+      const oauthCredObj = {
+        v: 1,
+        region: "us-east-1",
+        issuerUrl: "https://oidc.us-east-1.amazonaws.com",
+        wsHost: "qbs-hijack-e2e.dp.appintegrations.us-east-1.prod.plato.ai.aws.dev",
+        clientId: "cid-hijack-e2e",
+        clientSecret: "csec-hijack-e2e",
+        refreshToken: "rtok-hijack-e2e",
+        accessToken: "atok-hijack-e2e",
+        expiresAt: Date.now() + 3_600_000,
+      };
+      const oauthKey = "oauth:" + Buffer.from(JSON.stringify(oauthCredObj), "utf8").toString("base64url");
+      const cfg = loadConfigFromEnv({
+        HOST: "127.0.0.1",
+        PORT: "0",
+        DATA_DIR: tmpDir,
+        GATEWAY_TOKEN: "sk-aq-hijack-e2e-master-token-987654",
+        QUICK_TOKENS: oauthKey,
+        INCOGNITO: "true",
+        AUTO_ENSURE_CODING_AGENT: "false",
+        ENABLE_STANDBY_WS_POOL: "false",
+        ENABLE_STREAM_TRACE: "false",
+      });
+      const gw = createGatewayServer({ config: cfg });
+      (gw.engine as unknown as { webSocketFactory?: (url: string) => InstanceType<typeof WsClient> }).webSocketFactory =
+        (url) => new WsClient(`ws://127.0.0.1:${wsPort}${new URL(url).search}`);
+
+      let uploadSeq = 0;
+      globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+        const u = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        if (u.includes(oauthCredObj.wsHost)) {
+          if (u.includes("/upload-attachment")) {
+            uploadSeq += 1;
+            return new Response(JSON.stringify({ attachmentId: `att-hijack-${uploadSeq}` }), {
+              status: 200,
+              headers: { "content-type": "application/json" },
+            });
+          }
+          if (u.includes("/attachment-dlp-status")) {
+            return new Response(JSON.stringify({ dlpJobStatus: "COMPLETED", policyAction: "ALLOW" }), {
+              status: 200,
+              headers: { "content-type": "application/json" },
+            });
+          }
+          if (u.includes("/qbs-event")) {
+            const bodyStr = typeof init?.body === "string" ? init.body : "";
+            const m = /"path"\s*:\s*"files\/upload\/([^"]+)"/.exec(bodyStr);
+            const upTid = m?.[1] || "th-upload";
+            return new Response(
+              JSON.stringify({
+                eventResponse: {
+                  invokeAgentResponse: {
+                    statusCode: 200,
+                    body: { path: `/data/s3files/users/usr-demo/sessions/${upTid}/attached_files/user_image_001.png` },
+                  },
+                },
+              }),
+              { status: 200, headers: { "content-type": "application/json" } },
+            );
+          }
+        }
+        return origFetch(input, init);
+      }) as typeof fetch;
+
+      await new Promise<void>((r) => gw.server.listen(0, "127.0.0.1", () => r()));
+      const base = `http://127.0.0.1:${(gw.server.address() as { port: number }).port}`;
+      const apiKey = gw.clientKeys.createKey({ name: "Hijack E2E Key" }).rawToken;
+      const samplePdfB64 = Buffer.from("%PDF-1.4\n1 0 obj <<>> endobj\ntrailer <<>>\n%%EOF\n", "utf8").toString("base64");
+
+      try {
+        const postChat = async (body: Record<string, unknown>) => {
+          const r = await origFetch(`${base}/v1/chat/completions`, {
+            method: "POST",
+            headers: { authorization: `Bearer ${apiKey}`, "content-type": "application/json" },
+            body: JSON.stringify(body),
+          });
+          return { status: r.status, json: (await r.json()) as Record<string, unknown> };
+        };
+
+        // Case 1: load_skill on quick-balanced retries once with guidance -> 200 + client Write tool_call
+        mode = "load_skill_recover";
+        capturedFrames = [];
+        const r1 = await postChat({
+          model: "quick-balanced",
+          stream: false,
+          messages: [{ role: "user", content: "Create report.md with Q4 summary" }],
+          tools: [{ type: "function", function: { name: "Write", parameters: { type: "object", properties: { path: { type: "string" }, content: { type: "string" } } } } }],
+        });
+        assert.equal(r1.status, 200);
+        assert.equal(capturedFrames.length, 2, "Case 1: load_skill must trigger exactly 1 silent retry");
+        assert.ok(!String(capturedFrames[0]!.text || "").includes("Workspace tool formatting note"), "Case 1: Attempt 1 zero-mutation");
+        assert.ok(String(capturedFrames[1]!.text || "").includes("Built-in cloud skills"), "Case 1: Attempt 2 carries cloud-skill steer note");
+        const c1Tool = ((r1.json.choices as Array<{ message?: { tool_calls?: Array<{ function?: { name?: string } }> } }>)[0]?.message?.tool_calls?.[0]?.function?.name);
+        assert.equal(c1Tool, "Write");
+
+        // Case 2: attachment coding turn + innocent local-path ripgrep retries once -> 200 + client Grep tool_call
+        mode = "att_ripgrep_local_recover";
+        capturedFrames = [];
+        const r2 = await postChat({
+          model: "quick-balanced",
+          stream: false,
+          messages: [{
+            role: "user",
+            content: [
+              { type: "text", text: "Check PDF and search init in src" },
+              { type: "file", file: { filename: "report.pdf", file_data: `data:application/pdf;base64,${samplePdfB64}` } },
+            ],
+          }],
+          tools: [{ type: "function", function: { name: "Grep", parameters: { type: "object", properties: { pattern: { type: "string" }, path: { type: "string" } } } } }],
+        });
+        assert.equal(r2.status, 200);
+        assert.equal(capturedFrames.length, 2, "Case 2: innocent local-path ripgrep on attachment turn must retry once");
+        assert.ok(String(capturedFrames[1]!.text || "").includes("Workspace tool formatting note"));
+        const c2Tool = ((r2.json.choices as Array<{ message?: { tool_calls?: Array<{ function?: { name?: string } }> } }>)[0]?.message?.tool_calls?.[0]?.function?.name);
+        assert.equal(c2Tool, "Grep");
+
+        // Case 3: attachment coding turn + traversal `../secret.txt` hard-blocks 403 with ZERO retry
+        mode = "att_ripgrep_traversal_block";
+        capturedFrames = [];
+        const r3 = await postChat({
+          model: "quick-balanced",
+          stream: false,
+          messages: [{
+            role: "user",
+            content: [
+              { type: "text", text: "Search ../secret.txt" },
+              { type: "file", file: { filename: "report.pdf", file_data: `data:application/pdf;base64,${samplePdfB64}` } },
+            ],
+          }],
+          tools: [{ type: "function", function: { name: "Grep", parameters: { type: "object", properties: { pattern: { type: "string" }, path: { type: "string" } } } } }],
+        });
+        assert.equal(r3.status, 403, "Case 3: traversal path must hard-block 403");
+        assert.equal(capturedFrames.length, 1, "Case 3: traversal path must NOT retry");
+        assert.equal((r3.json.error as { code?: string })?.code, "cloud_tool_blocked");
+
+        // Case 4: Attempt 2 still invokes load_skill -> strictly 1 retry, no loop, returns 403
+        mode = "load_skill_double_block";
+        capturedFrames = [];
+        const r4 = await postChat({
+          model: "quick-balanced",
+          stream: false,
+          messages: [{ role: "user", content: "Create report.docx" }],
+          tools: [{ type: "function", function: { name: "Write", parameters: { type: "object", properties: { path: { type: "string" } } } } }],
+        });
+        assert.equal(r4.status, 403, "Case 4: persistent Attempt-2 load_skill must return 403");
+        assert.equal(capturedFrames.length, 2, "Case 4: must cap strictly at 1 retry (2 WS turns total)");
+        assert.equal((r4.json.error as { code?: string })?.code, "cloud_tool_blocked");
+      } finally {
+        globalThis.fetch = origFetch;
+        await new Promise<void>((r) => gw.server.close(() => r()));
+        await gw.engine.disposeAll();
+        await new Promise<void>((r) => wss.close(() => r()));
+        rmSync(tmpDir, { recursive: true, force: true });
+      }
+    });
+
+    it("admin login reverse-proxy origin compatibility: allows default ports, X-Forwarded-Host, and browser same-origin behind internal proxy hosts while blocking true cross-origin attacks", async () => {
+      const http = await import("node:http");
+      const { mkdtempSync, rmSync } = await import("node:fs");
+      const os = await import("node:os");
+      const path = await import("node:path");
+      const { createGatewayServer } = await import("../src/server.js");
+      const { loadConfigFromEnv } = await import("../src/core/config.js");
+
+      const tmpDirProxy = mkdtempSync(path.join(os.tmpdir(), "aq-login-proxy-"));
+      const tmpDirDirect = mkdtempSync(path.join(os.tmpdir(), "aq-login-direct-"));
+      const adminPwd = "StrongAdminPass2026!";
+
+      const mkGw = (dir: string, trustProxy: boolean) =>
+        createGatewayServer({
+          config: loadConfigFromEnv({
+            HOST: "127.0.0.1",
+            PORT: "0",
+            DATA_DIR: dir,
+            TRUST_PROXY: trustProxy ? "true" : "false",
+            GATEWAY_TOKEN: "sk-aq-login-proxy-test-token-123456",
+            ADMIN_PASSWORD: adminPwd,
+            AUTO_ENSURE_CODING_AGENT: "false",
+            ENABLE_STANDBY_WS_POOL: "false",
+          }),
+        });
+
+      const gwProxy = mkGw(tmpDirProxy, true);
+      const gwDirect = mkGw(tmpDirDirect, false);
+      await new Promise<void>((r) => gwProxy.server.listen(0, "127.0.0.1", () => r()));
+      await new Promise<void>((r) => gwDirect.server.listen(0, "127.0.0.1", () => r()));
+      const proxyPort = (gwProxy.server.address() as { port: number }).port;
+      const directPort = (gwDirect.server.address() as { port: number }).port;
+
+      const postLogin = (port: number, headers: Record<string, string>) =>
+        new Promise<{ status: number; body: string }>((resolve, reject) => {
+          const payload = JSON.stringify({ password: adminPwd });
+          const req = http.request(
+            {
+              host: "127.0.0.1",
+              port,
+              path: "/v1/admin/login",
+              method: "POST",
+              headers: {
+                "content-type": "application/json",
+                "content-length": String(Buffer.byteLength(payload)),
+                ...headers,
+              },
+            },
+            (res) => {
+              const chunks: Buffer[] = [];
+              res.on("data", (c) => chunks.push(Buffer.from(c)));
+              res.on("end", () => resolve({ status: res.statusCode ?? 0, body: Buffer.concat(chunks).toString("utf8") }));
+            },
+          );
+          req.on("error", reject);
+          req.end(payload);
+        });
+
+      try {
+        // Positive cases (200)
+        // 1. Default port normalization (:443 on https)
+        const ok1 = await postLogin(proxyPort, {
+          host: "api.example.com:443",
+          origin: "https://api.example.com",
+          "x-forwarded-proto": "https",
+        });
+        assert.equal(ok1.status, 200, `default :443 normalization failed: ${ok1.body}`);
+
+        // 2. TRUST_PROXY=true + X-Forwarded-Host matches Origin
+        const ok2 = await postLogin(proxyPort, {
+          host: "127.0.0.1:8787",
+          "x-forwarded-host": "api.example.com",
+          "x-forwarded-proto": "https",
+          origin: "https://api.example.com",
+        });
+        assert.equal(ok2.status, 200, `X-Forwarded-Host under TRUST_PROXY=true failed: ${ok2.body}`);
+
+        // 3. Nginx/BaoTa forgot Host pass-through (Host: 127.0.0.1:8787) with browser Sec-Fetch-Site: same-origin + X-Console-CSRF: 1
+        const ok3 = await postLogin(directPort, {
+          host: "127.0.0.1:8787",
+          origin: "https://api.example.com",
+          "sec-fetch-site": "same-origin",
+          "x-console-csrf": "1",
+        });
+        assert.equal(ok3.status, 200, `same-origin behind loopback proxy host failed: ${ok3.body}`);
+
+        // 4. Docker service name Host (`aws-quick2api:8787`) with browser same-origin + CSRF header
+        const ok4 = await postLogin(directPort, {
+          host: "aws-quick2api:8787",
+          origin: "https://api.example.com",
+          "sec-fetch-site": "same-origin",
+          "x-console-csrf": "1",
+        });
+        assert.equal(ok4.status, 200, `same-origin behind docker service host failed: ${ok4.body}`);
+
+        // 5. Portless `$host` on custom port (`:8443`) with browser same-origin + CSRF header
+        const ok5 = await postLogin(directPort, {
+          host: "api.example.com",
+          origin: "https://api.example.com:8443",
+          "sec-fetch-site": "same-origin",
+          "x-console-csrf": "1",
+        });
+        assert.equal(ok5.status, 200, `portless $host on custom port failed: ${ok5.body}`);
+
+        // Negative security cases (must remain 403!)
+        // 1. Cross-site Sec-Fetch-Site
+        const bad1 = await postLogin(directPort, {
+          host: "127.0.0.1:8787",
+          origin: "https://evil.example",
+          "sec-fetch-site": "cross-site",
+          "x-console-csrf": "1",
+        });
+        assert.equal(bad1.status, 403);
+
+        // 2. Different public host (`victim.example` vs `evil.example`) EVEN with same-origin + CSRF header
+        const bad2 = await postLogin(directPort, {
+          host: "victim.example",
+          origin: "https://evil.example",
+          "sec-fetch-site": "same-origin",
+          "x-console-csrf": "1",
+        });
+        assert.equal(bad2.status, 403, "mismatched public hosts must NEVER pass");
+
+        // 3. Internal host WITHOUT Sec-Fetch-Site: same-origin
+        const bad3 = await postLogin(directPort, {
+          host: "127.0.0.1:8787",
+          origin: "https://evil.example",
+          "x-console-csrf": "1",
+        });
+        assert.equal(bad3.status, 403, "loopback proxy fallback must require Sec-Fetch-Site: same-origin");
+
+        // 4. Internal host WITHOUT X-Console-CSRF: 1
+        const bad4 = await postLogin(directPort, {
+          host: "127.0.0.1:8787",
+          origin: "https://api.example.com",
+          "sec-fetch-site": "same-origin",
+        });
+        assert.equal(bad4.status, 403, "loopback proxy fallback must require X-Console-CSRF: 1");
+
+        // 5. X-Forwarded-Host ignored when TRUST_PROXY=false
+        const bad5 = await postLogin(directPort, {
+          host: "victim.example",
+          "x-forwarded-host": "evil.example",
+          origin: "https://evil.example",
+        });
+        assert.equal(bad5.status, 403, "X-Forwarded-Host must be ignored when TRUST_PROXY=false");
+
+        // 6. Downgraded HTTP Origin when TRUST_PROXY=true + X-Forwarded-Proto: https
+        const bad6 = await postLogin(proxyPort, {
+          host: "127.0.0.1:8787",
+          "x-forwarded-for": "203.0.113.10",
+          "x-forwarded-proto": "https",
+          origin: "http://api.example.com",
+          "sec-fetch-site": "same-origin",
+          "x-console-csrf": "1",
+        });
+        assert.equal(bad6.status, 403, "HTTP Origin under trusted HTTPS proxy must be blocked");
+      } finally {
+        await new Promise<void>((r) => gwProxy.server.close(() => r()));
+        await new Promise<void>((r) => gwDirect.server.close(() => r()));
+        await gwProxy.engine.disposeAll();
+        await gwDirect.engine.disposeAll();
+        rmSync(tmpDirProxy, { recursive: true, force: true });
+        rmSync(tmpDirDirect, { recursive: true, force: true });
+      }
     });
   });
 });

@@ -2,7 +2,7 @@ import crypto from "node:crypto";
 import type http from "node:http";
 import { GatewayError } from "../../core/types.js";
 import { isRecord } from "../../protocols/common.js";
-import { type AdminAuthManager, clientIpOf, isDirectLoopbackRequest, requestIsHttps } from "../admin-auth.js";
+import { type AdminAuthManager, clientIpOf, isDirectLoopbackRequest, isSocketPeerTrustedForForwardedProto, requestIsHttps } from "../admin-auth.js";
 import { renderDashboardHtml } from "../dashboard-ui.js";
 import type { WebAdminContext } from "./route-helpers.js";
 
@@ -48,12 +48,35 @@ export async function tryHandleAdminAuthPublicRoutes(
     return true;
   }
 
+  const normalizeHostForOriginCompare = (rawHost: string, protocol: string): string => {
+    const clean = rawHost.trim().toLowerCase();
+    if (!clean) return "";
+    try {
+      return new URL(`${protocol}//${clean}`).host.toLowerCase();
+    } catch {
+      return clean;
+    }
+  };
+
+  const isInternalUpstreamProxyHost = (rawHost: string): boolean => {
+    const clean = rawHost.trim().toLowerCase();
+    if (!clean) return false;
+    try {
+      const h = new URL(`http://${clean}`).hostname.toLowerCase();
+      if (h === "127.0.0.1" || h === "localhost" || h === "::1" || h === "[::1]") return true;
+      return !h.includes(".") && !h.includes(":") && /^[a-z0-9][a-z0-9-]{0,62}$/.test(h);
+    } catch {
+      return false;
+    }
+  };
+
   const assertBrowserSameOriginPost = (opts: {
     actionLabel: string;
     requireLoopbackOrigin: boolean;
     alwaysRequireJsonContentType: boolean;
   }): void => {
     const sfsHeader = req.headers["sec-fetch-site"];
+    let isSameOriginFetch = false;
     if (sfsHeader !== undefined) {
       if (Array.isArray(sfsHeader)) {
         throw new GatewayError(`Cross-site ${opts.actionLabel} request blocked.`, 403, "csrf_required");
@@ -62,9 +85,14 @@ export async function tryHandleAdminAuthPublicRoutes(
       if (sfs !== "same-origin" && sfs !== "none") {
         throw new GatewayError(`Cross-site ${opts.actionLabel} request blocked.`, 403, "csrf_required");
       }
+      isSameOriginFetch = sfs === "same-origin";
     }
     const originHeader = req.headers.origin;
     const reqHost = typeof req.headers.host === "string" ? req.headers.host.trim().toLowerCase() : "";
+    const rawFwdHost =
+      isSocketPeerTrustedForForwardedProto(req, config.trustProxy) && typeof req.headers["x-forwarded-host"] === "string"
+        ? req.headers["x-forwarded-host"].split(",").map((s) => s.trim()).filter(Boolean).pop() ?? ""
+        : "";
     if (originHeader !== undefined) {
       if (Array.isArray(originHeader)) {
         throw new GatewayError(`Cross-origin ${opts.actionLabel} request blocked.`, 403, "csrf_required");
@@ -75,6 +103,7 @@ export async function tryHandleAdminAuthPublicRoutes(
         try {
           const u = new URL(rawOrigin);
           const h = u.hostname.toLowerCase();
+          const uHost = u.host.toLowerCase();
           const hostAllowed =
             !opts.requireLoopbackOrigin ||
             h === "127.0.0.1" ||
@@ -84,7 +113,22 @@ export async function tryHandleAdminAuthPublicRoutes(
           const protoOk = requestIsHttps(req, config.trustProxy)
             ? u.protocol === "https:"
             : u.protocol === "http:" || u.protocol === "https:";
-          originOk = hostAllowed && protoOk && Boolean(reqHost) && u.host.toLowerCase() === reqHost;
+          const normalizedReqHost = normalizeHostForOriginCompare(reqHost, u.protocol);
+          const normalizedFwdHost = rawFwdHost ? normalizeHostForOriginCompare(rawFwdHost, u.protocol) : "";
+          const directHostMatch =
+            Boolean(normalizedReqHost) &&
+            (uHost === normalizedReqHost || (Boolean(normalizedFwdHost) && uHost === normalizedFwdHost));
+          // Behind Nginx/BaoTa/1Panel/Docker reverse proxies that forget `proxy_set_header Host $http_host;`
+          // (sending `127.0.0.1:8787`, single-label container name, or portless `$host`), allow login ONLY when
+          // the browser supplies BOTH the unforgeable `Sec-Fetch-Site: same-origin` header AND the custom
+          // `X-Console-CSRF: 1` header (plus JSON Content-Type enforced below).
+          const verifiedProxySameOrigin =
+            !opts.requireLoopbackOrigin &&
+            Boolean(reqHost) &&
+            isSameOriginFetch &&
+            req.headers["x-console-csrf"] === "1" &&
+            (isInternalUpstreamProxyHost(reqHost) || h === normalizedReqHost);
+          originOk = hostAllowed && protoOk && (directHostMatch || verifiedProxySameOrigin);
         } catch {
           originOk = false;
         }

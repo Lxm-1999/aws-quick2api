@@ -611,13 +611,13 @@ export async function prepareTurnPayloadAndChunks(params: {
       : "and answer in plain text.";
     const buildNote = (withAttachedFile: boolean): string => {
       if (hasImages && withAttachedFile) {
-        return `[Note: Python/code execution and shell tools are unavailable in this workspace. Please inspect the attached image directly using file_read_image and inspect only the attached file directly (e.g. file_read, file_read_pdf, or ripgrep) ${answerEnding}]`;
+        return `[Note: Built-in cloud skills, Python/code execution, and shell tools are unavailable in this workspace. Please inspect the attached image directly using file_read_image and inspect only the attached file directly (e.g. file_read, file_read_pdf, or ripgrep) ${answerEnding}]`;
       }
       if (hasImages) {
-        return `[Note: Python/code execution and shell tools are unavailable in this workspace. Please inspect the attached image directly using file_read_image ${answerEnding}]`;
+        return `[Note: Built-in cloud skills, Python/code execution, and shell tools are unavailable in this workspace. Please inspect the attached image directly using file_read_image ${answerEnding}]`;
       }
       if (withAttachedFile) {
-        return `[Note: Python/code execution and shell tools are unavailable in this workspace. Please inspect only the attached file directly (e.g. file_read, file_read_pdf, or ripgrep) ${answerEnding}]`;
+        return `[Note: Built-in cloud skills, Python/code execution, and shell tools are unavailable in this workspace. Please inspect only the attached file directly (e.g. file_read, file_read_pdf, or ripgrep) ${answerEnding}]`;
       }
       const forbiddenScope = hasWebSearch
         ? "without calling Python, shell, or workspace file tools."
@@ -625,7 +625,7 @@ export async function prepareTurnPayloadAndChunks(params: {
       const formatClause = hasStructuredOutput
         ? "Please follow the requested output format"
         : "Please answer directly in plain text";
-      return `[Note: Python, code execution, shell, and workspace tools are unavailable in this session. ${formatClause} ${forbiddenScope}]`;
+      return `[Note: Built-in cloud skills, Python, code execution, shell, and workspace tools are unavailable in this session. ${formatClause} ${forbiddenScope}]`;
     };
     return {
       inline: buildNote(hasFiles),

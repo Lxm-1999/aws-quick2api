@@ -138,6 +138,7 @@ const PUBLIC_WEB_SEARCH_TOOLS: ReadonlySet<string> = new Set([
 const WEB_FETCH_TOOLS: ReadonlySet<string> = new Set([
   "web_fetch",
   "fetch_url",
+  "url_fetch",
 ]);
 
 const URL_ARG_KEYS: ReadonlySet<string> = new Set([
@@ -149,6 +150,8 @@ const URL_ARG_KEYS: ReadonlySet<string> = new Set([
   "link",
   "target",
   "endpoint",
+  "webpage_url",
+  "page_url",
 ]);
 
 /** Read-only image inspection tools permitted ONLY when this thread carries image/document attachments AND path passes audit. */
@@ -497,6 +500,8 @@ export type CloudToolGuardDecision =
       reason: string;
       reasonKind: CloudToolBlockReasonKind;
       retryablePlainChat: boolean;
+      /** True only when a pre-text client-tool turn can safely run 1-shot `cloud_hijack_retry` (never set on traversal/SSRF/protocol violations). */
+      retryableClientToolHijack?: boolean;
     };
 
 export interface CloudToolGuardOptions {
@@ -525,6 +530,24 @@ export interface CloudToolGuardOptions {
  *      current-thread path allowlist auditing (fail-closed if arguments are missing, unparseable, or
  *      reference any traversal `..`, bare CWD filenames, or foreign session directories).
  */
+/**
+ * Returns true if a disallowed path candidate contains explicit traversal, cloud-workspace,
+ * system-directory, wildcard, or flag indicators. Such calls must fail closed 403 immediately
+ * without granting a client-tool hijack retry.
+ */
+function hasMaliciousOrCloudPathIndicator(candidate: string): boolean {
+  const raw = candidate.trim();
+  if (!raw || /[\x00-\x1f\x7f]/.test(raw)) return true;
+  if (raw.startsWith("-")) return true;
+  if (raw.includes("\\")) return true;
+  if (/[*?[\]]/.test(raw)) return true;
+  if (/(?:^|\/)\.\.(?:\/|$)|%2e|%2f|%5c/i.test(raw)) return true;
+  if (/file:\/\//i.test(raw)) return true;
+  if (/(?:^|\/)(?:data\/s3files|outposts|attached_files|sessions)(?:\/|$)/i.test(raw)) return true;
+  if (/^\/(?:etc|proc|sys|tmp|var|root|dev|boot)(?:\/|$)/i.test(raw)) return true;
+  return false;
+}
+
 export class CloudToolGuard {
   private readonly allowCloudSandboxTools: boolean;
   private readonly webSearchEnabled: boolean;
@@ -697,6 +720,7 @@ export class CloudToolGuard {
       reason: `Blocked built-in cloud workspace tool '${displayName}' for multi-tenant isolation. / 为保障多租户安全隔离，网关已拦截上游云端沙盒工具 '${displayName}'。`,
       reasonKind: "sandbox_tool",
       retryablePlainChat: true,
+      retryableClientToolHijack: true,
     };
   }
 
@@ -893,18 +917,21 @@ export class CloudToolGuard {
         reason: `Blocked cloud file tool '${norm}' because no explicit current-turn attachment path was specified. / 云端文件工具 '${norm}' 未指定当前会话附件路径，已安全拦截。`,
         reasonKind: "path_violation",
         retryablePlainChat: false,
+        retryableClientToolHijack: true,
       };
     }
 
     for (const candidate of pathCandidates) {
       if (!isPathAllowedForThread(candidate, norm, this.attachments, this.dynamicRasterPaths, ownThreadIds)) {
         if (entry) entry.status = "blocked";
+        const innocentLocalRepoPath = pathCandidates.every((c) => !hasMaliciousOrCloudPathIndicator(c));
         return {
           action: "block",
           toolName: norm,
           reason: `Blocked cloud file tool '${norm}' attempting to access a path outside this session's attachments. / 检测到越界访问非本会话附件路径，已安全拦截 '${norm}'。`,
           reasonKind: "path_violation",
           retryablePlainChat: false,
+          retryableClientToolHijack: innocentLocalRepoPath,
         };
       }
     }

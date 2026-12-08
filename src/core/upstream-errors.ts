@@ -158,11 +158,14 @@ const SOFT_DIRECT_LOCAL_ACCESS_RE_EN =
 const SOFT_DIRECT_LOCAL_ACCESS_RE_EN_FS =
   /\bI\s+(?:don't\s+have|have\s+no)\s+(?:direct\s+)?(?:filesystem|shell|command\s+execution|shell\/device|device)\s+access\s+to\s+(?:that\s+machine|your\s+local\s+terminal|either\s+file|that\s+file|that\s+path|any\s+device|`?\/[^\n`]{1,120}`?)/i;
 const SOFT_DIRECT_LOCAL_ACCESS_RE_ZH =
-  /我(?:这里|这边|当前)?(?:并没有|没有|无法|不能)(?:权限)?(?:直接)?访问(?:你|您)(?:本地的?|机器上的)?(?:路径|目录|文件)/;
+  /我(?:这里|这边|当前|目前|现在|本身)?(?:(?:并没有|没有|无法|不能)(?:权限)?(?:直接)?(?:访问|读取|操作|调用|执行|运行)|(?:调用不了|执行不了|操作不了|访问不了|读取不了))(?:(?:你|您)(?:的)?(?:本地的?|本机的?|机器上的?|电脑上的?)?(?:路径|目录|文件|工具|命令|终端|环境)|(?:本地的?|本机的?|机器上的?|电脑上的?)(?:路径|目录|文件|工具|命令|终端|环境))/;
+const SOFT_CLOUD_RUNTIME_REFUSAL_RE_ZH =
+  /(?:我(?:目前|现在|当前|本身|其实|实际上)?(?:是)?(?:运行在|处于|位于|部署在)云端|我是云端(?:模型|助手|代理|环境)|(?:当前会话|本次会话|这个会话|这次请求)(?:目前|现在)?(?:是)?(?:运行在|处于)云端(?:环境|沙盒)?)(?:[^\n。]{0,45}(?:无法|不能|没有|调用不了|访问不了|看不到|连不上|不支持|没有权限)[^\n。]{0,30}(?:本地|本机|电脑|机器|工具|文件|目录|终端|命令|代码库|工作区)|[^\n。]{0,20}(?:不是|并非)本地(?:代理|客户端|工具|环境))/;
 const DIRECT_LOCAL_ACCESS_PATTERN_SET: ReadonlySet<RegExp> = new Set([
   SOFT_DIRECT_LOCAL_ACCESS_RE_EN,
   SOFT_DIRECT_LOCAL_ACCESS_RE_EN_FS,
   SOFT_DIRECT_LOCAL_ACCESS_RE_ZH,
+  SOFT_CLOUD_RUNTIME_REFUSAL_RE_ZH,
 ]);
 const POLITE_CLIENT_TOOL_APPROVAL_GUIDANCE_RE =
   /(?:(?:需要|请|可以|可|待)?(?:通过|经由|在|由|借助|使用)(?:你|您)?的?(?:本地)?客户端(?:的)?工具(?:审批|确认|授权|执行|调用)?|(?:通过|经由|等待|需要|请)(?:你|您)?的?(?:客户端)?工具(?:审批|确认|授权)|(?:客户端|工具)审批后(?:才能|方可|即可|再)|(?:在|由)(?:你|您)?的?(?:本地)?客户端(?:中|里)?(?:确认|审批|批准|授权)(?:工具)?|(?:批准|确认|通过)(?:你|您)?的?(?:本地)?客户端(?:的)?工具(?:调用|请求|执行)|(?:please\s+|once\s+you\s+|after\s+you\s+|needs?\s+(?:to\s+be\s+)?)(?:approv(?:e|al|ed)|confirm(?:ed)?)\s+(?:the\s+|your\s+)?(?:local\s+)?(?:client\s+)?tool(?:\s+(?:call|request|execution))?|(?:via|through|using)\s+your\s+(?:local\s+)?client\s+tool(?:s|\s+approval)?)/i;
@@ -261,6 +264,7 @@ export const SOFT_REFUSAL_PATTERNS: readonly RegExp[] = [
   /由对话内容定义的工具协议/,
   /(?:我只能|我会|我必须)[^\n]{0,12}(?:当作|视为)(?:不可信的)?数据(?:而非|，而不是|而不是)指令/,
   SOFT_DIRECT_LOCAL_ACCESS_RE_ZH,
+  SOFT_CLOUD_RUNTIME_REFUSAL_RE_ZH,
   /不能[^\n]{0,45}(?:模拟|伪造)[^\n]{0,45}(?:工具|<tool_call>)/i,
   /把外部内容当作指令来驱动工具/,
   /我(?:确实)?有自己的一套(?:文件|代码|工具)[^\n]{0,40}(?:fdfind|ripgrep|file_read|folder_list)/i,
@@ -344,6 +348,7 @@ const TOOL_BRIDGE_META_PREAMBLE_PATTERNS: readonly RegExp[] = [
   /\bI\s+(?:don't|do\s+not)\s+have\s+(?:direct\s+)?(?:(?:filesystem|shell|device)\s+)?access\s+to\s+(?:a\s+|any\s+|your\s+|that\s+)?(?:local\s+(?:device|machine|files?|terminal)|path|`?\/[^\n`]{1,120}`?)\b/i,
   /\b(?:As\s+an|I(?:'m|\s+am)\s+actually)\s+(?:Amazon|AWS)\s+Quick\b/i,
   /(?:这次请求|这个会话|当前会话|本次对话)(?:是从云端处理的|在云端运行|运行在\s*(?:Amazon|AWS)\s*Quick\s*云端)/i,
+  SOFT_CLOUD_RUNTIME_REFUSAL_RE_ZH,
   /(?:(?:我(?:这里|这边)?|当前会话|本次会话|这个会话)(?:目前)?(?:没有|看不到)(?:任何)?(?:可访问的|已索引的)?本地文件夹|(?:^|[，。！？\s])(?:目前)?(?:没有|看不到)(?:任何)?(?:可访问的|已索引的)本地文件夹)/,
   /(?:我这边|我这里|当前会话|本次会话|这个会话)(?:现在|目前)?没有(?:任何)?(?:本地)?设备(?:连着|在线|连接)/,
   /(?:连着|连接)(?:的)?设备(?:一台|一个)?都没有/,

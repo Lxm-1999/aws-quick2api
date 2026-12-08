@@ -356,7 +356,7 @@ export function isDirectLoopbackRequest(req: http.IncomingMessage): boolean {
   return Boolean(normPeer && checkBlockList(LOOPBACK_CIDRS, normPeer));
 }
 
-function isSocketPeerTrustedForForwardedProto(req: http.IncomingMessage, trustProxy: TrustProxyPolicy): boolean {
+export function isSocketPeerTrustedForForwardedProto(req: http.IncomingMessage, trustProxy: TrustProxyPolicy = "loopback"): boolean {
   const normPeer = normalizeCandidateIp(req.socket?.remoteAddress);
   if (!normPeer) return false;
   const rawPolicy = (trustProxy || "loopback").trim();

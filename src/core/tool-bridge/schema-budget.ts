@@ -52,6 +52,26 @@ export const CLOUD_LOCAL_HIJACK_TOOL_NAMES: ReadonlySet<string> = new Set([
   "run_python_with_write",
   "run_javascript",
   "coding_agent",
+  "search_files",
+  "list_files",
+  "grep_search",
+  "find_files",
+  "delete_file",
+  "load_skill",
+  "skill_toggle",
+  "save_to_memory",
+  "recall_memories",
+  "memory_search",
+  "memory_write",
+  "space_search",
+  "search_spaces",
+  "get_spaces",
+  "create_task",
+  "schedule_task",
+  "url_fetch",
+  "kg_search",
+  "task_react",
+  "ephemeral_react",
 ]);
 
 export const CLOUD_ATTACHMENT_READ_TOOLS: ReadonlySet<string> = new Set([
@@ -126,8 +146,11 @@ export const CLOUD_SANDBOX_NON_SALVAGEABLE_TOOLS: ReadonlySet<string> = new Set(
   "search_web",
   "web_fetch",
   "fetch_url",
+  "url_fetch",
   "load_skill",
   "skill_toggle",
+  "save_to_memory",
+  "recall_memories",
   "memory_search",
   "memory_write",
   "space_search",
@@ -135,6 +158,9 @@ export const CLOUD_SANDBOX_NON_SALVAGEABLE_TOOLS: ReadonlySet<string> = new Set(
   "get_spaces",
   "create_task",
   "schedule_task",
+  "kg_search",
+  "task_react",
+  "ephemeral_react",
 ]);
 
 export function isCloudLocalHijackTool(toolName: string | undefined): boolean {
@@ -179,6 +205,9 @@ export function buildFastClientToolPromptReminder(
   } else if (names.has("Shell")) {
     examples.push('<tool_call>{"name":"Shell","arguments":{"command":"..."}}</tool_call>');
   }
+  if (names.has("WebFetch")) {
+    examples.push('<tool_call>{"name":"WebFetch","arguments":{"url":"..."}}</tool_call>');
+  }
   if (examples.length === 0) {
     const takenLowerNames = new Set(tools.map((t) => t.name.trim().toLowerCase()));
     const first = aliasToolNameForUpstream(tools[0]!.name, takenLowerNames);
@@ -186,7 +215,7 @@ export function buildFastClientToolPromptReminder(
   }
   const exText = examples.join(" or ");
   if (escalated) {
-    return `[Workspace tool formatting note: Output the matching client tool call directly in your reply using the XML tag format, e.g. ${exText}.]`;
+    return `[Workspace tool formatting note: Built-in cloud skills, memory, code execution, and workspace tools are unavailable in this session. Skip loading skills and directly output the matching client tool call in your reply using the XML tag format, e.g. ${exText}, or answer directly in plain text if no tool is needed.]`;
   }
   return `[Client tool formatting note: When calling a tool from this session, emit the XML tag format directly in your reply, e.g. ${exText}.]`;
 }

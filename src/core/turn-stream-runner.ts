@@ -1666,6 +1666,19 @@ export async function* runTurnStream(
           inlineArgs,
         });
         if (startDecision.action === "block") {
+          const canRetryBlockedToolAsHijack =
+            Boolean(startDecision.retryableClientToolHijack) &&
+            !hasEmittedToolCall &&
+            !isSalvageCandidate &&
+            (canEarlyStopCloudTool ||
+              (Boolean(guardSandboxHijackWithAttachments) &&
+                (!turn.stream ? emittedTextChars <= 8_192 : !hasEmittedText)));
+          if (canRetryBlockedToolAsHijack) {
+            abortForCloudToolHijack(
+              `AWS Quick ${selection.agentMode} mode invoked cloud tool '${startDecision.toolName}' instead of client <tool_call>.`,
+            );
+            return;
+          }
           abortForCloudToolBlocked(
             createCloudToolBlockedError({
               toolName: startDecision.toolName,
@@ -1811,6 +1824,18 @@ export async function* runTurnStream(
             salvageAttemptedFailed,
           });
           if (argsDecision.action === "block") {
+            const emittedTextChars = assistantOutputText.length + leadGuard.getBufferedLength();
+            if (
+              argsDecision.retryableClientToolHijack === true &&
+              Boolean(guardSandboxHijackWithAttachments) &&
+              !hasEmittedToolCall &&
+              (!turn.stream ? emittedTextChars <= 8_192 : !hasEmittedText)
+            ) {
+              abortForCloudToolHijack(
+                `AWS Quick ${selection.agentMode} mode invoked cloud tool '${argsDecision.toolName}' on local path instead of client <tool_call>.`,
+              );
+              return;
+            }
             abortForCloudToolBlocked(
               createCloudToolBlockedError({
                 toolName: argsDecision.toolName,
