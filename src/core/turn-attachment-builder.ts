@@ -1,6 +1,7 @@
 import crypto from "node:crypto";
 import { uploadOAuthBinaryAttachment, uploadOAuthTextAttachment, type OAuthCredential } from "../aws-quick/oauth-client.js";
 import { uploadWebBinaryAttachment, type WebCookieCredential } from "../aws-quick/web-client.js";
+import { compactFullTranscript } from "./context-compactor.js";
 import {
   buildOutOfBandContextPrompt,
   compressResolvedImagesForQuickFrame,
@@ -139,12 +140,32 @@ export async function buildPromptAndAttachmentsForTurn(
     }
     sourceFiles.push(sf);
   }
-  const rawPromptSource =
+  const uncompactedPromptSource =
     overridePromptText !== undefined
       ? overridePromptText
       : incremental
         ? turn.incrementalUserText
         : turn.fullTranscriptText;
+  // Cold replay resends the whole history. Past ~1.5M chars the upstream silently summarises server-side
+  // (measured ~50% history loss), so shrink stale tool output / drop oldest turns first. Deterministic and
+  // upstream-free; warm-incremental turns only send the new delta and are never touched.
+  let rawPromptSource = uncompactedPromptSource;
+  if (!incremental && uncompactedPromptSource) {
+    const compacted = compactFullTranscript(uncompactedPromptSource);
+    if (compacted.droppedBlocks > 0 || (compacted.excerptedBlocks ?? 0) > 0) {
+      rawPromptSource = compacted.text;
+      console.warn(
+        JSON.stringify({
+          event: "context_compacted",
+          slotId,
+          droppedBlocks: compacted.droppedBlocks,
+          excerptedBlocks: compacted.excerptedBlocks ?? 0,
+          charsBefore: compacted.charsBefore,
+          charsAfter: compacted.charsAfter,
+        }),
+      );
+    }
+  }
   const rawPromptText = rawPromptSource
     ? normalizeSystemReminderTagsForUpstream(stripHighRiskClientHeaders(rawPromptSource))
     : rawPromptSource;
