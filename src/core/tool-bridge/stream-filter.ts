@@ -114,7 +114,6 @@ export class StreamingToolCallFilter {
   private readonly customToolNames?: ReadonlySet<string>;
   private readonly allDeclaredToolNames?: ReadonlySet<string>;
   private readonly suppressDisallowedTools: boolean;
-  private readonly explicitSuppressDisallowed: boolean;
   private pending = "";
   private capturing = false;
   private captured = "";
@@ -172,8 +171,7 @@ export class StreamingToolCallFilter {
       allowedToolNames,
       this.allDeclaredToolNames,
     );
-    this.explicitSuppressDisallowed = resolvedOpts?.suppressDisallowedTools === true;
-    this.suppressDisallowedTools = resolvedOpts?.suppressDisallowedTools ?? false;
+    this.suppressDisallowedTools = resolvedOpts?.suppressDisallowedTools === true;
   }
 
   private resolveAllowedToolName(name: string): string | null {
@@ -184,14 +182,14 @@ export class StreamingToolCallFilter {
         return this.toolNameResolver.resolve(trimmed);
       }
       if (
-        this.explicitSuppressDisallowed ||
+        this.suppressDisallowedTools ||
         (this.allDeclaredToolNames && this.allDeclaredToolNames.size > 0)
       ) {
         return null;
       }
       return this.toolNameResolver.resolve(trimmed);
     }
-    if (this.explicitSuppressDisallowed) {
+    if (this.suppressDisallowedTools) {
       return null;
     }
     return this.toolNameResolver.resolve(trimmed);

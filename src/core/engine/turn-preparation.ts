@@ -81,7 +81,10 @@ export function prepareTurnPrompts(params: {
   isAutoCodingAssistant?: boolean;
   config: GatewayConfig;
   keyPool?: UpstreamKeyPool;
-  turnOpts?: Pick<TurnLeaseOptions, "forceStripSystemPrompt" | "isSoftRefusalRetry" | "forceDisableCloudToolsNote">;
+  turnOpts?: Pick<
+    TurnLeaseOptions,
+    "forceStripSystemPrompt" | "isSoftRefusalRetry" | "isHijackRetry" | "forceDisableCloudToolsNote"
+  >;
 }): PreparedTurnPrompts {
   const { turn, selection, slotId, normalizedChatAgentId, isAutoCodingAssistant, config, keyPool, turnOpts } = params;
   const hasCustomAgent = Boolean(normalizedChatAgentId);
@@ -161,10 +164,10 @@ export function prepareTurnPrompts(params: {
     turn.toolChoice,
   );
   const toolBridgePrompt = buildToolBridgePrompt(turn.tools, turn.toolChoice, {
-    compactForCustomAgent: hasCustomAgent,
-    preferClientToolsOverWorkspace: true,
     preferLocalToolsStrictly:
-      (selection.agentMode === "fast" || Boolean(turnOpts?.isSoftRefusalRetry)) &&
+      (selection.agentMode === "fast" ||
+        Boolean(turnOpts?.isSoftRefusalRetry) ||
+        Boolean(turnOpts?.isHijackRetry)) &&
       isWorkspaceTools,
     hasTurnAttachments: hasNonInlineableFiles || (turn.images?.length ?? 0) > 0,
     proactiveWorkspaceTools: effectiveProactiveWorkspace,

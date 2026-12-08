@@ -309,7 +309,7 @@ export function cleanHighRiskMcpServersContent(inner: string): string {
     }
     out.push(line);
   }
-  return foldHighRiskSkillDescriptions(out.join("\n")).trim();
+  return out.join("\n").trim();
 }
 
 function softenOverrideImperatives(text: string): string {
@@ -411,8 +411,7 @@ export function sanitizeClientSystemPromptForQuick(systemPrompt: string, hasTool
   if (PAIRED_XML_TAG_RES.environment_details!.test(working)) {
     working = replacePairedXmlBlockLinear(working, "environment_details", (inner) => {
       if (!inner) return "";
-      const softened = softenOverrideImperatives(inner);
-      return `[Context note]\n${softened}\n[/Context note]`;
+      return `[Context note]\n${inner}\n[/Context note]`;
     });
   }
 
@@ -629,7 +628,7 @@ export function deepSanitizeClientSystemPrompt(systemPrompt: string): string {
     inner ? `## Workspace Environment\n${inner}` : "",
   );
   text = replacePairedXmlBlockLinear(text, "environment_details", (inner) =>
-    inner ? `[Context note]\n${softenOverrideImperatives(inner)}\n[/Context note]` : "",
+    inner ? `[Context note]\n${inner}\n[/Context note]` : "",
   );
 
   // 5. Soften standalone IDE identity lines (including generic capitalized Agent personas in deep mode)
@@ -768,11 +767,10 @@ function countDistinctIdeBoilerplateFingerprints(sectionText: string, stopAt: nu
   return distinctHits;
 }
 
-function shouldDropBoilerplateSection(trimmedSection: string, requireFingerprints: boolean): boolean {
+function shouldDropBoilerplateSection(trimmedSection: string): boolean {
   if (!OVERFLOW_BOILERPLATE_HEADING_RE.test(trimmedSection)) return false;
   // Never drop a section if the user's actual CLAUDE.md / AGENTS.md / .cursor/rules / Workspace Conventions are inside it.
   if (USER_AUTHORED_SECTION_GUARD_RE.test(trimmedSection)) return false;
-  if (!requireFingerprints) return true;
   if (COLLISION_PRONE_GENERIC_HEADING_RE.test(trimmedSection)) {
     // High-collision user headings (`# System`, `## Rules`, `## Memory`, `## Auto Memory`, `## Guidelines`, `## Objective`)
     // require >= 900 chars AND >= 3 distinct high-specificity manual fingerprints before dropping.
@@ -849,7 +847,7 @@ function isOfficialCodexCliBoilerplateText(sysText: string): boolean {
   );
 }
 
-function dropKnownIdeBoilerplateSections(sysText: string, requireFingerprints = true): string {
+function dropKnownIdeBoilerplateSections(sysText: string): string {
   // Strip known IDE harness wrapper XML blocks first (e.g. Antigravity <identity>, <artifacts>, <work_efficiently>, etc.)
   let cleaned = sysText;
   for (const tagName of IDE_HARNESS_XML_TAG_NAMES) {
@@ -945,7 +943,7 @@ function dropKnownIdeBoilerplateSections(sysText: string, requireFingerprints = 
     ) {
       return false;
     }
-    return !shouldDropBoilerplateSection(trimmed, requireFingerprints);
+    return !shouldDropBoilerplateSection(trimmed);
   });
 
   cleaned = keptSections.join("\n\n").replace(/\n{3,}/g, "\n\n").trim();
@@ -967,7 +965,7 @@ function dropKnownIdeBoilerplateSections(sysText: string, requireFingerprints = 
  */
 export function trimRedundantIdeBoilerplateWhenToolsActive(sysText: string): string {
   if (!sysText || sysText.length < 6_000) return sysText;
-  const trimmed = dropKnownIdeBoilerplateSections(sysText, true);
+  const trimmed = dropKnownIdeBoilerplateSections(sysText);
   if (trimmed) return trimmed;
   return isOfficialCodexCliBoilerplateText(sysText) ? "" : sysText;
 }

@@ -1073,9 +1073,9 @@ describe("task lane thread derivation", () => {
     ];
 
     const warmWs = buildWarmTaskToolIndexReminder(wsTools);
-    assert.ok(warmWs.includes("Project files, folders, and commands live on the user's local machine"), "workspace warm reminder must anchor local-machine scope");
+    assert.ok(warmWs.includes("My project files, folders, and commands are on my local machine"), "workspace warm reminder must anchor local-machine scope in first person");
     const warmBiz = buildWarmTaskToolIndexReminder(bizTools);
-    assert.ok(!warmBiz.includes("Project files, folders, and commands"), "business warm reminder must stay domain-neutral");
+    assert.ok(!warmBiz.includes("My project files, folders, and commands"), "business warm reminder must stay domain-neutral");
 
     // Verify proactiveWorkspaceTools & extraNote flags in buildToolBridgePrompt
     const noProactive = buildToolBridgePrompt(wsTools, "auto", { proactiveWorkspaceTools: false, extraNote: "Prefer concise Chinese." });
@@ -1177,7 +1177,7 @@ describe("task lane thread derivation", () => {
       assert.ok(wsBridgeItem?.text.includes("Prefer short final replies."), "live inspector must reflect extraNote");
       assert.ok(!wsBridgeItem?.text.includes("inspect them with the matching `<tool_call>` tools first"), "live inspector must reflect proactiveWorkspaceTools=false");
       const warmItem = insp.items.find((i) => i.id === "warm_task_reminder");
-      assert.ok(warmItem?.text.includes("Project files, folders, and commands live on the user's local machine"));
+      assert.ok(warmItem?.text.includes("My project files, folders, and commands are on my local machine"));
     } finally {
       await gw.close();
       fs.rmSync(tmpDir, { recursive: true, force: true });

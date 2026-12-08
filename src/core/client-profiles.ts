@@ -116,7 +116,7 @@ export const BUILTIN_CLIENT_PROFILES: readonly ClientProfile[] = [
     id: "deepseek-harness",
     label: "DeepSeek Harness (DSH)",
     personaPatterns: ["powered by DeepSeek Harness\\b", `You are DeepSeek Harness${GENERIC_PERSONA_SUFFIX}`],
-    brandPatterns: ["DeepSeek Harness"],
+    brandPatterns: ["DeepSeek Harness", "deepseek-harness"],
     ruleFilePatterns: ["AGENTS\\.md", "AGENTS\\.local\\.md", "CLAUDE\\.md", "CLAUDE\\.local\\.md"],
   },
   {
@@ -138,14 +138,15 @@ export const BUILTIN_CLIENT_PROFILES: readonly ClientProfile[] = [
   },
   {
     id: "third-party-coding-agents",
-    label: "Third-Party Coding & Autonomous Agents (Hermes / OpenClaw / Trae / Aider / Goose / Zed / Amp)",
+    label: "Third-Party Coding & Autonomous Agents (Hermes / OpenClaw / WorkBuddy / Trae / Aider / Goose / Zed / Amp)",
     personaPatterns: [
-      `You are (?:Hermes(?:\\s+Agent)?|OpenClaw|Trae|Aider|Goose|Augment|Amp|Crush|Factory\\s+Droid)${GENERIC_PERSONA_SUFFIX}`,
-      "(?:你是|你作为|你的身份是)\\s*(?:Hermes(?:\\s*Agent)?|OpenClaw|Trae)\\b",
+      `You are (?:Hermes(?:\\s+Agent)?|OpenClaw|WorkBuddy|Trae|Aider|Goose|Augment|Amp|Crush|Factory\\s+Droid)${GENERIC_PERSONA_SUFFIX}`,
+      "(?:你是|你作为|你的身份是)\\s*(?:Hermes(?:\\s*Agent)?|OpenClaw|WorkBuddy|Trae)\\b",
     ],
     brandPatterns: [
       "Hermes\\s+Agent",
       "OpenClaw",
+      "WorkBuddy",
       "Trae\\s+(?:IDE|Builder|Agent)",
       "Goose\\s+Agent",
       "Augment\\s+Code",

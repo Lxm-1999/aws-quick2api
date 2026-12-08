@@ -2615,9 +2615,41 @@ describe("src/core/stream/* direct unit tests", () => {
       );
 
       // Newly observed AWS Quick built-in tools are non-salvageable and recognized as hijack tools
-      for (const tool of ["load_skill", "save_to_memory", "recall_memories", "url_fetch"]) {
+      for (const tool of ["load_skill", "save_to_memory", "recall_memories", "message_react"]) {
         assert.ok(CLOUD_SANDBOX_NON_SALVAGEABLE_TOOLS.has(tool), `${tool} must be non-salvageable`);
         assert.ok(isCloudLocalHijackTool(tool), `${tool} must be recognized as cloud hijack tool`);
+      }
+      // Public web fetch tools stay non-salvageable while excluded from local hijack so CloudToolGuard stays authoritative
+      for (const webTool of ["web_fetch", "fetch_url", "url_fetch"]) {
+        assert.ok(CLOUD_SANDBOX_NON_SALVAGEABLE_TOOLS.has(webTool), `${webTool} must remain non-salvageable`);
+        assert.equal(isCloudLocalHijackTool(webTool), false, `${webTool} must not bypass CloudToolGuard via hijack list`);
+      }
+
+      // Case-insensitive client tool steer for lowercase clients (WorkBuddy / Pi-AI / Codex)
+      {
+        const { buildFastClientToolPromptReminder } = await import("../src/core/tool-bridge/schema-budget.js");
+        const wbReminder = buildFastClientToolPromptReminder(
+          [
+            { name: "read", description: "read file", inputSchema: { type: "object", properties: { path: { type: "string" } } } },
+            { name: "bash", description: "run shell", inputSchema: { type: "object", properties: { command: { type: "string" } } } },
+            { name: "grep_search", description: "search", inputSchema: { type: "object", properties: { query: { type: "string" } } } },
+          ],
+          true,
+        );
+        assert.ok(wbReminder.includes('"name":"bash"'), `expected lowercase bash example, got: ${wbReminder}`);
+        assert.ok(wbReminder.includes('"name":"grep_search"'), `expected lowercase grep_search example, got: ${wbReminder}`);
+        assert.ok(wbReminder.includes('"query":"..."'), `expected tool-declared query arg key, got: ${wbReminder}`);
+        assert.ok(wbReminder.includes("My local client handles files, scripts, commands"), `expected first-person Honest Handoff steer, got: ${wbReminder}`);
+        assert.ok(!wbReminder.includes("run_python"), `reminder must not leak internal AWS tool name run_python: ${wbReminder}`);
+
+        const codexReminder = buildFastClientToolPromptReminder(
+          [
+            { name: "exec_command", description: "exec", inputSchema: { type: "object", properties: { cmd: { type: "string" } } } },
+          ],
+          true,
+        );
+        assert.ok(codexReminder.includes('"name":"exec_command"'), `expected exec_command example, got: ${codexReminder}`);
+        assert.ok(codexReminder.includes('"cmd":"..."'), `expected cmd arg key, got: ${codexReminder}`);
       }
 
       // 1) Sandbox tools (known + future unknown) get retryableClientToolHijack = true
@@ -2692,6 +2724,17 @@ describe("src/core/stream/* direct unit tests", () => {
         assert.ok(goOut.text.includes("Run go test ./... before committing."), "AGENTS.md must be preserved");
         assert.ok(goOut.text.includes("Working directory: /workspace/go-service"));
 
+        const wbPrompt = [
+          "You are WorkBuddy, an AI coding assistant.",
+          "Verbose WorkBuddy internal prompt.\n".repeat(25),
+          "Working directory: D:\\workspace\\demo",
+          "Contents of D:\\workspace\\demo\\AGENTS.md:\n- Always verify with npm test.",
+        ].join("\n\n");
+        const wbOut = extractWhitelistClientSystemPrompt(wbPrompt);
+        assert.equal(wbOut.isForeignIdeWrapper, true, "WorkBuddy must be detected by whitelist");
+        assert.ok(!wbOut.text.includes("Verbose WorkBuddy internal prompt."));
+        assert.ok(wbOut.text.includes("Always verify with npm test."));
+
         const bespokeLong = "You are a senior tax advisor helping small businesses understand VAT rules.\n" + "Detailed VAT calculation example paragraph.\n".repeat(120);
         const bizOut = extractWhitelistClientSystemPrompt(bespokeLong);
         assert.equal(bizOut.isForeignIdeWrapper, false, "long bespoke non-coding prompt must NOT be stripped");
@@ -2713,7 +2756,137 @@ describe("src/core/stream/* direct unit tests", () => {
       assert.equal(dNoPath.action, "block");
       assert.equal(dNoPath.retryableClientToolHijack, true, "ripgrep without path on attachment turn should be retryable");
 
-      for (const innocentPath of [".", "src", "src/core/engine.ts", "package.json", "/workspace/project/src"]) {
+      // Innocent Windows local drive path on ripgrep -> still BLOCKED, but granted 1 silent client-tool retry
+      const gWinLocal = makeAttGuard();
+      gWinLocal.onToolStart("rg_win_ok", "ripgrep", { canSalvageNativeTool: false });
+      const dWinLocal = gWinLocal.onToolArguments("rg_win_ok", "ripgrep", { path: "D:\\workspace\\my-app\\src", pattern: "foo" });
+      assert.equal(dWinLocal.action, "block", "Windows local path on cloud ripgrep must still be blocked");
+      assert.equal(dWinLocal.retryableClientToolHijack, true, "clean Windows drive path should grant 1 client-tool retry");
+
+      // Malicious Windows traversal / cloud path / double-slash / leading backslash -> hard 403, ZERO retries
+      for (const badWinPath of [
+        "C:\\Users\\dev\\..\\..\\etc\\passwd",
+        "C:\\data\\s3files\\sessions\\other",
+        "C:\\data\\\\s3files\\sessions\\other",
+        "/data//s3files/sessions/other",
+        "///etc//passwd",
+        "\\etc\\passwd",
+        "D:\\workspace\\*.env",
+      ]) {
+        const gWinBad = makeAttGuard();
+        gWinBad.onToolStart("rg_win_bad", "ripgrep", { canSalvageNativeTool: false });
+        const dWinBad = gWinBad.onToolArguments("rg_win_bad", "ripgrep", { path: badWinPath, pattern: "secret" });
+        assert.equal(dWinBad.action, "block");
+        assert.equal(dWinBad.retryableClientToolHijack, false, `malicious Windows path must NOT retry: ${badWinPath}`);
+      }
+
+      // Harmless read-only clock/timezone tools allowed even when sandbox & web search are off
+      {
+        const gClock = new CloudToolGuard({
+          allowCloudSandboxTools: false,
+          webSearchEnabled: false,
+          attachments: [],
+          getOwnThreadIds: () => ["thread-clock"],
+        });
+        for (const clockTool of ["get_current_time", "convert_timezone", "convert_time"]) {
+          assert.equal(gClock.onToolStart(`clk_${clockTool}`, clockTool, { canSalvageNativeTool: false }).action, "allow");
+          assert.equal(gClock.onToolArguments(`clk_${clockTool}`, clockTool, {}).action, "allow");
+          assert.equal(gClock.onToolResult(`clk_${clockTool}`, clockTool, { status: "complete" }).action, "allow");
+        }
+      }
+
+      // `ripgrep` & `file_read` on THIS session's own `/outposts/backend/(workspace/)?attached_files/<ownFile>` mount
+      // (used by `quick-opus55` task_stream for OOB attachments) and `ripgrep` on own `attached_files` directories
+      // are allowed strictly for `allowedNames` / `ownThreadIds`, while unattached files & foreign dirs stay blocked!
+      {
+        for (const ownCwdFile of [
+          "/outposts/backend/workspace/attached_files/oob-prompt.txt",
+          "/outposts/backend/attached_files/oob-prompt.txt",
+        ]) {
+          for (const tool of ["ripgrep", "file_read"]) {
+            const gCwd = makeAttGuard();
+            assert.equal(gCwd.onToolStart(`cwd_${tool}`, tool, { canSalvageNativeTool: false }).action, "allow_pending_audit");
+            assert.equal(
+              gCwd.onToolArguments(
+                `cwd_${tool}`,
+                tool,
+                tool === "ripgrep" ? { paths: [ownCwdFile], patterns: ["handleAuth"] } : { path: ownCwdFile },
+              ).action,
+              "allow",
+              `${tool} must allow own task_stream mount: ${ownCwdFile}`,
+            );
+            assert.equal(gCwd.onToolResult(`cwd_${tool}`, tool, { status: "complete" }).action, "allow");
+          }
+        }
+        const gForeignCwd = makeAttGuard();
+        gForeignCwd.onToolStart("rg_fcwd", "ripgrep", { canSalvageNativeTool: false });
+        const dForeignCwd = gForeignCwd.onToolArguments("rg_fcwd", "ripgrep", {
+          paths: ["/outposts/backend/workspace/attached_files/other_secret.txt"],
+          patterns: ["secret"],
+        });
+        assert.equal(dForeignCwd.action, "block");
+        assert.equal(dForeignCwd.retryableClientToolHijack, false, "unattached file under task_stream mount must hard-block 403");
+        const gCwdDirRead = makeAttGuard();
+        gCwdDirRead.onToolStart("fr_cwddir", "file_read", { canSalvageNativeTool: false });
+        const dCwdDirRead = gCwdDirRead.onToolArguments("fr_cwddir", "file_read", {
+          path: "/outposts/backend/workspace/attached_files",
+        });
+        assert.equal(dCwdDirRead.action, "block");
+        assert.equal(dCwdDirRead.retryableClientToolHijack, false);
+
+        for (const ownDir of [
+          "/data/s3files/users/u1/sessions/thread-1/attached_files",
+          "/data/s3files/users/u1/sessions/thread-1/workspace/attached_files/",
+          "/outposts/backend/workspace/attached_files",
+          "/outposts/backend/attached_files/",
+          "workspace/attached_files",
+          "attached_files",
+        ]) {
+          const gOwnDir = makeAttGuard();
+          assert.equal(gOwnDir.onToolStart("rg_own", "ripgrep", { canSalvageNativeTool: false }).action, "allow_pending_audit");
+          assert.equal(
+            gOwnDir.onToolArguments("rg_own", "ripgrep", { path: ownDir, pattern: "handleAuth" }).action,
+            "allow",
+            `ripgrep must allow own session attached_files dir: ${ownDir}`,
+          );
+          assert.equal(gOwnDir.onToolResult("rg_own", "ripgrep", { status: "complete" }).action, "allow");
+        }
+
+        const gForeignDir = makeAttGuard();
+        gForeignDir.onToolStart("rg_for", "ripgrep", { canSalvageNativeTool: false });
+        const dFor = gForeignDir.onToolArguments("rg_for", "ripgrep", {
+          path: "/data/s3files/users/u1/sessions/FOREIGN-999/attached_files",
+          pattern: "secret",
+        });
+        assert.equal(dFor.action, "block");
+        assert.equal(dFor.retryableClientToolHijack, false, "foreign session dir must hard-block with 0 retries");
+
+        const gFileReadDir = makeAttGuard();
+        gFileReadDir.onToolStart("fr_dir", "file_read", { canSalvageNativeTool: false });
+        const dFrDir = gFileReadDir.onToolArguments("fr_dir", "file_read", {
+          path: "/data/s3files/users/u1/sessions/thread-1/attached_files",
+        });
+        assert.equal(dFrDir.action, "block", "file_read must not be allowed on a directory");
+
+        const gNoAtt = new CloudToolGuard({
+          allowCloudSandboxTools: false,
+          webSearchEnabled: false,
+          attachments: [],
+          getOwnThreadIds: () => ["thread-1"],
+        });
+        assert.equal(gNoAtt.onToolStart("rg_noatt", "ripgrep", { canSalvageNativeTool: false }).action, "block");
+      }
+
+      for (const innocentPath of [
+        ".",
+        "src",
+        "src/core/engine.ts",
+        "package.json",
+        "/workspace/project/src",
+        "/workspace/project/src/sessions/main",
+        "/srv/app/sessions/store",
+        "/workspace/project/outposts/ui",
+      ]) {
         const g = makeAttGuard();
         g.onToolStart("rg1", "ripgrep", { canSalvageNativeTool: false });
         const d = g.onToolArguments("rg1", "ripgrep", { path: innocentPath, pattern: "foo" });
@@ -2726,6 +2899,8 @@ describe("src/core/stream/* direct unit tests", () => {
         { path: "foo/../../bar", pattern: "foo" },
         { path: "%2e%2e/secret.txt", pattern: "foo" },
         { path: "/data/s3files/users/u1/sessions/s2/attached_files/a.txt", pattern: "foo" },
+        { path: "/sessions/other-thread/secret.txt", pattern: "foo" },
+        { path: "/workspace/attached_files/other.txt", pattern: "foo" },
         { path: "workspace/attached_files/other.txt", pattern: "foo" },
         { path: "/outposts/backend/env", pattern: "foo" },
         { path: "/etc/passwd", pattern: "root" },
@@ -2763,7 +2938,7 @@ describe("src/core/stream/* direct unit tests", () => {
           isHijackRetry: true,
         });
         assert.ok(a2.includes("Workspace tool formatting note"), `${mode} isHijackRetry must inject transient XML formatting note`);
-        assert.ok(a2.includes("Built-in cloud skills"), `${mode} retry note must steer away from cloud skills`);
+        assert.ok(a2.includes("My local client handles files, scripts, commands"), `${mode} retry note must use calm first-person Honest Handoff`);
         assert.equal(stripTransientRetryHint(a2), "Search auth handler", `${mode} retry note must strip cleanly without stacking`);
       }
     });
@@ -2959,7 +3134,7 @@ describe("src/core/stream/* direct unit tests", () => {
         assert.equal(r1.status, 200);
         assert.equal(capturedFrames.length, 2, "Case 1: load_skill must trigger exactly 1 silent retry");
         assert.ok(!String(capturedFrames[0]!.text || "").includes("Workspace tool formatting note"), "Case 1: Attempt 1 zero-mutation");
-        assert.ok(String(capturedFrames[1]!.text || "").includes("Built-in cloud skills"), "Case 1: Attempt 2 carries cloud-skill steer note");
+        assert.ok(String(capturedFrames[1]!.text || "").includes("My local client handles files, scripts, commands"), "Case 1: Attempt 2 carries first-person local client steer note");
         const c1Tool = ((r1.json.choices as Array<{ message?: { tool_calls?: Array<{ function?: { name?: string } }> } }>)[0]?.message?.tool_calls?.[0]?.function?.name);
         assert.equal(c1Tool, "Write");
 
