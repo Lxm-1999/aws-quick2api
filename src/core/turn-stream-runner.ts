@@ -312,9 +312,13 @@ export async function* runTurnStream(
       firstEventWatchdog = null;
     }
   };
+  let firstEventArmedAt = 0;
+  const firstEventNeutralSeen = new Set<string>();
   const armFirstEventWatchdog = () => {
     if (!firstEventTimeoutMs || ended) return;
     clearFirstEventWatchdog();
+    firstEventArmedAt = Date.now();
+    firstEventNeutralSeen.clear();
     firstEventWatchdog = setTimeout(() => {
       firstEventWatchdog = null;
       if (ended) return;
@@ -1545,8 +1549,30 @@ export async function* runTurnStream(
       }
 
       proto.observeTransport(ev);
-      if (evType !== "keepalive" && evType !== "status" && evType !== "_transport_setup_ok") {
-        clearFirstEventWatchdog();
+      // Metadata/"still waiting" frames prove the socket is alive, not that the model is producing: a stuck task-lane
+      // turn keeps receiving them with zero output, so they must not disarm the first-event watchdog.
+      const firstEventNeutral =
+        evType === "keepalive" ||
+        evType === "status" ||
+        evType === "_transport_setup_ok" ||
+        evType === "tree_sync" ||
+        evType === "tree_delta" ||
+        evType === "message_start" ||
+        evType === "task_wait_progress";
+      if (firstEventWatchdog) {
+        if (firstEventNeutral) {
+          if (!firstEventNeutralSeen.has(evType)) {
+            firstEventNeutralSeen.add(evType);
+            console.warn(
+              JSON.stringify({ event: "first_event_neutral", type: evType, afterMs: Date.now() - firstEventArmedAt }),
+            );
+          }
+        } else {
+          console.warn(
+            JSON.stringify({ event: "first_event_cleared", type: evType, afterMs: Date.now() - firstEventArmedAt }),
+          );
+          clearFirstEventWatchdog();
+        }
       }
 
       if (evType === "tree_sync" || evType === "tree_delta") {

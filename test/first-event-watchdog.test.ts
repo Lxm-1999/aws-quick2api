@@ -133,6 +133,31 @@ describe("task-lane first-event watchdog", () => {
     }
   });
 
+  it("is not disarmed by metadata-only frames (tree_sync / message_start / task_wait_progress)", async () => {
+    const prev = process.env.TASK_LANE_FIRST_EVENT_TIMEOUT_MS;
+    process.env.TASK_LANE_FIRST_EVENT_TIMEOUT_MS = "400";
+    try {
+      const frames = [
+        await encodeMockServerOut({ type: "tree_sync", payload: {} }),
+        await encodeMockServerOut({ type: "message_start", payload: {} }),
+        await encodeMockServerOut({ type: "task_wait_progress", payload: {} }),
+      ];
+      const ws = await makeWs((w) => {
+        setTimeout(() => {
+          for (const f of frames) w.emit("message", f);
+        }, 50);
+      });
+      const { error, elapsedMs } = await drive(ws, { taskLane: true, idleMs: 20_000 });
+      assert.ok(error instanceof GatewayError, `expected GatewayError, got ${String(error)}`);
+      assert.equal(error.status, 502);
+      assert.match(error.message, /no event within/);
+      assert.ok(elapsedMs < 5_000, `watchdog must still fire despite metadata frames (took ${elapsedMs}ms)`);
+    } finally {
+      if (prev === undefined) delete process.env.TASK_LANE_FIRST_EVENT_TIMEOUT_MS;
+      else process.env.TASK_LANE_FIRST_EVENT_TIMEOUT_MS = prev;
+    }
+  });
+
   it("is inactive outside the task lane", async () => {
     const prev = process.env.TASK_LANE_FIRST_EVENT_TIMEOUT_MS;
     process.env.TASK_LANE_FIRST_EVENT_TIMEOUT_MS = "300";
