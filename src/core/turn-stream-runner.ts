@@ -349,6 +349,15 @@ export async function* runTurnStream(
       if (ended) return;
       ended = true;
       clearAllStreamTimers();
+      console.warn(
+        JSON.stringify({
+          event: "first_event_watchdog_timeout",
+          slotId,
+          timeoutMs: firstEventTimeoutMs,
+          armedForMs: Date.now() - firstEventArmedAt,
+          neutralEventsSeen: [...firstEventNeutralSeen].slice(0, 12),
+        }),
+      );
       push({
         type: "__error",
         error: new GatewayError(
