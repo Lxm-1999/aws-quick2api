@@ -131,6 +131,14 @@ function stripModelPrefixes(input: string): { stripped: string; hadPrefix: boole
   return { stripped: s, hadPrefix: s !== before };
 }
 
+/** Default model: `quick-opus55` (served as `claude-opus-5-5`) when the task lane is on, otherwise `quick-balanced`. */
+function defaultCatalogModel(opts?: { taskLaneEnabled?: boolean }): SDKModel {
+  const opus = isTaskLaneEnabled(opts?.taskLaneEnabled)
+    ? AWS_QUICK_MODELS.find((m) => m.id === "quick-opus55")
+    : undefined;
+  return opus ?? AWS_QUICK_MODELS[1]!;
+}
+
 const OPUS_55_CONDITIONAL_ALIAS_RE =
   /^(?:(?:us|eu|ap|global)\.)?(?:anthropic\.)?(?:claude[-_. ]?)?opus[-_. ]?5[-_. ]?5(?:-\d{8})?$/i;
 
@@ -144,7 +152,7 @@ function matchKnownModel(
 } {
   const raw = (requestedModel ?? "").trim();
   if (!raw) {
-    return { found: AWS_QUICK_MODELS[1]! };
+    return { found: defaultCatalogModel(opts) };
   }
   // Strip leading gateway/provider prefixes BEFORE bracket-param parsing so `[aws]-quick-smart` doesn't collide with `[effort=high]`
   const { stripped: strippedRaw, hadPrefix } = stripModelPrefixes(raw);
@@ -198,7 +206,7 @@ function matchKnownModel(
   // Map `auto` / `default` (including prefixed/effort variants like `quick/auto[effort=high]`)
   // to the actual default model (`quick-balanced`) so DISABLED_MODELS and sub-key allowlists cannot be bypassed.
   if (baseId === "auto" || baseId === "default") {
-    return { found: AWS_QUICK_MODELS[1]!, bracketParams: match?.[2], suffixEffort };
+    return { found: defaultCatalogModel(opts), bracketParams: match?.[2], suffixEffort };
   }
 
   const wantsThinkCatalog = hadThinkAliasSuffix || /think/i.test(baseId);
@@ -439,11 +447,11 @@ export function formatOpenAiModelList(models: SDKModel[]): Array<{
   context_length: number;
   max_input_tokens: number;
 }> {
-  return models.map((m) => {
+  const base = models.map((m) => {
     const ctx = contextWindowForModel(m.id);
     return {
       id: m.id,
-      object: "model",
+      object: "model" as const,
       created: DEFAULT_MODEL_CREATED_UNIX,
       owned_by: "aws-quick",
       ...(m.displayName ? { name: m.displayName } : {}),
@@ -451,4 +459,7 @@ export function formatOpenAiModelList(models: SDKModel[]): Array<{
       max_input_tokens: ctx,
     };
   });
+  // Expose the canonical Claude name next to `quick-opus55` so clients can pick `claude-opus-5-5` directly.
+  const opus = base.find((e) => e.id === "quick-opus55");
+  return opus ? [...base, { ...opus, id: "claude-opus-5-5", name: "Claude Opus 5.5" }] : base;
 }
