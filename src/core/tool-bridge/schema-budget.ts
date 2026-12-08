@@ -1,5 +1,6 @@
 import crypto from "node:crypto";
 import { jsonStringUtf8Bytes, MAX_INLINE_CUSTOM_PROMPT_BYTES } from "../media-utils.js";
+import { CLOUD_ATTACHMENT_READ_TOOLS } from "../stream/cloud-tool-guard.js";
 import { aliasToolNameForUpstream } from "../tool-call-normalizer.js";
 import type { NormalizedTool, ToolChoiceMode } from "../types.js";
 import { lruGet, lruSet, TOOL_CALL_CLOSE, TOOL_CALL_OPEN } from "./shared.js";
@@ -8,97 +9,10 @@ const COMPACT_SCHEMA_TRIGGER_BYTES = 12_000;
 const MAX_TOOL_SCHEMA_CACHE = 128;
 
 /**
- * Cloud/outpost file & shell tools built into AWS Quick that hijack local client `<tool_call>`
- * workflows (observed live on `fast` / Haiku and occasionally on `smart`: `folder_list`, `ripgrep`,
- * `file_matches`, `list_outposts`, `file_read`, `file_write`, etc.).
+ * Single source of truth for built-in AWS Quick cloud/workspace/skill/memory tools shared between
+ * hijack detection (`CLOUD_LOCAL_HIJACK_TOOL_NAMES`) and non-salvageable gating (`CLOUD_SANDBOX_NON_SALVAGEABLE_TOOLS`).
  */
-export const CLOUD_LOCAL_HIJACK_TOOL_NAMES: ReadonlySet<string> = new Set([
-  "folder_list",
-  "folder_create",
-  "fdfind",
-  "ripgrep",
-  "file_matches",
-  "file_rag_search",
-  "list_outposts",
-  "file_read",
-  "file_read_image",
-  "file_read_pdf",
-  "file_read_docx",
-  "file_read_pptx",
-  "file_get_page_raster",
-  "file_type",
-  "read_file",
-  "list_directory",
-  "directory_tree",
-  "file_search",
-  "file_write",
-  "file_copy",
-  "file_delete",
-  "file_move",
-  "write_file",
-  "create_file",
-  "file_edit",
-  "edit_file",
-  "workspace_search",
-  "workspace_read",
-  "workspace_write",
-  "bash",
-  "shell",
-  "run_command",
-  "execute_command",
-  "run_bash",
-  "run_shell",
-  "run_python",
-  "run_python_with_write",
-  "run_javascript",
-  "coding_agent",
-  "search_files",
-  "list_files",
-  "grep_search",
-  "find_files",
-  "delete_file",
-  "load_skill",
-  "skill_toggle",
-  "save_to_memory",
-  "recall_memories",
-  "memory_search",
-  "memory_write",
-  "space_search",
-  "search_spaces",
-  "get_spaces",
-  "create_task",
-  "schedule_task",
-  "url_fetch",
-  "kg_search",
-  "task_react",
-  "ephemeral_react",
-]);
-
-export const CLOUD_ATTACHMENT_READ_TOOLS: ReadonlySet<string> = new Set([
-  "file_read",
-  "file_read_image",
-  "file_read_pdf",
-  "file_read_docx",
-  "file_read_pptx",
-  "file_get_page_raster",
-  "file_type",
-  "ripgrep",
-]);
-
-export function isCloudAttachmentReadTool(toolName: string | undefined): boolean {
-  const norm = (toolName || "").trim().toLowerCase();
-  if (!norm) return false;
-  return CLOUD_ATTACHMENT_READ_TOOLS.has(norm);
-}
-
-/**
- * Canonical snake_case built-in AWS Quick cloud/workspace/search/skill tools that must NEVER be
- * salvaged as native client tool calls (prevents P0 bypass where a caller declares a client tool
- * colliding with a cloud sandbox tool name such as `run_python_with_write`, `file_copy`, `fdfind`, etc.).
- * PascalCase local IDE tools (`Bash`, `Write`) are intentionally excluded here and gated separately
- * by `!effectiveDirectChat` in `turn-stream-runner.ts` whenever the cloud container is active.
- */
-export const CLOUD_SANDBOX_NON_SALVAGEABLE_TOOLS: ReadonlySet<string> = new Set([
+const CLOUD_SANDBOX_BASE_TOOLS: readonly string[] = [
   "folder_list",
   "folder_create",
   "fdfind",
@@ -142,11 +56,6 @@ export const CLOUD_SANDBOX_NON_SALVAGEABLE_TOOLS: ReadonlySet<string> = new Set(
   "run_python_with_write",
   "run_javascript",
   "coding_agent",
-  "web_search",
-  "search_web",
-  "web_fetch",
-  "fetch_url",
-  "url_fetch",
   "load_skill",
   "skill_toggle",
   "save_to_memory",
@@ -161,6 +70,43 @@ export const CLOUD_SANDBOX_NON_SALVAGEABLE_TOOLS: ReadonlySet<string> = new Set(
   "kg_search",
   "task_react",
   "ephemeral_react",
+  "message_react",
+];
+
+/**
+ * Cloud/outpost file & shell tools built into AWS Quick that hijack local client `<tool_call>`
+ * workflows (observed live on `fast` / Haiku and occasionally on `smart`/`balanced`).
+ * Intentionally excludes public web-search/fetch tools (`web_search`, `web_fetch`, `fetch_url`,
+ * `url_fetch`) so `CloudToolGuard` remains the single authoritative gate when `webSearchEnabled` is true.
+ */
+export const CLOUD_LOCAL_HIJACK_TOOL_NAMES: ReadonlySet<string> = new Set([
+  ...CLOUD_SANDBOX_BASE_TOOLS,
+  "bash",
+  "shell",
+]);
+
+export { CLOUD_ATTACHMENT_READ_TOOLS };
+
+export function isCloudAttachmentReadTool(toolName: string | undefined): boolean {
+  const norm = (toolName || "").trim().toLowerCase();
+  if (!norm) return false;
+  return CLOUD_ATTACHMENT_READ_TOOLS.has(norm);
+}
+
+/**
+ * Canonical snake_case built-in AWS Quick cloud/workspace/search/skill tools that must NEVER be
+ * salvaged as native client tool calls (prevents P0 bypass where a caller declares a client tool
+ * colliding with a cloud sandbox tool name such as `run_python_with_write`, `file_copy`, `fdfind`, etc.).
+ * PascalCase local IDE tools (`Bash`, `Write`) are intentionally excluded here and gated separately
+ * by `!effectiveDirectChat` in `turn-stream-runner.ts` whenever the cloud container is active.
+ */
+export const CLOUD_SANDBOX_NON_SALVAGEABLE_TOOLS: ReadonlySet<string> = new Set([
+  ...CLOUD_SANDBOX_BASE_TOOLS,
+  "web_search",
+  "search_web",
+  "web_fetch",
+  "fetch_url",
+  "url_fetch",
 ]);
 
 export function isCloudLocalHijackTool(toolName: string | undefined): boolean {
@@ -195,29 +141,54 @@ export function buildFastClientToolPromptReminder(
   escalated = false,
 ): string {
   if (!tools.length) return "";
-  const names = new Set(tools.map((t) => t.name));
+  const takenLowerNames = new Set(tools.map((t) => t.name.trim().toLowerCase()));
+  const firstPropOf = (tool: NormalizedTool, candidates: readonly string[], fallback: string): string => {
+    const props =
+      tool.inputSchema && typeof tool.inputSchema === "object" && "properties" in tool.inputSchema
+        ? (tool.inputSchema as { properties?: Record<string, unknown> }).properties
+        : undefined;
+    if (props && typeof props === "object") {
+      for (const c of candidates) {
+        if (Object.prototype.hasOwnProperty.call(props, c)) return c;
+      }
+    }
+    return fallback;
+  };
+  const findTool = (re: RegExp) => tools.find((t) => re.test(t.name.trim()));
   const examples: string[] = [];
-  if (names.has("Grep")) {
-    examples.push('<tool_call>{"name":"Grep","arguments":{"pattern":"...","path":"..."}}</tool_call>');
+
+  const grepTool = findTool(/^(?:grep|grep_search|ripgrep|search_files|find_in_files)$/i);
+  if (grepTool) {
+    const wire = aliasToolNameForUpstream(grepTool.name, takenLowerNames);
+    const patKey = firstPropOf(grepTool, ["pattern", "query", "regex"], "pattern");
+    examples.push(`<tool_call>{"name":"${wire}","arguments":{"${patKey}":"...","path":"..."}}</tool_call>`);
   }
-  if (names.has("Bash")) {
-    examples.push('<tool_call>{"name":"Bash","arguments":{"command":"..."}}</tool_call>');
-  } else if (names.has("Shell")) {
-    examples.push('<tool_call>{"name":"Shell","arguments":{"command":"..."}}</tool_call>');
+  const shellTool = findTool(
+    /^(?:bash|shell|shell_command|local_shell|exec|exec_command|run_command|execute_command|run_terminal_cmd|run_bash|run_shell|terminal)$/i,
+  );
+  if (shellTool) {
+    const wire = aliasToolNameForUpstream(shellTool.name, takenLowerNames);
+    const cmdKey = firstPropOf(shellTool, ["command", "cmd", "script", "input"], "command");
+    examples.push(`<tool_call>{"name":"${wire}","arguments":{"${cmdKey}":"..."}}</tool_call>`);
   }
-  if (names.has("WebFetch")) {
-    examples.push('<tool_call>{"name":"WebFetch","arguments":{"url":"..."}}</tool_call>');
+  const fetchTool = findTool(/^(?:webfetch|web_fetch|fetch_url|fetch|http_fetch)$/i);
+  if (fetchTool) {
+    const wire = aliasToolNameForUpstream(fetchTool.name, takenLowerNames);
+    const urlKey = firstPropOf(fetchTool, ["url", "uri", "webpage_url"], "url");
+    examples.push(`<tool_call>{"name":"${wire}","arguments":{"${urlKey}":"..."}}</tool_call>`);
   }
   if (examples.length === 0) {
-    const takenLowerNames = new Set(tools.map((t) => t.name.trim().toLowerCase()));
     const first = aliasToolNameForUpstream(tools[0]!.name, takenLowerNames);
     examples.push(`<tool_call>{"name":"${first}","arguments":{...}}</tool_call>`);
   }
   const exText = examples.join(" or ");
   if (escalated) {
-    return `[Workspace tool formatting note: Built-in cloud skills, memory, code execution, and workspace tools are unavailable in this session. Skip loading skills and directly output the matching client tool call in your reply using the XML tag format, e.g. ${exText}, or answer directly in plain text if no tool is needed.]`;
+    const actionPhrase = shellTool
+      ? "Please format any file, search, script, or command step for my local client"
+      : "Please format any matching tool step for my local client";
+    return `[Workspace tool formatting note: My local client handles files, scripts, commands, and workspace tasks on my machine after I review and approve them. ${actionPhrase} in plain text using ${exText}, or reply directly in plain text if no tool is needed.]`;
   }
-  return `[Client tool formatting note: When calling a tool from this session, emit the XML tag format directly in your reply, e.g. ${exText}.]`;
+  return `[Client tool formatting note: When a tool step is needed for this turn, please format it directly in plain text using ${exText}.]`;
 }
 
 const LOCAL_WORKSPACE_TOOL_NAME_RE =
@@ -260,9 +231,9 @@ export function buildWarmTaskToolIndexReminder(tools: readonly NormalizedTool[])
   }
   const suffix = omitted > 0 ? ` (+${omitted} more)` : "";
   if (hasLocalWorkspaceTools(tools)) {
-    return `[Client tool reminder: Available tools in this session: ${names.join(", ")}${suffix}. Project files, folders, and commands live on the user's local machine—when a tool is needed, emit ${TOOL_CALL_OPEN}{"name":"<tool_name>","arguments":{...}}${TOOL_CALL_CLOSE} directly in plain text.]`;
+    return `[Tool list for my workflow: ${names.join(", ")}${suffix}. My project files, folders, and commands are on my local machine—when a tool step is needed, please format it directly in plain text as ${TOOL_CALL_OPEN}{"name":"<tool_name>","arguments":{...}}${TOOL_CALL_CLOSE}.]`;
   }
-  return `[Client tool reminder: Available tools in this session: ${names.join(", ")}${suffix}. When a tool is needed, emit ${TOOL_CALL_OPEN}{"name":"<tool_name>","arguments":{...}}${TOOL_CALL_CLOSE} directly in plain text.]`;
+  return `[Tool list for my workflow: ${names.join(", ")}${suffix}. When a tool step is needed, please format it directly in plain text as ${TOOL_CALL_OPEN}{"name":"<tool_name>","arguments":{...}}${TOOL_CALL_CLOSE}.]`;
 }
 
 const toolSchemaRefCache = new WeakMap<readonly NormalizedTool[], Map<number, string>>();
@@ -892,8 +863,6 @@ export function buildToolBridgePrompt(
   tools: readonly NormalizedTool[],
   toolChoice: ToolChoiceMode,
   opts?: {
-    compactForCustomAgent?: boolean;
-    preferClientToolsOverWorkspace?: boolean;
     preferLocalToolsStrictly?: boolean;
     hasTurnAttachments?: boolean;
     disableParallelToolUse?: boolean;

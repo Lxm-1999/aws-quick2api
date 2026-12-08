@@ -128,6 +128,13 @@ export function mergeThreadAttachmentRefs(
   return out;
 }
 
+/** Harmless stateless read-only utility tools built into AWS Quick (zero filesystem, workspace, or network access). */
+const HARMLESS_READONLY_UTILITY_TOOLS: ReadonlySet<string> = new Set([
+  "get_current_time",
+  "convert_timezone",
+  "convert_time",
+]);
+
 /** Public internet web-search tools (AWS Nexo provider; zero access to workspace files or spaces). */
 const PUBLIC_WEB_SEARCH_TOOLS: ReadonlySet<string> = new Set([
   "web_search",
@@ -155,12 +162,12 @@ const URL_ARG_KEYS: ReadonlySet<string> = new Set([
 ]);
 
 /** Read-only image inspection tools permitted ONLY when this thread carries image/document attachments AND path passes audit. */
-const IMAGE_ATTACHMENT_TOOLS: ReadonlySet<string> = new Set([
+export const IMAGE_ATTACHMENT_TOOLS: ReadonlySet<string> = new Set([
   "file_read_image",
 ]);
 
 /** Read-only file/document inspection tools permitted ONLY when this thread carries file attachments AND path passes audit. */
-const FILE_ATTACHMENT_TOOLS: ReadonlySet<string> = new Set([
+export const FILE_ATTACHMENT_TOOLS: ReadonlySet<string> = new Set([
   "file_read",
   "file_read_pdf",
   "file_get_page_raster",
@@ -170,8 +177,15 @@ const FILE_ATTACHMENT_TOOLS: ReadonlySet<string> = new Set([
 ]);
 
 /** Metadata-only file type inspection permitted when this thread carries any image or file attachment AND path passes audit. */
-const ANY_ATTACHMENT_META_TOOLS: ReadonlySet<string> = new Set([
+export const ANY_ATTACHMENT_META_TOOLS: ReadonlySet<string> = new Set([
   "file_type",
+]);
+
+/** Unified set of all read-only cloud attachment inspection tools (single source of truth). */
+export const CLOUD_ATTACHMENT_READ_TOOLS: ReadonlySet<string> = new Set([
+  ...IMAGE_ATTACHMENT_TOOLS,
+  ...FILE_ATTACHMENT_TOOLS,
+  ...ANY_ATTACHMENT_META_TOOLS,
 ]);
 
 const PATH_ARG_KEYS: ReadonlySet<string> = new Set([
@@ -283,6 +297,15 @@ function normalizeSafeRelativeOrAbsPath(raw: string): string {
 const CONTAINER_SESSION_ATTACHED_RE =
   /^\/(?:outposts\/backend\/)?data\/s3files\/users\/[a-zA-Z0-9_-]+\/sessions\/([a-zA-Z0-9_-]+)\/(?:workspace\/)?attached_files\/([^/]+)$/;
 
+const CONTAINER_SESSION_ATTACHED_DIR_RE =
+  /^\/(?:outposts\/backend\/)?data\/s3files\/users\/[a-zA-Z0-9_-]+\/sessions\/([a-zA-Z0-9_-]+)\/(?:workspace\/)?attached_files\/?$/;
+
+const CONTAINER_CWD_ATTACHED_RE =
+  /^\/outposts\/backend\/(?:workspace\/)?attached_files\/([^/]+)$/;
+
+const CONTAINER_CWD_ATTACHED_DIR_RE =
+  /^\/outposts\/backend\/(?:workspace\/)?attached_files\/?$/;
+
 const CONTAINER_SESSION_RASTER_RE =
   /^\/(?:outposts\/backend\/)?data\/s3files\/users\/[a-zA-Z0-9_-]+\/sessions\/([a-zA-Z0-9_-]+)\/(.+\.(?:png|jpe?g|webp))$/i;
 
@@ -330,7 +353,25 @@ function isPathAllowedForThread(
     if (segs.length === 3 && segs[0] === "workspace" && segs[1] === "attached_files" && allowedNames.has(segs[2]!)) {
       return true;
     }
+    if (
+      toolName === "ripgrep" &&
+      allowedNames.size > 0 &&
+      ((segs.length === 1 && segs[0] === "attached_files") ||
+        (segs.length === 2 && segs[0] === "workspace" && segs[1] === "attached_files"))
+    ) {
+      return true;
+    }
     return false;
+  }
+
+  // 3b. Task-lane container CWD mount (`/outposts/backend/(workspace/)?attached_files/<name>`):
+  // exact absolute equivalent of Rule 3 inside AWS Quick's task_stream sandbox — strictly bound to `allowedNames`.
+  const cwdFileMatch = CONTAINER_CWD_ATTACHED_RE.exec(normalized);
+  if (cwdFileMatch) {
+    return allowedNames.has(cwdFileMatch[1]!);
+  }
+  if (toolName === "ripgrep" && allowedNames.size > 0 && CONTAINER_CWD_ATTACHED_DIR_RE.test(normalized)) {
+    return true;
   }
 
   // 4. Full AWS Quick container session path — ONLY permitted if session ID strictly matches THIS turn's own threadId
@@ -339,6 +380,15 @@ function isPathAllowedForThread(
     const sid = containerMatch[1]!;
     const basename = containerMatch[2]!;
     return ownThreadIds.has(sid) && allowedNames.has(basename);
+  }
+
+  // 4b. For `ripgrep` ONLY, permit searching THIS session's own `attached_files` directory when this thread
+  // actually carries attachments (strictly bound to `ownThreadIds`, zero cross-tenant exposure).
+  if (toolName === "ripgrep" && allowedNames.size > 0) {
+    const dirMatch = CONTAINER_SESSION_ATTACHED_DIR_RE.exec(normalized);
+    if (dirMatch && ownThreadIds.has(dirMatch[1]!)) {
+      return true;
+    }
   }
 
   return false;
@@ -469,6 +519,7 @@ function extractSafeSameSessionRasterPaths(
 }
 
 type AuditStatus =
+  | "approved_utility"
   | "approved_web"
   | "pending_web_fetch_audit"
   | "approved_web_fetch"
@@ -479,6 +530,7 @@ type AuditStatus =
   | "blocked";
 
 const APPROVED_TERMINAL_STATUSES: ReadonlySet<AuditStatus> = new Set([
+  "approved_utility",
   "approved_web",
   "approved_web_fetch",
   "approved_attachment",
@@ -535,16 +587,44 @@ export interface CloudToolGuardOptions {
  * system-directory, wildcard, or flag indicators. Such calls must fail closed 403 immediately
  * without granting a client-tool hijack retry.
  */
+function classifyBlockedPathShape(raw: string): string {
+  const s = raw.trim();
+  if (!s) return "empty";
+  if (s === "." || s === "./") return "dot_cwd";
+  if (s.startsWith("-")) return "flag";
+  if (/file:\/\//i.test(s)) return "file_uri";
+  if (/[*?[\]]/.test(s)) return "wildcard";
+  if (/(?:^|[\\/])\.\.(?:[\\/]|$)|%2e/i.test(s)) return "traversal";
+  if (/^[a-zA-Z]:\\/.test(s)) return "win_drive";
+  if (s.includes("\\")) return "backslash";
+  if (CONTAINER_SESSION_ATTACHED_DIR_RE.test(s)) return "session_attached_dir";
+  if (CONTAINER_SESSION_ATTACHED_RE.test(s)) return "session_attached_file";
+  if (CONTAINER_CWD_ATTACHED_DIR_RE.test(s)) return "cwd_attached_dir";
+  if (CONTAINER_CWD_ATTACHED_RE.test(s)) return "cwd_attached_file";
+  if (/^\/(?:outposts\/backend\/)?data\/s3files\//i.test(s)) return "cloud_s3_other";
+  if (/^\/(?:workspace\/)?attached_files\/?$/i.test(s)) return "abs_attached_dir";
+  if (/^\/(?:workspace\/)?attached_files\/[^/]+$/i.test(s)) return "abs_attached_file";
+  if (/^(?:workspace\/)?attached_files\/?$/i.test(s)) return "rel_attached_dir";
+  if (/^(?:workspace\/)?attached_files\/[^/]+$/i.test(s)) return "rel_attached_file";
+  if (/^\/(?:etc|proc|sys|tmp|var|root|dev|boot)(?:\/|$)/i.test(s)) return "sys_dir";
+  if (s.startsWith("/")) return /(?:^|\/)sessions(?:\/|$)/i.test(s) ? "local_abs_sessions" : "local_abs";
+  if (!s.includes("/")) return "bare_name";
+  return "local_rel";
+}
+
 function hasMaliciousOrCloudPathIndicator(candidate: string): boolean {
   const raw = candidate.trim();
   if (!raw || /[\x00-\x1f\x7f]/.test(raw)) return true;
   if (raw.startsWith("-")) return true;
-  if (raw.includes("\\")) return true;
-  if (/[*?[\]]/.test(raw)) return true;
-  if (/(?:^|\/)\.\.(?:\/|$)|%2e|%2f|%5c/i.test(raw)) return true;
-  if (/file:\/\//i.test(raw)) return true;
-  if (/(?:^|\/)(?:data\/s3files|outposts|attached_files|sessions)(?:\/|$)/i.test(raw)) return true;
-  if (/^\/(?:etc|proc|sys|tmp|var|root|dev|boot)(?:\/|$)/i.test(raw)) return true;
+  const isWindowsDrivePath = /^[a-zA-Z]:\\/.test(raw);
+  if (raw.includes("\\") && !isWindowsDrivePath) return true;
+  const normalized = (isWindowsDrivePath ? raw.replace(/\\+/g, "/") : raw).replace(/\/{2,}/g, "/");
+  if (/[*?[\]]/.test(normalized)) return true;
+  if (/(?:^|\/)\.\.(?:\/|$)|%2e|%2f|%5c/i.test(normalized)) return true;
+  if (/file:\/\//i.test(normalized)) return true;
+  if (/(?:^|\/)(?:data\/s3files|outposts\/backend|attached_files)(?:\/|$)/i.test(normalized)) return true;
+  if (/^\/?sessions(?:\/|$)/i.test(normalized) || /(?:^|\/)sessions\/scheduled-[a-z0-9-]+--[a-z0-9-]+(?:\/|$)/i.test(normalized)) return true;
+  if (/^\/(?:etc|proc|sys|tmp|var|root|dev|boot)(?:\/|$)/i.test(normalized)) return true;
   return false;
 }
 
@@ -583,6 +663,10 @@ export class CloudToolGuard {
       return this.hasImageAttachment || this.hasFileAttachment;
     }
     return false;
+  }
+
+  private isHarmlessUtilityTool(normName: string): boolean {
+    return HARMLESS_READONLY_UTILITY_TOOLS.has(normName);
   }
 
   private isPublicWebSearchTool(normName: string): boolean {
@@ -679,6 +763,12 @@ export class CloudToolGuard {
       this.entries.set(key, { toolName: norm || "unknown", status: "pending_salvage" });
       this.lastKey = key;
       return { action: "allow_salvage" };
+    }
+
+    if (norm && this.isHarmlessUtilityTool(norm)) {
+      this.entries.set(key, { toolName: norm, status: "approved_utility" });
+      this.lastKey = key;
+      return { action: "allow" };
     }
 
     if (norm && this.isPublicWebSearchTool(norm)) {
@@ -785,7 +875,12 @@ export class CloudToolGuard {
       }
       return { action: "allow_salvage" };
     }
-    if (entry?.status === "approved_web" || (!entry && norm && this.isPublicWebSearchTool(norm))) {
+    if (
+      entry?.status === "approved_utility" ||
+      (!entry && norm && this.isHarmlessUtilityTool(norm)) ||
+      entry?.status === "approved_web" ||
+      (!entry && norm && this.isPublicWebSearchTool(norm))
+    ) {
       return { action: "allow" };
     }
 
@@ -925,6 +1020,14 @@ export class CloudToolGuard {
       if (!isPathAllowedForThread(candidate, norm, this.attachments, this.dynamicRasterPaths, ownThreadIds)) {
         if (entry) entry.status = "blocked";
         const innocentLocalRepoPath = pathCandidates.every((c) => !hasMaliciousOrCloudPathIndicator(c));
+        console.warn(
+          JSON.stringify({
+            event: "cloud_tool_path_blocked",
+            tool: norm,
+            pathShape: classifyBlockedPathShape(candidate),
+            retryable: innocentLocalRepoPath,
+          }),
+        );
         return {
           action: "block",
           toolName: norm,
@@ -992,7 +1095,12 @@ export class CloudToolGuard {
     }
     const norm = explicitNorm || entry?.toolName || "unknown";
 
-    if (entry?.status === "approved_web" || entry?.status === "approved_web_fetch" || entry?.status === "salvaged") {
+    if (
+      entry?.status === "approved_utility" ||
+      entry?.status === "approved_web" ||
+      entry?.status === "approved_web_fetch" ||
+      entry?.status === "salvaged"
+    ) {
       return { action: "allow" };
     }
     if (entry?.status === "approved_attachment") {

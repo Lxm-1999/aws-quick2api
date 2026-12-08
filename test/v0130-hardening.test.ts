@@ -938,7 +938,6 @@ describe("v0.1.30 Red-Team P0/P1 comprehensive hardening regressions", () => {
       },
     }));
     const tbCapped = buildToolBridgePrompt(tools60, "auto", {
-      compactForCustomAgent: true,
       systemPromptBytes: Math.min(60_000, 22_000),
     });
     assert.ok(tbCapped.includes('"parameters"'), "capped 22KB reservation must preserve parameter schemas for 60 tools");
@@ -1796,7 +1795,7 @@ describe("v0.1.30 Red-Team P0/P1 comprehensive hardening regressions", () => {
       })),
     ];
     assert.equal(tools367.length, 367);
-    const bridge367 = buildToolBridgePrompt(tools367, "auto", { compactForCustomAgent: true });
+    const bridge367 = buildToolBridgePrompt(tools367, "auto");
     const bridge367Wire = jsonStringUtf8Bytes(bridge367);
     assert.ok(bridge367Wire <= 24_000, `367-tool bridge must stay <=24KB wire bytes, got ${bridge367Wire}B`);
     const schemaLine = bridge367.split("\n").find((l) => l.startsWith("[")) ?? "";
@@ -8686,7 +8685,7 @@ describe("v0.1.30 Red-Team P0/P1 comprehensive hardening regressions", () => {
         assert.ok(det.toolNames.every((n) => n.length <= 128), "each trace toolName must be capped at 128 chars");
         assert.ok((det.errorMessage || "").length <= 300, "trace errorMessage must be capped at 300 chars");
 
-        // P1-4: validateTurnBeforeLease enforces cumulative media hard cap (>50 images) even when incrementalImages=[]
+        // P1-4: validateTurnBeforeLease enforces cumulative media hard cap (>100 images, >50 files) even when incremental*=[]
         await assert.rejects(
           () =>
             validateTurnBeforeLease({
@@ -8695,11 +8694,55 @@ describe("v0.1.30 Red-Team P0/P1 comprehensive hardening regressions", () => {
               systemPrompt: "",
               fullTranscriptText: "hi",
               incrementalUserText: "hi",
-              images: Array.from({ length: 55 }, () => ({
+              images: Array.from({ length: 105 }, () => ({
                 mimeType: "image/png",
                 data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
               })),
               incrementalImages: [],
+              tools: [],
+              toolChoice: "auto",
+              trailingToolResults: [],
+              estimatedInputTokens: 10,
+              rawBody: {},
+            }),
+          (err: unknown) => err instanceof GatewayError && err.status === 400 && err.code === "invalid_request_error",
+        );
+        await validateTurnBeforeLease({
+          requestedModel: "quick-smart",
+          stream: false,
+          systemPrompt: "",
+          fullTranscriptText: "hi",
+          incrementalUserText: "hi",
+          images: [],
+          incrementalImages: [],
+          files: Array.from({ length: 30 }, (_, i) => ({
+            filename: `doc-${i}.txt`,
+            mimeType: "text/plain",
+            data: Buffer.from(`doc ${i}`).toString("base64"),
+          })),
+          incrementalFiles: [],
+          tools: [],
+          toolChoice: "auto",
+          trailingToolResults: [],
+          estimatedInputTokens: 10,
+          rawBody: {},
+        });
+        await assert.rejects(
+          () =>
+            validateTurnBeforeLease({
+              requestedModel: "quick-smart",
+              stream: false,
+              systemPrompt: "",
+              fullTranscriptText: "hi",
+              incrementalUserText: "hi",
+              images: [],
+              incrementalImages: [],
+              files: Array.from({ length: 55 }, (_, i) => ({
+                filename: `doc-${i}.txt`,
+                mimeType: "text/plain",
+                data: Buffer.from(`doc ${i}`).toString("base64"),
+              })),
+              incrementalFiles: [],
               tools: [],
               toolChoice: "auto",
               trailingToolResults: [],

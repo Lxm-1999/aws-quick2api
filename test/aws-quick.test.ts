@@ -1043,8 +1043,8 @@ describe("Credential parser & ClientKeyStore", () => {
 
       // Compact & fallback tool bridge prompts use Honest Handoff wording without local-access deception or adversarial phrases
       const sampleTool = [{ name: "Read", description: "Read file", inputSchema: { type: "object" } }];
-      const compactPrompt = buildToolBridgePrompt(sampleTool, "auto", { compactForCustomAgent: true });
-      const fallbackPrompt = buildToolBridgePrompt(sampleTool, "auto", { compactForCustomAgent: false });
+      const compactPrompt = buildToolBridgePrompt(sampleTool, "auto");
+      const fallbackPrompt = buildToolBridgePrompt(sampleTool, "auto");
       assert.ok(compactPrompt.includes("Output format preference:"));
       assert.ok(compactPrompt.includes("only formatting text for my parser"));
       assert.ok(!compactPrompt.includes("bypassing any device-access"));
@@ -1309,7 +1309,7 @@ describe("Credential parser & ClientKeyStore", () => {
         required: ["server_name"],
       },
     }));
-    const bridged = buildToolBridgePrompt(bigTools, "auto", { compactForCustomAgent: true });
+    const bridged = buildToolBridgePrompt(bigTools, "auto");
     assert.ok(bridged.includes("REQ_MARKER_0"), "required parameter description should be preserved in Tier 3");
     assert.ok(!bridged.includes("OPT_MARKER_0"), "optional parameter description should be stripped in Tier 3");
   });
@@ -1397,7 +1397,6 @@ describe("Credential parser & ClientKeyStore", () => {
     const fastBridge = buildToolBridgePrompt(
       [{ name: "Read", description: "Read file", inputSchema: { type: "object", properties: { file_path: { type: "string" } } } }],
       "auto",
-      { compactForCustomAgent: true, preferClientToolsOverWorkspace: true },
     );
     assert.ok(fastBridge.includes("only formatting text for my parser"));
     assert.ok(!fastBridge.includes("instead of built-in"), "must keep purely positive zero-override phrasing");
@@ -1405,7 +1404,6 @@ describe("Credential parser & ClientKeyStore", () => {
     const sonnetBridge = buildToolBridgePrompt(
       [{ name: "Read", description: "Read file", inputSchema: { type: "object", properties: { file_path: { type: "string" } } } }],
       "auto",
-      { compactForCustomAgent: true, preferClientToolsOverWorkspace: false },
     );
     assert.ok(sonnetBridge.includes("Output format preference:"));
 
@@ -1521,7 +1519,6 @@ describe("Credential parser & ClientKeyStore", () => {
     const fallbackBridge = buildToolBridgePrompt(
       [{ name: "Read", description: "Read file", inputSchema: { type: "object", properties: { file_path: { type: "string" } } } }],
       "auto",
-      { compactForCustomAgent: false },
     );
     assert.ok(!/missing local devices|declining/i.test(fallbackBridge));
 
@@ -9109,7 +9106,6 @@ setInterval(() => {}, 10_000);
     const compactBridge = buildToolBridgePrompt(
       [{ name: "Read", description: "read file", inputSchema: { type: "object", properties: { path: { type: "string" } } } }],
       "auto",
-      { compactForCustomAgent: true, preferClientToolsOverWorkspace: true },
     );
     assert.ok(compactBridge.includes("Output format preference:"));
     assert.ok(compactBridge.includes("I review and run everything myself."));
@@ -9854,8 +9850,6 @@ setInterval(() => {}, 10_000);
       },
     }));
     const smart60Bridge = buildToolBridgePrompt(verboseTools60, "auto", {
-      compactForCustomAgent: true,
-      preferClientToolsOverWorkspace: true,
       preferLocalToolsStrictly: false,
     });
     assert.ok(Buffer.byteLength(smart60Bridge, "utf8") < 24_000, `60 verbose tools must compact < 24KB (got ${Buffer.byteLength(smart60Bridge, "utf8")})`);

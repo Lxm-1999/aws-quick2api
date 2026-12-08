@@ -299,7 +299,7 @@ describe("v0.1.27 hardening, Issue #19 compaction, and PR #20 fast-mode hijack r
       },
     }));
 
-    const toolBridge = buildToolBridgePrompt(tools, "auto", { preferClientToolsOverWorkspace: true });
+    const toolBridge = buildToolBridgePrompt(tools, "auto");
     const sanitized = sanitizeClientSystemPromptForQuick(fullFatClaudeCodeSys, true);
     assert.ok(!sanitized.includes("You are Claude Code"));
     assert.ok(!sanitized.includes("Opus 5.5"));
@@ -2104,10 +2104,7 @@ describe("v0.1.27 hardening, Issue #19 compaction, and PR #20 fast-mode hijack r
       },
     }));
 
-    const tb115 = buildToolBridgePrompt(tools115, "auto", {
-      compactForCustomAgent: true,
-      preferClientToolsOverWorkspace: true,
-    });
+    const tb115 = buildToolBridgePrompt(tools115, "auto");
     const tb115Bytes = jsonStringUtf8Bytes(tb115);
     assert.ok(tb115Bytes <= 32_000, `Expected 115-tool bridge <= 32KB (well below 44KB ceiling), got ${tb115Bytes}B`);
     assert.ok(tb115.includes('"name":"Bash"') && tb115.includes('"name":"client_Write"') && tb115.includes('"name":"mcp__ccd_session_mgmt__action_114"'));
@@ -2137,7 +2134,7 @@ describe("v0.1.27 hardening, Issue #19 compaction, and PR #20 fast-mode hijack r
         required: ["param_0", "param_1"],
       },
     }));
-    const tb220 = buildToolBridgePrompt(tools220, "auto", { compactForCustomAgent: true });
+    const tb220 = buildToolBridgePrompt(tools220, "auto");
     assert.ok(
       jsonStringUtf8Bytes(tb220) <= MAX_INLINE_CUSTOM_PROMPT_BYTES - 2_048,
       `Expected 220-tool bridge < 42KB, got ${jsonStringUtf8Bytes(tb220)}B`,
@@ -2184,7 +2181,7 @@ describe("v0.1.27 hardening, Issue #19 compaction, and PR #20 fast-mode hijack r
 
     const templates: Array<[string, string]> = [
       ["DEFAULT_CODING_AGENT_INSTRUCTIONS", DEFAULT_CODING_AGENT_INSTRUCTIONS],
-      ["buildToolBridgePrompt(auto)", buildToolBridgePrompt(sampleTools, "auto", { compactForCustomAgent: true })],
+      ["buildToolBridgePrompt(auto)", buildToolBridgePrompt(sampleTools, "auto")],
       ["buildToolBridgePrompt(required)", buildToolBridgePrompt(sampleTools, "required", { disableParallelToolUse: true })],
       ["buildToolBridgePrompt(specific)", buildToolBridgePrompt(sampleTools, { type: "tool", name: "Bash" })],
       ["buildToolBridgePrompt(fast,noAtt)", buildToolBridgePrompt(sampleTools, "auto", { preferLocalToolsStrictly: true, hasTurnAttachments: false })],

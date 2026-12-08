@@ -90,8 +90,8 @@ export interface StandbyDialFailureRecord {
  * 0-byte media/files, and SSRF URLs across ALL cumulative + incremental media BEFORE leasing a slot.
  */
 export async function validateTurnBeforeLease(turn: ParsedProtocolTurn): Promise<void> {
-  const MAX_CUMULATIVE_IMAGES = 50;
-  const MAX_CUMULATIVE_FILES = 25;
+  const MAX_CUMULATIVE_IMAGES = 100;
+  const MAX_CUMULATIVE_FILES = 50;
   const allImages = Array.from(new Set([...(turn.images || []), ...(turn.incrementalImages || [])]));
   const allFiles = Array.from(new Set([...(turn.files || []), ...(turn.incrementalFiles || [])]));
   if (!turn.fullTranscriptText?.trim() && allImages.length === 0 && allFiles.length === 0) {
