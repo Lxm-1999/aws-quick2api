@@ -500,7 +500,7 @@ export function parseChatCompletionsRequest(
     if (role === "assistant") {
       const hasTools = Array.isArray(rawMsg.tool_calls) && rawMsg.tool_calls.length > 0;
       const parts: string[] = [];
-      const toolCallRefs: Array<{ id: string; name: string }> = [];
+      const toolCallRefs: Array<{ id: string; name: string; args?: unknown }> = [];
       if (text.trim()) parts.push(`[ASSISTANT]:\n${text}`);
       if (hasTools) {
         const callsDesc = (rawMsg.tool_calls as unknown[])
@@ -513,7 +513,7 @@ export function parseChatCompletionsRequest(
               typeof fn.arguments === "string" || (fn.arguments && typeof fn.arguments === "object")
                 ? fn.arguments
                 : {};
-            if (id || name) toolCallRefs.push({ id, name });
+            if (id || name) toolCallRefs.push({ id, name, args: rawArgs });
             return formatHistoryToolCall(name, rawArgs, id, takenToolLowerNames);
           })
           .filter(Boolean);
@@ -807,7 +807,7 @@ export function parseResponsesRequest(
           text: "",
           images: [],
           hasTools: true,
-          toolCalls: [{ id: callId, name }],
+          toolCalls: [{ id: callId, name, args: rawRespArgs }],
           formattedLine: toolCallLine
         });
         continue;
@@ -1461,7 +1461,7 @@ export const openAiResponsesAdapter: ProtocolAdapter = {
       }
     };
 
-    const closeOpen = function* (): Generator<string> {
+    const closeOpen = function* (msgStatus: "completed" | "incomplete" = "completed"): Generator<string> {
       if (!open) return;
       const cur = open;
       open = null;
@@ -1476,7 +1476,7 @@ export const openAiResponsesAdapter: ProtocolAdapter = {
         const part = { type: "output_text", text: cur.text, annotations: [] };
         yield sse("response.output_text.done", { item_id: cur.id, output_index: cur.index, content_index: 0, text: cur.text });
         yield sse("response.content_part.done", { item_id: cur.id, output_index: cur.index, content_index: 0, part });
-        const item = { id: cur.id, type: "message", status: "completed", role: "assistant", content: [part] };
+        const item = { id: cur.id, type: "message", status: msgStatus, role: "assistant", content: [part] };
         output[cur.index] = item;
         yield sse("response.output_item.done", { output_index: cur.index, item });
       }
@@ -1605,7 +1605,7 @@ export const openAiResponsesAdapter: ProtocolAdapter = {
       const gwErr = streamErr instanceof GatewayError
         ? streamErr
         : new GatewayError(streamErr instanceof Error ? streamErr.message : String(streamErr), 502, "upstream_error");
-      yield* closeOpen();
+      yield* closeOpen("incomplete");
       if (openTool) {
         // Never emit `function_call_arguments.done` or `output_item.done (status: "completed")`
         // for a truncated/failed tool call; mark it incomplete so clients never execute partial args.
@@ -1637,8 +1637,32 @@ export const openAiResponsesAdapter: ProtocolAdapter = {
     } finally {
       await iter.return?.().catch(() => undefined);
     }
-    yield* closeOpen();
-    yield* closeOpenTool();
+    yield* closeOpen(finalStopReason === "length" ? "incomplete" : "completed");
+    if (openTool) {
+      // Stream ended without tool_call_end: args are likely truncated. Never mark them completed.
+      const cur = openTool;
+      openTool = null;
+      output[cur.outputIndex] = {
+        id: cur.id,
+        type: "function_call",
+        call_id: cur.callId,
+        name: cur.wireName,
+        ...cur.nsField,
+        status: "incomplete",
+        arguments: cur.args,
+      };
+      yield sse("response.failed", {
+        response: baseResponse("failed", output, {
+          error: {
+            code: "upstream_truncated_tool_call",
+            message: "Upstream stream ended before the tool call arguments completed.",
+          },
+          incomplete_details: null,
+          output_text: fullText,
+        }),
+      });
+      return;
+    }
 
     // A reply with no text and no tool call still carries one (empty) assistant message, as the official API does.
     if (!sawMessage && !sawToolCalls) {

@@ -410,7 +410,7 @@ export function renderDashboardI18nScript(serializedDashPath: string): string {
       "（网关自动映射）": " (auto-mapped by gateway)",
       "Opus 5.5 任务通道 (": "Opus 5.5 Task Lane (",
       "默认关闭。开启后可使用": "Off by default. Enables",
-      "（默认关闭思考，支持按需调高档位）；关闭后立即隐藏并拦截调用。": " (thinking off by default, raise effort on demand); hides & blocks requests when off.",
+      "（思考默认开启且不可关闭，支持按需调节档位）；关闭后立即隐藏并拦截调用。": " (thinking is on by default and cannot be disabled; adjust effort on demand); hides & blocks requests when off.",
       "Opus 5.5 热持续会话（闲置自动硬清）": "Opus 5.5 Warm Sessions (Auto-Purge Idle)",
       "续聊更快更省额度，闲置 30 分钟自动彻底清理云端记录（将同步清空该账号云端回收站）；关闭则每轮用完立即清理。": "Faster & cheaper follow-ups; hard-purges after 30 min idle (also empties that account's AWS Quick cloud trash). When off, clears every turn.",
       "Opus 5.5 任务通道": "Opus 5.5 Task Lane",

@@ -1493,6 +1493,108 @@ describe("v0.1.30 Red-Team P0/P1 comprehensive hardening regressions", () => {
     }
   });
 
+  it("continues a thinking-only upstream turn inside the gateway (retry on same account) so the client gets the full answer with no error", async () => {
+    const { QuickExecutionEngine } = await import("../src/core/engine.js");
+    const { UpstreamKeyPool } = await import("../src/core/key-pool.js");
+    const { loadConfigFromEnv } = await import("../src/core/config.js");
+    const { UsageTracker } = await import("../src/services/usage-tracker.js");
+    const { serializeOAuthCredential } = await import("../src/aws-quick/oauth-client.js");
+    const { encodeEventStream } = await import("../src/aws-quick/event-stream-cbor.js");
+    const { parseAnthropicMessagesRequest } = await import("../src/protocols/anthropic.js");
+    const { WebSocketServer, default: WsClient } = await import("ws");
+
+    let wsTurnCount = 0;
+    const wss = new WebSocketServer({ host: "127.0.0.1", port: 0 });
+    await new Promise<void>((resolve) => wss.once("listening", () => resolve()));
+    const addr = wss.address();
+    const wsPort = typeof addr === "object" && addr ? addr.port : 0;
+
+    const sendCloud = (ws: import("ws").WebSocket, inner: Record<string, unknown>) => {
+      const esPayload = new TextEncoder().encode(
+        JSON.stringify({ payload: Buffer.from(JSON.stringify(inner), "utf8").toString("base64") }),
+      );
+      ws.send(encodeEventStream({ ":event-type": "rawOutputEvent", ":message-type": "event" }, esPayload));
+    };
+
+    wss.on("connection", (ws) => {
+      ws.on("message", (raw) => {
+        const outer = JSON.parse(raw.toString("utf8")) as { payload?: { payload?: string } };
+        const inner = JSON.parse(Buffer.from(outer.payload?.payload || "", "base64").toString("utf8")) as {
+          type: string;
+          payload?: Record<string, unknown>;
+        };
+        if (inner.type === "session_connect") {
+          sendCloud(ws, { type: "session_established", workingSessionId: "ws-think-only" });
+          sendCloud(ws, { type: "connected", payload: { user: { email: "think-only@example.com" } }, _transport: { version: 1, sequence: "1" } });
+          return;
+        }
+        if (inner.type !== "user_message") return;
+        wsTurnCount += 1;
+        const tid = String(inner.payload?.thread_id || "t-think-only");
+        if (wsTurnCount >= 2) {
+          sendCloud(ws, { type: "text_delta", thread_id: tid, payload: { delta: "ANSWER-AFTER-THINKING" }, _transport: { sequence: "2" } });
+          sendCloud(ws, {
+            type: "turn_usage",
+            thread_id: tid,
+            payload: { input_tokens: 10, output_tokens: 5, total_tokens: 15 },
+            _transport: { sequence: "3" },
+          });
+          sendCloud(ws, { type: "message_complete", thread_id: tid, payload: { text: "ANSWER-AFTER-THINKING" }, _transport: { sequence: "4" } });
+          return;
+        }
+        sendCloud(ws, { type: "thinking_start", thread_id: tid, payload: {}, _transport: { sequence: "2" } });
+        sendCloud(ws, { type: "thinking_delta", thread_id: tid, payload: { delta: "planning the next step..." }, _transport: { sequence: "3" } });
+        sendCloud(ws, { type: "thinking_complete", thread_id: tid, payload: {}, _transport: { sequence: "4" } });
+        sendCloud(ws, {
+          type: "turn_usage",
+          thread_id: tid,
+          payload: { input_tokens: 10, output_tokens: 20, total_tokens: 30 },
+          _transport: { sequence: "5" },
+        });
+        sendCloud(ws, { type: "message_complete", thread_id: tid, payload: { text: "" }, _transport: { sequence: "6" } });
+      });
+    });
+
+    const oauthKey = serializeOAuthCredential({
+      region: "us-east-1",
+      issuerUrl: "https://view.awsapps.com/start",
+      wsHost: "qbs-cell-thinkonly.dp.appintegrations.us-east-1.prod.plato.ai.aws.dev",
+      clientId: "cid_think_only",
+      clientSecret: "test-secret-think-only",
+      refreshToken: "aor_think_only_v1",
+      accessToken: "aoa_think_only_valid",
+      expiresAt: Date.now() + 3_600_000,
+    });
+    const cfg = loadConfigFromEnv({ QUICK_TOKENS: oauthKey, AUTO_ENSURE_CODING_AGENT: "false" });
+    const pool = new UpstreamKeyPool(cfg);
+    const engine = new QuickExecutionEngine({
+      config: cfg,
+      usageTracker: new UsageTracker(),
+      webSocketFactory: () => new WsClient(`ws://127.0.0.1:${wsPort}`),
+    });
+
+    try {
+      const turn = parseAnthropicMessagesRequest({
+        model: "quick-balanced",
+        max_tokens: 128,
+        messages: [{ role: "user", content: "hello" }],
+      });
+      let outText = "";
+      let sawDone = false;
+      for await (const ev of engine.executeTurnWithPool(turn, pool)) {
+        if (ev.type === "text") outText += ev.text;
+        if (ev.type === "done") sawDone = true;
+      }
+      assert.equal(outText, "ANSWER-AFTER-THINKING", "gateway must auto-continue after a thinking-only turn");
+      assert.ok(sawDone, "stream must finish normally");
+      assert.equal(wsTurnCount, 2, "exactly one internal continuation on the same account");
+      assert.equal(pool.enabledKeyCount(), 1, "thinking-only turn must NOT disable or trip the account");
+    } finally {
+      await engine.disposeAll();
+      await new Promise<void>((resolve) => wss.close(() => resolve()));
+    }
+  });
+
   it("retry slimming: 1-account transient retry skips self-cooldown (<1.5s), 2-account pool fails fast without 3rd retry, 403 skips OIDC refresh, and HTTP retry callers pass maxRetries:0", async () => {
     const { QuickExecutionEngine } = await import("../src/core/engine.js");
     const { UpstreamKeyPool } = await import("../src/core/key-pool.js");
@@ -2690,6 +2792,9 @@ describe("v0.1.30 Red-Team P0/P1 comprehensive hardening regressions", () => {
                             visible: true,
                             enabled: true,
                             prompt_override: TASK_LANE_ANCHOR_PROMPT,
+                            use_memory: false,
+                            tool_policy: { rules: [], default: "deny" },
+                            skill_mode: "none",
                           },
                         ],
                         has_more: false,
@@ -5974,7 +6079,7 @@ describe("v0.1.30 Red-Team P0/P1 comprehensive hardening regressions", () => {
     assert.ok(html.includes('$("syncAgentModeSelect").value = "upgrade"'), "Sync Agent modal must default to upgrade");
     assert.ok(html.includes("stopOAuthPoll();"), "closeAddModal must call stopOAuthPoll()");
     assert.ok(html.includes("abortController: new AbortController()") && html.includes("activeCredBatch.abortController?.abort()"), "Batch cancel must abort in-flight HTTP request");
-    assert.ok(html.includes("默认关闭思考，支持按需调高档位") && html.includes("thinking off by default, raise effort on demand"), "quick-opus55 copy must match actual default effort=off in both ZH and EN");
+    assert.ok(html.includes("思考默认开启且不可关闭，支持按需调节档位") && html.includes("thinking is on by default and cannot be disabled; adjust effort on demand"), "quick-opus55 copy must match actual always-on thinking (default high, floor low) in both ZH and EN");
     assert.ok(html.includes("原生工具参数零延迟抢救") && !html.includes('row.recoveryEvents.join(", ")'), "Recovery pill tooltip must use readable bilingual labels");
   });
 });

@@ -476,13 +476,21 @@ export async function* runTurnStream(
     if (/thread.?expired|session.?expired|conversation.?expired|session_stale|stream_interrupted/i.test(combined)) {
       return null;
     }
+    // AWS's "soft" built-in check ("That content did not pass our automated check. Try asking again ...") is
+    // probabilistic: the identical request usually passes on replay. Only explicit guardrail events/codes are hard.
+    const isSoftAutomatedCheck =
+      !isGuardrailEvent &&
+      !/guardrail/i.test(`${rawCode} ${rawReason}`) &&
+      /did not pass our automated check|try asking again/i.test(`${rawReason} ${rawText}`);
     const isHardGuardrail =
-      isGuardrailEvent ||
-      /^(?:guardrail(?:_blocked|_intervention)?|built_in)$/i.test(rawCode) ||
-      /^(?:guardrail(?:_blocked|_intervention)?|built_in)$/i.test(rawReason) ||
-      /(?:\b(?:guardrail_blocked|guardrail_intervention|blocked\s+by\s+guardrail|built_in)\b)/i.test(rawText);
+      !isSoftAutomatedCheck &&
+      (isGuardrailEvent ||
+        /^(?:guardrail(?:_blocked|_intervention)?|built_in)$/i.test(rawCode) ||
+        /^(?:guardrail(?:_blocked|_intervention)?|built_in)$/i.test(rawReason) ||
+        /(?:\b(?:guardrail_blocked|guardrail_intervention|blocked\s+by\s+guardrail|built_in)\b)/i.test(rawText));
     const isFilterErr =
       isHardGuardrail ||
+      isSoftAutomatedCheck ||
       /^content_filter(?:ed)?$/i.test(rawCode) ||
       /\bcontent_filter(?:ed)?\b/i.test(rawText);
     if (isFilterErr) {
@@ -946,14 +954,50 @@ export async function* runTurnStream(
         push({ type: "tool_call_delta", index: te.index, id: te.id, argumentsDelta: te.argumentsDelta });
       } else if (te.kind === "tool_call_end") {
         if (!allowedStreamToolIndices.has(te.index)) continue;
+        // Streamed deltas are already on the wire verbatim; repaired argsObject cannot fix them.
+        // Reject non-strict JSON so stream clients never receive unparseable tool arguments.
+        let strictOk = false;
+        try {
+          const parsed = JSON.parse(te.call.argumentsJson || "{}");
+          strictOk = Boolean(parsed) && typeof parsed === "object" && !Array.isArray(parsed);
+        } catch {
+          strictOk = false;
+        }
+        if (!strictOk) {
+          ended = true;
+          push({
+            type: "__error",
+            error: new GatewayError(
+              "AWS Quick produced malformed tool-call arguments mid-stream; aborted to protect client files.",
+              502,
+              "upstream_truncated_tool_call",
+            ),
+          });
+          safeCloseWs();
+          return;
+        }
         completedStreamToolCalls.push(te.call);
         push({ type: "tool_call_end", index: te.index, call: te.call });
       }
     }
   };
 
-  const finalizeTurn = (realThreadId: string, allowParkWs = true, abnormalEnd = false) => {
+  const finalizeTurn = (realThreadId: string, allowParkWs = true, abnormalEnd = false, via?: string) => {
     if (ended) return;
+    const normalVia = !via || via === "upstream_message_complete" || via === "upstream_stream_ended";
+    const earlyEnd = abnormalEnd || !normalVia;
+    if (!normalVia) {
+      console.warn(
+        JSON.stringify({
+          event: "turn_finalized_early",
+          via,
+          slotId,
+          hasUsage: proto.hasUsage(),
+          hasEmittedText,
+          hasEmittedToolCall,
+        }),
+      );
+    }
     clearAllStreamTimers();
     if (usageLimitPrefixBuf) {
       if (!sawRealThinking && !hasEmittedToolCall && isPseudo200UsageLimitText(usageLimitPrefixBuf)) {
@@ -993,11 +1037,11 @@ export async function* runTurnStream(
     }
     const hadHijackGuardBeforeFlush = hijackGuardActive;
     let stopReason: "stop" | "tool_calls" = "stop";
-    let emittedToolCalls: Array<{ id: string; name: string }> = [];
+    let emittedToolCalls: Array<{ id: string; name: string; args?: unknown }> = [];
     const flushedToolFilter = toolFilter ? toolFilter.flushIncremental() : null;
     if (
       flushedToolFilter &&
-      ((abnormalEnd && flushedToolFilter.truncated) || flushedToolFilter.truncatedMidString)
+      ((earlyEnd && flushedToolFilter.truncated) || flushedToolFilter.truncatedMidString)
     ) {
       ended = true;
       push({
@@ -1080,14 +1124,19 @@ export async function* runTurnStream(
       );
       return;
     }
-    if (!hasVisibleOutput && !sawRealThinking && (!finalMetrics || finalMetrics.outputTokens <= 0)) {
+    // A turn that produced real thinking but no text and no tool call is a truncated reply (observed:
+    // upstream stops right after thinking). Surface it as `empty_response` instead of a silent `stop`,
+    // so the client sees the failure and can retry. Same handling as a fully empty turn (no failover).
+    const thinkingOnlyTurn = !hasVisibleOutput && !hasEmittedToolCall && sawRealThinking;
+    if (!hasVisibleOutput && (thinkingOnlyTurn || (!sawRealThinking && (!finalMetrics || finalMetrics.outputTokens <= 0)))) {
       console.warn(
         JSON.stringify({
-          event: "empty_upstream_turn",
+          event: thinkingOnlyTurn ? "thinking_only_turn" : "empty_upstream_turn",
           slotId,
           hasUsage: proto.hasUsage(),
           outputTokens: finalMetrics?.outputTokens ?? 0,
           sawRealThinking,
+          via: via ?? "upstream",
         }),
       );
       let reclaimedPrimaryOnEmpty = false;
@@ -1098,11 +1147,17 @@ export async function* runTurnStream(
       ended = true;
       push({
         type: "__error",
-        error: new GatewayError(
-          "AWS Quick returned an empty response with no text, tool calls, or usage.",
-          502,
-          "empty_response",
-        ),
+        error: thinkingOnlyTurn
+          ? new GatewayError(
+              "AWS Quick stopped after thinking without producing text or tool calls.",
+              502,
+              "thinking_only_retry",
+            )
+          : new GatewayError(
+              "AWS Quick returned an empty response with no text, tool calls, or usage.",
+              502,
+              "empty_response",
+            ),
       });
       if (!reclaimedPrimaryOnEmpty) {
         safeCloseWs();
@@ -1122,7 +1177,7 @@ export async function* runTurnStream(
     if (completedStreamToolCalls.length > 0) {
       emittedToolCalls = completedStreamToolCalls.map((tc) => {
         const matchedTool = turn.tools.find((t) => t.name === tc.name || t.wireName === tc.name);
-        return { id: tc.id, name: matchedTool?.name || tc.name };
+        return { id: tc.id, name: matchedTool?.name || tc.name, args: tc.argsObject ?? tc.argumentsJson };
       });
       stopReason = "tool_calls";
     }
@@ -1178,6 +1233,7 @@ export async function* runTurnStream(
     // from the upstream thread (which still remembers attempting the dropped parallel tool call).
     if (
       turn.currentInputPrefixHash &&
+      !earlyEnd &&
       !trimmedParallelToolCalls &&
       !salvagedNativeToolCall &&
       !hasUnparsedNonStreamBareFence &&
@@ -1540,6 +1596,25 @@ export async function* runTurnStream(
     }, 0);
   };
 
+  // After `turn_usage`, high/max reasoning can go silent server-side for a long time before the real answer
+  // (e.g. a one-line preamble, then minutes of reasoning/code). A fixed 20s window finalized those turns early.
+  const postUsageQuietOverride = Number(process.env.POST_USAGE_QUIET_MS_OVERRIDE || 0);
+  // Task lane (`task_stream`) measured: after a cloud tool result upstream stayed silent ~73s before the next
+  // thinking block, and 120s was still too short. The real end signal there is `message_complete`; idle timeout
+  // (RUN_IDLE_TIMEOUT_MS) remains the backstop, so the post-usage window only needs to be a long safety net.
+  const effortQuietMs =
+    effectiveWireThinkingEffort === "max"
+      ? 120_000
+      : effectiveWireThinkingEffort === "high"
+        ? 60_000
+        : 20_000;
+  const postUsageQuietMs =
+    postUsageQuietOverride > 0
+      ? postUsageQuietOverride
+      : params.allowTaskStreamScope && effortQuietMs >= 60_000
+        ? 300_000
+        : effortQuietMs;
+
   const onWsMessage = (data: Buffer) => {
     if (ended) return;
     missedPongs = 0;
@@ -1591,6 +1666,17 @@ export async function* runTurnStream(
       const evType = evTypeRaw.toLowerCase();
       const payload = (ev.payload && typeof ev.payload === "object" ? ev.payload : {}) as Record<string, unknown>;
       const evScope = typeof ev.scope === "string" ? ev.scope.trim() : "";
+      if (process.env.QUICK_EVENT_TRACE === "1") {
+        console.warn(
+          JSON.stringify({
+            event: "ev_trace",
+            t: Date.now(),
+            type: evType,
+            scope: evScope,
+            deltaLen: typeof payload.delta === "string" ? payload.delta.length : undefined,
+          }),
+        );
+      }
       if (evScope === "task_stream" && !params.allowTaskStreamScope) {
         if (ev._transport) proto.observeTransport({ _transport: ev._transport });
         continue;
@@ -1845,13 +1931,32 @@ export async function* runTurnStream(
         if (proto.hasUsage() && !proto.hasActiveCloudTools()) {
           clearPostUsageTimer();
           const usageThreadId = String(ev.thread_id || threadId);
-          postUsageTimer = setTimeout(() => finalizeTurn(usageThreadId, false), 20_000);
+          postUsageTimer = setTimeout(() => finalizeTurn(usageThreadId, false, false, "post_usage_timeout_20s"), postUsageQuietMs);
           postUsageTimer.unref?.();
         }
       };
 
       if (typeof payload.kernel_thread_id === "string" && payload.kernel_thread_id.trim()) {
         activeKernelThreadId = payload.kernel_thread_id.trim();
+      }
+
+      // Task lane (`task_stream`) reasons server-side first and only then bursts the thinking block, so the
+      // client sees nothing for 30s+. `task_started` proves upstream accepted the turn (pseudo-200 quota/filter
+      // text only ever arrives as `text_delta`), so the real mode/effort/routed header can go out immediately.
+      // Guarded (hijack/soft-refusal) turns keep the deferred path so transparent retries stay clean.
+      if (
+        evType === "task_started" &&
+        params.allowTaskStreamScope &&
+        !hijackGuardActive &&
+        !softRefusalGuardActive &&
+        canEmitRoutedThinking()
+      ) {
+        emittedRoutedModel = true;
+        emittedRoutedModelName = observedModelHint || undefined;
+        emittedRoutedExact = false;
+        emittedRoutedThinkingToClient = true;
+        push({ type: "thinking", text: formatRoutedHeaderLine(observedModelHint, false) });
+        continue;
       }
 
       if (evType === "message_start" || evType === "text_complete") {
@@ -1989,7 +2094,7 @@ export async function* runTurnStream(
               }
               // Pass `allowParkWs = false`: `sendStopGenerationAndGracefulCleanup` exclusively owns
               // draining `turn_aborted` and reclaiming the Primary Shared WS (or closing a dedicated WS).
-              finalizeTurn(String(ev.thread_id || threadId), false);
+              finalizeTurn(String(ev.thread_id || threadId), false, false, "tool_salvage_stop_generation");
               return;
             }
           }
@@ -2195,7 +2300,7 @@ export async function* runTurnStream(
         if (!proto.hasActiveCloudTools() && (hasEmittedText || usageLimitPrefixBuf.length > 0 || contentFilterPrefixBuf.length > 0 || hijackGuardBuf.length > 0 || softRefusalGuardBuf.length > 0 || outputTokens > 0)) {
           clearPostUsageTimer();
           const usageThreadId = String(ev.thread_id || threadId);
-          postUsageTimer = setTimeout(() => finalizeTurn(usageThreadId, false), 20_000);
+          postUsageTimer = setTimeout(() => finalizeTurn(usageThreadId, false, false, "post_usage_timeout_20s"), postUsageQuietMs);
           postUsageTimer.unref?.();
         }
       } else if (evType === "message_complete" || evType === "stream_ended") {
@@ -2205,18 +2310,18 @@ export async function* runTurnStream(
             touchIdleTimer();
             clearPostUsageTimer();
             const contThreadId = String(ev.thread_id || threadId);
-            postUsageTimer = setTimeout(() => finalizeTurn(contThreadId, false), 20_000);
+            postUsageTimer = setTimeout(() => finalizeTurn(contThreadId, false, false, "continuation_timeout_20s"), 20_000);
             postUsageTimer.unref?.();
             continue;
           }
-          finalizeTurn(String(ev.thread_id || threadId), false);
+          finalizeTurn(String(ev.thread_id || threadId), false, false, "max_empty_continuations_exceeded");
           return;
         }
-        finalizeTurn(String(ev.thread_id || threadId), evType === "message_complete");
+        finalizeTurn(String(ev.thread_id || threadId), evType === "message_complete", false, `upstream_${evType}`);
         return;
       } else if (evType === "turn_aborted" || evType === "session_end") {
         if (hasEmittedText || hasEmittedToolCall || usageLimitPrefixBuf.length > 0 || contentFilterPrefixBuf.length > 0 || hijackGuardBuf.length > 0 || softRefusalGuardBuf.length > 0) {
-          finalizeTurn(String(ev.thread_id || threadId), false, true);
+          finalizeTurn(String(ev.thread_id || threadId), false, true, `upstream_${evType}`);
         } else {
           clearAllStreamTimers();
           ended = true;
@@ -2288,7 +2393,7 @@ export async function* runTurnStream(
       // If upstream already delivered usage & text/tool call (with no pending cloud tools) and dropped the
       // socket right before `turn_complete`, finalize cleanly instead of failing the turn with 502.
       if (proto.hasUsage() && !proto.hasActiveCloudTools() && (hasEmittedText || hasEmittedToolCall || usageLimitPrefixBuf.length > 0 || contentFilterPrefixBuf.length > 0 || hijackGuardBuf.length > 0 || softRefusalGuardBuf.length > 0)) {
-        finalizeTurn(activeKernelThreadId || threadId, false, true);
+        finalizeTurn(activeKernelThreadId || threadId, false, true, `ws_closed_${code}`);
         return;
       }
       ended = true;

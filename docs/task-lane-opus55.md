@@ -7,6 +7,7 @@
 AWS Quick 服务端按会话线程作用域（`user-conversation` vs `task_stream`）解析默认路由模型。本实验通道以可插拔的 [`ExecutionLaneStrategy`](../src/core/execution-lanes.ts) 形式接入，在**不改动常规 `cloud` 通道任何默认行为**的前提下，将 `quick-opus55` 请求通过既有 OAuth WebSocket 与 `qbs-event` 传输层路由至 `task_stream` 作用域：
 
 - 实测当前上游在该作用域下通常分配 `us.anthropic.claude-opus-5-5`（默认自带轻度服务端推理，支持按需传 `effort=low/medium/high/max` 调整思考预算）。
+- **思考不可关闭**：`quick-opus55` 即使显式关闭思考（`thinking: {type: "disabled"}`、`enable_thinking=false`、`effort=off` 等），也会被抬到下限档位 `OPUS55_MIN_EFFORT`（默认 `low`）；设为 `off` 可恢复旧行为。`effort=max` 会额外附加深度推理指令（逐步复核、交叉验证）。
 - **底层模型归属**：实际服务模型与可用性完全由 AWS Quick 服务端根据账号权限及实时路由策略决定，网关不作固定承诺；客户端可通过 `x-quick-routed-model` 响应头与控制台请求日志实时核对。
 - **插件化隔离**：全部状态机、锚点管理与生命周期清理封装在 `src/core/task-lane.ts` 与 `src/aws-quick/scheduled-anchor.ts` 内，100% 复用既有 `PromptPipeline`、`tool-bridge`、OAuth 刷新、附件上传、用量记账与权限白名单体系。
 

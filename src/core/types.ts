@@ -135,6 +135,8 @@ export interface ParsedProtocolTurn {
   signal?: AbortSignal;
   /** Client identity (sub-key id or "master"); isolates warm/parked sessions between clients. */
   scope?: string;
+  /** Runtime (hot-reloadable) task-lane toggle captured by the server so protocol helpers resolve models consistently. */
+  taskLaneEnabled?: boolean;
 }
 
 export interface TurnTokenMetrics {

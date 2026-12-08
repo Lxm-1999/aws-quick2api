@@ -105,6 +105,7 @@ import {
 } from "./warm-session-pool.js";
 import { ExecutionLaneRegistry } from "./execution-lanes.js";
 import { TaskLaneStrategy } from "./task-lane.js";
+import { resolveStreamSmoothOptions, smoothStream } from "./stream-smoother.js";
 
 const TASK_HASH_DISABLED_STAGES: ReadonlySet<string> = new Set(["single_frame_budget_compact"]);
 
@@ -143,6 +144,10 @@ export {
   type QuickChatAgentInfo,
   type QuickImageAttachment,
 };
+
+/** True for explicit guardrail / BUILT_IN text, except AWS's retryable soft check ("did not pass our automated check ... Try asking again"). */
+const isHardGuardrailText = (text: string): boolean =>
+  /\b(?:guardrail|built_in)\b/i.test(text) && !/did not pass our automated check|try asking again/i.test(text);
 
 const STANDBY_MAINTAIN_INTERVAL_MS = 60_000;
 const STANDBY_DIAL_FAILURE_BACKOFF_MS = [30_000, 120_000, 300_000, 900_000] as const;
@@ -280,7 +285,11 @@ export class QuickExecutionEngine {
 
   async disposeAll(): Promise<void> {
     this.disposed = true;
-    await this.laneRegistry.disposeAll();
+    try {
+      await this.laneRegistry.disposeAll();
+    } catch (err) {
+      console.error(JSON.stringify({ event: "engine_dispose_lanes_failed", message: err instanceof Error ? err.message : String(err) }));
+    }
     if (this.standbyMaintainTimer) {
       clearInterval(this.standbyMaintainTimer);
       this.standbyMaintainTimer = undefined;
@@ -291,7 +300,11 @@ export class QuickExecutionEngine {
     this.standbyWarmupTimers.clear();
     this.standbyDialFailures.clear();
     this.standbyKeyPool = undefined;
-    this.warmPool.disposeAll();
+    try {
+      this.warmPool.disposeAll();
+    } catch (err) {
+      console.error(JSON.stringify({ event: "engine_dispose_warm_pool_failed", message: err instanceof Error ? err.message : String(err) }));
+    }
     stopSharedOutpost();
   }
 
@@ -1089,6 +1102,7 @@ export class QuickExecutionEngine {
     };
 
     let retriedSoftRefusal = false;
+    let thinkingOnlyRetryCount = 0;
     let retriedCloudHijack = false;
     const recoveryEvents: TurnRecoveryEventTag[] = [];
     let lastExecMetaSnapshot: Parameters<NonNullable<typeof onExecMeta>>[0] | undefined;
@@ -1313,7 +1327,7 @@ export class QuickExecutionEngine {
             (gwErr.code === "content_filter" || gwErr.code === "content_filtered") &&
             !(gwErr as GatewayError & { isHardGuardrail?: boolean }).isHardGuardrail &&
             !isDlpPolicyRejection &&
-            !/\b(?:guardrail|built_in)\b/i.test(gwErr.message);
+            !isHardGuardrailText(gwErr.message);
           if (
             stochasticFilterRecoveryEnabled &&
             isStochasticContentFilterErr &&
@@ -1373,7 +1387,7 @@ export class QuickExecutionEngine {
             stochasticThinkingOn &&
             (gwErr.code === "content_filter" || gwErr.code === "content_filtered") &&
             !(gwErr as GatewayError & { isHardGuardrail?: boolean }).isHardGuardrail &&
-            !/\b(?:guardrail|built_in)\b/i.test(gwErr.message) &&
+            !isHardGuardrailText(gwErr.message) &&
             !/\bdlp\s+policy\b/i.test(gwErr.message) &&
             lastExecMode !== "warm_incremental" &&
             (!hasEmittedClientText || !turn.stream) &&
@@ -1573,6 +1587,74 @@ export class QuickExecutionEngine {
             }
           }
 
+          // Upstream sometimes stops right after thinking (no text, no tool call). Instead of surfacing an error or a
+          // silent stop, continue the turn inside the gateway: retry up to twice on the same account on a fresh thread.
+          // The caller's thinking effort is preserved verbatim (never downgraded); each continuation only appends a
+          // one-line "keep going" nudge after the original prompt. Only before any client answer text was streamed.
+          if (
+            gwErr.code === "thinking_only_retry" &&
+            thinkingOnlyRetryCount < 2 &&
+            (!hasEmittedClientText || !turn.stream) &&
+            !turn.signal?.aborted
+          ) {
+            thinkingOnlyRetryCount += 1;
+            recordRecoveryEvent("thinking_only_retry");
+            const basePrompt =
+              turn.incrementalUserText !== undefined
+                ? String(turn.incrementalUserText)
+                : String(turn.fullTranscriptText ?? "");
+            const continuationHint =
+              thinkingOnlyRetryCount === 1
+                ? "\n\n(Continue and finish the task with your answer now.)"
+                : "\n\n(You stopped before answering. Give the answer now, without further planning.)";
+            console.warn(
+              JSON.stringify({
+                event: "thinking_only_retry",
+                slotId: lease.slotId,
+                attempt: thinkingOnlyRetryCount,
+                effort: "preserved",
+              }),
+            );
+            try {
+              if (!turn.stream && (hasEmittedClientText || hasEmittedThinking)) {
+                yield resetBufferedNonStreamState();
+              }
+              for await (const ev of this.executeTurnWithLease(
+                turn,
+                lease,
+                isIncognito,
+                wrappedMeta,
+                effectiveChatAgentId,
+                keyPool,
+                {
+                  attachmentCache,
+                  expectedWarmGeneration,
+                  forceColdReplay: true,
+                  overridePromptText: `${basePrompt}${continuationHint}`,
+                  suppressRoutedHeader: routedHeaderState.emitted,
+                  prependThinkingRetrySeparator: Boolean(turn.stream && hasEmittedThinking),
+                  onRecoveryEvent: recordRecoveryEvent,
+                  onOobArchiveUsed: () => {
+                    lastAttemptUsedOob = true;
+                  },
+                },
+              )) {
+                if (ev.type !== "done" && ev.type !== "reset") {
+                  receivedUpstreamStreamDelta = true;
+                }
+                trackYieldedStreamEvent(ev);
+                yield ev;
+              }
+              lease.markSuccess();
+              this.scheduleStandbyWarmup(keyPool, lease.slotId, 300, { ignoreBackoff: true });
+              return;
+            } catch (thinkingOnlyRetryErr) {
+              disarmFlushEarly();
+              err = thinkingOnlyRetryErr;
+              gwErr = mapSdkError(thinkingOnlyRetryErr);
+            }
+          }
+
           const preClass = classifyUpstreamError(gwErr);
           const canRetryWithoutClientText = !hasEmittedClientText || !turn.stream;
           // Fail-safe: warm_incremental failure (or deleted task-lane anchor `no longer exists`) before
@@ -1588,6 +1670,7 @@ export class QuickExecutionEngine {
             gwErr.code !== "content_filtered" &&
             gwErr.code !== "cloud_tool_hijack" &&
             gwErr.code !== "soft_refusal_retry" &&
+            gwErr.code !== "thinking_only_retry" &&
             gwErr.code !== "empty_response" &&
             !preClass.isQuotaErr &&
             !preClass.isConnLimitErr &&
@@ -1657,7 +1740,7 @@ export class QuickExecutionEngine {
           const finalIsStochasticFilter =
             (finalErr.code === "content_filter" || finalErr.code === "content_filtered") &&
             !(finalErr as GatewayError & { isHardGuardrail?: boolean }).isHardGuardrail &&
-            !/\b(?:guardrail|built_in)\b/i.test(msg) &&
+            !isHardGuardrailText(msg) &&
             !/\bdlp\s+policy\b/i.test(msg);
           const canFailoverStochasticFilter =
             stochasticFilterRecoveryEnabled &&
@@ -3158,7 +3241,7 @@ export class QuickExecutionEngine {
       usageTracker: this.usageTracker,
       warmPool: this.warmPool,
     };
-    yield* runTurnStream(streamParams);
+    yield* smoothStream(runTurnStream(streamParams), resolveStreamSmoothOptions(turn.stream, turn.signal));
     } catch (laneTurnErr) {
       laneHandle?.onTurnError?.(laneTurnErr);
       throw laneTurnErr;

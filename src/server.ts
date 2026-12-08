@@ -1,3 +1,4 @@
+import "./utils/log-stamp.js";
 import { realpathSync } from "node:fs";
 import http from "node:http";
 import path from "node:path";
@@ -25,6 +26,7 @@ import { GatewayError, type GatewayConfig, type GatewayStreamEvent } from "./cor
 import {
   anthropicMessagesAdapter,
   estimateAnthropicTokens,
+  parseAnthropicMessagesRequest,
   formatAnthropicError
 } from "./protocols/anthropic.js";
 import type { ProtocolAdapter } from "./protocols/common.js";
@@ -89,7 +91,6 @@ export interface GatewayServerInstance {
 }
 
 const SSE_KEEPALIVE_INTERVAL_MS = 10_000;
-const SSE_EARLY_FLUSH_BYTES = 16_384;
 
 const SECURITY_HEADERS: Record<string, string> = {
   "x-frame-options": "DENY",
@@ -460,6 +461,8 @@ export function createGatewayServer(options: GatewayServerOptions): GatewayServe
   const authenticateProtocolClient = (req: http.IncomingMessage, opts: { checkQuotaCap?: boolean } = {}) => {
     const ip = clientIpOf(req, config.trustProxy);
     const cred = extractClientCredential(req);
+    // Locked-out IPs are rejected before any key check so they cannot keep guessing.
+    protocolAuthThrottle.assertAllowed(ip);
     try {
       const auth = clientKeys.authenticateClient(cred, opts);
       protocolAuthThrottle.recordSuccess(ip);
@@ -1046,6 +1049,13 @@ export function createGatewayServer(options: GatewayServerOptions): GatewayServe
       if ((route === "/v1/messages/count_tokens" || route === "/messages/count_tokens") && req.method === "POST") {
         const clientAuth = authenticateProtocolClient(req, { checkQuotaCap: false });
         const body = await readJsonBody(req, res, config.maxBodyBytes);
+        // Validate like /v1/messages (except max_tokens) so malformed bodies get 400 instead of a token count.
+        parseAnthropicMessagesRequest(
+          body && typeof body === "object" && !Array.isArray(body)
+            ? { max_tokens: 1, ...(body as Record<string, unknown>) }
+            : body,
+          req.headers,
+        );
         const rawCountModel =
           body && typeof body === "object" && "model" in body
             ? (body as { model?: unknown }).model
@@ -1159,6 +1169,7 @@ export function createGatewayServer(options: GatewayServerOptions): GatewayServe
           let reqSelection: ResolvedModelSelection;
           try {
             const taskLaneEnabled = keyPool.getSettings().taskLaneEnabled;
+            turn.taskLaneEnabled = taskLaneEnabled;
             const canonicalModelId = resolveKnownModelId(turn.requestedModel, { taskLaneEnabled }) ?? turn.requestedModel;
             await assertModelExists(canonicalModelId, clientAuth.accountGroup);
             reqSelection = resolveModelSelection(turn.requestedModel, turn.rawBody, undefined, {
@@ -1288,33 +1299,10 @@ export function createGatewayServer(options: GatewayServerOptions): GatewayServe
           });
 
           if (turn.stream) {
-            let flushEarly = false;
-            if (keyPool.enabledKeyCount(clientAuth.accountGroup) > 0) {
-              if (
-                (protocolEntry.tag === "anthropic-messages" && turn.tools.length > 0) ||
-                turn.images.length > 0 ||
-                (turn.files && turn.files.length > 0) ||
-                reqSelection.agentMode === "smart" ||
-                reqSelection.agentMode === "advanced" ||
-                (Boolean(reqSelection.thinkingEffort) && reqSelection.thinkingEffort !== "off")
-              ) {
-                flushEarly = true;
-              } else {
-                const transcriptStr = turn.fullTranscriptText || "";
-                const sysStr = turn.systemPrompt || "";
-                // Fast UTF-16 length lower-bound avoids UTF-8 byte scans and `JSON.stringify(turn.tools)` on large payloads.
-                if (transcriptStr.length + sysStr.length > SSE_EARLY_FLUSH_BYTES) {
-                  flushEarly = true;
-                } else {
-                  const textBytes = Buffer.byteLength(transcriptStr, "utf8") + Buffer.byteLength(sysStr, "utf8");
-                  if (textBytes > SSE_EARLY_FLUSH_BYTES) {
-                    flushEarly = true;
-                  } else if (turn.tools.length > 0) {
-                    flushEarly = textBytes + Buffer.byteLength(JSON.stringify(turn.tools), "utf8") > SSE_EARLY_FLUSH_BYTES;
-                  }
-                }
-              }
-            }
+            // Always arm early flush when keys are available: flushEarlyController delays header commit,
+            // so fast failures (401/429) still return real HTTP status, while slow queue/failover paths
+            // get keepalive frames instead of a silent socket (small no-tool requests included).
+            const flushEarly = keyPool.enabledKeyCount(clientAuth.accountGroup) > 0;
             await pipeSseStream(
               res,
               protocolAdapter.streamSse(events, turn),
@@ -1400,17 +1388,30 @@ export function createGatewayServer(options: GatewayServerOptions): GatewayServe
     close: () => {
       if (!closePromise) {
         closePromise = (async () => {
-          closeAllOAuthServers();
-          await engine.disposeAll();
-          server.closeAllConnections?.();
-          await new Promise<void>((resolve) => server.close(() => resolve()));
-          await keyPool.flushStateAsync().catch(() => { });
-          await keyPool.flushEnvMirrorAsync().catch(() => { });
-          keyPool.dispose();
-          clientKeys.flushStatsToDisk();
-          usageLedger.flush();
-          await traceLogger.flushAsync().catch(() => { });
-          traceLogger.flush();
+          let failed = false;
+          const step = async (name: string, fn: () => unknown) => {
+            try {
+              await fn();
+            } catch (err) {
+              failed = true;
+              const msg = err instanceof Error ? err.message : String(err);
+              console.error(JSON.stringify({ event: "gateway_close_step_failed", step: name, message: redactSecrets(msg) }));
+            }
+          };
+          // Stop accepting new connections first; in-flight streams keep running until disposeAll.
+          const serverClosed = new Promise<void>((resolve) => server.close(() => resolve()));
+          await step("oauth", () => closeAllOAuthServers());
+          await step("engine", () => engine.disposeAll());
+          await step("connections", () => server.closeAllConnections?.());
+          await step("server", () => serverClosed);
+          await step("pool_state", () => keyPool.flushStateAsync());
+          await step("env_mirror", () => keyPool.flushEnvMirrorAsync());
+          await step("pool_dispose", () => keyPool.dispose());
+          await step("client_stats", () => clientKeys.flushStatsToDisk());
+          await step("usage_ledger", () => usageLedger.flush());
+          await step("trace_async", () => traceLogger.flushAsync());
+          await step("trace", () => traceLogger.flush());
+          if (failed) throw new Error("gateway close completed with errors");
         })();
       }
       return closePromise;
@@ -1597,24 +1598,40 @@ if (isMain) {
     const msg = reason instanceof Error ? reason.message : String(reason);
     console.error(JSON.stringify({ event: "unhandled_rejection", message: redactSecrets(msg) }));
   });
-  process.on("uncaughtException", (err) => {
-    console.error(JSON.stringify({ event: "uncaught_exception", message: redactSecrets(err.message) }));
-  });
-
   let shutdownPromise: Promise<void> | null = null;
-  const shutdown = (sig: string) => {
+  const SHUTDOWN_TIMEOUT_MS = 10_000;
+  const shutdown = (sig: string, exitCode = 0) => {
     if (shutdownPromise) return shutdownPromise;
     console.log(JSON.stringify({ event: "gateway_shutdown", signal: sig }));
     shutdownPromise = (async () => {
+      let code = exitCode;
+      let timer: NodeJS.Timeout | undefined;
       try {
-        await instance.close();
+        await Promise.race([
+          instance.close(),
+          new Promise<never>((_, reject) => {
+            timer = setTimeout(() => reject(new Error(`close timed out after ${SHUTDOWN_TIMEOUT_MS}ms`)), SHUTDOWN_TIMEOUT_MS);
+            timer.unref?.();
+          }),
+        ]);
+      } catch (err) {
+        code = 1;
+        const msg = err instanceof Error ? err.message : String(err);
+        console.error(JSON.stringify({ event: "gateway_shutdown_failed", message: redactSecrets(msg) }));
       } finally {
-        process.exit(0);
+        if (timer) clearTimeout(timer);
+        process.exit(code);
       }
     })();
     return shutdownPromise;
   };
 
-  process.on("SIGINT", () => void shutdown("SIGINT"));
-  process.on("SIGTERM", () => void shutdown("SIGTERM"));
+  process.on("uncaughtException", (err) => {
+    console.error(JSON.stringify({ event: "uncaught_exception", message: redactSecrets(err.message) }));
+    void shutdown("uncaughtException", 1);
+  });
+
+  const shutdownSignals: NodeJS.Signals[] = ["SIGINT", "SIGTERM", "SIGHUP"];
+  if (process.platform === "win32") shutdownSignals.push("SIGBREAK");
+  for (const sig of shutdownSignals) process.on(sig, () => void shutdown(sig));
 }

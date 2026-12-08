@@ -571,11 +571,11 @@ export function persistAdminPasswordToEnvFile(envFilePath: string | undefined, n
   const lines = content.split(/\r?\n/).map((line) => {
     if (line.trim().startsWith("ADMIN_PASSWORD=")) {
       found = true;
-      return `ADMIN_PASSWORD=${newPassword}`;
+      return `ADMIN_PASSWORD="${newPassword}"`;
     }
     return line;
   });
-  if (!found) lines.push(`ADMIN_PASSWORD=${newPassword}`);
+  if (!found) lines.push(`ADMIN_PASSWORD="${newPassword}"`);
   writeEnvFileAtomic(envFilePath, lines.join("\n").trimEnd() + "\n");
 }
 

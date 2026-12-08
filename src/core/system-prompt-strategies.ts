@@ -527,6 +527,10 @@ export class WhitelistDietStrategy implements SystemPromptStrategy {
     }
     const beforeBytes = jsonStringUtf8Bytes(ctx.sysText);
     const extracted = extractWhitelistClientSystemPrompt(ctx.sysText);
+    // Never drop the whole client prompt: when nothing matched the allowlist, keep it with minimal softening.
+    if (!extracted.text.trim()) {
+      return { sysText: sanitizeClientSystemPromptForQuick(ctx.sysText, true) };
+    }
     if (extracted.isForeignIdeWrapper) {
       const afterBytes = jsonStringUtf8Bytes(extracted.text);
       if (afterBytes < beforeBytes) {

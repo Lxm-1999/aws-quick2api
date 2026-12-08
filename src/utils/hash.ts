@@ -350,6 +350,32 @@ export function normalizeSystemPromptForHash(systemPrompt: string): string {
 export interface HashableToolCallRef {
   id: string;
   name: string;
+  /** Tool arguments (object or JSON string); canonicalized so client history and gateway output hash identically. */
+  args?: unknown;
+}
+
+function canonicalToolArgs(args: unknown): unknown {
+  let v = args;
+  if (typeof v === "string") {
+    const s = v.trim();
+    if (!s) return null;
+    try {
+      v = JSON.parse(s);
+    } catch {
+      return s;
+    }
+  }
+  const sortDeep = (x: unknown): unknown => {
+    if (Array.isArray(x)) return x.map(sortDeep);
+    if (x && typeof x === "object") {
+      const out: Record<string, unknown> = {};
+      for (const k of Object.keys(x as Record<string, unknown>).sort()) out[k] = sortDeep((x as Record<string, unknown>)[k]);
+      return out;
+    }
+    return x === undefined ? null : x;
+  };
+  const r = sortDeep(v);
+  return r && typeof r === "object" && !Array.isArray(r) && Object.keys(r).length === 0 ? null : r;
 }
 
 export function extendHashWithAssistantReply(inputPrefixHash: string, assistantText: string): string {
@@ -370,9 +396,9 @@ export function extendHashWithAssistantTurn(
   if (!toolCalls || toolCalls.length === 0) {
     return extendHashWithAssistantReply(inputPrefixHash, assistantText);
   }
-  const callsSig = toolCalls
-    .map((tc) => `${tc.id.trim()}:${tc.name.trim()}`)
-    .join("|");
+  const callsSig = JSON.stringify(
+    toolCalls.map((tc) => [tc.id.trim(), tc.name.trim(), canonicalToolArgs(tc.args)]),
+  );
   return crypto
     .createHash("sha256")
     .update(inputPrefixHash)

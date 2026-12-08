@@ -1,3 +1,4 @@
+import "./utils/log-stamp.js";
 import { fork, type ChildProcess } from "node:child_process";
 import { realpathSync } from "node:fs";
 import path from "node:path";
@@ -146,23 +147,43 @@ export async function runBootstrapSupervisor(opts: BootstrapSupervisorOptions): 
   let activeChild: ChildProcess | null = null;
   let shuttingDown = false;
 
+  let shutdownKillTimer: NodeJS.Timeout | undefined;
   const forwardSignal = (sig: NodeJS.Signals) => {
     shuttingDown = true;
-    if (activeChild && !activeChild.killed) {
+    const child = activeChild;
+    if (child && child.exitCode === null && child.signalCode === null) {
       try {
-        activeChild.kill(sig);
+        child.kill(sig);
       } catch {
         // ignore
+      }
+      if (!shutdownKillTimer) {
+        // Hard-kill a child that ignores the signal or hangs in close().
+        shutdownKillTimer = setTimeout(() => {
+          if (child.exitCode === null && child.signalCode === null) {
+            console.error(JSON.stringify({ event: "bootstrap_child_force_killed", pid: child.pid }));
+            try {
+              child.kill("SIGKILL");
+            } catch {
+              // ignore
+            }
+          }
+        }, 15_000);
+        shutdownKillTimer.unref?.();
       }
     }
   };
 
   const onSigInt = () => forwardSignal("SIGINT");
   const onSigTerm = () => forwardSignal("SIGTERM");
+  const onSigHup = () => forwardSignal("SIGTERM");
+  const onSigBreak = () => forwardSignal("SIGTERM");
   const onAbort = () => forwardSignal("SIGTERM");
 
   process.on("SIGINT", onSigInt);
   process.on("SIGTERM", onSigTerm);
+  process.on("SIGHUP", onSigHup);
+  if (process.platform === "win32") process.on("SIGBREAK", onSigBreak);
   opts.signal?.addEventListener("abort", onAbort, { once: true });
 
   try {
@@ -355,8 +376,11 @@ export async function runBootstrapSupervisor(opts: BootstrapSupervisorOptions): 
     }
     return 0;
   } finally {
+    if (shutdownKillTimer) clearTimeout(shutdownKillTimer);
     process.off("SIGINT", onSigInt);
     process.off("SIGTERM", onSigTerm);
+    process.off("SIGHUP", onSigHup);
+    process.off("SIGBREAK", onSigBreak);
     opts.signal?.removeEventListener("abort", onAbort);
   }
 }

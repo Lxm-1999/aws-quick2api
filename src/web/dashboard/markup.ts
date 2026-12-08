@@ -591,7 +591,7 @@ export const DASHBOARD_MARKUP = `
             <div class="setting-row">
               <div class="setting-info">
                 <h3>Opus 5.5 任务通道 (<code>quick-opus55</code>) <code class="env-chip" title="对应 .env 配置项">TASK_LANE_ENABLED</code></h3>
-                <p>默认关闭。开启后可使用 <code>quick-opus55</code>（默认关闭思考，支持按需调高档位）；关闭后立即隐藏并拦截调用。</p>
+                <p>默认关闭。开启后可使用 <code>quick-opus55</code>（思考默认开启且不可关闭，支持按需调节档位）；关闭后立即隐藏并拦截调用。</p>
               </div>
               <label class="switch"><input type="checkbox" id="cfgTaskLaneEnabled" aria-label="Opus 5.5 任务通道" /><span class="slider"></span></label>
             </div>

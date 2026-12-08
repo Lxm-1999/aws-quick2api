@@ -11,6 +11,8 @@ import {
   TaskLaneRegistry,
   TaskLaneStrategy,
   _taskLaneThreadIdForTest,
+  buildTaskLaneEffortDirective,
+  isTaskLaneEffortDirectiveEnabled,
   normalizeSystemPromptForHash,
   type RetiredTaskThread,
 } from "../src/core/task-lane.js";
@@ -94,6 +96,39 @@ describe("task lane thread derivation", () => {
     assert.equal(second.toolSignatureUnchanged, true);
     assert.equal(second.expectedNextPriorTurns, 2);
     reg.releaseInflight(second.key, second.threadId);
+  });
+
+  it("maxTurns cap is per-thread (priorTurns - baseTurns), so long conversations do not cold-replay forever", () => {
+    const reg = new TaskLaneRegistry();
+    const cold = reg.plan({
+      anchorAgentId: ANCHOR,
+      conversationKey: "anc_long",
+      scope: "master",
+      priorAssistantTurns: 200,
+      toolSignature: "Bash,Read",
+      incognito: false,
+    });
+    assert.equal(cold.incremental, false);
+    assert.equal(cold.expectedNextPriorTurns, 201);
+    assert.equal(
+      reg.markCompleted(cold.key, cold.threadId, 200, ["hash_turn200_ok"], cold.generation, "Bash,Read"),
+      true,
+    );
+    reg.releaseInflight(cold.key, cold.threadId);
+
+    const next = reg.plan({
+      anchorAgentId: ANCHOR,
+      conversationKey: "anc_long",
+      scope: "master",
+      priorAssistantTurns: 201,
+      priorPrefixHash: "hash_turn200_ok",
+      toolSignature: "Bash,Read",
+      incognito: false,
+    });
+    assert.equal(next.incremental, true, "turn 201 after a cold replay at 200 must be incremental");
+    assert.equal(next.threadId, cold.threadId);
+    assert.equal(next.expectedNextPriorTurns, 202);
+    reg.releaseInflight(next.key, next.threadId);
   });
 
   it("P0-1: blocks cross-session / cross-user memory leakage when two conversations share conversationKey & turn count", () => {
@@ -341,6 +376,31 @@ describe("task lane thread derivation", () => {
     assert.equal(retired[0]!.reason, "evicted");
   });
 
+  it("builds distinct reasoning directives for low/medium/high/max, none for off/unknown, and honors TASK_LANE_EFFORT_DIRECTIVE", () => {
+    const low = buildTaskLaneEffortDirective("low");
+    const medium = buildTaskLaneEffortDirective("medium");
+    const high = buildTaskLaneEffortDirective("high");
+    const max = buildTaskLaneEffortDirective("max");
+    assert.ok(low && medium && high && max, "low/medium/high/max must each yield a directive");
+    assert.equal(new Set([low, medium, high, max]).size, 4, "each effort tier must have a distinct directive");
+    for (const effort of ["off", "", undefined, "bogus"]) {
+      assert.equal(buildTaskLaneEffortDirective(effort), "", `effort ${String(effort)} must add no directive`);
+    }
+
+    const prev = process.env.TASK_LANE_EFFORT_DIRECTIVE;
+    try {
+      delete process.env.TASK_LANE_EFFORT_DIRECTIVE;
+      assert.equal(isTaskLaneEffortDirectiveEnabled(), true, "directive must default ON when env is unset");
+      process.env.TASK_LANE_EFFORT_DIRECTIVE = " FALSE ";
+      assert.equal(isTaskLaneEffortDirectiveEnabled(), false, "TASK_LANE_EFFORT_DIRECTIVE=false must disable the directive");
+      process.env.TASK_LANE_EFFORT_DIRECTIVE = "true";
+      assert.equal(isTaskLaneEffortDirectiveEnabled(), true);
+    } finally {
+      if (prev === undefined) delete process.env.TASK_LANE_EFFORT_DIRECTIVE;
+      else process.env.TASK_LANE_EFFORT_DIRECTIVE = prev;
+    }
+  });
+
   it("supports pluggable ExecutionLaneStrategy mount/unmount, hot runtime toggle, and web_search collision guard", () => {
     const lanes = new ExecutionLaneRegistry().register(new TaskLaneStrategy());
     const prevEnv = process.env.TASK_LANE_ENABLED;
@@ -365,6 +425,24 @@ describe("task lane thread derivation", () => {
     assert.equal(thinkAlias.canonicalId, "quick-opus55");
     assert.equal(thinkAlias.selection.lane, "task");
     assert.equal(thinkAlias.selection.thinkingEffort, "high");
+
+    // quick-opus55 thinking can never be switched off: explicit disables are floored to OPUS55_MIN_EFFORT (default `low`).
+    const prevMin = process.env.OPUS55_MIN_EFFORT;
+    try {
+      delete process.env.OPUS55_MIN_EFFORT;
+      const opts = { taskLaneEnabled: true };
+      assert.equal(resolveModelSelection("quick-opus55", { thinking: { type: "disabled" } }, undefined, opts).selection.thinkingEffort, "low");
+      assert.equal(resolveModelSelection("quick-opus55", { enable_thinking: false }, undefined, opts).selection.thinkingEffort, "low");
+      assert.equal(resolveModelSelection("quick-opus55[effort=off]", {}, undefined, opts).selection.thinkingEffort, "low");
+      assert.equal(resolveModelSelection("quick-opus55[effort=max]", {}, undefined, opts).selection.thinkingEffort, "max");
+      process.env.OPUS55_MIN_EFFORT = "medium";
+      assert.equal(resolveModelSelection("quick-opus55", { thinking: { type: "disabled" } }, undefined, opts).selection.thinkingEffort, "medium");
+      process.env.OPUS55_MIN_EFFORT = "off";
+      assert.equal(resolveModelSelection("quick-opus55", { thinking: { type: "disabled" } }, undefined, opts).selection.thinkingEffort, "off");
+    } finally {
+      if (prevMin === undefined) delete process.env.OPUS55_MIN_EFFORT;
+      else process.env.OPUS55_MIN_EFFORT = prevMin;
+    }
 
     assert.equal(lanes.unregister("task"), true);
     assert.equal(lanes.isLaneEnabled("task", { taskLaneEnabled: true }), false);

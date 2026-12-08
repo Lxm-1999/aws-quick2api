@@ -424,7 +424,9 @@ export function officialErrorType(err: { status: number; code: string }, flavor:
   if (s === 404) return flavor === "anthropic" ? "not_found_error" : "invalid_request_error";
   if (s === 413) return flavor === "anthropic" ? "request_too_large" : "invalid_request_error";
   if (s === 429) return "rate_limit_error";
-  if (s === 529 || err.code === "overloaded") return flavor === "anthropic" ? "overloaded_error" : "server_error";
+  if (s === 402) return flavor === "anthropic" ? "billing_error" : "insufficient_quota";
+  if (s === 504) return flavor === "anthropic" ? "timeout_error" : "server_error";
+  if (s === 503 || s === 529 || err.code === "overloaded") return flavor === "anthropic" ? "overloaded_error" : "server_error";
   return flavor === "anthropic" ? "api_error" : "server_error";
 }
 

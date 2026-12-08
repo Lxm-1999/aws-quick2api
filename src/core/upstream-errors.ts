@@ -90,6 +90,7 @@ export function classifyUpstreamError(finalErr: GatewayError): {
     !isSessionLifecycleErr &&
     finalErr.code !== "empty_response" &&
     finalErr.code !== "soft_refusal_retry" &&
+    finalErr.code !== "thinking_only_retry" &&
     finalErr.code !== "cloud_tool_hijack" &&
     (isExplicitProxyOrNetErr ||
       isExplicitOverloadErr ||

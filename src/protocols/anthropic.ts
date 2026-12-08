@@ -482,7 +482,7 @@ export function parseAnthropicMessagesRequest(
     const msgImages: NormalizedImage[] = [];
     const msgFiles: NormalizedFile[] = [];
     const toolUseLines: string[] = [];
-    const toolCallRefs: Array<{ id: string; name: string }> = [];
+    const toolCallRefs: Array<{ id: string; name: string; args?: unknown }> = [];
     const toolResultLines: string[] = [];
     const msgToolResults: NormalizedToolResult[] = [];
     const toolImagesByUseId = new Map<string, NormalizedImage[]>();
@@ -502,7 +502,7 @@ export function parseAnthropicMessagesRequest(
       } else if (bType === "tool_use") {
         const id = typeof block.id === "string" ? block.id : "";
         const name = typeof block.name === "string" ? block.name : "";
-        if (id || name) toolCallRefs.push({ id, name });
+        if (id || name) toolCallRefs.push({ id, name, args: block.input ?? {} });
         toolUseLines.push(formatHistoryToolCall(name, block.input ?? {}, id, takenToolLowerNames));
       } else if (bType === "tool_result") {
         const toolUseId = typeof block.tool_use_id === "string" ? block.tool_use_id.trim() : "";
@@ -693,7 +693,9 @@ const USAGE_WATERMARK_TTL_MS = 60 * 60 * 1000;
 function watermarkKeyForTurn(turn: ParsedProtocolTurn): string | undefined {
   const convKey = turn.conversationKey?.trim();
   if (!convKey) return undefined;
-  const canonicalModel = resolveKnownModelId(turn.requestedModel) ?? turn.requestedModel.trim().toLowerCase();
+  const canonicalModel =
+    resolveKnownModelId(turn.requestedModel, { taskLaneEnabled: turn.taskLaneEnabled }) ??
+    turn.requestedModel.trim().toLowerCase();
   return `${convKey}|${canonicalModel}`;
 }
 
@@ -786,7 +788,9 @@ function resolveAnthropicThinkingPolicy(
     }
   }
   try {
-    const { selection } = resolveModelSelection(turn.requestedModel, rawBody || {});
+    const { selection } = resolveModelSelection(turn.requestedModel, rawBody || {}, undefined, {
+      taskLaneEnabled: turn.taskLaneEnabled,
+    });
     if (selection.thinkingEffort && selection.thinkingEffort !== "off") {
       return "allow_all";
     }
@@ -822,7 +826,7 @@ export const anthropicMessagesAdapter: ProtocolAdapter = {
     );
     const thinking = filterAnthropicThinkingChunk(rawThinking, thinkingPolicy);
     const stopReason =
-      rawStop === "tool_calls"
+      rawStop === "tool_calls" || toolCalls.length > 0
         ? "tool_use"
         : rawStop === "length"
           ? "max_tokens"
@@ -923,6 +927,7 @@ export const anthropicMessagesAdapter: ProtocolAdapter = {
       });
 
       let emittedDone = false;
+      let emittedToolUse = false;
       while (!step.done) {
         const ev = step.value;
         if (ev.type === "thinking") {
@@ -977,6 +982,7 @@ export const anthropicMessagesAdapter: ProtocolAdapter = {
           }
           allowedStreamToolIndices.add(ev.index);
           hasEmittedTextOrTool = true;
+          emittedToolUse = true;
           yield* closeOpenBlock();
           blockIndex += 1;
           openBlockKind = "tool_use";
@@ -1005,6 +1011,7 @@ export const anthropicMessagesAdapter: ProtocolAdapter = {
           const rawTc = isRecord(turn.rawBody?.tool_choice) ? turn.rawBody.tool_choice : undefined;
           const disableParallel = rawTc?.disable_parallel_tool_use === true;
           const calls = disableParallel ? ev.calls.slice(0, 1) : ev.calls;
+          if (calls.length > 0) emittedToolUse = true;
           for (const tc of calls) {
             blockIndex += 1;
             emittedAnyBlock = true;
@@ -1034,7 +1041,7 @@ export const anthropicMessagesAdapter: ProtocolAdapter = {
             });
             yield sse("content_block_stop", { type: "content_block_stop", index: blockIndex });
           }
-          const stopReason = ev.stopReason === "tool_calls"
+          const stopReason = ev.stopReason === "tool_calls" || emittedToolUse
             ? "tool_use"
             : ev.stopReason === "length"
               ? "max_tokens"
@@ -1066,7 +1073,7 @@ export const anthropicMessagesAdapter: ProtocolAdapter = {
         }
         yield sse("message_delta", {
           type: "message_delta",
-          delta: { stop_reason: "end_turn", stop_sequence: null },
+          delta: { stop_reason: emittedToolUse ? "tool_use" : "end_turn", stop_sequence: null },
           usage: stabilizeAnthropicUsage(metrics, turn),
         });
         yield sse("message_stop", { type: "message_stop" });

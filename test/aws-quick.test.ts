@@ -830,7 +830,7 @@ describe("Credential parser & ClientKeyStore", () => {
     assert.ok(t1.conversationKey);
     assert.ok(t1.currentInputPrefixHash);
     const expectedAfterT1 = extendHashWithAssistantTurn(t1.currentInputPrefixHash!, "Reading config...", [
-      { id: "call_w1", name: "read_file" },
+      { id: "call_w1", name: "read_file", args: { path: "src/config.ts" } },
     ]);
 
     const t2 = parseChatCompletionsRequest({
@@ -862,7 +862,7 @@ describe("Credential parser & ClientKeyStore", () => {
       messages: [{ role: "user", content: "Please inspect package.json and report the version." }],
     });
     const expectedAfterA1 = extendHashWithAssistantTurn(a1.currentInputPrefixHash!, "", [
-      { id: "toolu_01", name: "Read" },
+      { id: "toolu_01", name: "Read", args: { file_path: "package.json" } },
     ]);
     const a2 = parseAnthropicMessagesRequest({
       model: "claude-sonnet-4-6",
@@ -887,7 +887,7 @@ describe("Credential parser & ClientKeyStore", () => {
       input: [{ role: "user", content: "Patch src/app.ts to export VERSION." }],
     });
     const expectedAfterR1 = extendHashWithAssistantTurn(r1.currentInputPrefixHash!, "Applying patch now.", [
-      { id: "call_c1", name: "apply_patch" },
+      { id: "call_c1", name: "apply_patch", args: "*** Begin Patch" },
     ]);
     const r2 = parseResponsesRequest({
       model: "gpt-5.4",

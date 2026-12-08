@@ -47,7 +47,12 @@ export interface ScheduledAgentRecord {
   model?: string;
   visible?: boolean;
   enabled?: boolean;
+  useMemory?: boolean;
   promptOverride?: string;
+  toolPolicyDefault?: string;
+  skillMode?: string;
+  /** Server-side `thinking_effort` (`off|low|medium|high|max`), when the upstream list frame exposes it. */
+  thinkingEffort?: string;
 }
 
 export interface EnsuredScheduledAnchor {
@@ -162,6 +167,7 @@ export async function listScheduledAgentsDetailed(
       if (!rec) continue;
       const id = typeof rec.id === "string" ? rec.id.trim() : "";
       if (!id) continue;
+      const toolPolicyRec = asRecord(rec.tool_policy);
       out.push({
         id,
         name: typeof rec.name === "string" ? rec.name : undefined,
@@ -169,7 +175,14 @@ export async function listScheduledAgentsDetailed(
         model: typeof rec.model === "string" ? rec.model : undefined,
         visible: readBool(rec.visible),
         enabled: readBool(rec.enabled),
+        useMemory: readOptionalBool(rec.use_memory),
         promptOverride: typeof rec.prompt_override === "string" ? rec.prompt_override : undefined,
+        toolPolicyDefault: typeof toolPolicyRec?.default === "string" ? toolPolicyRec.default : undefined,
+        skillMode: typeof rec.skill_mode === "string" ? rec.skill_mode : undefined,
+        thinkingEffort:
+          typeof rec.thinking_effort === "string" && rec.thinking_effort.trim()
+            ? rec.thinking_effort.trim().toLowerCase()
+            : undefined,
       });
     }
   }
@@ -187,11 +200,30 @@ export async function listScheduledAgents(
   return agents;
 }
 
+const ANCHOR_EFFORT_VALUES = ["off", "low", "medium", "high", "max"] as const;
+type AnchorEffort = (typeof ANCHOR_EFFORT_VALUES)[number];
+const DEFAULT_ANCHOR_EFFORT: AnchorEffort = "max";
+
+/**
+ * Resolves the anchor's wanted `thinking_effort` from `TASK_LANE_ANCHOR_EFFORT` (read per call so hot updates apply).
+ * Unset/blank -> `max`. `off` or any invalid value -> `off` with `sync: false` (legacy behavior: never force-modify
+ * an existing anchor's effort; newly created anchors still get `off`).
+ */
+export function resolveAnchorThinkingEffort(): { effort: AnchorEffort; sync: boolean } {
+  const raw = process.env.TASK_LANE_ANCHOR_EFFORT?.trim().toLowerCase();
+  if (!raw) return { effort: DEFAULT_ANCHOR_EFFORT, sync: true };
+  if (raw !== "off" && (ANCHOR_EFFORT_VALUES as readonly string[]).includes(raw)) {
+    return { effort: raw as AnchorEffort, sync: true };
+  }
+  return { effort: "off", sync: false };
+}
+
 async function createAnchorAgent(
   cred: OAuthCredential,
   proxyUrl: string | undefined,
   name: string,
   promptOverride: string,
+  thinkingEffort: AnchorEffort,
 ): Promise<string | undefined> {
   const frames = await callRpc(cred, proxyUrl, {
     type: "create_agent",
@@ -200,7 +232,7 @@ async function createAnchorAgent(
       name,
       enabled: true,
       model: "smart",
-      thinking_effort: "off",
+      thinking_effort: thinkingEffort,
       prompt_override: promptOverride,
       use_memory: false,
       schedule: {
@@ -299,6 +331,7 @@ export async function ensureScheduledAnchor(
     opts?.promptOverride?.trim() ||
     process.env.TASK_LANE_ANCHOR_PROMPT?.trim() ||
     TASK_LANE_ANCHOR_PROMPT;
+  const { effort: targetEffort, sync: syncEffort } = resolveAnchorThinkingEffort();
 
   let pending!: Promise<EnsuredScheduledAnchor>;
   pending = (async (): Promise<EnsuredScheduledAnchor> => {
@@ -312,33 +345,56 @@ export async function ensureScheduledAnchor(
 
     if (chosen) {
       const promptMatches = (chosen.promptOverride || "").trim() === targetPrompt;
-      const ok = chosen.visible === true && chosen.enabled === true && promptMatches;
+      const memoryDisabled = chosen.useMemory === false;
+      const toolPolicyHardened = chosen.toolPolicyDefault === undefined || chosen.toolPolicyDefault === "deny";
+      const skillModeHardened = chosen.skillMode === undefined || chosen.skillMode === "none";
+      const hardened = memoryDisabled && toolPolicyHardened && skillModeHardened;
+      const effortMismatch = syncEffort && chosen.thinkingEffort !== targetEffort;
+      const ok =
+        chosen.visible === true && chosen.enabled === true && promptMatches && hardened && !effortMismatch;
       if (ok) return { agentId: chosen.id, name: chosen.name || wanted, created: false, repaired: false };
       // If an admin hot-updated `TASK_LANE_ANCHOR_PROMPT` while `listScheduledAgents` was in flight,
-      // abort updating the cloud anchor with our stale `targetPrompt` so we never clobber the newer prompt.
+      // abort updating the cloud anchor with our stale `targetPrompt` so we never clobber the newer prompt
+      // (unless `use_memory` is not explicitly false or policy/skill hardening is missing, which must always be repaired).
       if (anchorCacheEpoch !== startEpoch) {
-        if (chosen.visible === true && chosen.enabled === true) {
+        if (chosen.visible === true && chosen.enabled === true && hardened) {
           return { agentId: chosen.id, name: chosen.name || wanted, created: false, repaired: false };
         }
       }
-      const repaired = await updateAnchorAgent(cred, proxyUrl, chosen.id, {
-        visible: true,
-        enabled: true,
-        prompt_override: targetPrompt,
-      });
+      const baseOk = chosen.visible === true && chosen.enabled === true && promptMatches && hardened;
+      const updates: Record<string, unknown> = baseOk
+        ? {}
+        : {
+            visible: true,
+            enabled: true,
+            use_memory: false,
+            tool_policy: { rules: [], default: "deny" },
+            skill_mode: "none",
+            prompt_override: targetPrompt,
+          };
+      if (effortMismatch) updates.thinking_effort = targetEffort;
+      const repaired = await updateAnchorAgent(cred, proxyUrl, chosen.id, updates);
       if (repaired) {
         return { agentId: chosen.id, name: chosen.name || wanted, created: false, repaired: true };
       }
-      if (chosen.visible === true && chosen.enabled === true) {
+      if (chosen.visible === true && chosen.enabled === true && hardened) {
         // Prompt upgrade best-effort failed, but the anchor is still usable for this turn.
         // Evict cache so the next request retries the `prompt_override` upgrade cleanly.
         if (anchorCache.get(key) === pending) anchorCache.delete(key);
         return { agentId: chosen.id, name: chosen.name || wanted, created: false, repaired: false };
       }
-      throw new Error(`scheduled anchor ${chosen.id} exists but could not be made visible/enabled`);
+      throw new Error(
+        !memoryDisabled
+          ? chosen.useMemory === true
+            ? `scheduled anchor ${chosen.id} has use_memory=true and could not be disabled`
+            : `scheduled anchor ${chosen.id} has unverified use_memory (expected false) and could not be disabled`
+          : !toolPolicyHardened || !skillModeHardened
+            ? `scheduled anchor ${chosen.id} has non-deny tool_policy/skill_mode and could not be hardened`
+            : `scheduled anchor ${chosen.id} exists but could not be made visible/enabled`,
+      );
     }
 
-    const createdId = await createAnchorAgent(cred, proxyUrl, wanted, targetPrompt);
+    const createdId = await createAnchorAgent(cred, proxyUrl, wanted, targetPrompt, targetEffort);
     if (!createdId) throw new Error("create_agent returned no agent id for the scheduled anchor");
     return { agentId: createdId, name: wanted, created: true, repaired: false };
   })();

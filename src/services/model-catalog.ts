@@ -227,7 +227,7 @@ function matchKnownModel(
     codexOrOpenAiAliasMatch ??
     (/advanced|\bgpt[-_ ]?max\b/i.test(baseId)
       ? AWS_QUICK_MODELS.find((m) => m.id === "quick-advanced")
-      : /opus|fable|\bsmart\b|\bgpt[-_ ]?sol\b|sonnet[-_. ]?5(?![-_. ]?\d)/i.test(baseId)
+      : /opus|fable|\bsmart\b|\bgpt[-_ ]?sol\b|sonnet[-_. ]?5(?![-_. ]?\d{1,2}(?!\d))/i.test(baseId)
         ? AWS_QUICK_MODELS.find((m) => m.id === (wantsThinkCatalog ? "quick-smart-think" : "quick-smart"))
         : /haiku|\bfast\b|\bgpt[-_ ]?luna\b/i.test(baseId)
           ? AWS_QUICK_MODELS.find((m) => m.id === "quick-fast")
@@ -351,6 +351,24 @@ export function resolveModelSelection(
   }
   if (found.agentMode === "advanced" && effort === "off") {
     effort = "high";
+  }
+  // `quick-opus55` (task lane, e.g. `claude-opus-5-5`): default to real server-side reasoning unless the
+  // caller explicitly disabled thinking or pinned an effort. Override via `OPUS55_DEFAULT_EFFORT` (`off` restores old behavior).
+  if (
+    found.id === "quick-opus55" &&
+    effort === "off" &&
+    !thinkingDisabled &&
+    !explicitBodyEffort &&
+    !explicitModelEffort
+  ) {
+    effort = parseEffort(process.env.OPUS55_DEFAULT_EFFORT) ?? "high";
+  }
+  // `quick-opus55` thinking can never be switched off: an explicit disable (`thinking: disabled`, `enable_thinking=false`,
+  // `-off` suffix, ...) is floored to `OPUS55_MIN_EFFORT` (default `low`). `OPUS55_MIN_EFFORT=off` restores the old behavior.
+  if (found.id === "quick-opus55" && effort === "off") {
+    const minRaw = (process.env.OPUS55_MIN_EFFORT ?? "").trim().toLowerCase();
+    const minEffort: QuickThinkingEffort = minRaw === "off" ? "off" : parseEffort(minRaw) ?? "low";
+    if (minEffort !== "off") effort = minEffort;
   }
 
   const explicitThinkingEffort = Boolean(thinkingDisabled || explicitBodyEffort || explicitModelEffort);

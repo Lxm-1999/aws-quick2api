@@ -96,6 +96,8 @@ interface ThreadState {
   updatedAt: number;
   accountKey?: string;
   retireMeta?: unknown;
+  /** priorAssistantTurns at the cold replay that created this thread; per-thread cap compares against `priorTurns - baseTurns`. */
+  baseTurns?: number;
 }
 
 export interface TaskLanePlanParams {
@@ -146,6 +148,32 @@ export function isTaskLaneStateful(): boolean {
 /** Whether retired/incognito `scheduled-*` threads are soft-deleted and hard-purged automatically. Default: true. */
 export function isTaskLaneAutoCleanupEnabled(): boolean {
   return (process.env.TASK_LANE_AUTO_CLEANUP ?? "true").trim().toLowerCase() !== "false";
+}
+
+/**
+ * Whether task-lane turns get a per-effort reasoning-length directive. Default: true.
+ * Upstream `task_stream` does not scale hidden reasoning with `thinking_effort` (measured: low..max all ~35k think chars),
+ * so the gateway makes the effort tier effective by adding a short directive beside the user's latest turn.
+ * `TASK_LANE_EFFORT_DIRECTIVE=false` restores the unmodified upstream behavior.
+ */
+export function isTaskLaneEffortDirectiveEnabled(): boolean {
+  return (process.env.TASK_LANE_EFFORT_DIRECTIVE ?? "true").trim().toLowerCase() !== "false";
+}
+
+/** Reasoning-length directive for an effort tier. `off` / unknown => no directive (empty string). */
+export function buildTaskLaneEffortDirective(effort: string | undefined): string {
+  switch (effort) {
+    case "max":
+      return "推理要求：最高强度。请充分深入地思考：先列出所有约束和可能的解法，至少比较两种不同思路；对每个关键步骤独立复核；最终答案给出前，用另一种方法或穷举交叉验证一次，发现矛盾就重新推导。";
+    case "low":
+      return "推理要求：思考极简，直接给出结论和答案，不要展开多方案比较，不要反复验证。";
+    case "medium":
+      return "推理保持简短：先快速定结论，再直接写答案，不要反复验证。";
+    case "high":
+      return "推理要求：推理适度，只对关键步骤做一次验证，避免无谓的反复推敲。";
+    default:
+      return "";
+  }
 }
 
 /** Idle TTL (ms) after which an inactive stateful task-lane thread is retired and cleaned up. Default: 30m. */
@@ -338,7 +366,7 @@ export class TaskLaneRegistry {
       !params.forceColdReplay &&
       priorTurns > 0 &&
       state.expectedNextPriorTurns === priorTurns &&
-      priorTurns < MAX_TURNS_PER_THREAD &&
+      priorTurns - (state.baseTurns ?? 0) < MAX_TURNS_PER_THREAD &&
       prefixHashMatched
     ) {
       // Refresh LRU position via Map delete + set (O(1)).
@@ -378,7 +406,7 @@ export class TaskLaneRegistry {
           params.forceColdReplay && "forceColdReplay",
           priorTurns <= 0 && "firstTurn",
           state && state.expectedNextPriorTurns !== priorTurns && "turnCountMismatch",
-          priorTurns >= MAX_TURNS_PER_THREAD && "maxTurns",
+          state && priorTurns - (state.baseTurns ?? 0) >= MAX_TURNS_PER_THREAD && "maxTurns",
           state && !prefixHashMatched && "prefixHashMismatch",
         ].filter(Boolean),
         priorTurns,
@@ -401,6 +429,7 @@ export class TaskLaneRegistry {
     this.setState(key, {
       threadId,
       expectedNextPriorTurns: priorTurns + 1,
+      baseTurns: priorTurns,
       toolSignature: params.toolSignature,
       turnsSinceToolSpec: 0,
       drifted: false,
@@ -464,6 +493,7 @@ export class TaskLaneRegistry {
       updatedAt: now,
       accountKey: prev.accountKey,
       retireMeta: prev.retireMeta,
+      baseTurns: prev.baseTurns,
     };
     this.setState(key, updated);
     this.prune();
@@ -815,6 +845,22 @@ export class TaskLaneStrategy implements ExecutionLaneStrategy {
         } else if (compactReminder) {
           laneCustomPrompt = compactReminder;
           inlineCustomPromptMode = "raw";
+        }
+      }
+
+      // Make the effort tier effective: upstream ignores `thinking_effort` for reasoning length, so append a
+      // per-tier directive (every turn, incl. incremental) beside the user's latest turn. `max`/`off` add nothing.
+      const effortDirective = isTaskLaneEffortDirectiveEnabled()
+        ? buildTaskLaneEffortDirective(input.selection.thinkingEffort)
+        : "";
+      if (effortDirective) {
+        if (!laneCustomPrompt) {
+          laneCustomPrompt = effortDirective;
+          inlineCustomPromptMode = "caller_context";
+        } else if (inlineCustomPromptMode === "raw") {
+          laneCustomPrompt = `${laneCustomPrompt}\n\n<caller_context>\n${effortDirective}\n</caller_context>`;
+        } else {
+          laneCustomPrompt = `${laneCustomPrompt}\n\n${effortDirective}`;
         }
       }
 
