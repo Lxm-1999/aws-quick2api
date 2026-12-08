@@ -26,8 +26,11 @@ export function classifyUpstreamErrorFrame(
   }
   // AWS's "soft" built-in check ("That content did not pass our automated check. Try asking again ...") is
   // probabilistic: the identical request usually passes on replay. Only explicit guardrail events/codes are hard.
+  // AWS delivers its probabilistic "automated check" soft block both as plain text and inside
+  // guardrail_blocked frames (error_code BUILT_IN). Treat the explicit soft-check wording as soft
+  // in either case so gateway content-filter recovery (OOB replay / same-slot retry / failover) can run.
+  // Real guardrail events (policy_block etc.) never contain this wording and stay hard-blocked.
   const isSoftAutomatedCheck =
-    !isGuardrailEvent &&
     !/guardrail/i.test(`${rawCode} ${rawReason}`) &&
     /did not pass our automated check|try asking again/i.test(`${rawReason} ${rawText}`);
   const isHardGuardrail =

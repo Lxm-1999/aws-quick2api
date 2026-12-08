@@ -197,6 +197,7 @@ export const DASHBOARD_CLIENT_VIEWS_SCRIPT = `    // ==================== REQUES
         cloud_hijack_retry: tr('云端抢工具自愈重试', 'Cloud-tool hijack retry'),
         soft_refusal_retry: tr('软拒答纠偏重试', 'Soft-refusal correction retry'),
         thinking_only_retry: tr('思考后断流自动续跑', 'Thinking-only turn auto-continue'),
+        stochastic_filter_failover: tr('概率风控换号重试', 'Stochastic filter account failover'),
         native_tool_salvage: tr('原生工具参数零延迟抢救', 'Native tool args salvaged (0-retry)'),
         approval_auto_denied: tr('自动拒绝云审批弹窗', 'Cloud approval auto-denied'),
         oauth_refresh_retry: tr('OAuth 过期原地刷新重试', 'OAuth 401 refresh retry'),

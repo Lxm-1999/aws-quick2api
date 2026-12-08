@@ -581,6 +581,32 @@ describe("src/core/stream/* direct unit tests", () => {
       ) as GuardrailGatewayError | null;
       assert.ok(softByText);
       assert.equal(softByText.isHardGuardrail, false);
+
+      // Soft automated-check wording delivered INSIDE a guardrail_blocked frame (error_code=BUILT_IN)
+      // must stay recoverable — AWS emits its probabilistic check this way on smart/Opus turns.
+      const softInGuardrailEvent = classifyUpstreamErrorFrame(
+        "BUILT_IN",
+        "",
+        "That content did not pass our automated check. Try asking again - a small rephrase usually helps.",
+        true,
+      ) as GuardrailGatewayError | null;
+      assert.ok(softInGuardrailEvent);
+      assert.equal(softInGuardrailEvent.code, "content_filter");
+      assert.equal(
+        softInGuardrailEvent.isHardGuardrail,
+        false,
+        "soft automated-check text must not be classified as a hard guardrail even inside guardrail_blocked",
+      );
+
+      // A real guardrail event without the soft wording remains hard-blocked.
+      const hardGuardrailEvent = classifyUpstreamErrorFrame(
+        "GUARDRAIL_BLOCKED",
+        "policy_block",
+        "blocked",
+        true,
+      ) as GuardrailGatewayError | null;
+      assert.ok(hardGuardrailEvent);
+      assert.equal(hardGuardrailEvent.isHardGuardrail, true);
     });
 
     it("classifyUpstreamErrorFrame maps validation errors to 400 invalid_request_error (redacted, capped 400) while excluding invalid_request_error and unknowns", () => {

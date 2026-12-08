@@ -32,7 +32,8 @@ export type TurnRecoveryEventTag =
   | "oauth_refresh_retry"
   | "conn_limit_retry"
   | "single_slot_transient_retry"
-  | "thinking_only_retry";
+  | "thinking_only_retry"
+  | "stochastic_filter_failover";
 
 export const VALID_RECOVERY_EVENT_TAGS: ReadonlySet<TurnRecoveryEventTag> = new Set([
   "oob_archive_retry",
@@ -45,6 +46,7 @@ export const VALID_RECOVERY_EVENT_TAGS: ReadonlySet<TurnRecoveryEventTag> = new 
   "conn_limit_retry",
   "single_slot_transient_retry",
   "thinking_only_retry",
+  "stochastic_filter_failover",
 ]);
 
 export function sanitizeRecoveryEvents(raw: unknown): TurnRecoveryEventTag[] | undefined {

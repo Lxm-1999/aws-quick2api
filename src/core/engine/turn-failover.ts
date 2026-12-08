@@ -895,8 +895,34 @@ export async function* executeTurnWithPoolCore(
             canFailoverStochasticFilter) &&
           attempt + 1 < maxAttempts;
 
+        if ((finalErr.code === "content_filter" || finalErr.code === "content_filtered") && !canFailover) {
+          console.warn(
+            JSON.stringify({
+              event: "content_filter_no_failover",
+              slotId: lease.slotId,
+              isHardGuardrail: Boolean(finalErr.isHardGuardrail),
+              recoveryEnabled: stochasticFilterRecoveryEnabled,
+              lastExecMode,
+              failoverCount: stochasticFilterFailoverCount,
+              attempt,
+              maxAttempts,
+            }),
+          );
+        }
+
         if (canFailover) {
-          if (canFailoverStochasticFilter) stochasticFilterFailoverCount += 1;
+          if (canFailoverStochasticFilter) {
+            stochasticFilterFailoverCount += 1;
+            recordRecoveryEvent("stochastic_filter_failover");
+            console.warn(
+              JSON.stringify({
+                event: "content_filter_failover",
+                slotId: lease.slotId,
+                failoverCount: stochasticFilterFailoverCount,
+                maxFailovers: STOCHASTIC_FILTER_MAX_FAILOVERS,
+              }),
+            );
+          }
           excluded.add(attemptInitialApiKey);
           if (!slotReplacedMidAttempt) {
             excluded.add(lease.apiKey);
