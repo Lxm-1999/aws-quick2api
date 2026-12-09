@@ -1,4 +1,5 @@
 import { resolveOAuthAccessToken } from "../../aws-quick/oauth-client.js";
+import { countRecoveryEvent } from "../../services/recovery-metrics.js";
 import { parseQuickCredential } from "../../aws-quick/outpost-singleton.js";
 import {
   DEFAULT_CODING_AGENT_INSTRUCTIONS,
@@ -128,7 +129,11 @@ export async function* executeTurnWithPoolCore(
   let cloudSandboxRetryCount = 0;
   const recoveryEvents: TurnRecoveryEventTag[] = [];
   let lastExecMetaSnapshot: TurnExecMeta | undefined;
+  // Slot of the attempt currently running; only used to attribute recovery metrics (short id, no content).
+  let currentSlotId: string | undefined;
   const recordRecoveryEvent = (tag: TurnRecoveryEventTag): void => {
+    // Count every occurrence (the per-turn list below is deduplicated for the request log only).
+    countRecoveryEvent(tag, currentSlotId);
     if (!recoveryEvents.includes(tag)) {
       recoveryEvents.push(tag);
       if (lastExecMetaSnapshot) {
@@ -159,6 +164,7 @@ export async function* executeTurnWithPoolCore(
       // Capture slot snapshot & warm-session generation BEFORE async ops so concurrent manual
       // slot replacement never penalizes the new account or parks stale sockets.
       const attemptInitialSlotId = lease.slotId;
+      currentSlotId = attemptInitialSlotId;
       const attemptInitialApiKey = lease.apiKey;
       let expectedWarmGeneration = deps.warmPool.getSlotGeneration(attemptInitialSlotId);
       const poolSettings = keyPool.getSettings();

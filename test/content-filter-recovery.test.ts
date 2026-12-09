@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { GatewayError } from "../src/core/types.js";
+import { recoveryMetricsSnapshot, resetRecoveryMetrics } from "../src/services/recovery-metrics.js";
 
 /**
  * `stochastic_filter_retry` (same slot) and `stochastic_filter_failover` (another account) are the two
@@ -247,6 +248,7 @@ describe("soft-refusal recovery", () => {
  */
 describe("gateway-directive strip recovery", () => {
   it("retries once without the gateway directive on the same account, even with recovery off", async () => {
+    resetRecoveryMetrics();
     const r = await runFilterScenario({ failures: 1, accounts: "one", directive: true });
     assert.equal(r.errCode, undefined);
     assert.deepEqual(r.texts, ["SPRING"]);
@@ -254,6 +256,9 @@ describe("gateway-directive strip recovery", () => {
     assert.equal(r.keys[0], r.keys[1], "the strip retry stays on the account that was filtered");
     assert.equal(r.seenOpts[0]?.skipEffortDirective, undefined, "first attempt carries the directive");
     assert.equal(r.seenOpts[1]?.skipEffortDirective, true, "the retry drops the gateway directive");
+    const m = recoveryMetricsSnapshot();
+    assert.equal(m.byEvent.directive_strip_retry, 1, "the strip retry is counted exactly once");
+    assert.ok(Object.keys(m.bySlot).length >= 1, "and attributed to the slot it ran on");
   });
 
   it("does not retry when the request carried no gateway directive", async () => {
@@ -280,11 +285,15 @@ describe("gateway-directive strip recovery", () => {
   });
 
   it("keeps the directive off for later attempts, including an account failover", async () => {
+    resetRecoveryMetrics();
     const r = await runFilterScenario({ failures: 3, accounts: "two", recovery: "true", directive: true });
     assert.equal(r.errCode, undefined);
     assert.deepEqual(r.texts, ["SPRING"]);
     assert.equal(r.calls, 4);
     assert.equal(r.keys[3] === r.keys[0], false, "the last attempt moved to the other account");
+    const m = recoveryMetricsSnapshot();
+    assert.equal(m.byEvent.directive_strip_retry, 1);
+    assert.ok((m.byEvent.stochastic_filter_failover ?? 0) >= 1, "the account failover is counted");
     for (const o of r.seenOpts.slice(1)) {
       assert.equal(o?.skipEffortDirective, true, "every retry after the first filter hit omits the directive");
     }

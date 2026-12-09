@@ -1,0 +1,35 @@
+# 更新日志
+
+## 未发布（upgrade/v0.1.38 分支）
+
+基于上游 v0.1.38 合并后的增强，目标是让第三方客户端获得原生 API 调用体验。
+
+### 新增
+
+- **Bedrock Converse / InvokeModel 原生端点**：原生支持 `toolUse` / `toolResult`、流式事件流、SigV4 鉴权，模型 ID 的厂商前缀会自动归一化。
+- **`run_python` 本地执行**：网关拦截上游云端沙盒的 `run_python`，改为在网关侧按租户隔离执行，并把结果整环回灌给模型。
+- **内容过滤恢复**：概率性 `content_filter` 先同号重试再换号；请求带有网关追加的推理指令（`-max` / task-lane 档位）时，先去掉该指令在同一账号重试一次（`directive_strip_retry`），之后同一轮的换号重试也不再追加。
+- **软拒答换号**：软拒答（`soft_refusal_retry`）会真正换到另一个账号重试。
+- **输出上限**：客户端 `max_tokens` 会以 `stop_reason=max_tokens` / `finish_reason=length` 落实。
+- **自愈事件指标**：`runtimeStats().recovery` 按事件标签和账号槽位累计次数，见 `docs/operations.md`。
+- **金丝雀探针**：`npm run canary`，用于发现渠道被整体拦截。
+- **运维配置**：`ecosystem.config.cjs`（pm2）和 `docs/operations.md`。
+- **实时回环检查**：`scripts/live-roundtrip.py`，对真实上游跑两轮并行工具调用。
+
+### 变更
+
+- `/v1/models` 的 `quick-balanced` / `quick-smart` 描述注明裸名默认不思考，README 增加“裸名与档位名的差异”说明。
+- README 已知限制注明：上游任务流的思考量不随 effort 缩放，`budget_tokens` 和指令长度都不影响思考深度。
+
+### 修复
+
+- 移除“关闭思考后重放 content_filter”的降级路径，恢复过程不再悄悄降低思考档位。
+- 云端劫持重试时保持任务通道的线程键稳定。
+- 带客户端工具的轮次不再让网关追加要求使用云端工具交叉验证的指令。
+- 网关工具轮开头的文本改为实时流出，不再等本轮结束。
+- 拒绝参数缺失的被截断工具调用。
+
+### 不再做
+
+- 继续加长或调优 effort 指令：实测思考量下降，还会触发内容过滤，已完整回退。
+- 调大 `budget_tokens`：实测没有提升。

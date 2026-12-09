@@ -26,6 +26,7 @@ import {
 } from "./engine/engine-helpers.js";
 import { StandbyWsPrewarmer } from "./engine/standby-prewarmer.js";
 import { executeTurnWithPoolCore } from "./engine/turn-failover.js";
+import { recoveryMetricsSnapshot } from "../services/recovery-metrics.js";
 import {
   applySelectionRetryOverrides,
   buildTurnToolFilter,
@@ -252,6 +253,7 @@ export class QuickExecutionEngine {
       warmIdleSessions,
       standbyWs,
       memoryStore: { blobs: 0, totalBytes: 0 },
+      recovery: recoveryMetricsSnapshot(),
     };
   }
 
