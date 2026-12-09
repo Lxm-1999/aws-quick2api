@@ -2561,23 +2561,34 @@ describe("src/core/key-pool/* direct unit tests", () => {
 
     it("seals v0.1.34 round-2 concurrency & durability fixes: waiter starvation, standby claim token race, AdminAuth revocation persistence, and CF-Connecting-IP policy gate", async () => {
       // 1. Waiter starvation: full slot with brief cooldown must wake BOTH waiters promptly when cooldown expires
+      // Note: release whichever waiter wins the cooldown expiry race first (if a 1ms clock tick gives w2
+      // a 79ms timer vs w1's 80ms timer, sequentially awaiting w1 before releasing w2 would AB-BA deadlock).
       const s = makeSlot("k-starve", { slotId: "starve01", activeInflight: 1, cooldownUntil: Date.now() + 80 });
       const h = makeSelectorHarness([s], { maxInflightPerSlot: 1 });
       const t0 = Date.now();
-      const w1 = leaseKeyWithWaitInPool(h.ctx, "claude-sonnet-4-5", undefined, undefined, { maxWaitMs: 3_000 });
-      const w2 = leaseKeyWithWaitInPool(h.ctx, "claude-sonnet-4-5", undefined, undefined, { maxWaitMs: 3_000 });
+      const w1 = leaseKeyWithWaitInPool(h.ctx, "claude-sonnet-4-5", undefined, undefined, { maxWaitMs: 3_000 }).then(
+        (lease) => {
+          assert.equal(lease.slotId, "starve01");
+          lease.release();
+          return lease;
+        },
+      );
+      const w2 = leaseKeyWithWaitInPool(h.ctx, "claude-sonnet-4-5", undefined, undefined, { maxWaitMs: 3_000 }).then(
+        (lease) => {
+          assert.equal(lease.slotId, "starve01");
+          lease.release();
+          return lease;
+        },
+      );
       setTimeout(() => {
         s.activeInflight = 0;
         notifySlotWaitersAvailable(h.ctx.slotWaiters, s, 1);
       }, 20);
-      const lease1 = await w1;
-      assert.equal(lease1.slotId, "starve01");
-      lease1.release();
-      const lease2 = await w2;
+      const [lease1, lease2] = await Promise.all([w1, w2]);
       const elapsed = Date.now() - t0;
+      assert.equal(lease1.slotId, "starve01");
       assert.equal(lease2.slotId, "starve01");
       assert.ok(elapsed < 1_000, `second waiter must not starve for 15s (elapsed=${elapsed}ms)`);
-      lease2.release();
 
       // 2. WarmSessionPool tokenized standby dial claim survives cancel -> immediate re-claim without stale release clobbering
       const { WarmSessionPool } = await import("../src/core/warm-session-pool.js");
