@@ -71,6 +71,10 @@ export interface TurnLeaseOptions {
   onRecoveryEvent?: (tag: TurnRecoveryEventTag) => void;
   overrideAgentMode?: "balanced";
   overrideThinkingEffort?: "low";
+  /** Content-filter retry: do not append the gateway's own effort/max reasoning directive (thinking effort itself is unchanged). */
+  skipEffortDirective?: boolean;
+  /** Fired by whichever lane actually appended that directive, so recovery only retries when it can make a difference. */
+  onEffortDirectiveUsed?: () => void;
   warmFallbackToCold?: boolean;
   editBranch?: TurnEditBranch;
 }

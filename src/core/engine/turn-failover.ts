@@ -81,6 +81,11 @@ export async function* executeTurnWithPoolCore(
     process.env.CONTENT_FILTER_RECOVERY?.trim().toLowerCase() === "true";
   let retriedContentFilterOobFallback = false;
   let retriedSameSlotStochasticFilter = false;
+  /** Whether the latest attempt carried a gateway-appended effort directive (reported by the lane that appended it). */
+  let lastAttemptUsedEffortDirective = false;
+  /** Once a filter hit while that directive was on, every later attempt of this turn drops it (same thinking effort). */
+  let skipEffortDirectiveForTurn = false;
+  let retriedWithoutEffortDirective = false;
   let stochasticFilterFailoverCount = 0;
   /** Cap on how many other accounts a `content_filter`ed request may try (bounds worst-case latency). */
   const STOCHASTIC_FILTER_MAX_FAILOVERS = 2;
@@ -230,8 +235,17 @@ export async function* executeTurnWithPoolCore(
       };
 
       async function* runLeaseAttempt(
-        leaseOpts: TurnLeaseOptions,
+        rawLeaseOpts: TurnLeaseOptions,
       ): AsyncGenerator<GatewayStreamEvent, void, unknown> {
+        lastAttemptUsedEffortDirective = false;
+        const leaseOpts: TurnLeaseOptions = {
+          ...rawLeaseOpts,
+          ...(skipEffortDirectiveForTurn ? { skipEffortDirective: true } : {}),
+          onEffortDirectiveUsed: () => {
+            lastAttemptUsedEffortDirective = true;
+            rawLeaseOpts.onEffortDirectiveUsed?.();
+          },
+        };
         let isAutoCodingAssistant: boolean | undefined;
         if (!effectiveChatAgentId || hasExplicitCustomAgentPrompt || (!slotConfiguredAgentId && globalConfiguredAgentId)) {
           isAutoCodingAssistant = false;
@@ -395,6 +409,60 @@ export async function* executeTurnWithPoolCore(
             disarmFlushEarly();
             err = oobRetryErr;
             gwErr = mapSdkError(oobRetryErr);
+            isDlpPolicyRejection = /\bdlp\s+policy\b/i.test(gwErr.message);
+          }
+        }
+
+        // Stage 1b: the gateway itself appended a reasoning directive (-max / task-lane effort tiers) to this
+        // request and the upstream filter rejected it. Retry once with the SAME model and thinking effort but
+        // without that gateway-added text, and keep it off for any later account failover of this turn.
+        // Not gated by CONTENT_FILTER_RECOVERY: the extra text is ours, not the user's, so dropping it never
+        // changes what the user asked for. Deterministic guardrails / DLP are excluded as everywhere else.
+        const directiveCausedFilter =
+          (gwErr.code === "content_filter" || gwErr.code === "content_filtered") &&
+          lastAttemptUsedEffortDirective &&
+          !(gwErr as GatewayError & { isHardGuardrail?: boolean }).isHardGuardrail &&
+          !isDlpPolicyRejection &&
+          !isHardGuardrailText(gwErr.message);
+        if (directiveCausedFilter) skipEffortDirectiveForTurn = true;
+        if (
+          directiveCausedFilter &&
+          !retriedWithoutEffortDirective &&
+          lastExecMode !== "warm_incremental" &&
+          (!hasEmittedClientText || !turn.stream) &&
+          !turn.signal?.aborted
+        ) {
+          retriedWithoutEffortDirective = true;
+          recordRecoveryEvent("directive_strip_retry");
+          console.warn(
+            JSON.stringify({
+              event: "content_filter_directive_strip_retry",
+              slotId: lease.slotId,
+              model: turn.requestedModel,
+            }),
+          );
+          try {
+            if (!turn.stream && (hasEmittedClientText || hasEmittedThinking)) {
+              yield resetBufferedNonStreamState();
+            }
+            yield* runLeaseAttempt({
+              attachmentCache,
+              expectedWarmGeneration,
+              suppressRoutedHeader: routedHeaderState.emitted,
+              prependThinkingRetrySeparator: Boolean(turn.stream && hasEmittedThinking),
+              onRecoveryEvent: recordRecoveryEvent,
+              onOobArchiveUsed: () => {
+                lastAttemptUsedOob = true;
+              },
+              ...(lastAttemptUsedOob ? { forceColdReplay: true, forceOobArchive: true } : {}),
+            });
+            markTurnSuccess();
+            deps.scheduleStandbyWarmup(keyPool, lease.slotId, 300, { ignoreBackoff: true });
+            return;
+          } catch (stripRetryErr) {
+            disarmFlushEarly();
+            err = stripRetryErr;
+            gwErr = mapSdkError(stripRetryErr);
             isDlpPolicyRejection = /\bdlp\s+policy\b/i.test(gwErr.message);
           }
         }

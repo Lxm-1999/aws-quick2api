@@ -277,6 +277,7 @@ export async function prepareTaskLaneTurn(params: {
   overridePromptText?: string;
   forceColdReplay?: boolean;
   forceStripSystemPrompt?: boolean;
+  skipEffortDirective?: boolean;
 }): Promise<ExecutionLaneTurnHandle | null> {
   const {
     laneRegistry,
@@ -295,6 +296,7 @@ export async function prepareTaskLaneTurn(params: {
     overridePromptText,
     forceColdReplay,
     forceStripSystemPrompt,
+    skipEffortDirective,
   } = params;
   const laneRuntimeConfig = keyPool
     ? {
@@ -367,6 +369,7 @@ export async function prepareTaskLaneTurn(params: {
     overridePromptText,
     forceColdReplay: Boolean(forceColdReplay),
     ...(forceStripSystemPrompt ? { systemPromptStripped: true } : {}),
+    ...(skipEffortDirective ? { skipEffortDirective: true } : {}),
     runtimeConfig: laneRuntimeConfig,
   });
 }

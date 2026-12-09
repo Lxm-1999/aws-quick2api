@@ -29,6 +29,8 @@ export interface ExecutionLanePrepareInput {
   forceColdReplay?: boolean;
   /** This attempt sent a stripped system prompt (hijack retry); the next warm turn re-sends the full prompt once. */
   systemPromptStripped?: boolean;
+  /** Content-filter retry: leave out the gateway-appended per-effort reasoning directive. */
+  skipEffortDirective?: boolean;
   runtimeConfig?: ExecutionLaneRuntimeConfig;
 }
 
@@ -57,6 +59,8 @@ export interface ExecutionLaneTurnHandle {
    */
   readonly inlineCustomPromptMode?: "caller_context" | "raw";
   readonly overridePromptText?: string;
+  /** True when this lane appended a gateway effort directive to customPrompt for this turn. */
+  readonly effortDirectiveApplied?: boolean;
   onResolvedModel?(modelId: string): void;
   onTurnCompleted?(nextPrefixHashes: string[], meta?: ExecutionLaneTurnCompletedMeta): void;
   onTurnError?(err: unknown): void;

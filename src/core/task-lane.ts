@@ -920,9 +920,10 @@ export class TaskLaneStrategy implements ExecutionLaneStrategy {
 
       // Make the effort tier effective: upstream ignores `thinking_effort` for reasoning length, so append a
       // per-tier directive (every turn, incl. incremental) beside the user's latest turn. `off`/unknown add nothing.
-      const effortDirective = isTaskLaneEffortDirectiveEnabled()
-        ? buildTaskLaneEffortDirective(input.selection.thinkingEffort)
-        : "";
+      const effortDirective =
+        !input.skipEffortDirective && isTaskLaneEffortDirectiveEnabled()
+          ? buildTaskLaneEffortDirective(input.selection.thinkingEffort)
+          : "";
       if (effortDirective) {
         if (!laneCustomPrompt) {
           laneCustomPrompt = effortDirective;
@@ -945,6 +946,7 @@ export class TaskLaneStrategy implements ExecutionLaneStrategy {
         ...(plan.threadAttachments && plan.threadAttachments.length > 0 ? { threadAttachments: plan.threadAttachments } : {}),
         ...(inlineCustomPromptMode ? { inlineCustomPromptMode } : {}),
         overridePromptText: input.overridePromptText,
+        ...(effortDirective ? { effortDirectiveApplied: true } : {}),
         onTurnCompleted: (nextPrefixHashes, meta?: ExecutionLaneTurnCompletedMeta) => {
           if (!plan.ephemeral) {
             const emittedCount = meta?.emittedToolCallsCount ?? 0;

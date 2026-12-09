@@ -629,6 +629,7 @@ export class QuickExecutionEngine {
       overridePromptText: effectiveOverridePromptText,
       forceColdReplay: turnOpts?.forceColdReplay,
       forceStripSystemPrompt: turnOpts?.forceStripSystemPrompt,
+      skipEffortDirective: turnOpts?.skipEffortDirective,
     });
     if (laneHandle) {
       warmState.activeEditBranch = undefined;
@@ -640,10 +641,16 @@ export class QuickExecutionEngine {
       isWarmIncremental = laneHandle.incremental;
       customPrompt = laneHandle.customPrompt;
       effectiveOverridePromptText = laneHandle.overridePromptText;
+      if (laneHandle.effortDirectiveApplied) turnOpts?.onEffortDirectiveUsed?.();
     } else {
       // Plain lane: make `-max` effective (deep reasoning + independent cross-check) via native `custom_prompt`.
       // The task lane already injects its own per-tier directive; `MAX_EFFORT_DIRECTIVE=false` disables this.
-      customPrompt = applyMaxEffortDirective(customPrompt, selection.thinkingEffort);
+      // A content-filter retry drops the gateway-added text only; selection.thinkingEffort stays as requested.
+      if (!turnOpts?.skipEffortDirective) {
+        const withDirective = applyMaxEffortDirective(customPrompt, selection.thinkingEffort);
+        if (withDirective !== customPrompt) turnOpts?.onEffortDirectiveUsed?.();
+        customPrompt = withDirective;
+      }
     }
 
     const inflightTracker = createInflightCloudThreadTracker(

@@ -32,6 +32,8 @@ async function runFilterScenario(opts: {
   /** The error the stubbed attempt throws. */
   makeError?: (n: number) => unknown;
   tools?: boolean;
+  /** The request carries a gateway-appended effort directive (unless the attempt opts say skip it). */
+  directive?: boolean;
 }): Promise<Outcome> {
   const { executeTurnWithPoolCore } = await import("../src/core/engine/turn-failover.js");
   const { UpstreamKeyPool } = await import("../src/core/key-pool.js");
@@ -91,6 +93,9 @@ async function runFilterScenario(opts: {
         out.calls += 1;
         out.keys.push(lease.apiKey);
         out.seenOpts.push(attemptOpts ? { ...attemptOpts } : undefined);
+        if (opts.directive && !attemptOpts?.skipEffortDirective) {
+          (attemptOpts?.onEffortDirectiveUsed as (() => void) | undefined)?.();
+        }
         if (out.calls <= opts.failures) {
           throw (opts.makeError ?? (() => new GatewayError("blocked by content filter", 400, "content_filter")))(out.calls);
         }
@@ -231,5 +236,57 @@ describe("soft-refusal recovery", () => {
     const r = await runFilterScenario({ failures: 2, accounts: "one", recovery: "true", makeError: softRefusalError });
     assert.equal(r.errCode, "soft_refusal_retry");
     assert.equal(new Set(r.keys).size, 1, "re-leasing the only account would only burn latency");
+  });
+});
+
+/**
+ * `directive_strip_retry`: the gateway appends its own reasoning directive (`-max` / task-lane effort tiers).
+ * If the filter rejects a request that carried it, the first recovery is to resend the SAME request without
+ * that gateway-added text (thinking effort unchanged). It is not gated by `CONTENT_FILTER_RECOVERY`, and it
+ * only fires when a directive was actually on the request.
+ */
+describe("gateway-directive strip recovery", () => {
+  it("retries once without the gateway directive on the same account, even with recovery off", async () => {
+    const r = await runFilterScenario({ failures: 1, accounts: "one", directive: true });
+    assert.equal(r.errCode, undefined);
+    assert.deepEqual(r.texts, ["SPRING"]);
+    assert.equal(r.calls, 2);
+    assert.equal(r.keys[0], r.keys[1], "the strip retry stays on the account that was filtered");
+    assert.equal(r.seenOpts[0]?.skipEffortDirective, undefined, "first attempt carries the directive");
+    assert.equal(r.seenOpts[1]?.skipEffortDirective, true, "the retry drops the gateway directive");
+  });
+
+  it("does not retry when the request carried no gateway directive", async () => {
+    const r = await runFilterScenario({ failures: 1, accounts: "one" });
+    assert.equal(r.errCode, "content_filter");
+    assert.equal(r.calls, 1, "nothing to strip, so a retry would only burn an upstream call");
+  });
+
+  it("never retries a hard guardrail, even when a directive was present", async () => {
+    const r = await runFilterScenario({
+      failures: 5,
+      accounts: "two",
+      recovery: "true",
+      directive: true,
+      makeError: () => {
+        const err = new GatewayError("blocked by guardrail", 400, "content_filter") as
+          GatewayError & { isHardGuardrail?: boolean };
+        err.isHardGuardrail = true;
+        return err;
+      },
+    });
+    assert.equal(r.errCode, "content_filter");
+    assert.equal(r.calls, 1);
+  });
+
+  it("keeps the directive off for later attempts, including an account failover", async () => {
+    const r = await runFilterScenario({ failures: 3, accounts: "two", recovery: "true", directive: true });
+    assert.equal(r.errCode, undefined);
+    assert.deepEqual(r.texts, ["SPRING"]);
+    assert.equal(r.calls, 4);
+    assert.equal(r.keys[3] === r.keys[0], false, "the last attempt moved to the other account");
+    for (const o of r.seenOpts.slice(1)) {
+      assert.equal(o?.skipEffortDirective, true, "every retry after the first filter hit omits the directive");
+    }
   });
 });
