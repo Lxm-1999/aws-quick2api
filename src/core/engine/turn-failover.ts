@@ -114,9 +114,12 @@ export async function* executeTurnWithPoolCore(
   const SLOT_FILTER_COOLDOWN_MS = Math.max(1_000, envNonNegInt("SLOT_FILTER_COOLDOWN_MS", 60_000));
   /** Fresh accounts to try once the same-slot retries for a blocked cloud sandbox tool are spent (0..3). */
   const CLOUD_TOOL_BLOCK_MAX_FAILOVERS = Math.min(3, envNonNegInt("CLOUD_TOOL_BLOCK_FAILOVERS", 1));
+  /** Fresh accounts to try once the same-slot retries for a repeated `cloud_tool_hijack` are spent (0..3; 0 = off). */
+  const CLOUD_TOOL_HIJACK_MAX_FAILOVERS = Math.min(3, envNonNegInt("CLOUD_TOOL_HIJACK_FAILOVERS", 1));
   /** Raw keys of accounts that filtered this request and were failed over from; struck only if another account answers. */
   const filteredSlotKeys = new Set<string>();
   let cloudToolBlockFailoverCount = 0;
+  let cloudToolHijackFailoverCount = 0;
   let emptyResponseFailoverCount = 0;
   let yieldedOutput = false;
   let hasEmittedClientText = false;
@@ -565,6 +568,10 @@ export async function* executeTurnWithPoolCore(
           !turn.signal?.aborted
         ) {
           retriedCloudHijack = true;
+          // The gateway-added effort directive ("cross-check with another method") invites upstream to reach for cloud
+          // tools, so retrying with it still on tends to reproduce the hijack. Drop it for the rest of this turn
+          // (same model, same thinking effort; only the gateway's own appended text goes).
+          if (lastAttemptUsedEffortDirective) skipEffortDirectiveForTurn = true;
           hijackRetryStripSystemPrompt = Boolean(
             (gwErr as { forceStripSystemPrompt?: boolean }).forceStripSystemPrompt ??
               (gwErr.message.includes("smart mode") ||
@@ -1160,6 +1167,48 @@ export async function* executeTurnWithPoolCore(
         // never penalizes healthy accounts or conversations.
         if ((finalErr.status === 499 || turn.signal?.aborted) && (yieldedOutput || receivedUpstreamStreamDelta)) {
           markTurnSuccess();
+        }
+
+        // A `cloud_tool_hijack` that survives the same-slot retries (Stage 3 / 3c) used to be thrown straight to the
+        // client: it is not a quota/auth/proxy error, so `canFailover` stayed false. The habit is per account/session,
+        // so try a fresh account (same model, same thinking effort) before giving up. `CLOUD_TOOL_HIJACK_FAILOVERS=0` = off.
+        if (
+          finalErr.code === "cloud_tool_hijack" &&
+          cloudToolHijackFailoverCount < CLOUD_TOOL_HIJACK_MAX_FAILOVERS &&
+          canRecoverBeforeText &&
+          !turn.signal?.aborted &&
+          attempt + 1 < maxAttempts
+        ) {
+          excluded.add(attemptInitialApiKey);
+          if (!slotReplacedMidAttempt) excluded.add(lease.apiKey);
+          const hasFreshHijackKey = keyPool
+            .allManagedKeys()
+            .some(
+              (k) =>
+                k.enabled &&
+                (!requiredAccountGroup || k.group === requiredAccountGroup) &&
+                !excluded.has(k.rawKey),
+            );
+          if (hasFreshHijackKey) {
+            cloudToolHijackFailoverCount += 1;
+            // The fresh account gets its own same-slot hijack retries.
+            retriedCloudHijack = false;
+            cloudSandboxRetryCount = 0;
+            recordRecoveryEvent("cloud_hijack_retry");
+            recordStickyEscapeIfRepeated(finalErr);
+            console.warn(
+              JSON.stringify({
+                event: "cloud_tool_hijack_failover",
+                slotId: lease.slotId,
+                reason: finalErr.message.slice(0, 160),
+                attempt,
+              }),
+            );
+            if (yieldedOutput && !turn.stream) {
+              yield resetBufferedNonStreamState();
+            }
+            continue;
+          }
         }
 
         // Before giving up on a blocked cloud sandbox tool, try a fresh account: the same-slot retries are spent, but the
