@@ -29,6 +29,11 @@ const MAX_TOOL_RESULT_CHARS = 16_000;
 /** Total character budget for one round's feedback (calls + all results), below the 64KB upstream frame cap. */
 const MAX_FEEDBACK_CHARS = 24_000;
 
+/** The engine's routed-model header; a later round repeats it, so it is not forwarded a second time. */
+function isRoutedHeader(text: string): boolean {
+  return text.startsWith("[AWS Quick] ") || text.includes("\n[AWS Quick] mode=");
+}
+
 /** Events that carry a model tool call (streaming or batched). */
 export function isToolCallEvent(ev: GatewayStreamEvent): boolean {
   return (
@@ -278,7 +283,7 @@ function clientToolEvent(
  * There is no round limit: a chain runs until the model answers or the stuck detector fires. A long
  * chain is normal work, not a failure, so it is never cut off by a counter.
  */
-export function wrapWithGatewayToolLoop<TTurn extends { tools?: readonly { name?: string }[]; fullTranscriptText: string; signal?: AbortSignal }>(
+export function wrapWithGatewayToolLoop<TTurn extends { tools?: readonly { name?: string }[]; fullTranscriptText: string; signal?: AbortSignal; stream?: boolean }>(
   turn: TTurn,
   options: GatewayToolLoopOptions<TTurn>,
 ): AsyncGenerator<GatewayStreamEvent, void, unknown> {
@@ -308,17 +313,39 @@ export function wrapWithGatewayToolLoop<TTurn extends { tools?: readonly { name?
       // loop is the only thing that would keep going, so it must respect the request's abort signal.
       if (currentTurn.signal?.aborted) return;
       const roundEvents: GatewayStreamEvent[] = [];
+      // A streaming client sees leading prose/reasoning as it arrives instead of after the whole round.
+      // `forwarded` is that already-delivered prefix. From the first tool-call / usage / done event on,
+      // everything is held until the round is classified: a gateway-only round stays invisible to the
+      // client, and a client round is forwarded from `forwarded` onward. `reset` is only ever produced
+      // for non-stream turns, which never go live, so delivered text can never need to be recalled.
+      let forwarded = 0;
+      let live = currentTurn.stream === true;
       try {
-        for await (const ev of options.createEvents(currentTurn)) roundEvents.push(ev);
+        for await (const ev of options.createEvents(currentTurn)) {
+          roundEvents.push(ev);
+          if (!live) continue;
+          if (ev.type === "text") {
+            forwarded = roundEvents.length;
+            yield ev;
+          } else if (ev.type === "thinking") {
+            forwarded = roundEvents.length;
+            // A later round repeats the routed-model header; the client already has it.
+            if (round === 0 || !isRoutedHeader(ev.text)) yield ev;
+          } else {
+            // Anything else may be a tool call, which must not reach the client before the round is
+            // classified, so stop going live and let the round finish.
+            live = false;
+          }
+        }
       } catch (err) {
         // The round failed after emitting events (e.g. a truncated tool call). Buffering must not hide
         // them: with nothing delivered the protocol adapter sees a bare error and answers a plain HTTP
         // 502 instead of its in-stream failure frame. Replay what the client may see (never the
-        // gateway's own calls), then rethrow.
+        // gateway's own calls, and never text that already went out live), then rethrow.
         const ownIds = new Set<string>(
           roundEvents.flatMap((ev) => (ev.type === "tool_call_start" && isGatewayTool(ev.name) ? [ev.id] : [])),
         );
-        for (const ev of roundEvents) {
+        for (const ev of roundEvents.slice(forwarded)) {
           if (isToolCallEvent(ev)) {
             const clientPart = clientToolEvent(ev, isGatewayTool, ownIds);
             if (clientPart) yield clientPart;
@@ -331,13 +358,13 @@ export function wrapWithGatewayToolLoop<TTurn extends { tools?: readonly { name?
 
       const calls = collectToolCallsFromEvents(roundEvents);
       if (calls.length === 0) {
-        yield* roundEvents;
+        yield* roundEvents.slice(forwarded);
         return;
       }
       const gatewayCalls = calls.filter((call) => isGatewayTool(call.name));
       if (gatewayCalls.length === 0) {
         // Client-only round: forward verbatim to the client's existing tool loop.
-        yield* roundEvents;
+        yield* roundEvents.slice(forwarded);
         return;
       }
       const hasClientTools = gatewayCalls.length < calls.length;
