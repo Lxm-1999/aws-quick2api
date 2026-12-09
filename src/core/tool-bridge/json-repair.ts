@@ -463,11 +463,11 @@ function repairJsonOutsideStrings(input: string): string {
 }
 
 export function tryParseJsonObject(raw: string): Record<string, unknown> | null {
-  const unfenced = raw
-    .trim()
-    .replace(/^```(?:json)?\s*/i, "")
-    .replace(/\s*```$/, "")
-    .trim();
+  let unfenced = raw.trim().replace(/^```(?:json)?\s*/i, "");
+  if (unfenced.endsWith("```")) {
+    unfenced = unfenced.slice(0, -3).trimEnd();
+  }
+  unfenced = unfenced.trim();
   if (!unfenced) return null;
 
   const tryDirect = (s: string): Record<string, unknown> | null => {
@@ -786,6 +786,8 @@ export function findNextXmlInvokeStart(text: string, from: number): { index: num
  * When `allowedToolNames` is provided, undeclared tool names (e.g. documentation examples)
  * are preserved as plain text instead of being emitted as real tool calls.
  */
+const CALL_ID_PREFIX_RE = /(^|\n)[ \t]*\[call_id=[^\]\r\n]+\][ \t]*\r?\n?$/;
+
 export function parseToolCallsFromText(
   text: string,
   allowedToolNames?: ReadonlySet<string>,
@@ -835,7 +837,7 @@ export function parseToolCallsFromText(
         let beforeBlock = text.slice(cursor, idx);
         beforeBlock = beforeBlock
           .replace(XML_FUNC_CALLS_OPEN_PREFIX_RE, "")
-          .replace(/(^|\n)[ \t]*\[call_id=[^\]\r\n]+\][ \t]*\r?\n?$/, "$1");
+          .replace(CALL_ID_PREFIX_RE, "$1");
         textParts.push(beforeBlock);
         toolCalls.push(tc);
         let nextPos = blockEnd;
@@ -861,7 +863,7 @@ export function parseToolCallsFromText(
       const blockEnd = closeIdx + closeLen;
       if (tc) {
         // Strip model-echoed `[call_id=...]` prefixes imitated from cold-replay history right before `<tool_call>`.
-        textParts.push(beforeBlock.replace(/(^|\n)[ \t]*\[call_id=[^\]\r\n]+\][ \t]*\r?\n?$/, "$1"));
+        textParts.push(beforeBlock.replace(CALL_ID_PREFIX_RE, "$1"));
         toolCalls.push(tc);
       } else {
         // Unrecoverable malformed JSON or undeclared tool name: preserve raw block as text.
@@ -885,7 +887,7 @@ export function parseToolCallsFromText(
           : null;
         if (tcBalanced) {
           textParts.push(
-            text.slice(cursor, idx).replace(/(^|\n)[ \t]*\[call_id=[^\]\r\n]+\][ \t]*\r?\n?$/, "$1"),
+            text.slice(cursor, idx).replace(CALL_ID_PREFIX_RE, "$1"),
           );
           toolCalls.push(tcBalanced);
           let nextPos = balancedEnd;

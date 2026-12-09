@@ -51,7 +51,6 @@ import {
 } from "./key-pool/slot-dedupe.js";
 import {
   getRecoveryProbeKeys,
-  recheckSlotInPool,
   reportAuthFailureInPool,
   reportConnLimitInPool,
   reportEmptyResponseInPool,
@@ -63,7 +62,6 @@ import {
   type SlotHealthContext,
 } from "./key-pool/slot-health.js";
 import {
-  isSlotEligibleForPool,
   leaseKeyWithWaitInPool,
   notifySlotWaitersAvailable,
   peekKeyForCatalogInPool,
@@ -714,14 +712,6 @@ export class UpstreamKeyPool {
     reviveCycleResetAccountsInPool(this.healthCtx);
   }
 
-  isKeyUsable(rawKey: string, requestedModel = "auto"): boolean {
-    this.reviveCycleResetAccounts();
-    const slot = this.slots.find((s) => s.rawKey === rawKey);
-    if (!slot) return true;
-    const pool = classifyModelQuotaPool(requestedModel);
-    return isSlotEligibleForPool(slot, pool, Date.now());
-  }
-
   leaseSpecificKey(rawKey: string, viaAffinity = false): KeyLease {
     const slot = this.slots.find((s) => s.rawKey === rawKey);
     if (slot) {
@@ -899,10 +889,6 @@ export class UpstreamKeyPool {
 
   recoveryProbeKeys(opts?: { includeRescuableAuth?: boolean }): string[] {
     return getRecoveryProbeKeys(this.slots, opts);
-  }
-
-  recheckSlot(rawSlotId: string): void {
-    recheckSlotInPool(this.healthCtx, rawSlotId);
   }
 
   addKey(

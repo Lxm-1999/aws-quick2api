@@ -281,11 +281,6 @@ export class QuickExecutionEngine {
     }
   }
 
-  async sweepStaleAssets(): Promise<void> {
-    this.warmPool.sweepExpired();
-    this.laneRegistry.sweepAll();
-  }
-
   async disposeAll(): Promise<void> {
     this.standbyPrewarmer.dispose();
     try {

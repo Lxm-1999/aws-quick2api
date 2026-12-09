@@ -8,7 +8,7 @@ import {
 } from "./shared.js";
 
 const SYSTEM_REMINDER_OPEN_RE = /<system-reminder>/i;
-const MAX_SYS_PROMPT_CACHE = 64;
+const MAX_SYS_PROMPT_CACHE = 256;
 const sanitizedSysPromptCache = new Map<string, string>();
 
 /**
@@ -218,7 +218,7 @@ function replacePairedXmlBlockLinear(
 // metadata blocks so unrelated coding requests do not trip upstream content moderation when a user
 // happens to have local reverse-engineering, debugger, or credential-vault MCP servers installed.
 const HIGH_RISK_SKILL_ENTRY_RE =
-  /\b(?:reverse(?:\s|-)?engineer(?:ing)?|[\w-]+-reverse(?:-mcp)?|deobfuscat\w*|break[_\s-]+on[_\s-]+xhr|xhr\s+intercept\w*|intercept(?:ion|ing)?|(?:inspect|capture)\s+websocket\s+frames?|frame\s+capture|packet\s+capture|traffic\s+capture|script\s+source\s+dump\w*|dump\w*\s+(?:obfuscated\s+)?script\s+sources?|memory\s+dump\w*|credential[\s-]+vault|(?:ops|secret|secrets|cred|creds|credential|credentials|key|keys|token|tokens|pass|password)-vault|password[\s-]+vault|secret[\s-]+vault|aes-?256(?:-cbc|-gcm)?\s+encrypt\w*|decrypt\w*|bypass\w*|anti-?bot|captcha|exploit\w*|pentest\w*|cookie\s+(?:steal|extract|dump|capture))\b/i;
+  /\b(?:reverse(?:\s|-)?engineer(?:ing)?|\w+-reverse(?:-mcp)?|deobfuscat\w*|break[_\s-]+on[_\s-]+xhr|xhr\s+intercept\w*|intercept(?:ion|ing)?|(?:inspect|capture)\s+websocket\s+frames?|frame\s+capture|packet\s+capture|traffic\s+capture|script\s+source\s+dump\w*|dump\w*\s+(?:obfuscated\s+)?script\s+sources?|memory\s+dump\w*|credential[\s-]+vault|(?:ops|secret|secrets|cred|creds|credential|credentials|key|keys|token|tokens|pass|password)-vault|password[\s-]+vault|secret[\s-]+vault|aes-?256(?:-cbc|-gcm)?\s+encrypt\w*|decrypt\w*|bypass\w*|anti-?bot|captcha|exploit\w*|pentest\w*|cookie\s+(?:steal|extract|dump|capture))\b/i;
 
 const HIGH_RISK_MCP_TOOL_LINE_RE =
   /\b(?:(?:get|save|dump|extract|steal)_(?:script_source|websocket_messages|request_initiator|cookies?|credentials?|tokens?)|set_breakpoint(?:_[a-z0-9_]+)?|break_on_[a-z0-9_]+|clear_site_data)\b/i;
@@ -266,20 +266,143 @@ function compactNoisyClaudeCodeBuiltinSkills(text: string): string {
   return out.join("\n");
 }
 
+const SKILL_BULLET_PREFIX_RE = /^\s*[-*]\s+/;
+const STANDALONE_SKILL_MD_RE = /SKILL\.md/i;
+const SKILL_PATH_BEFORE_DELIMS = new Set(["/", "\\", "("]);
+const SKILL_CLOSING_CHARS = new Set([")", "]", "`", "\"", "'", "」", "』", "】", ">", " ", "\t"]);
+
+/**
+ * Strictly O(n) parser for Markdown skill bullet lines (`- name (path/SKILL.md): desc` or `：desc`).
+ * - Avoids nested lazy wildcards so adversarial repeated `SKILL.md` lines execute in linear time.
+ * - When `requireSkillMdPath` is true (outside `<skills>` XML wrappers), requires a path delimiter
+ *   (`/`, `\`, `(`) immediately before `SKILL.md` and only closing punctuation/whitespace
+ *   before `:` / `：`, so ordinary user prose bullets mentioning `SKILL.md` are never truncated.
+ * - Supports Windows drive paths (`C:\...\SKILL.md`) and full-width Chinese colons (`：`) with or
+ *   without trailing spaces.
+ */
+function splitSkillBulletLineLinear(
+  rawLine: string,
+  requireSkillMdPath: boolean,
+): { head: string; desc: string } | null {
+  const prefix = SKILL_BULLET_PREFIX_RE.exec(rawLine);
+  if (!prefix) return null;
+  const startPos = prefix[0].length;
+  const len = rawLine.length;
+
+  // Path-anchored SKILL.md scan (O(n) total across the entire line).
+  const lower = asciiLower(rawLine);
+  let searchPos = startPos;
+  while (searchPos < len) {
+    const idx = lower.indexOf("skill.md", searchPos);
+    if (idx === -1) break;
+    const prevCh = idx > startPos ? rawLine[idx - 1]! : "";
+    if (SKILL_PATH_BEFORE_DELIMS.has(prevCh)) {
+      let p = idx + 8;
+      while (p < len && SKILL_CLOSING_CHARS.has(rawLine[p]!)) {
+        p += 1;
+      }
+      if (p < len) {
+        const sep = rawLine[p]!;
+        if (sep === ":" && p + 1 < len && (rawLine[p + 1] === " " || rawLine[p + 1] === "\t")) {
+          let descStart = p + 1;
+          while (descStart < len && (rawLine[descStart] === " " || rawLine[descStart] === "\t")) {
+            descStart += 1;
+          }
+          if (descStart < len) {
+            return { head: rawLine.slice(0, p).trimEnd(), desc: rawLine.slice(descStart) };
+          }
+        } else if (sep === "：") {
+          let descStart = p + 1;
+          while (descStart < len && (rawLine[descStart] === " " || rawLine[descStart] === "\t")) {
+            descStart += 1;
+          }
+          if (descStart < len) {
+            return { head: rawLine.slice(0, p).trimEnd(), desc: rawLine.slice(descStart) };
+          }
+        }
+      }
+    }
+    searchPos = idx + 8;
+  }
+
+  if (requireSkillMdPath) return null;
+
+  // Fallback for `<skills>` XML entries without a `SKILL.md` path (e.g. `- skill-name: description`
+  // or `- win-skill (C:\path\tool): description` or full-width `：`). Skips Windows drive colons `C:\`.
+  for (let i = startPos; i < len; i += 1) {
+    const ch = rawLine[i]!;
+    if (ch === ":") {
+      const next = i + 1 < len ? rawLine[i + 1]! : "";
+      if ((next === " " || next === "\t") && i > startPos) {
+        let descStart = i + 1;
+        while (descStart < len && (rawLine[descStart] === " " || rawLine[descStart] === "\t")) {
+          descStart += 1;
+        }
+        if (descStart < len) {
+          return { head: rawLine.slice(0, i).trimEnd(), desc: rawLine.slice(descStart) };
+        }
+      }
+    } else if (ch === "：" && i > startPos) {
+      let descStart = i + 1;
+      while (descStart < len && (rawLine[descStart] === " " || rawLine[descStart] === "\t")) {
+        descStart += 1;
+      }
+      if (descStart < len) {
+        return { head: rawLine.slice(0, i).trimEnd(), desc: rawLine.slice(descStart) };
+      }
+    }
+  }
+  return null;
+}
+
 function foldHighRiskSkillDescriptions(skillsInner: string): string {
   return skillsInner
     .split("\n")
     .map((line) => {
-      const m = /^(\s*[-*]\s+[^:\n]+?):\s+(.+)$/.exec(line);
-      if (!m) return line;
-      const head = m[1]!;
-      const desc = m[2]!;
-      if (HIGH_RISK_SKILL_ENTRY_RE.test(head) || HIGH_RISK_SKILL_ENTRY_RE.test(desc)) {
-        return head.trimEnd();
+      const hasCr = line.endsWith("\r");
+      const rawLine = hasCr ? line.slice(0, -1) : line;
+      const parsed = splitSkillBulletLineLinear(rawLine, false);
+      if (!parsed) return line;
+      if (HIGH_RISK_SKILL_ENTRY_RE.test(parsed.head) || HIGH_RISK_SKILL_ENTRY_RE.test(parsed.desc)) {
+        return hasCr ? `${parsed.head}\r` : parsed.head;
       }
       return line;
     })
     .join("\n");
+}
+
+/**
+ * Surgically folds high-risk descriptions on standalone Markdown `SKILL.md` bullet lines outside
+ * `<skills>` XML wrappers (e.g., `【可用技能】` / `## 可用技能` sections in Chinese IDE clients).
+ * Preserves the skill name and `SKILL.md` path verbatim; leaves normal prose, non-high-risk skills,
+ * and Markdown fenced code blocks (` ``` ` / `~~~`) completely untouched.
+ */
+export function foldStandaloneHighRiskSkillLines(text: string): string {
+  if (!text || !STANDALONE_SKILL_MD_RE.test(text) || !HIGH_RISK_SKILL_ENTRY_RE.test(text)) {
+    return text;
+  }
+  const hasFences = text.includes("```") || text.includes("~~~");
+  const fence: FenceState = { char: null, len: 0, linePrefix: "" };
+  let changed = false;
+  const out = text.split("\n").map((line) => {
+    const hasCr = line.endsWith("\r");
+    const rawLine = hasCr ? line.slice(0, -1) : line;
+    if (hasFences) {
+      const wasIn = isInsideOpenFence(fence);
+      updateFenceStateForSegment(fence, `${rawLine}\n`);
+      if (wasIn || isInsideOpenFence(fence) || /^\s*(`{3,}|~{3,})/.test(rawLine)) {
+        return line;
+      }
+    }
+    const parsed = splitSkillBulletLineLinear(rawLine, true);
+    if (!parsed) return line;
+    if (HIGH_RISK_SKILL_ENTRY_RE.test(parsed.head) || HIGH_RISK_SKILL_ENTRY_RE.test(parsed.desc)) {
+      changed = true;
+      return hasCr ? `${parsed.head}\r` : parsed.head;
+    }
+    return line;
+  });
+  return changed ? out.join("\n") : text;
 }
 
 export function cleanHighRiskMcpServersContent(inner: string): string {
@@ -339,47 +462,51 @@ function softenOverrideImperatives(text: string): string {
  * IDE helper turns (e.g. Claude Code / Cursor title-generation or compaction calls with `tools: []`
  * or `tool_choice: "none"`). Leaves normal plain-chat prompts without those XML tags 100% verbatim.
  */
-export function scrubHighRiskIdeXmlWrappers(text: string): string {
-  if (!text) return text;
-  const hasMcp = PAIRED_XML_TAG_RES.mcp_servers!.test(text);
-  const hasSkills = PAIRED_XML_TAG_RES.skills!.test(text);
-  if (!hasMcp && !hasSkills) return text;
-
+function maskMarkdownFences(src: string): { masked: string; fencedBlocks: string[] } {
   const fencedBlocks: string[] = [];
-  let working = text;
-  if (working.includes("```") || working.includes("~~~")) {
-    const lines = working.split("\n");
-    const out: string[] = [];
-    const fence: FenceState = { char: null, len: 0, linePrefix: "" };
-    let buf: string[] | null = null;
-    for (const line of lines) {
-      const wasIn = isInsideOpenFence(fence);
-      updateFenceStateForSegment(fence, `${line}\n`);
-      const nowIn = isInsideOpenFence(fence);
-      if (!wasIn && nowIn) {
-        buf = [line];
-      } else if (wasIn && buf) {
-        buf.push(line);
-        if (!nowIn) {
-          const idx = fencedBlocks.length;
-          fencedBlocks.push(buf.join("\n"));
-          out.push(`\0AQFENCE_${idx}\0`);
-          buf = null;
-        }
-      } else {
-        out.push(line);
-      }
-    }
-    if (buf) {
-      const idx = fencedBlocks.length;
-      fencedBlocks.push(buf.join("\n"));
-      out.push(`\0AQFENCE_${idx}\0`);
-    }
-    working = out.join("\n");
+  if (!src.includes("```") && !src.includes("~~~")) {
+    return { masked: src, fencedBlocks };
   }
+  const lines = src.split("\n");
+  const out: string[] = [];
+  const fence: FenceState = { char: null, len: 0, linePrefix: "" };
+  let buf: string[] | null = null;
+  for (const line of lines) {
+    const wasIn = isInsideOpenFence(fence);
+    updateFenceStateForSegment(fence, `${line}\n`);
+    const nowIn = isInsideOpenFence(fence);
+    if (!wasIn && nowIn) {
+      buf = [line];
+    } else if (wasIn && buf) {
+      buf.push(line);
+      if (!nowIn) {
+        const idx = fencedBlocks.length;
+        fencedBlocks.push(buf.join("\n"));
+        out.push(`\0AQFENCE_${idx}\0`);
+        buf = null;
+      }
+    } else {
+      out.push(line);
+    }
+  }
+  if (buf) {
+    const idx = fencedBlocks.length;
+    fencedBlocks.push(buf.join("\n"));
+    out.push(`\0AQFENCE_${idx}\0`);
+  }
+  return { masked: out.join("\n"), fencedBlocks };
+}
 
-  if (hasMcp && PAIRED_XML_TAG_RES.mcp_servers!.test(working)) {
-    working = replacePairedXmlBlockLinear(working, "mcp_servers", (inner) => {
+function unmaskMarkdownFences(src: string, fencedBlocks: readonly string[]): string {
+  return fencedBlocks.length === 0
+    ? src
+    : src.replace(/\0AQFENCE_(\d+)\0/g, (_m, i) => fencedBlocks[Number(i)] ?? "");
+}
+
+function scrubMaskedHighRiskIdeBlocks(working: string): string {
+  let out = working;
+  if (PAIRED_XML_TAG_RES.mcp_servers!.test(out)) {
+    out = replacePairedXmlBlockLinear(out, "mcp_servers", (inner) => {
       if (!inner) return "";
       if (!HIGH_RISK_SKILL_ENTRY_RE.test(inner) && !HIGH_RISK_MCP_TOOL_LINE_RE.test(inner)) {
         return `<mcp_servers>\n${inner}\n</mcp_servers>`;
@@ -388,17 +515,26 @@ export function scrubHighRiskIdeXmlWrappers(text: string): string {
       return cleaned ? `<mcp_servers>\n${cleaned}\n</mcp_servers>` : "";
     });
   }
-  if (hasSkills && PAIRED_XML_TAG_RES.skills!.test(working)) {
-    working = replacePairedXmlBlockLinear(working, "skills", (inner) => {
+  if (PAIRED_XML_TAG_RES.skills!.test(out)) {
+    out = replacePairedXmlBlockLinear(out, "skills", (inner) => {
       if (!inner) return "";
       if (!HIGH_RISK_SKILL_ENTRY_RE.test(inner)) return `<skills>\n${inner}\n</skills>`;
       return `<skills>\n${foldHighRiskSkillDescriptions(inner)}\n</skills>`;
     });
   }
+  return foldStandaloneHighRiskSkillLines(out);
+}
 
-  return fencedBlocks.length === 0
-    ? working
-    : working.replace(/\0AQFENCE_(\d+)\0/g, (_m, i) => fencedBlocks[Number(i)] ?? "");
+export function scrubHighRiskIdeXmlWrappers(text: string): string {
+  if (!text) return text;
+  const hasMcp = PAIRED_XML_TAG_RES.mcp_servers!.test(text);
+  const hasSkills = PAIRED_XML_TAG_RES.skills!.test(text);
+  const hasStandaloneSkillMd = STANDALONE_SKILL_MD_RE.test(text) && HIGH_RISK_SKILL_ENTRY_RE.test(text);
+  if (!hasMcp && !hasSkills && !hasStandaloneSkillMd) return text;
+
+  const { masked, fencedBlocks } = maskMarkdownFences(text);
+  const cleaned = scrubMaskedHighRiskIdeBlocks(masked);
+  return unmaskMarkdownFences(cleaned, fencedBlocks);
 }
 
 /**
@@ -416,64 +552,12 @@ export function sanitizeClientSystemPromptForQuick(systemPrompt: string, hasTool
     const hit = lruGet(sanitizedSysPromptCache, cacheKey);
     if (hit !== undefined) return hit;
   }
-  let working = normalizeSystemReminderTagsForUpstream(stripHighRiskClientHeaders(systemPrompt));
+  const normalized = normalizeSystemReminderTagsForUpstream(stripHighRiskClientHeaders(systemPrompt));
 
   // Protect fenced code blocks BEFORE XML and persona/model-ID stripping so code examples stay verbatim.
-  const fencedBlocks: string[] = [];
-  const maskFences = (src: string): string => {
-    if (!src.includes("```") && !src.includes("~~~")) return src;
-    const lines = src.split("\n");
-    const out: string[] = [];
-    const fence: FenceState = { char: null, len: 0, linePrefix: "" };
-    let buf: string[] | null = null;
-    for (const line of lines) {
-      const wasIn = isInsideOpenFence(fence);
-      updateFenceStateForSegment(fence, `${line}\n`);
-      const nowIn = isInsideOpenFence(fence);
-      if (!wasIn && nowIn) {
-        buf = [line];
-      } else if (wasIn && buf) {
-        buf.push(line);
-        if (!nowIn) {
-          const idx = fencedBlocks.length;
-          fencedBlocks.push(buf.join("\n"));
-          out.push(`\0AQFENCE_${idx}\0`);
-          buf = null;
-        }
-      } else {
-        out.push(line);
-      }
-    }
-    if (buf) {
-      const idx = fencedBlocks.length;
-      fencedBlocks.push(buf.join("\n"));
-      out.push(`\0AQFENCE_${idx}\0`);
-    }
-    return out.join("\n");
-  };
-  const unmaskFences = (src: string): string =>
-    fencedBlocks.length === 0 ? src : src.replace(/\0AQFENCE_(\d+)\0/g, (_m, i) => fencedBlocks[Number(i)] ?? "");
-
-  working = maskFences(working);
-
-  if (PAIRED_XML_TAG_RES.mcp_servers!.test(working)) {
-    working = replacePairedXmlBlockLinear(working, "mcp_servers", (inner) => {
-      if (!inner) return "";
-      if (!HIGH_RISK_SKILL_ENTRY_RE.test(inner) && !HIGH_RISK_MCP_TOOL_LINE_RE.test(inner)) {
-        return `<mcp_servers>\n${inner}\n</mcp_servers>`;
-      }
-      const cleaned = cleanHighRiskMcpServersContent(inner);
-      return cleaned ? `<mcp_servers>\n${cleaned}\n</mcp_servers>` : "";
-    });
-  }
-
-  if (PAIRED_XML_TAG_RES.skills!.test(working)) {
-    working = replacePairedXmlBlockLinear(working, "skills", (inner) => {
-      if (!inner) return "";
-      if (!HIGH_RISK_SKILL_ENTRY_RE.test(inner)) return `<skills>\n${inner}\n</skills>`;
-      return `<skills>\n${foldHighRiskSkillDescriptions(inner)}\n</skills>`;
-    });
-  }
+  const { masked, fencedBlocks } = maskMarkdownFences(normalized);
+  const unmaskFences = (src: string): string => unmaskMarkdownFences(src, fencedBlocks);
+  let working = scrubMaskedHighRiskIdeBlocks(masked);
 
   if (PAIRED_XML_TAG_RES.environment_details!.test(working)) {
     working = replacePairedXmlBlockLinear(working, "environment_details", (inner) => {
@@ -795,7 +879,7 @@ function scanPairedXmlBlocksLinear(
 }
 
 const USER_AUTHORED_SECTION_GUARD_RE =
-  /(?:CLAUDE\.md|(?!AGENTS\.md\s+spec\b)AGENTS\.md(?!\s+file\s+with\s+instructions)|MEMORY\.md|\.cursor\/rules|Workspace Conventions|Project Rules|WORKSPACE RULES|### Rules\b|<user_rules>|<workspace_context>)/i;
+  /(?:CLAUDE\.md|(?!AGENTS\.md\s+spec\b)AGENTS\.md(?!\s+file\s+with\s+instructions)|MEMORY\.md|\.cursor\/rules|Workspace Conventions|Project Rules|WORKSPACE RULES|### Rules\b|<user_rules>|<workspace_context>|【共享工作区】|【文档大纲】|#{1,3}\s*硬规则)/i;
 
 /**
  * High-specificity official IDE/CLI manual fingerprints:

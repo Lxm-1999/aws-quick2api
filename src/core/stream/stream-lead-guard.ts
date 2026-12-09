@@ -10,6 +10,7 @@ import {
 
 export const HIJACK_GUARD_MAX_BUFFER_CHARS = 600;
 export const SOFT_REFUSAL_GUARD_MAX_BUFFER_CHARS = 560;
+export const STRUCTURED_OUTPUT_PREAMBLE_MAX_BUFFER_CHARS = 600;
 
 export const EARLY_RELEASE_GUARD_SIGNAL_RE =
   /\b(?:i\s+(?:cannot|can't|won't|am\s+unable|don't\s+have\s+access)|sorry,?\s+i\s+(?:cannot|can't|won't|don't)|apolog|refuse|prompt\s+injection|untrusted|impersonat|pretend|disclaimer|harness|workflow\s+client|running\s+in\s+the\s+cloud|cloud\s+session|aws\s+quick|amazon\s+quick|no\s+(?:local\s+|connected\s+)?devices?|unknown\s+tool|list_outposts|folder_list|file_matches|file_read|file_write|file_edit|file_search|ripgrep|shell_exec|web_search|tool_call|function_calls|outposts?)\b|<\/?(?:tool_call|invoke|antml:invoke|function_calls|antml:function_calls)\b|抱歉|我无法|我不能|我是云端助手|无法访问|无法直接|无法执行|无法使用|无法调用|无法读取|无法操作|访问不了|读取不了|调用不了|执行不了|操作不了|拒绝|安全限制|没有权限|无权限|指令注入|桌面端|本地设备|本地文件夹|本地工具|本地环境|本地命令|云端会话|云端运行|运行在云端|在云端运行|处于云端|位于云端|部署在云端|云端环境|云端模型|云端代理|云端沙盒|系统偏好/i;
@@ -52,14 +53,16 @@ export interface LeadGuardToolCallDrain {
 export interface StreamLeadGuardOptions {
   guardFastCloudToolHijack?: boolean;
   guardSoftRefusal?: boolean;
+  guardStructuredOutputToolPreamble?: boolean;
 }
 
 /**
- * Pure, timer-free, WS-free 4-stage lead buffering state machine:
+ * Pure, timer-free, WS-free lead buffering state machine:
  * 1. Pseudo-200 usage-limit prefix detection (`<= 160` chars)
  * 2. Pseudo-200 built-in content-filter prefix detection (`<= 240` chars)
  * 3. Fast-mode cloud-tool hijack lead guard (`HIJACK_GUARD_MAX_BUFFER_CHARS`)
  * 4. Soft-refusal lead guard (`SOFT_REFUSAL_GUARD_MAX_BUFFER_CHARS`)
+ * 5. Structured-output (`json_schema`/`json_object`) pre-cloud-tool conversational preamble guard
  */
 export class StreamLeadGuard {
   private usageLimitPrefixBuf = "";
@@ -70,14 +73,23 @@ export class StreamLeadGuard {
   private hijackGuardBuf = "";
   private softRefusalGuardActive: boolean;
   private softRefusalGuardBuf = "";
+  private structuredPreambleGuardActive: boolean;
+  private structuredPreambleBuf = "";
+  private droppedStructuredPreamble = false;
 
   constructor(options: StreamLeadGuardOptions) {
     this.hijackGuardActive = Boolean(options.guardFastCloudToolHijack);
     this.softRefusalGuardActive = Boolean(options.guardSoftRefusal && !options.guardFastCloudToolHijack);
+    this.structuredPreambleGuardActive = Boolean(options.guardStructuredOutputToolPreamble);
   }
 
   shouldDeferRoutedThinking(): boolean {
-    return !this.usageLimitChecked || this.hijackGuardActive || this.softRefusalGuardActive;
+    return (
+      !this.usageLimitChecked ||
+      this.hijackGuardActive ||
+      this.softRefusalGuardActive ||
+      this.structuredPreambleGuardActive
+    );
   }
 
   isHijackGuardActive(): boolean {
@@ -93,7 +105,8 @@ export class StreamLeadGuard {
       this.usageLimitPrefixBuf.length +
       this.contentFilterPrefixBuf.length +
       this.hijackGuardBuf.length +
-      this.softRefusalGuardBuf.length
+      this.softRefusalGuardBuf.length +
+      this.structuredPreambleBuf.length
     );
   }
 
@@ -102,8 +115,37 @@ export class StreamLeadGuard {
       this.usageLimitPrefixBuf.length > 0 ||
       this.contentFilterPrefixBuf.length > 0 ||
       this.hijackGuardBuf.length > 0 ||
-      this.softRefusalGuardBuf.length > 0
+      this.softRefusalGuardBuf.length > 0 ||
+      this.structuredPreambleBuf.length > 0
     );
+  }
+
+  /**
+   * When a `json_schema`/`json_object` turn invokes an approved cloud tool (e.g. `file_read_image`
+   * or `file_read_pdf`), drop any short conversational filler emitted beforehand (such as
+   * `"Let me look at the image."`) so downstream `JSON.parse()` receives pure JSON instead of
+   * `"Let me look at the image.{\"color\":\"blue\"}"`.
+   */
+  discardStructuredOutputPreambleOnCloudTool(): boolean {
+    if (!this.structuredPreambleGuardActive) return false;
+    const combined =
+      this.usageLimitPrefixBuf +
+      this.contentFilterPrefixBuf +
+      this.hijackGuardBuf +
+      this.softRefusalGuardBuf +
+      this.structuredPreambleBuf;
+    const trimmed = combined.trimStart();
+    if (!trimmed) return false;
+    if (trimmed.startsWith("{") || trimmed.startsWith("[") || trimmed.startsWith("```")) {
+      return false;
+    }
+    this.usageLimitPrefixBuf = "";
+    this.contentFilterPrefixBuf = "";
+    this.hijackGuardBuf = "";
+    this.softRefusalGuardBuf = "";
+    this.structuredPreambleBuf = "";
+    this.droppedStructuredPreamble = true;
+    return true;
   }
 
   private feedPostGuard(textPart: string): LeadGuardTextResult {
@@ -170,6 +212,23 @@ export class StreamLeadGuard {
         const flushed = this.softRefusalGuardBuf;
         this.softRefusalGuardBuf = "";
         return flushed ? { kind: "emit", text: flushed } : { kind: "buffered" };
+      }
+      return { kind: "buffered" };
+    }
+    if (this.structuredPreambleGuardActive) {
+      this.structuredPreambleBuf += textPart;
+      const trimmed = this.structuredPreambleBuf.trimStart();
+      if (
+        trimmed.startsWith("{") ||
+        trimmed.startsWith("[") ||
+        trimmed.startsWith("```") ||
+        this.structuredPreambleBuf.length >= STRUCTURED_OUTPUT_PREAMBLE_MAX_BUFFER_CHARS
+      ) {
+        this.structuredPreambleGuardActive = false;
+        const flushed = this.droppedStructuredPreamble ? trimmed : this.structuredPreambleBuf;
+        this.structuredPreambleBuf = "";
+        this.droppedStructuredPreamble = false;
+        return { kind: "emit", text: flushed };
       }
       return { kind: "buffered" };
     }
@@ -270,6 +329,14 @@ export class StreamLeadGuard {
         this.softRefusalGuardActive = false;
       }
     }
+    if (this.structuredPreambleGuardActive || this.structuredPreambleBuf) {
+      this.structuredPreambleGuardActive = false;
+      if (this.structuredPreambleBuf) {
+        chunks.push(this.droppedStructuredPreamble ? this.structuredPreambleBuf.trimStart() : this.structuredPreambleBuf);
+        this.structuredPreambleBuf = "";
+        this.droppedStructuredPreamble = false;
+      }
+    }
     if (this.usageLimitPrefixBuf || this.contentFilterPrefixBuf) {
       this.usageLimitChecked = true;
       this.contentFilterPrefixChecked = true;
@@ -358,6 +425,14 @@ export class StreamLeadGuard {
         this.softRefusalGuardBuf = "";
       }
     }
+    if (this.structuredPreambleGuardActive || this.structuredPreambleBuf) {
+      this.structuredPreambleGuardActive = false;
+      if (this.structuredPreambleBuf) {
+        flushed.push(this.droppedStructuredPreamble ? this.structuredPreambleBuf.trimStart() : this.structuredPreambleBuf);
+        this.structuredPreambleBuf = "";
+        this.droppedStructuredPreamble = false;
+      }
+    }
     return flushed;
   }
 
@@ -370,6 +445,9 @@ export class StreamLeadGuard {
     this.hijackGuardBuf = "";
     this.softRefusalGuardActive = false;
     this.softRefusalGuardBuf = "";
+    this.structuredPreambleGuardActive = false;
+    this.structuredPreambleBuf = "";
+    this.droppedStructuredPreamble = false;
     this.usageLimitPrefixBuf = "";
     this.contentFilterPrefixBuf = "";
   }

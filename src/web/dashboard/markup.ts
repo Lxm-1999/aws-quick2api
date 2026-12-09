@@ -175,6 +175,17 @@ export const DASHBOARD_MARKUP = `
             </div>
           </div>
 
+          <div class="panel-box" id="ovAnomaliesPanel">
+            <div class="panel-hdr">
+              <div>
+                <h2>上游异常观测</h2>
+                <p>零明文聚合统计近 1h / 24h 协议拦截、自愈重试、空响应与粘性逃生，用于快速定位上游变化</p>
+              </div>
+              <span class="tag anom-badge" id="ovAnomBadge">近 1h 0 · 24h 0</span>
+            </div>
+            <div class="anom-grid" id="ovAnomaliesGrid"></div>
+          </div>
+
           <div class="panel-box">
             <div class="panel-hdr">
               <div>
@@ -260,6 +271,8 @@ export const DASHBOARD_MARKUP = `
                     <option value="running">生成中</option>
                     <option value="tools">含工具调用</option>
                     <option value="thinking">含思考链</option>
+                    <option value="recovered">自愈 / 切号重试</option>
+                    <option value="blocked">路径拦截 (403)</option>
                     <option value="error">异常报错</option>
                     <option value="aborted">客户端断连 (499)</option>
                   </select>

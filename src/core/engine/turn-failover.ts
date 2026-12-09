@@ -6,11 +6,13 @@ import {
   normalizeChatAgentShortId,
 } from "../../aws-quick/ws-transport.js";
 import type { TurnRecoveryEventTag } from "../../services/request-logger.js";
+import { recordUpstreamAnomaly } from "../../services/upstream-anomalies.js";
 import type { ExecutionModeTag } from "../../services/usage-tracker.js";
 import type { UpstreamKeyPool } from "../key-pool.js";
 import { jsonStringUtf8Bytes } from "../media-utils.js";
 import { RequestAttachmentCache } from "../request-attachment-cache.js";
 import type { CloudToolBlockedError } from "../stream/cloud-tool-guard.js";
+import { isCloudLocalHijackTool } from "../tool-bridge.js";
 import { GatewayError, type GatewayStreamEvent, type ParsedProtocolTurn } from "../types.js";
 import { classifyUpstreamError, mapSdkError } from "../upstream-errors.js";
 import { isHardGuardrailText } from "./engine-helpers.js";
@@ -25,6 +27,13 @@ import {
   type TurnExecMeta,
   type TurnLeaseOptions,
 } from "./engine-helpers.js";
+import {
+  evaluatePostAttemptFailoverPolicy,
+  evaluateStickyEscapePolicy,
+  isStochasticContentFilterError,
+  maybeNormalizeDeterministicClientError,
+  shouldRunStage5WarmToColdFallback,
+} from "./failover-policy.js";
 
 export interface TurnFailoverDeps {
   warmPool: WarmSessionPool;
@@ -202,22 +211,16 @@ export async function* executeTurnWithPoolCore(
       // trapped on a single degraded or cloud-quirked account for the 1h sticky TTL.
       const recordStickyEscapeIfRepeated = (errObj: GatewayError): void => {
         if (recordedStickyFailureThisAttempt || !turn.conversationKey) return;
-        const isImmediateEscape = errObj.code === "cloud_tool_blocked" || errObj.status === 500;
-        const isStickyEscapeTrigger =
-          isImmediateEscape ||
-          errObj.status === 400 ||
-          errObj.code === "empty_response" ||
-          errObj.code === "content_filter" ||
-          errObj.code === "content_filtered";
-        if (!isStickyEscapeTrigger) return;
+        const policy = evaluateStickyEscapePolicy(errObj);
+        if (!policy.shouldTrack) return;
         recordedStickyFailureThisAttempt = true;
-        const threshold = isImmediateEscape ? 1 : 2;
         const { evicted, streak } = keyPool.affinityTable.recordFailureAndEvictIfStuck(
           turn.conversationKey,
           lease.slotId,
-          threshold,
+          policy.threshold,
         );
         if (evicted) {
+          recordUpstreamAnomaly("sticky_affinity_evicted", errObj.code || String(errObj.status));
           console.warn(
             JSON.stringify({
               event: "sticky_affinity_evicted_on_repeated_error",
@@ -415,7 +418,6 @@ export async function* executeTurnWithPoolCore(
             disarmFlushEarly();
             err = oobRetryErr;
             gwErr = mapSdkError(oobRetryErr);
-            isDlpPolicyRejection = /\bdlp\s+policy\b/i.test(gwErr.message);
           }
         }
 
@@ -474,11 +476,7 @@ export async function* executeTurnWithPoolCore(
         }
 
         // Stage 2: Opt-in stochastic content-filter retry on the same slot.
-        const isStochasticContentFilterErr =
-          (gwErr.code === "content_filter" || gwErr.code === "content_filtered") &&
-          !(gwErr as GatewayError & { isHardGuardrail?: boolean }).isHardGuardrail &&
-          !isDlpPolicyRejection &&
-          !isHardGuardrailText(gwErr.message);
+        const isStochasticContentFilterErr = isStochasticContentFilterError(gwErr);
         if (
           stochasticFilterRecoveryEnabled &&
           isStochasticContentFilterErr &&
@@ -533,6 +531,17 @@ export async function* executeTurnWithPoolCore(
           recordRecoveryEvent("cloud_hijack_retry");
           const fallbackBalanced =
             process.env.FAST_HIJACK_FALLBACK_BALANCED?.trim().toLowerCase() === "true";
+          const cloudToolMatch = /cloud tool '([^']+)'/i.exec(gwErr.message);
+          const nativeToolMatch = /native tool '([^']+)'/i.exec(gwErr.message);
+          // Only surface built-in cloud tool names in global admin telemetry; never echo arbitrary
+          // tenant-declared client tool names into `/v1/admin/overview` `topBreakdown`.
+          const hijackBreakdownKey =
+            cloudToolMatch?.[1] && isCloudLocalHijackTool(cloudToolMatch[1])
+              ? cloudToolMatch[1]
+              : nativeToolMatch
+                ? "client_native_salvage_miss"
+                : "other_cloud_tool";
+          recordUpstreamAnomaly("fast_cloud_hijack_retry", hijackBreakdownKey);
           console.warn(
             JSON.stringify({
               event: "fast_cloud_hijack_retry",
@@ -827,25 +836,15 @@ export async function* executeTurnWithPoolCore(
         // Never double-hang on 504 timeouts (already waited full timeout budget).
         const preClass = classifyUpstreamError(gwErr);
         const canRetryWithoutClientText = !hasEmittedClientText || !turn.stream;
-        const isDeletedTaskAnchorErr = /no longer exists/i.test(gwErr.message);
         if (
-          (lastExecMode === "warm_incremental" || isDeletedTaskAnchorErr) &&
-          canRetryWithoutClientText &&
-          !turn.signal?.aborted &&
-          gwErr.status !== 504 &&
-          gwErr.code !== "content_filter" &&
-          gwErr.code !== "content_filtered" &&
-          gwErr.code !== "cloud_tool_hijack" &&
-          gwErr.code !== "cloud_tool_blocked" &&
-          gwErr.code !== "soft_refusal_retry" &&
-          gwErr.code !== "thinking_only_retry" &&
-          gwErr.code !== "empty_response" &&
-          !preClass.isQuotaErr &&
-          !preClass.isConnLimitErr &&
-          !preClass.isRateLimitErr &&
-          !preClass.isAuthErr &&
-          !(preClass.isProxyOrConnErr && maxAttempts > 1) &&
-          (isDeletedTaskAnchorErr || !preClass.isClientOrFilterErr)
+          shouldRunStage5WarmToColdFallback({
+            gwErr,
+            preClass,
+            lastExecMode,
+            canRetryWithoutClientText,
+            aborted: Boolean(turn.signal?.aborted),
+            maxAttempts,
+          })
         ) {
           try {
             if (!turn.stream && yieldedOutput) {
@@ -876,53 +875,30 @@ export async function* executeTurnWithPoolCore(
         let finalErr = mapSdkError(err);
         const oauthAlreadyRefreshed = Boolean((err as { oauthAlreadyRefreshed?: boolean })?.oauthAlreadyRefreshed);
         let msg = finalErr.message || "";
+        let finalClass = classifyUpstreamError(finalErr);
         let {
           isClientOrFilterErr,
           isConnLimitErr,
-          isPayloadOrContextSizeErr,
-          isSessionLifecycleErr,
           isQuotaErr,
           isRateLimitErr,
           isAuthErr,
-          isProxyOrConnErr,
-        } = classifyUpstreamError(finalErr);
+        } = finalClass;
         const canRecoverBeforeText = !hasEmittedClientText || !turn.stream;
 
-        // Oversized payloads/contexts and deterministic upstream validation/guardrail errors are client-side 400s:
-        // fail fast without burning the account pool or leaking HTTP 502.
-        // We still notify `recordStickyEscapeIfRepeated` so repeated 400s on the same conversation never
-        // stay locked to one potentially quirked slot for the entire 1h sticky TTL.
-        if (isPayloadOrContextSizeErr && canRecoverBeforeText) {
-          const clientErr = new GatewayError(finalErr.message, 400, "invalid_request_error");
-          recordStickyEscapeIfRepeated(clientErr);
-          throw clientErr;
-        }
-        const finalIsStochasticFilter =
-          (finalErr.code === "content_filter" || finalErr.code === "content_filtered") &&
-          !finalErr.isHardGuardrail &&
-          !isHardGuardrailText(msg) &&
-          !/\bdlp\s+policy\b/i.test(msg);
         const canFailoverStochasticFilter =
           stochasticFilterRecoveryEnabled &&
-          finalIsStochasticFilter &&
+          isStochasticContentFilterError(finalErr) &&
           lastExecMode !== "warm_incremental" &&
           stochasticFilterFailoverCount < STOCHASTIC_FILTER_MAX_FAILOVERS;
-        if (
-          !canFailoverStochasticFilter &&
-          isClientOrFilterErr &&
-          finalErr.status >= 500 &&
-          canRecoverBeforeText
-        ) {
-          const isFilterMsg = /\b(?:guardrail_blocked|guardrail_intervention|content_filter(?:ed)?|blocked\s+by\s+guardrail|built_in|dlp\s+policy)\b/i.test(
-            msg,
-          );
-          const clientErr = new GatewayError(
-            finalErr.message,
-            400,
-            isFilterMsg ? "content_filter" : "invalid_request_error",
-          );
-          recordStickyEscapeIfRepeated(clientErr);
-          throw clientErr;
+        const deterministicClientErr = maybeNormalizeDeterministicClientError({
+          finalErr,
+          classification: finalClass,
+          canRecoverBeforeText,
+          canFailoverStochasticFilter,
+        });
+        if (deterministicClientErr) {
+          recordStickyEscapeIfRepeated(deterministicClientErr);
+          throw deterministicClientErr;
         }
 
         // Targeted 1-shot OAuth force-refresh ONLY for non-403 auth errors (e.g. reused/standby WS
@@ -957,32 +933,23 @@ export async function* executeTurnWithPoolCore(
             } catch (refreshErr) {
               finalErr = mapSdkError(refreshErr);
               msg = finalErr.message || "";
+              finalClass = classifyUpstreamError(finalErr);
               ({
                 isClientOrFilterErr,
                 isConnLimitErr,
-                isPayloadOrContextSizeErr,
-                isSessionLifecycleErr,
                 isQuotaErr,
                 isRateLimitErr,
                 isAuthErr,
-                isProxyOrConnErr,
-              } = classifyUpstreamError(finalErr));
-              if (isPayloadOrContextSizeErr && canRecoverBeforeText) {
-                const clientErr = new GatewayError(finalErr.message, 400, "invalid_request_error");
-                recordStickyEscapeIfRepeated(clientErr);
-                throw clientErr;
-              }
-              if (isClientOrFilterErr && finalErr.status >= 500 && canRecoverBeforeText) {
-                const isFilterMsg = /\b(?:guardrail_blocked|guardrail_intervention|content_filter(?:ed)?|blocked\s+by\s+guardrail|built_in|dlp\s+policy)\b/i.test(
-                  msg,
-                );
-                const clientErr = new GatewayError(
-                  finalErr.message,
-                  400,
-                  isFilterMsg ? "content_filter" : "invalid_request_error",
-                );
-                recordStickyEscapeIfRepeated(clientErr);
-                throw clientErr;
+              } = finalClass);
+              const refreshClientErr = maybeNormalizeDeterministicClientError({
+                finalErr,
+                classification: finalClass,
+                canRecoverBeforeText,
+                canFailoverStochasticFilter: false,
+              });
+              if (refreshClientErr) {
+                recordStickyEscapeIfRepeated(refreshClientErr);
+                throw refreshClientErr;
               }
             }
           }
@@ -1015,76 +982,60 @@ export async function* executeTurnWithPoolCore(
           }
         }
 
-        // Single-account self-healing: decide BEFORE recording transient cooldown so the single slot
-        // does not block itself for 2.5–4.5s in `leaseKeyWithWait` before its 1-shot retry.
-        // Multi-account pools (`maxAttempts > 1`) fail over to healthy accounts instead of re-hitting failed slots.
-        const willRetrySingleSlotTransient =
-          maxAttempts === 1 &&
-          !retriedTransientSameSlot &&
-          canRecoverBeforeText &&
-          !turn.signal?.aborted &&
-          finalErr.status !== 504 &&
-          (isProxyOrConnErr || isSessionLifecycleErr);
-
         // Do not penalize a brand-new replacement credential if an admin replaced this slot mid-attempt
         // (`preserveWarmSessions = false` bumped generation while changing `slotId`).
         const slotReplacedMidAttempt =
           lease.slotId !== attemptInitialSlotId &&
           deps.warmPool.getSlotGeneration(attemptInitialSlotId) !== expectedWarmGeneration;
-        const isEmptyResponseErr = finalErr.code === "empty_response";
+        const postDecision = evaluatePostAttemptFailoverPolicy({
+          finalErr,
+          classification: finalClass,
+          canRecoverBeforeText,
+          aborted: Boolean(turn.signal?.aborted),
+          attempt,
+          maxAttempts,
+          retriedTransientSameSlot,
+          slotReplacedMidAttempt,
+          canFailoverStochasticFilter,
+          emptyResponseFailoverCount,
+        });
+        const willRetrySingleSlotTransient = postDecision.willRetrySingleSlotTransient;
         let trippedConsecutiveEmpty = false;
-        if (!isClientOrFilterErr && !slotReplacedMidAttempt) {
-          if (isQuotaErr) {
+        switch (postDecision.slotPenalty) {
+          case "quota":
             keyPool.reportQuotaExhausted(lease.apiKey, turn.requestedModel, msg);
-          } else if (isConnLimitErr) {
+            break;
+          case "conn_limit":
             keyPool.reportConnLimit(lease.apiKey);
-          } else if (isRateLimitErr) {
+            break;
+          case "rate_limit": {
             const retryAfterMatch = /retry[-_\s]?after[\s:=]+(\d+(?:\.\d+)?)/i.exec(msg);
             const retryAfterMs = retryAfterMatch ? Number(retryAfterMatch[1]) * 1_000 : undefined;
             keyPool.reportRateLimit(lease.apiKey, retryAfterMs);
-          } else if (isProxyOrConnErr) {
+            break;
+          }
+          case "transient":
             if (!willRetrySingleSlotTransient) {
               keyPool.reportTransientError(lease.apiKey);
             }
-            // Evict ONLY this failed conversation's sticky binding (leaving all other healthy
-            // conversations on this account untouched) and softly avoid this slot for 120s.
-            if (turn.conversationKey) {
+            if (postDecision.evictAffinityOnTransient && turn.conversationKey) {
               keyPool.affinityTable.evictConversation(turn.conversationKey, lease.slotId);
             }
-          } else if (isEmptyResponseErr) {
-            // Per-slot 3-strike circuit breaker for `502 empty_response`, paired with bounded
-            // single-hop in-request failover on multi-account pools so users never suffer 2-3
-            // visible 502 retries before escaping a degraded account (while capping prompt-induced
-            // empties at 1 failover so a broken prompt never cascades across all 10 accounts).
+            break;
+          case "empty_response":
             trippedConsecutiveEmpty = keyPool.reportEmptyResponse(lease.apiKey, 3);
             if (turn.conversationKey && (trippedConsecutiveEmpty || maxAttempts > 1)) {
               keyPool.affinityTable.evictConversation(turn.conversationKey, lease.slotId);
             }
-          } else if (isAuthErr) {
+            break;
+          case "auth":
             keyPool.reportAuthFailure(lease.apiKey, msg, { softCooldownFirst: true });
-          }
+            break;
+          case "none":
+            break;
         }
 
-        const isModelNotAvailable = finalErr.code === "model_not_available";
-        const canFailoverEmptyResponse =
-          isEmptyResponseErr &&
-          !isClientOrFilterErr &&
-          (trippedConsecutiveEmpty || emptyResponseFailoverCount < 1);
-        const canFailover =
-          canRecoverBeforeText &&
-          !turn.signal?.aborted &&
-          finalErr.status !== 504 &&
-          ((!isClientOrFilterErr &&
-            (isQuotaErr ||
-              isConnLimitErr ||
-              isRateLimitErr ||
-              isAuthErr ||
-              isProxyOrConnErr ||
-              isSessionLifecycleErr ||
-              canFailoverEmptyResponse)) ||
-            isModelNotAvailable ||
-            canFailoverStochasticFilter) &&
-          attempt + 1 < maxAttempts;
+        const { canFailover, canFailoverEmptyResponse } = postDecision.computeCanFailover(trippedConsecutiveEmpty);
 
         if ((finalErr.code === "content_filter" || finalErr.code === "content_filtered") && !canFailover) {
           console.warn(

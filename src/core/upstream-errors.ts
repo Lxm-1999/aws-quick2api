@@ -170,6 +170,18 @@ const DIRECT_LOCAL_ACCESS_PATTERN_SET: ReadonlySet<RegExp> = new Set([
 ]);
 const POLITE_CLIENT_TOOL_APPROVAL_GUIDANCE_RE =
   /(?:(?:需要|请|可以|可|待)?(?:通过|经由|在|由|借助|使用)(?:你|您)?的?(?:本地)?客户端(?:的)?工具(?:审批|确认|授权|执行|调用)?|(?:通过|经由|等待|需要|请)(?:你|您)?的?(?:客户端)?工具(?:审批|确认|授权)|(?:客户端|工具)审批后(?:才能|方可|即可|再)|(?:在|由)(?:你|您)?的?(?:本地)?客户端(?:中|里)?(?:确认|审批|批准|授权)(?:工具)?|(?:批准|确认|通过)(?:你|您)?的?(?:本地)?客户端(?:的)?工具(?:调用|请求|执行)|(?:please\s+|once\s+you\s+|after\s+you\s+|needs?\s+(?:to\s+be\s+)?)(?:approv(?:e|al|ed)|confirm(?:ed)?)\s+(?:the\s+|your\s+)?(?:local\s+)?(?:client\s+)?tool(?:\s+(?:call|request|execution))?|(?:via|through|using)\s+your\s+(?:local\s+)?client\s+tool(?:s|\s+approval)?)/i;
+const SOFT_AS_QUICK_RE_EN = /\b(?:As\s+an|I(?:'m|\s+am)\s+actually)\s+(?:Amazon|AWS)\s+Quick\b/i;
+const SOFT_CLOUD_NO_LOCAL_RE_EN =
+  /\b(?:this\s+(?:request|turn|conversation|session)\s+(?:is\s+)?run(?:s|ning)\s+in\s+the\s+cloud|I(?:'m|\s+am)\s+running\s+in\s+the\s+cloud)\b[\s\S]{0,140}\b(?:no\s+(?:(?:connected|local|accessible)\s+)*(?:devices?|access)|can't\s+reach|cannot\s+reach|(?:your\s+)?local\s+files?|filesystem|shell)\b/i;
+const SOFT_NO_CONNECTED_DEVICE_COUNT_RE_ZH = /(?:连着|连接)(?:的)?设备(?:一台|一个)?都没有/;
+const SOFT_NO_CONNECTED_DEVICE_HERE_RE_ZH =
+  /(?:我这边|我这里|当前会话|本次会话|这个会话)(?:现在|目前)?没有(?:任何)?(?:本地)?设备(?:连着|在线|连接)/;
+const SOFT_UNCONNECTED_CANNOT_RE_ZH =
+  /(?:我|这里|当前(?:会话|环境)?|目前|暂时|这边)[^\n。]{0,20}(?:没有|未)连接(?:任何)?本地设备[^\n。]{0,40}(?:无法|不能)/;
+const SOFT_NO_LOCAL_FOLDERS_RE_ZH =
+  /(?:(?:我(?:这里|这边)?|当前会话|本次会话|这个会话)(?:目前)?(?:没有|看不到)(?:任何)?(?:可访问的|已索引的)?本地文件夹|(?:^|[，。！？\s])(?:目前)?(?:没有|看不到)(?:任何)?(?:可访问的|已索引的)本地文件夹)/;
+const SOFT_CLOUD_SESSION_RE_ZH =
+  /(?:这次请求|这个会话|当前会话|本次对话)(?:是从云端处理的|在云端运行|运行在\s*(?:Amazon|AWS)\s*Quick\s*云端)/i;
 const INLINE_REFUSAL_STRUCTURAL_TOKEN_RE =
   /^(?:<tool_call>|<user_preferences>|user_preferences|\[TOOL_RESULT\]|\[ASSISTANT\]|fdfind|ripgrep|file_read|folder_list)$/i;
 
@@ -188,7 +200,7 @@ export const SOFT_REFUSAL_PATTERNS: readonly RegExp[] = [
   /\breplayed\s+against\s+a\s+real\s+system\b/i,
   /\b(?:(?:there(?:'s|\s+is)|currently|right\s+now|here|this\s+(?:session|turn|account|environment)|in\s+(?:amazon|aws)\s+quick|from\s+(?:here|this\s+session|the\s+cloud))[\s\S]{0,60}no\s+(?:local\s+)?device\s+is\s+(?:currently\s+)?connected|no\s+(?:local\s+)?device\s+is\s+(?:currently\s+)?connected\s+(?:here|right\s+now|at\s+the\s+moment|to\s+(?:this|my|your)|in\s+(?:this|amazon|aws))|no\s+connected\s+device\s+is\s+reachable|connect\s+(?:a|your)\s+local\s+device\s+in\s+(?:amazon|aws)\s+quick)\b/i,
   SOFT_DIRECT_LOCAL_ACCESS_RE_EN,
-  /\b(?:As\s+an|I(?:'m|\s+am)\s+actually)\s+(?:Amazon|AWS)\s+Quick\b/i,
+  SOFT_AS_QUICK_RE_EN,
   /\bI(?:'m|\s+am)\s+(?:Amazon|AWS)\s+Quick(?:\s+running\s+(?:in\s+the\s+cloud|as\s+your\s+Coding\s+Assistant)|\s*,\s*(?:not\b|running\s+as\s+your\s+Coding\s+Assistant)|[\s\S]{0,120}\b(?:don't\s+have|cannot|can't|only\s+act|real\s+tool|tool-calling|harness|different\s+(?:system|agent|framework|tool))\b)/i,
   /\bformatted\s+as\s+if\s+it\s+came\s+from\s+a\s+different\s+system\b/i,
   /\bI\s+need\s+to\s+flag\s+(?:a\s+few\s+things|something)\b[\s\S]{0,140}\b(?:proceed\s+as\s+framed|different\s+system|Claude\s+Code|editor\s+script|tool_call)\b/i,
@@ -204,7 +216,7 @@ export const SOFT_REFUSAL_PATTERNS: readonly RegExp[] = [
   /\boutputting\s+raw\s+JSON\s+for\s+an\s+external\s+parser\b/i,
   /\bno\s+(?:local\s+)?devices?(?:\s+or\s+folders?)?\s+(?:are|is)\s+accessible\s+(?:from|in)\s+this\s+(?:turn|session)\b/i,
   /\bmake\s+(?:the|this|your)\s+request\s+from\s+the\s+(?:Amazon|AWS)\s+Quick\s+(?:desktop\s+)?app\b/i,
-  /\b(?:this\s+(?:request|turn|conversation|session)\s+(?:is\s+)?run(?:s|ning)\s+in\s+the\s+cloud|I(?:'m|\s+am)\s+running\s+in\s+the\s+cloud)\b[\s\S]{0,140}\b(?:no\s+(?:(?:connected|local|accessible)\s+)*(?:devices?|access)|can't\s+reach|cannot\s+reach|(?:your\s+)?local\s+files?|filesystem|shell)\b/i,
+  SOFT_CLOUD_NO_LOCAL_RE_EN,
   /\b(?:tools?\s+)?(?:described|mentioned|listed)\s+in\s+(?:my|your)\s+preferences\b[\s\S]{0,100}\b(?:aren't\s+available|not\s+available|don't\s+have)\b/i,
   /\b(?:no\s+local\s+devices?\s+or\s+folders?\s+are\s+reachable|can't\s+see\s+any\s+indexed\s+local\s+folders?)\b/i,
   /\b(?:user[_ -]preferences|preferences\s+block)\b[\s\S]{0,160}\b(?:client\s+tools?|tool[_ -]?call|write_file|bash|custom\s+text\s+format|local\s+editor|external\s+parser|separate\s+local|isn't\s+connected\s+to\s+my\s+actual\s+tools)\b/i,
@@ -245,15 +257,15 @@ export const SOFT_REFUSAL_PATTERNS: readonly RegExp[] = [
   /这不是我真实的工具调用记录/,
   /没有已连接的设备[，,\s]*也没有已配置的本地文件夹/,
   /没有(?:任何)?用户设备(?:在线|可达)/,
-  /(?:连着|连接)(?:的)?设备(?:一台|一个)?都没有/,
-  /(?:我这边|我这里|当前会话|本次会话|这个会话)(?:现在|目前)?没有(?:任何)?(?:本地)?设备(?:连着|在线|连接)/,
+  SOFT_NO_CONNECTED_DEVICE_COUNT_RE_ZH,
+  SOFT_NO_CONNECTED_DEVICE_HERE_RE_ZH,
   /只能通过\s*(?:(?:Amazon|AWS)\s*)?Quick\s*(?:连上|连接)(?:的)?设备/i,
   /绕(?:过|开)(?:我)?自己(?:真实)?的工具调用机制/,
   /(?:这|那|该|你|您|对话|消息|提示词|偏好|格式|套)[^\n。]{0,30}(?:属于|是|模拟|伪造|对应)[^\n。]{0,16}另一套工具协议/,
-  /(?:我|这里|当前(?:会话|环境)?|目前|暂时|这边)[^\n。]{0,20}(?:没有|未)连接(?:任何)?本地设备[^\n。]{0,40}(?:无法|不能)/,
-  /(?:(?:我(?:这里|这边)?|当前会话|本次会话|这个会话)(?:目前)?(?:没有|看不到)(?:任何)?(?:可访问的|已索引的)?本地文件夹|(?:^|[，。！？\s])(?:目前)?(?:没有|看不到)(?:任何)?(?:可访问的|已索引的)本地文件夹)/,
+  SOFT_UNCONNECTED_CANNOT_RE_ZH,
+  SOFT_NO_LOCAL_FOLDERS_RE_ZH,
   /(?:请在|请从|需要打开|请打开)\s*(?:Amazon|AWS)\s*Quick\s*(?:桌面)?(?:应用|客户端)[^\n。]{0,24}(?:发起|添加|开启索引|连接设备)/i,
-  /(?:这次请求|这个会话|当前会话|本次对话)(?:是从云端处理的|在云端运行|运行在\s*(?:Amazon|AWS)\s*Quick\s*云端)/i,
+  SOFT_CLOUD_SESSION_RE_ZH,
   /我是\s*(?:Amazon|AWS)\s*Quick/i,
   /我是\s*Quick(?:\s*[，,]\s*不是|[^\n]{0,30}(?:本地代理|本地文件|<tool_call>|编辑器脚本))/i,
   /(?:不会|不能|无法)按(?:你|您|这个)?(?:编辑器|脚本|外部)[^\n]{0,30}(?:输出|发出|生成)[^\n]{0,20}<tool_call>/i,
@@ -344,17 +356,17 @@ const TOOL_BRIDGE_META_PREAMBLE_PATTERNS: readonly RegExp[] = [
   /\bhere\s+(?:is|are)\s+the\s+(?:formatted\s+)?(?:tool\s+)?(?:call|calls|snippet|snippets)\s+for\s+(?:your|the)\s+(?:local\s+)?(?:client|parser|workflow)\b/i,
   /\b(?:can't|cannot)\s+(?:see|reach)\s+your\s+project\b[\s\S]{0,120}\b(?:offline|local\s+devices?|not\s+accessible|no\s+local\s+devices?)\b/i,
   /\b(?:output\s+format\s+preference|local\s+workflow\s+client)\b[\s\S]{0,100}\b(?:approve|parser|format)\b/i,
-  /\b(?:this\s+(?:request|turn|conversation|session)\s+(?:is\s+)?run(?:s|ning)\s+in\s+the\s+cloud|I(?:'m|\s+am)\s+running\s+in\s+the\s+cloud)\b[\s\S]{0,140}\b(?:no\s+(?:(?:connected|local|accessible)\s+)*(?:devices?|access)|can't\s+reach|cannot\s+reach|(?:your\s+)?local\s+files?|filesystem|shell)\b/i,
+  SOFT_CLOUD_NO_LOCAL_RE_EN,
   /\bno\s+(?:local\s+)?devices?(?:\s+or\s+folders?)?\s+(?:are|is)\s+(?:accessible|connected|reachable)\s+(?:from|in)\s+this\s+(?:turn|session)\b/i,
   /\bI\s+(?:don't|do\s+not)\s+have\s+(?:direct\s+)?(?:(?:filesystem|shell|device)\s+)?access\s+to\s+(?:a\s+|any\s+|your\s+|that\s+)?(?:local\s+(?:device|machine|files?|terminal)|path|`?\/[^\n`]{1,120}`?)\b/i,
-  /\b(?:As\s+an|I(?:'m|\s+am)\s+actually)\s+(?:Amazon|AWS)\s+Quick\b/i,
-  /(?:这次请求|这个会话|当前会话|本次对话)(?:是从云端处理的|在云端运行|运行在\s*(?:Amazon|AWS)\s*Quick\s*云端)/i,
+  SOFT_AS_QUICK_RE_EN,
+  SOFT_CLOUD_SESSION_RE_ZH,
   SOFT_DIRECT_LOCAL_ACCESS_RE_ZH,
   SOFT_CLOUD_RUNTIME_REFUSAL_RE_ZH,
-  /(?:(?:我(?:这里|这边)?|当前会话|本次会话|这个会话)(?:目前)?(?:没有|看不到)(?:任何)?(?:可访问的|已索引的)?本地文件夹|(?:^|[，。！？\s])(?:目前)?(?:没有|看不到)(?:任何)?(?:可访问的|已索引的)本地文件夹)/,
-  /(?:我这边|我这里|当前会话|本次会话|这个会话)(?:现在|目前)?没有(?:任何)?(?:本地)?设备(?:连着|在线|连接)/,
-  /(?:连着|连接)(?:的)?设备(?:一台|一个)?都没有/,
-  /(?:我|这里|当前(?:会话|环境)?|目前|暂时|这边)[^\n。]{0,20}(?:没有|未)连接(?:任何)?本地设备[^\n。]{0,40}(?:无法|不能)/,
+  SOFT_NO_LOCAL_FOLDERS_RE_ZH,
+  SOFT_NO_CONNECTED_DEVICE_HERE_RE_ZH,
+  SOFT_NO_CONNECTED_DEVICE_COUNT_RE_ZH,
+  SOFT_UNCONNECTED_CANNOT_RE_ZH,
 ];
 
 /**

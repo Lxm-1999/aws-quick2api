@@ -463,10 +463,6 @@ export class ClientGatewayKeyManager {
 
   private getTaskLaneEnabled?: () => boolean;
 
-  setTaskLaneEnabledResolver(fn: () => boolean): void {
-    this.getTaskLaneEnabled = fn;
-  }
-
   private laneOpts(): { taskLaneEnabled: boolean } | undefined {
     return this.getTaskLaneEnabled ? { taskLaneEnabled: this.getTaskLaneEnabled() } : undefined;
   }

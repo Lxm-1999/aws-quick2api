@@ -22,6 +22,13 @@ export const DASHBOARD_CLIENT_VIEWS_SCRIPT = `    // ==================== REQUES
         if (typeFilter === "running" && r.status !== "running") return false;
         if (typeFilter === "tools" && !(r.emittedToolCallsCount > 0 || r.execMode === "parked_tool_resume")) return false;
         if (typeFilter === "thinking" && !r.hasThinking) return false;
+        if (
+          typeFilter === "recovered" &&
+          !((Array.isArray(r.recoveryEvents) && r.recoveryEvents.length > 0) || Number(r.accountFailoverCount || 0) > 0)
+        ) {
+          return false;
+        }
+        if (typeFilter === "blocked" && Number(r.httpStatus) !== 403) return false;
         if (typeFilter === "error" && (r.status !== "error" || Number(r.httpStatus) === 499)) return false;
         if (typeFilter === "aborted" && !(r.status === "error" && Number(r.httpStatus) === 499)) return false;
         if (kw) {

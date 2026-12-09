@@ -1,6 +1,6 @@
 import crypto from "node:crypto";
 import { fetchViaOptionalProxy } from "../utils/proxy-agent.js";
-import { normalizeOAuthUploadContentType, type QuickFileAttachment } from "./oauth-client.js";
+import { formatQbsErrorField, normalizeOAuthUploadContentType, type QuickFileAttachment } from "./oauth-client.js";
 import type { CloudSessionMeta, QuickQuotaUsage } from "./types.js";
 
 export interface WebCookieCredential {
@@ -238,25 +238,13 @@ async function callWebQbsProxy(
     throw new Error(`AWS Quick Web qbsproxy ${invocationPath} returned non-JSON response (session may be expired)`);
   }
   const parsed = outer as { status?: number; statusCode?: number; body?: unknown; errorMessage?: unknown; error?: unknown };
-  const formatField = (val: unknown): string => {
-    if (typeof val === "string") return val.replace(/\s+/g, " ").trim();
-    if (val && typeof val === "object") {
-      if (Array.isArray(val) ? val.length === 0 : Object.keys(val).length === 0) return "";
-      try {
-        return JSON.stringify(val).replace(/\s+/g, " ").trim();
-      } catch {
-        return "";
-      }
-    }
-    return "";
-  };
   const innerStatus = typeof parsed.status === "number" ? parsed.status : parsed.statusCode;
-  const innerErr = formatField(parsed.errorMessage) || formatField(parsed.error);
+  const innerErr = formatQbsErrorField(parsed.errorMessage) || formatQbsErrorField(parsed.error);
   if (innerErr) {
     throw new Error(`AWS Quick Web qbsproxy ${invocationPath} error: ${innerErr.slice(0, 220)}`);
   }
   if (typeof innerStatus === "number" && innerStatus >= 400) {
-    const bodySnippet = formatField(parsed.body).slice(0, 220);
+    const bodySnippet = formatQbsErrorField(parsed.body).slice(0, 220);
     throw new Error(
       `AWS Quick Web qbsproxy ${invocationPath} failed (inner ${innerStatus})${bodySnippet ? `: ${bodySnippet}` : ""}`,
     );

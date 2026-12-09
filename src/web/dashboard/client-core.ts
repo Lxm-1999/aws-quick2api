@@ -306,6 +306,23 @@ export const DASHBOARD_CLIENT_CORE_SCRIPT = `    function applyTheme(t) {
       renderLogsTable();
     };
 
+    window.jumpToAnomalyLogs = (filterVal) => {
+      const target = String(filterVal || "error");
+      if ($("logSearchInput")) $("logSearchInput").value = "";
+      if ($("logAccountFilter")) {
+        $("logAccountFilter").value = "all";
+        syncSelectUi($("logAccountFilter"));
+      }
+      if ($("logFilterSelect")) {
+        $("logFilterSelect").value = target;
+        syncSelectUi($("logFilterSelect"));
+      }
+      if (openTraceId && typeof window.closeTraceDrawer === "function") window.closeTraceDrawer();
+      switchTab("logs");
+      renderLogsTable();
+      if (typeof fetchLogs === "function") fetchLogs();
+    };
+
     function updateAccountFilterDropdown(pool) {
       const sel = $("logAccountFilter");
       const prev = sel.value || "all";
@@ -949,6 +966,83 @@ export const DASHBOARD_CLIENT_CORE_SCRIPT = `    function applyTheme(t) {
         (warmTracked > warmIdle ? tr("（追踪 ", " (Tracked ") + warmTracked + tr("）", ")") : "");
     }
 
+    function renderUpstreamAnomalies(anom) {
+      const grid = $("ovAnomaliesGrid");
+      const badge = $("ovAnomBadge");
+      if (!grid) return;
+      const data = anom && typeof anom === "object" ? anom : {};
+      const totals = data.totals || {};
+      const last1h = data.last1h || {};
+      const last24h = data.last24h || {};
+      const details = data.details || {};
+      const items = [
+        {
+          key: "cloud_tool_path_blocked",
+          title: tr("越界路径拦截", "Path Guard Blocks"),
+          sev: "err",
+          logFilter: "blocked",
+        },
+        {
+          key: "fast_cloud_hijack_retry",
+          title: tr("云工具劫持自愈", "Cloud Hijack Retries"),
+          sev: "warn",
+          logFilter: "recovered",
+        },
+        {
+          key: "empty_upstream_turn",
+          title: tr("上游空响应", "Empty Upstream Turns"),
+          sev: "warn",
+          logFilter: "error",
+        },
+        {
+          key: "sticky_affinity_evicted",
+          title: tr("粘性逃生切号", "Sticky Evictions"),
+          sev: "warn",
+          logFilter: "error",
+        },
+      ];
+      let sum1h = 0;
+      let sum24h = 0;
+      const cellTip = tr("点击跳转到实时日志并筛选对应记录", "Click to filter matching request logs");
+      grid.innerHTML = items.map((it) => {
+        const c1 = Number(last1h[it.key] || 0);
+        const c24 = Number(last24h[it.key] || 0);
+        const cTot = Number(totals[it.key] || 0);
+        sum1h += c1;
+        sum24h += c24;
+        const det = details[it.key] || {};
+        const top = Array.isArray(det.topBreakdown) ? det.topBreakdown.slice(0, 3) : [];
+        const lastMs = typeof det.lastAt === "number" ? det.lastAt : (det.lastAt ? Date.parse(det.lastAt) : NaN);
+        const lastRel = Number.isFinite(lastMs) && lastMs > 0 ? fmtRelTime(lastMs) : "";
+        const pillCls = c1 > 0 ? (it.sev === "err" ? "anom-1h is-err" : "anom-1h is-warn") : "anom-1h";
+        const tagsHtml = top.length
+          ? top.map((b) =>
+              '<span class="anom-chip mono" title="' + esc(String(b.key || "")) + '"><span class="anom-chip-k">' + esc(String(b.key || "")) + '</span><span class="anom-chip-c">×' + fmt(b.count) + '</span></span>'
+            ).join("")
+          : '<span class="anom-empty">' + esc(cTot > 0 ? tr("无细分原因", "No breakdown") : tr("运行平稳，无触发", "All clear")) + '</span>';
+        const subParts = [tr("24h 内", "24h")];
+        if (cTot > c24) subParts.push(tr("累计 ", "Total ") + fmt(cTot));
+        if (lastRel) subParts.push(lastRel);
+        return (
+          '<button type="button" class="anom-cell" data-click="jumpToAnomalyLogs" data-arg="' + esc(it.logFilter) + '" title="' + esc(cellTip) + '">' +
+            '<div class="anom-head">' +
+              '<span class="anom-title" title="' + esc(it.title) + '">' + esc(it.title) + '</span>' +
+              '<span class="' + pillCls + '">1h: ' + fmt(c1) + '</span>' +
+            '</div>' +
+            '<div class="anom-nums">' +
+              '<span class="anom-val">' + fmt(c24) + '</span>' +
+              '<span class="anom-sub">' + esc(subParts.join(" · ")) + '</span>' +
+            '</div>' +
+            '<div class="anom-tags">' + tagsHtml + '</div>' +
+          '</button>'
+        );
+      }).join("");
+      if (badge) {
+        badge.textContent = tr("近 1h ", "1h ") + fmt(sum1h) + " · 24h " + fmt(sum24h);
+        badge.style.color = sum1h > 0 ? "var(--warn)" : "var(--ok)";
+      }
+    }
+
     function renderOverview(o) {
       lastOverviewData = o;
       const t = o.totals || {};
@@ -959,6 +1053,7 @@ export const DASHBOARD_CLIENT_CORE_SCRIPT = `    function applyTheme(t) {
       $("ovTokSub").textContent = tr("入 ", "In ") + fmtTok(t.inputTokens) + tr(" · 缓 ", " · Cache ") + fmtTok(t.cacheReadTokens) + tr(" · 出 ", " · Out ") + fmtTok(t.outputTokens);
       $("ovCache").textContent = (t.cacheHitRatePercent || 0) + "%";
       if (o.runtime) renderWarmPoolCard(o.runtime, o.keyPool);
+      renderUpstreamAnomalies(o.upstreamAnomalies);
       renderOvDist(o);
       $("ovTrend").innerHTML = ovTrend(o.trend || [], o.bucketHours || 1);
       bindOvTrendHover(o.trend || [], o.bucketHours || 1);

@@ -1045,10 +1045,6 @@ export class TaskLaneStrategy implements ExecutionLaneStrategy {
     this.registry.retireAll("invalidated");
   }
 
-  sweepExpired(): void {
-    this.registry.sweepExpired();
-  }
-
   async dispose(): Promise<void> {
     this.disposed = true;
     if (this.sweepTimer) {
