@@ -1,6 +1,10 @@
+<div align="center">
+
 # aws-quick2api
 
-简体中文 | **[English](./README_EN.md)**
+**自托管 AWS Quick 的 OpenAI & Anthropic 双协议 API 网关**
+
+将本人合法自有的 AWS Quick 账号适配为标准 API，开箱对接 Claude Code / Codex CLI / Cursor / Cherry Studio，支持 Sonnet 5.5 与实验性 Opus 5.5 任务流通道，自带 Web 管理台。
 
 [![Release](https://img.shields.io/github/v/release/kuk-888/aws-quick2api?display_name=tag&sort=semver&style=flat-square)](https://github.com/kuk-888/aws-quick2api/releases)
 [![GHCR](https://img.shields.io/badge/GHCR-aws--quick2api-2496ED?logo=docker&logoColor=white&style=flat-square)](https://github.com/kuk-888/aws-quick2api/pkgs/container/aws-quick2api)
@@ -8,12 +12,19 @@
 [![Telegram](https://img.shields.io/badge/Telegram-%E4%BA%A4%E6%B5%81%E7%BE%A4-26A5E4?logo=telegram&logoColor=white&style=flat-square)](https://t.me/+-2B2GA8qESpjYWZl)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg?style=flat-square)](./LICENSE)
 
-自托管 **AWS Quick** 的 **OpenAI & Anthropic 双协议 API 网关**。将本人合法自有的 AWS Quick 账号适配为标准 API，开箱对接 **Claude Code、Codex CLI、Cursor、Windsurf、Cline、Cherry Studio** 等主流客户端；支持 Sonnet 5.5 与可选开启的**实验性 Opus 5.5 任务流通道（`quick-opus55`）**，自带轻量化 Web 管理台（`aws-quick-admin`），无需安装官方桌面端即可在 Docker / Linux / macOS / Windows 一键运行。
+简体中文 · **[English](./README_EN.md)**
 
-> **合规与免责声明**：本项目为独立第三方开源工具，定位为 **OpenAI / Anthropic 协议适配与 WebSocket / EventStream 网关技术研究及个人自托管工具**，与 Amazon Web Services (AWS) 及 Anthropic 无任何官方关联、授权或背书。本仓库不提供任何账号、凭据或官方闭源二进制资产，亦不保证上游可用性或底层模型路由（实际路由模型与配额完全取决于自有账号订阅及上游策略）。请务必仅使用本人合法自有账号并严格遵守上游服务条款，严禁用于商业中转、转售、批量注册或任何违规用途，使用者须自行承担全部合规与法律责任。
+[主要特性](#主要特性) · [界面预览](#界面预览) · [快速开始](#快速开始) · [凭证导入](#凭证导入教程) · [模型路由](#模型映射与实测路由参考) · [环境变量](#环境变量)
+
+</div>
+
+<br>
+
+> [!IMPORTANT]
+> **合规提示**：本项目为独立第三方开源协议适配与自托管学习工具，与 AWS / Anthropic 无官方关联；不提供任何账号或凭据，仅限使用本人合法自有账号并遵守上游服务条款，严禁用于商业中转或转售（完整条款见文末 [合规与免责声明](#合规与免责声明)）。
 
 > [!TIP]
-> **交流群 & 问题反馈**：欢迎加入 [**Telegram 官方交流群**](https://t.me/+-2B2GA8qESpjYWZl)（版本更新通知、部署答疑、客户端接入交流），或直接提交 [**GitHub Issue**](https://github.com/kuk-888/aws-quick2api/issues)。
+> **交流群 & 反馈**：加入 [**Telegram 官方交流群**](https://t.me/+-2B2GA8qESpjYWZl) 获取更新通知与部署交流，或提交 [**GitHub Issue**](https://github.com/kuk-888/aws-quick2api/issues)。
 
 ---
 
@@ -34,8 +45,7 @@
 <summary>展开查看进阶技术细节与完整端点列表（给开发者与高阶运维）</summary>
 
 - **完整标准端点**：OpenAI（`/v1/chat/completions`、`/v1/responses`、`/v1/models`）与 Anthropic（`/v1/messages`、`/v1/messages/count_tokens`），支持标准 `stop` / `stop_sequences` 流式停用词即时截断与 Base64 / SSRF 校验远端图片输入。
-
-- **超长上下文与极端工具集工程优化**：单帧安全上限 `59.6 KB`（系统 + 工具桥接内联槽位 `44 KB`），配合 8 档分级 Schema 压缩与动态线层字节预算，稳定承载 Claude Code `2.1.x`、`ToolSearch` 延迟加载、`100–350+` 个 MCP 工具、196 KB Auto-Mode 分类器及 Codex CLI `apply_patch`；OAuth 账号超长上下文自动走原生带外 `.txt` 上传并并行推测拨号 WS；流式大请求自动预发心跳避免 Cloudflare `524` 超时，并支持标准 `stop` / `stop_sequences` 流式停用词截断。
+- **超长上下文与极端工具集工程优化**：单帧安全上限 `59.6 KB`（系统 + 工具桥接内联槽位 `44 KB`），配合 8 档分级 Schema 压缩与动态线层字节预算，稳定承载 Claude Code `2.1.x`、`ToolSearch` 延迟加载、`100–350+` 个 MCP 工具、196 KB Auto-Mode 分类器及 Codex CLI `apply_patch`；OAuth 账号超长上下文自动走原生带外 `.txt` 上传并并行推测拨号 WS；流式大请求自动预发心跳避免 Cloudflare `524` 超时。
 - **跨客户端兼容与防误拦截策略**：通过声明式档案库原生适配 11 款 IDE/CLI（含 DeepSeek Harness、Antigravity / Gemini / GitHub Copilot、MiMo 等），内置流式/非流式工具名无歧义大小写归一、RFC-8259 非法反斜杠与 Windows 路径转义修复、AWS Quick 私有 `<decision>`/`<artifact>` XML 转 Markdown 净化器、白名单式重型 IDE 提示词瘦身（`SANITIZE_CLIENT_SYSTEM_PROMPT=whitelist`）、自动绑定 `Coding Assistant` 自定义 Agent 及云工具劫持透明冷重试。
 - **多账号高可用调度与代理栈**：支持余量感知（`quota-aware`：保护 `<15%` 残血号、优先均摊并发并按组独立轮询）、最少并发（`least-busy`）与轮询（`round-robin`），遇 401/429/502/503/529 自动短退避无缝切号；零依赖单号独立代理支持 `http://`、`https://`、`socks5://`、`socks5h://` 及常见简写，自动遵循全局代理与 `NO_PROXY`。
 - **企业级安全防线（默认开启）**：默认 `ALLOW_CLOUD_SANDBOX_TOOLS=false` 拦截上游云端沙盒越权访问并按当前线程严格白名单校验附件路径；按 `子密钥 + IP 哈希 + 上下文标签` 隔离热会话与 WS 帧；内置按槽位动态对齐的上游账号 PII 流式脱敏器（覆盖正文、思考链与工具参数）；支持高熵子 Key 免受同 IP 撞库连坐与反代真实 IP 策略（`TRUST_PROXY`）。
@@ -44,34 +54,15 @@
 
 ---
 
-## 架构简图
-
-```mermaid
-flowchart LR
-  C["OpenAI / Anthropic 客户端<br/>Claude Code / Cursor / Cherry Studio / Cline"] -->|"HTTP / SSE"| G
-  subgraph G["aws-quick2api (Node.js + TypeScript)"]
-    A["鉴权与子密钥"] --> P["协议层<br/>OpenAI & Anthropic"]
-    P --> E["执行引擎"]
-    W["Web 管理台 (/dashboard)"] -.-> A
-  end
-  E -->|"本地会话（可选）"| O["Amazon Quick (macOS)"]
-  E -->|"HTTPS / WSS（支持独立代理）"| Q["AWS Quick Cloud"]
-```
-
----
-
 ## 界面预览
-
-### 总览监控
 
 ![总览监控](./docs/screenshots/overview.png)
 
-### 凭证与额度池
-
-![凭证与额度池](./docs/screenshots/credentials.png)
-
 <details>
-<summary>展开查看更多管理台页面（网关子密钥 / 模型权限 / 路由与无痕策略）</summary>
+<summary>展开查看更多管理台页面（凭证与额度池 / 网关子密钥 / 模型权限 / 路由与无痕策略）</summary>
+
+#### 凭证与额度池
+![凭证与额度池](./docs/screenshots/credentials.png)
 
 #### 网关子密钥与快捷接入
 ![网关子密钥](./docs/screenshots/subkeys.png)
@@ -81,60 +72,6 @@ flowchart LR
 
 #### 路由、亲和与无痕策略
 ![路由与亲和策略](./docs/screenshots/routing.png)
-
-</details>
-
----
-
-## 凭证导入教程
-
-启动服务并登录管理台（`http://127.0.0.1:3456/dashboard`）后，点击右上角 **「+ 添加凭证」**，提供两种常用接入方式：
-
-### 方式一：网页 OAuth 授权（推荐 · 90 天自动续期）
-
-无需安装官方桌面客户端，按弹窗内的 2 步向导操作即可（支持全网多区域租户自动发现、自动提取邮箱与姓名）：
-1. 点击 **「复制第 1 步链接（识别账号）」**，在已登录 AWS Quick 的浏览器中打开；页面跳转到 `localhost:18080/callback?...` 后复制浏览器地址栏完整 URL 粘贴回输入框，自动进入第 2 步；
-2. 复制第 2 步授权链接在浏览器点击 **Allow access**，同样将回调 URL 粘贴回来即完成入池。
-
-![OAuth 2 步授权向导](./docs/screenshots/oauth-wizard.png)
-
-### 方式二：浏览器 Cookie 导入（短期备用）
-
-1. 在已登录 `quick.aws.com` 的浏览器按 `F12` 打开开发者工具 → 切到 **Network（网络）** → 右键任意 `quick.aws.com` 请求选择 **Copy → Copy as cURL**：
-
-![浏览器 Copy as cURL](./docs/screenshots/cookie-step1-curl.png)
-
-2. 切换到弹窗的 **「Cookie 导入」** 标签页，直接粘贴刚才复制的 cURL 命令，点击 **「确认导入并同步额度」** 即可（也支持在下方展开「更多选项」为单个账号绑定独立代理）：
-
-![粘贴 cURL 完成导入](./docs/screenshots/cookie-step2-import.png)
-
----
-
-## 模型映射与实测路由参考
-
-| 模型 ID | 档位 | 默认思考 | 实测大概率路由 | 推荐场景 |
-| :--- | :--- | :--- | :--- | :--- |
-| `quick-fast` | `fast` | `off` | `claude-haiku-5-5` | 轻量极速、日常问答与高并发 |
-| **`quick-balanced`** | `balanced` | `off` | `claude-sonnet-5-5` | **主力推荐**：Claude Code / IDE 日常编码与工具调用最稳默认 |
-| `quick-balanced-think` | `balanced` | `medium` | `claude-sonnet-5-5` | 日常编码 + 深度思考 |
-| `quick-smart` | `smart` | `off` | `claude-sonnet-5`（试用号默认）/ `opus-5-5`（视订阅） | 复杂推理与架构设计（试用号现默认降级至 `sonnet-5`，日常主力仍推荐 `quick-balanced`） |
-| `quick-smart-think` | `smart` | `high` | `claude-sonnet-5`（试用号默认）/ `opus-5-5`（视订阅） | 复杂推理 + 高强度深度思考 |
-| `quick-advanced` | `advanced` | `high` | 视账号订阅权限 | 高级工作流（无权限时可在管理台隐藏） |
-| **`quick-opus55`** | `smart`（任务流） | `off`（可升档） | `claude-opus-5-5`（视上游策略） | **实验特性（默认关闭）**：试用号想用 Opus 5.5 可在管理台热启或设 `TASK_LANE_ENABLED=true`，详见 [task-lane-opus55.md](./docs/task-lane-opus55.md) |
-
-> **选型速览**：
-> - **新手首选 `quick-balanced`**：默认路由更新一代的 `claude-sonnet-5-5`，工具调用兼容性最好、响应快，适合作为 Claude Code / Codex / Cursor 日常主力模型。
-> - **试用账号想用 Opus 5.5**：目前试用账号的 `smart` 档位已默认降级至 `claude-sonnet-5`；如需尝试 `claude-opus-5-5`，可在 Web 管理台「路由与策略」一键热启实验性 `quick-opus55` 通道（具体可用性与底层模型以 AWS 上游策略为准）。
-> - **路由由上游决定**：实际落到的底层模型完全由 AWS Quick 服务端根据档位与自有账号订阅动态分配，开启思考时会在思考块首行与后台日志实时展示观测到的底层模型。
-
-<br>
-
-<details>
-<summary>展开查看模型别名兼容、思考强度覆盖与观测响应头（进阶参考）</summary>
-
-- **客户端模型别名自动兼容**：可直接填写常见 Claude 模型名（`claude-sonnet-4-6`、`claude-opus-4-6`、`claude-fable-5-2` / `fable` 等）、Codex CLI 模型名（`gpt-5-codex`、`gpt-5.1/5.2/5.3-codex*`、`codex-latest` 映射 `quick-smart`；`codex-mini*` 映射 `quick-fast`）以及括号说明写法（如 `quick-balanced(Sonnet)`、`quick-smart(max)`）。
-- **按请求调节思考强度**：支持通过 `reasoning_effort`、`reasoning.effort`、`thinking.enabled`、`output_config.effort`、`enable_thinking`、`-max` 后缀或方括号语法（`quick-smart[effort=max]`）透传 `off` / `low` / `medium` / `high` / `max`。
-- **路由观测方式**：默认 `SHOW_ROUTED_MODEL_IN_THINKING=true` 时，开启思考的轮次首行显示 `routed=` / `routed≈`（纯文本 `effort=off` 不注入伪思考块）；所有请求均返回 `x-quick-mode`、`x-quick-effort` 与 `x-quick-routed-model`（已观测槽位）响应头、OpenAI `system_fingerprint` 与控制台日志，管理台支持 `true` / `always` / `false` 热切换。
 
 </details>
 
@@ -223,6 +160,58 @@ codex
 
 ---
 
+## 凭证导入教程
+
+登录管理台（`http://127.0.0.1:3456/dashboard`）点击右上角 **「+ 添加凭证」**，提供两种接入方式：
+
+### 方式一：网页 OAuth 授权（推荐 · 90 天自动续期）
+
+无需安装官方桌面端，按弹窗内 2 步向导操作即可（自动发现多区域租户并提取邮箱与姓名）：
+1. 点击 **「复制第 1 步链接（识别账号）」**，在已登录 AWS Quick 的浏览器打开；跳转 `localhost:18080/callback?...` 后复制地址栏完整 URL 粘回输入框；
+2. 打开第 2 步授权链接并点击 **Allow access**，将回调 URL 粘回即可入池。
+
+![OAuth 2 步授权向导](./docs/screenshots/oauth-wizard.png)
+
+### 方式二：浏览器 Cookie 导入（短期备用）
+
+在已登录 `quick.aws.com` 的浏览器按 `F12` → **Network** → 右键任意 `quick.aws.com` 请求选择 **Copy → Copy as cURL**，粘贴到 **「Cookie 导入」** 页签提交即可（支持按单号绑定独立代理）：
+
+| 第 1 步：Copy as cURL | 第 2 步：粘贴并导入 |
+| :---: | :---: |
+| ![浏览器 Copy as cURL](./docs/screenshots/cookie-step1-curl.png) | ![粘贴 cURL 完成导入](./docs/screenshots/cookie-step2-import.png) |
+
+---
+
+## 模型映射与实测路由参考
+
+| 模型 ID | 档位 | 默认思考 | 实测大概率路由 | 推荐场景 |
+| :--- | :--- | :--- | :--- | :--- |
+| `quick-fast` | `fast` | `off` | `claude-haiku-5-5` | 轻量极速、日常问答与高并发 |
+| **`quick-balanced`** | `balanced` | `off` | `claude-sonnet-5-5` | **主力推荐**：Claude Code / IDE 日常编码与工具调用最稳默认 |
+| `quick-balanced-think` | `balanced` | `medium` | `claude-sonnet-5-5` | 日常编码 + 深度思考 |
+| `quick-smart` | `smart` | `off` | `claude-sonnet-5`（试用号默认）/ `opus-5-5`（视订阅） | 复杂推理与架构设计（试用号现默认降级至 `sonnet-5`，日常主力仍推荐 `quick-balanced`） |
+| `quick-smart-think` | `smart` | `high` | `claude-sonnet-5`（试用号默认）/ `opus-5-5`（视订阅） | 复杂推理 + 高强度深度思考 |
+| `quick-advanced` | `advanced` | `high` | 视账号订阅权限 | 高级工作流（无权限时可在管理台隐藏） |
+| **`quick-opus55`** | `smart`（任务流） | `off`（可升档） | `claude-opus-5-5`（视上游策略） | **实验特性（默认关闭）**：试用号想用 Opus 5.5 可在管理台热启或设 `TASK_LANE_ENABLED=true`，详见 [task-lane-opus55.md](./docs/task-lane-opus55.md) |
+
+> **选型速览**：
+> - **新手首选 `quick-balanced`**：默认路由更新一代的 `claude-sonnet-5-5`，工具调用兼容性最好、响应快，适合作为 Claude Code / Codex / Cursor 日常主力模型。
+> - **试用账号想用 Opus 5.5**：目前试用账号的 `smart` 档位已默认降级至 `claude-sonnet-5`；如需尝试 `claude-opus-5-5`，可在 Web 管理台「路由与策略」一键热启实验性 `quick-opus55` 通道（具体可用性与底层模型以 AWS 上游策略为准）。
+> - **路由由上游决定**：实际落到的底层模型完全由 AWS Quick 服务端根据档位与自有账号订阅动态分配，开启思考时会在思考块首行与后台日志实时展示观测到的底层模型。
+
+<br>
+
+<details>
+<summary>展开查看模型别名兼容、思考强度覆盖与观测响应头（进阶参考）</summary>
+
+- **客户端模型别名自动兼容**：可直接填写常见 Claude 模型名（`claude-sonnet-4-6`、`claude-opus-4-6`、`claude-fable-5-2` / `fable` 等）、Codex CLI 模型名（`gpt-5-codex`、`gpt-5.1/5.2/5.3-codex*`、`codex-latest` 映射 `quick-smart`；`codex-mini*` 映射 `quick-fast`）以及括号说明写法（如 `quick-balanced(Sonnet)`、`quick-smart(max)`）。
+- **按请求调节思考强度**：支持通过 `reasoning_effort`、`reasoning.effort`、`thinking.enabled`、`output_config.effort`、`enable_thinking`、`-max` 后缀或方括号语法（`quick-smart[effort=max]`）透传 `off` / `low` / `medium` / `high` / `max`。
+- **路由观测方式**：默认 `SHOW_ROUTED_MODEL_IN_THINKING=true` 时，开启思考的轮次首行显示 `routed=` / `routed≈`（纯文本 `effort=off` 不注入伪思考块）；所有请求均返回 `x-quick-mode`、`x-quick-effort` 与 `x-quick-routed-model`（已观测槽位）响应头、OpenAI `system_fingerprint` 与控制台日志，管理台支持 `true` / `always` / `false` 热切换。
+
+</details>
+
+---
+
 ## 环境变量
 
 完整模板见 [.env.example](./.env.example)。新手仅需关注下面 **5 项常用配置**（多数选项支持在管理台热改）：
@@ -259,13 +248,30 @@ codex
 | `UPDATE_CHECK_REPO` / `DISABLE_SELF_UPDATE` | `kuk-888/aws-quick2api` / `false` | 管理台新版本检查仓库（`off` 关闭）与是否彻底禁用网页一键热更新 |
 
 </details>
+
+---
+
+## 架构简图
+
+```mermaid
+flowchart LR
+  C["OpenAI / Anthropic 客户端<br/>Claude Code / Cursor / Cherry Studio / Cline"] -->|"HTTP / SSE"| G
+  subgraph G["aws-quick2api (Node.js + TypeScript)"]
+    A["鉴权与子密钥"] --> P["协议层<br/>OpenAI & Anthropic"]
+    P --> E["执行引擎"]
+    W["Web 管理台 (/dashboard)"] -.-> A
+  end
+  E -->|"本地会话（可选）"| O["Amazon Quick (macOS)"]
+  E -->|"HTTPS / WSS（支持独立代理）"| Q["AWS Quick Cloud"]
+```
+
 ---
 
 ## 已知限制
 
-- **采样参数（`temperature` / `top_p` / `max_tokens` / `stop` / `seed`）**：上游不强制执行；网关兼容接收并通过响应头声明。
-- **`response_format` 与 `n > 1`**：已三协议兼容结构化 JSON 输出（OpenAI Chat `response_format`、`Responses` `text.format`、Anthropic `output_config.format` 均以软约束桥接至上游，不返回 `400`）；`n > 1` 暂不支持，返回明确 `400` 错误。
-- **附件**：支持图片（PNG/JPG/WebP/GIF，单轮最多 10 张，超限返回明确 `400`）与 PDF/文档（Anthropic `document`、OpenAI Chat `file`、Responses `input_file`，单轮最多 5 份，超限返回明确 `400`）。OAuth 与 Web Cookie 凭证下多图（≥2 张或 >20KB）与 PDF 等二进制文件直接走原生带外附件通道高清无损上传（单文件上限 10MB，上传失败显性报错不静默降级），其他凭证或单张小图使用 `sharp` 等比压缩内联。暂不支持音频。
+- **采样参数（`temperature` / `top_p` / `max_tokens` / `seed`）**：上游不强制执行；网关兼容接收并通过响应头声明。
+- **结构化 JSON 与 `n > 1`**：已三协议软桥接结构化 JSON 输出；`n > 1` 暂不支持并返回 `400`。
+- **附件支持**：单轮支持最多 10 张图片（PNG/JPG/WebP/GIF）与 5 份 PDF/文档（单文件上限 10 MB，OAuth / Cookie 走高清原生带外上传）；暂不支持音频。
 - **非对话接口**：不支持 Embeddings、文生图、TTS 与 Whisper。
 
 ---
@@ -277,6 +283,10 @@ codex
 - 感谢 [LINUX DO](https://linux.do) 社区提供开放、友善的技术交流平台。
 
 ---
+
+## 合规与免责声明
+
+本项目为独立第三方开源工具，定位为 **OpenAI / Anthropic 协议适配与 WebSocket / EventStream 网关技术研究及个人自托管工具**，与 Amazon Web Services (AWS) 及 Anthropic 无任何官方关联、授权或背书。本仓库不提供任何账号、凭据或官方闭源二进制资产，亦不保证上游可用性或底层模型路由（实际路由模型与配额完全取决于自有账号订阅及上游策略）。请务必仅使用本人合法自有账号并严格遵守上游服务条款，严禁用于商业中转、转售、批量注册或任何违规用途，使用者须自行承担全部合规与法律责任。
 
 ## License
 
