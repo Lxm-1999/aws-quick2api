@@ -150,6 +150,8 @@ export interface ParsedProtocolTurn {
   includeStreamUsage?: boolean;
   /** Client-requested stop sequences (`stop` on OpenAI, `stop_sequences` on Anthropic). */
   stopSequences?: string[];
+  /** Client output cap (`max_tokens` / `max_completion_tokens` / `max_output_tokens`); enforced on assistant prose as `length`. */
+  maxOutputTokens?: number;
   hasToolResults?: boolean;
   estimatedInputTokens: number;
   signal?: AbortSignal;

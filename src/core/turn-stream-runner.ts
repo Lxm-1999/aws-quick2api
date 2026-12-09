@@ -15,6 +15,7 @@ import type { TurnRecoveryEventTag } from "../services/request-logger.js";
 import { extendHashWithAssistantTurn } from "../utils/hash.js";
 import { appendWsRecvBuf, type QuickAttachment } from "./media-utils.js";
 import { StopSequenceMatcher } from "./stop-sequence-matcher.js";
+import { OutputTokenCap } from "./output-cap.js";
 import {
   StreamingAccountPiiRedactor,
   type UpstreamAccountIdentity,
@@ -568,10 +569,11 @@ export async function* runTurnStream(
 
   const stopMatcher =
     turn.stopSequences && turn.stopSequences.length > 0 ? new StopSequenceMatcher(turn.stopSequences) : null;
+  const outputCap = turn.maxOutputTokens && turn.maxOutputTokens > 0 ? new OutputTokenCap(turn.maxOutputTokens) : null;
   const assistantTextSegments: string[] = [];
   let currentTextSegment = "";
 
-  const finalizeStopSequenceMatch = (matched: string): void => {
+  const finalizeEarlyStop = (done: { stopReason: "stop_sequence" | "length"; stopSequence?: string }): void => {
     if (ended) return;
     flushPiiThinkingTail();
     clearAllStreamTimers();
@@ -607,7 +609,26 @@ export async function* runTurnStream(
         drainManager.safeCloseWs();
       }
     }
-    push({ type: "done", stopReason: "stop_sequence", stopSequence: matched });
+    push({ type: "done", ...done });
+  };
+  const finalizeStopSequenceMatch = (matched: string): void =>
+    finalizeEarlyStop({ stopReason: "stop_sequence", stopSequence: matched });
+
+  /** Emits assistant prose through the optional `max_tokens` cap; returns true when the cap ended the turn. */
+  const emitProse = (text: string): boolean => {
+    if (!text) return false;
+    const capped = outputCap ? outputCap.feed(text) : { emit: text, hit: false };
+    if (capped.emit) {
+      hasEmittedText = true;
+      assistantOutputText += capped.emit;
+      currentTextSegment += capped.emit;
+      push({ type: "text", text: capped.emit });
+    }
+    if (capped.hit) {
+      finalizeEarlyStop({ stopReason: "length" });
+      return true;
+    }
+    return false;
   };
 
   const piiRedactor = new StreamingAccountPiiRedactor({
@@ -625,20 +646,9 @@ export async function* runTurnStream(
 
   const emitRawAssistantTextChunk = (chunk: string): boolean => {
     if (!chunk || ended) return ended;
-    if (!stopMatcher) {
-      hasEmittedText = true;
-      assistantOutputText += chunk;
-      currentTextSegment += chunk;
-      push({ type: "text", text: chunk });
-      return false;
-    }
+    if (!stopMatcher) return emitProse(chunk);
     const res = stopMatcher.feed(chunk);
-    if (res.emit) {
-      hasEmittedText = true;
-      assistantOutputText += res.emit;
-      currentTextSegment += res.emit;
-      push({ type: "text", text: res.emit });
-    }
+    if (res.emit && emitProse(res.emit)) return true;
     if (res.matched !== undefined) {
       finalizeStopSequenceMatch(res.matched);
       return true;
@@ -667,12 +677,7 @@ export async function* runTurnStream(
     if (piiTail && emitRawAssistantTextChunk(piiTail)) return;
     if (!stopMatcher || ended) return;
     const tail = stopMatcher.flush();
-    if (tail) {
-      hasEmittedText = true;
-      assistantOutputText += tail;
-      currentTextSegment += tail;
-      push({ type: "text", text: tail });
-    }
+    if (tail && emitProse(tail)) return;
     const matchedAtEof = stopMatcher.getMatched();
     if (matchedAtEof !== undefined) {
       finalizeStopSequenceMatch(matchedAtEof);

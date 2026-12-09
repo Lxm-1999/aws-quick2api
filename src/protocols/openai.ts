@@ -18,6 +18,7 @@ import {
 import { deriveConversationAffinityKey } from "../core/session-affinity.js";
 import { isTextOrCodeFilename } from "../core/media-utils.js";
 import { parseStopSequences } from "../core/stop-sequence-matcher.js";
+import { isMaxOutputEnforced, resolveMaxOutputTokens } from "../core/output-cap.js";
 import { aliasToolNameForUpstream, formatHistoryToolCall } from "../core/tool-bridge.js";
 import { buildStructuredOutputBridgePrompt, dedupeSupersededMidSystemNotices, officialErrorType, requireModelField, collectTurnEvents, toolRecoverySetsForTurn, estimateImageTokens, isRecord, parseDataUrlOrRemoteImage, type ProtocolAdapter } from "./common.js";
 
@@ -434,6 +435,9 @@ export function parseChatCompletionsRequest(
   }
   const structuredPrompt = resolveStructuredOptionsAndValidate(body);
   const stopSequences = parseStopSequences(body.stop, "stop");
+  const maxOutputTokens = isMaxOutputEnforced()
+    ? resolveMaxOutputTokens(body, ["max_completion_tokens", "max_tokens"])
+    : undefined;
 
   const requestedModel = requireModelField(body);
   const { customTools: parsedCustomTools, nativeSdkTools } = parseOpenAiTools(body.tools);
@@ -650,6 +654,7 @@ export function parseChatCompletionsRequest(
     stream: body.stream === true,
     includeStreamUsage: isRecord(body.stream_options) && body.stream_options.include_usage === true,
     ...(stopSequences ? { stopSequences } : {}),
+    ...(maxOutputTokens ? { maxOutputTokens } : {}),
     estimatedInputTokens: Math.max(1, Math.ceil((systemJoined.length + fullTranscriptText.length) / 4)) + estimateImageTokens(allImages.length + allFiles.length),
     signal
   };
@@ -669,6 +674,7 @@ export function parseResponsesRequest(
     body.stop !== undefined
       ? parseStopSequences(body.stop, "stop")
       : parseStopSequences(body.stop_sequences, "stop_sequences");
+  const maxOutputTokens = isMaxOutputEnforced() ? resolveMaxOutputTokens(body, ["max_output_tokens"]) : undefined;
   if (typeof body.previous_response_id === "string" && body.previous_response_id.trim()) {
     throw new GatewayError(
       "`previous_response_id` is not supported: this gateway does not store responses. Resend the full conversation in `input`.",
@@ -971,6 +977,7 @@ export function parseResponsesRequest(
     hasToolResults,
     stream: body.stream === true,
     ...(stopSequences ? { stopSequences } : {}),
+    ...(maxOutputTokens ? { maxOutputTokens } : {}),
     estimatedInputTokens: Math.max(1, Math.ceil((systemJoined.length + fullTranscriptText.length) / 4)) + estimateImageTokens(allImages.length + allFiles.length),
     signal
   };

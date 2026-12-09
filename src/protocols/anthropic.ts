@@ -17,6 +17,7 @@ import {
 } from "../utils/hash.js";
 import { deriveConversationAffinityKey } from "../core/session-affinity.js";
 import { parseStopSequences } from "../core/stop-sequence-matcher.js";
+import { isMaxOutputEnforced, resolveMaxOutputTokens } from "../core/output-cap.js";
 import { formatHistoryToolCall } from "../core/tool-bridge.js";
 import { resolveKnownModelId, resolveModelSelection } from "../services/model-catalog.js";
 import { buildStructuredOutputBridgePrompt, dedupeSupersededMidSystemNotices, officialErrorType, requireModelField, collectTurnEvents, toolRecoverySetsForTurn, estimateImageTokens, isRecord, parseDataUrlOrRemoteImage, type ProtocolAdapter } from "./common.js";
@@ -388,6 +389,7 @@ export function parseAnthropicMessagesRequest(
     ? buildStructuredOutputBridgePrompt(body.output_config.format, "output_config.format")
     : null;
   const stopSequences = parseStopSequences(body.stop_sequences, "stop_sequences", { allowSingleString: false });
+  const maxOutputTokens = isMaxOutputEnforced() ? resolveMaxOutputTokens(body, ["max_tokens"]) : undefined;
 
   const rawBody: Record<string, unknown> = { ...body };
 
@@ -673,6 +675,7 @@ export function parseAnthropicMessagesRequest(
     hasToolResults: items.some((it) => it.hasTools) || trailingToolResults.length > 0,
     stream: body.stream === true,
     ...(stopSequences ? { stopSequences } : {}),
+    ...(maxOutputTokens ? { maxOutputTokens } : {}),
     estimatedInputTokens: estimateAnthropicTokens(body),
     signal
   };
