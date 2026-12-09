@@ -71,12 +71,12 @@ describe("gateway-python: the local replacement for the blocked cloud sandbox to
 
   it("the gateway loop is armed by either local executor", () => {
     assert.equal(
-      resolveGatewayToolLoop({ GATEWAY_POWERSHELL_ENABLED: "false", GATEWAY_PYTHON_ENABLED: "true" }).enabled,
+      resolveGatewayToolLoop({ GATEWAY_POWERSHELL_ENABLED: "false", GATEWAY_PYTHON_ENABLED: "true", GATEWAY_URL_FETCH_ENABLED: "false" }).enabled,
       localPython,
       "python alone can arm the loop, subject to the interpreter check",
     );
     assert.equal(
-      resolveGatewayToolLoop({ GATEWAY_POWERSHELL_ENABLED: "false", GATEWAY_PYTHON_ENABLED: "false" }).enabled,
+      resolveGatewayToolLoop({ GATEWAY_POWERSHELL_ENABLED: "false", GATEWAY_PYTHON_ENABLED: "false", GATEWAY_URL_FETCH_ENABLED: "false" }).enabled,
       false,
     );
   });

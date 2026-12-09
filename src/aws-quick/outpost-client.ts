@@ -1,3 +1,4 @@
+import type { NormalizedTool } from '../core/types.js';
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
@@ -25,6 +26,99 @@ export interface SncsSession {
 const DEFAULT_AGENT_PATH = '/Applications/Amazon Quick.app/Contents/Resources/agent/quickwork-agent';
 const DEFAULT_RESOURCES_PATH = '/Applications/Amazon Quick.app/Contents/Resources';
 const SESSION_SKEW_MS = 30_000;
+
+/**
+ * Resolves the agent executable path. An explicit path (QUICKWORK_AGENT_PATH) always wins;
+ * on Windows the installed Amazon Quick / Quickwork locations are probed in order, because the
+ * macOS default never exists there and the outpost (41 local tools) would silently never start.
+ */
+export function resolveAgentPath(explicit?: string): string {
+  if (explicit?.trim()) return explicit.trim();
+
+  if (process.platform === 'win32') {
+    const localAppData = process.env.LOCALAPPDATA || '';
+    const programFiles = process.env.PROGRAMFILES || '';
+    const candidates = [
+      localAppData && path.join(localAppData, 'quickwork', 'agent', 'quickwork-agent.exe'),
+      localAppData && path.join(localAppData, 'shared', 'agent', 'quickwork-agent.exe'),
+      programFiles && path.join(programFiles, 'Amazon Quick', 'resources', 'agent', 'quickwork-agent.exe'),
+      DEFAULT_AGENT_PATH,
+    ].filter((p): p is string => Boolean(p));
+    for (const candidate of candidates) {
+      if (fs.existsSync(candidate)) return candidate;
+    }
+    throw new Error(
+      'quickwork-agent not found. Tried: ' + candidates.join(', ') + '. ' +
+        'Install Amazon Quick / Quickwork agent or set QUICKWORK_AGENT_PATH to the agent executable.',
+    );
+  }
+
+  return DEFAULT_AGENT_PATH;
+}
+
+const LOCAL_LIST_TIMEOUT_MS = 15_000;
+const LOCAL_INVOKE_TIMEOUT_MS = 120_000;
+
+export interface OutpostLocalToolDefinition {
+  name?: string;
+  description?: string;
+  input_schema?: unknown;
+  inputSchema?: unknown;
+}
+
+export interface OutpostLocalToolsResponse {
+  outpost_id?: string;
+  outpost_name?: string;
+  outpost_type?: string;
+  tools: OutpostLocalToolDefinition[];
+}
+
+/**
+ * Maps outpost tool definitions (`input_schema` / `inputSchema`) onto the project's
+ * `NormalizedTool`. Tolerates missing fields and never throws.
+ */
+export function normalizeOutpostToolDefinitions(defs: unknown): NormalizedTool[] {
+  if (!Array.isArray(defs)) return [];
+  const out: NormalizedTool[] = [];
+  for (const raw of defs) {
+    if (!raw || typeof raw !== 'object') continue;
+    const def = raw as OutpostLocalToolDefinition;
+    const name = typeof def.name === 'string' ? def.name.trim() : '';
+    if (!name) continue;
+    const schema = def.input_schema ?? def.inputSchema;
+    const normalized: NormalizedTool = {
+      name,
+      inputSchema:
+        schema && typeof schema === 'object' && !Array.isArray(schema)
+          ? (schema as Record<string, unknown>)
+          : {},
+    };
+    if (typeof def.description === 'string' && def.description) {
+      normalized.description = def.description;
+    }
+    out.push(normalized);
+  }
+  return out;
+}
+
+/** Builds the exact JSON body for `POST /local/invoke_tool`. Exported for testing. */
+export function buildInvokeLocalToolBody(
+  toolName: string,
+  args: Record<string, unknown>,
+): { tool_name: string; arguments: Record<string, unknown> } {
+  return { tool_name: toolName, arguments: args };
+}
+
+/** Parses a local endpoint response as JSON, falling back to plain text. */
+async function parseLocalResponse(resp: Response): Promise<unknown> {
+  const text = await resp.text();
+  if (!text) return undefined;
+  try {
+    return JSON.parse(text) as unknown;
+  } catch {
+    return text;
+  }
+}
 
 /**
  * Manages a headless `quickwork-agent --outpost-only` child process,
@@ -60,7 +154,7 @@ export class OutpostHandle {
   }
 
   static async start(opts?: { agentPath?: string; port?: number; timeoutMs?: number }): Promise<OutpostHandle> {
-    const agentPath = opts?.agentPath || DEFAULT_AGENT_PATH;
+    const agentPath = resolveAgentPath(opts?.agentPath);
     const port = opts?.port ?? 18780;
     const timeoutMs = opts?.timeoutMs ?? 20_000;
 
@@ -334,6 +428,52 @@ export class OutpostHandle {
       updated_at: Number(s.updated_at || 0),
       message_count: Number(s.message_count || 0),
     }));
+  }
+
+  /**
+   * Local outpost HTTP call authenticated with the agent's own instance token.
+   * Never includes the token in error messages.
+   */
+  private async localRequest(
+    method: 'GET' | 'POST',
+    endpoint: string,
+    body?: Record<string, unknown>,
+    timeoutMs = LOCAL_LIST_TIMEOUT_MS,
+  ): Promise<unknown> {
+    let resp: Response;
+    try {
+      resp = await fetch(`http://127.0.0.1:${this.port}${endpoint}`, {
+        method,
+        headers: {
+          Authorization: `Bearer ${this.instanceToken}`,
+          ...(body ? { 'Content-Type': 'application/json' } : {}),
+        },
+        ...(body ? { body: JSON.stringify(body) } : {}),
+        signal: AbortSignal.timeout(timeoutMs),
+      });
+    } catch (err) {
+      const detail = err instanceof Error ? err.message : String(err);
+      throw new Error(`Outpost ${endpoint} request failed: ${detail}`);
+    }
+    if (!resp.ok) {
+      const text = await resp.text().catch(() => '');
+      throw new Error(`Outpost ${endpoint} failed (${resp.status}): ${text.slice(0, 500)}`);
+    }
+    return parseLocalResponse(resp);
+  }
+
+  /** GET /local/list_tools — list locally available agent tools. */
+  async listLocalTools(): Promise<OutpostLocalToolsResponse> {
+    const data = await this.localRequest('GET', '/local/list_tools');
+    if (!data || typeof data !== 'object' || !Array.isArray((data as OutpostLocalToolsResponse).tools)) {
+      return { tools: [] };
+    }
+    return data as OutpostLocalToolsResponse;
+  }
+
+  /** POST /local/invoke_tool — invoke a local tool by name. */
+  async invokeLocalTool(toolName: string, args: Record<string, unknown>): Promise<unknown> {
+    return this.localRequest('POST', '/local/invoke_tool', buildInvokeLocalToolBody(toolName, args), LOCAL_INVOKE_TIMEOUT_MS);
   }
 
   isAlive(): boolean {

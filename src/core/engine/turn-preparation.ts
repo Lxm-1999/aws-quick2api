@@ -8,6 +8,7 @@ import { resolveEffectiveProxyUrl } from "../../utils/proxy-agent.js";
 import type { ExecutionLaneRegistry, ExecutionLaneTurnHandle } from "../execution-lanes.js";
 import { GATEWAY_POWERSHELL_TOOL, isGatewayPowerShellEnabled } from "../gateway-powershell.js";
 import { GATEWAY_PYTHON_TOOL, isGatewayPythonEnabled } from "../gateway-python.js";
+import { GATEWAY_URL_FETCH_TOOL, isGatewayUrlFetchEnabled } from "../gateway-url-fetch.js";
 import type { UpstreamKeyPool } from "../key-pool.js";
 import { isInlineableNormalizedFile, jsonStringUtf8Bytes, MAX_INLINE_CUSTOM_PROMPT_BYTES, type QuickAttachment } from "../media-utils.js";
 import { applyTransientFastRetryHint, defaultPromptPipeline } from "../prompt-pipeline.js";
@@ -117,13 +118,25 @@ export function prepareTurnPrompts(params: {
       typeof turn.rawBody?.tool_choice === "object" &&
       (turn.rawBody.tool_choice as { type?: unknown }).type === "allowed_tools");
   let gatewayRunTools: string[] | undefined;
-  const gatewayToolSpecs: Array<typeof GATEWAY_POWERSHELL_TOOL | typeof GATEWAY_PYTHON_TOOL> = [];
+  const gatewayToolSpecs: Array<
+    typeof GATEWAY_POWERSHELL_TOOL | typeof GATEWAY_PYTHON_TOOL | typeof GATEWAY_URL_FETCH_TOOL
+  > = [];
   if (isGatewayPowerShellEnabled()) gatewayToolSpecs.push(GATEWAY_POWERSHELL_TOOL);
   // Local replacement for the blocked cloud sandbox `run_python`: the model gets a real local executor
   // instead of being steered away from Python entirely (see `gateway-python.ts`).
   if (isGatewayPythonEnabled()) gatewayToolSpecs.push(GATEWAY_PYTHON_TOOL);
+  // Local replacement for the blocked cloud `url_fetch` (see `gateway-url-fetch.ts`).
+  if (isGatewayUrlFetchEnabled()) gatewayToolSpecs.push(GATEWAY_URL_FETCH_TOOL);
   if (hasActiveClientTools && !toolChoicePinsTools) {
     for (const spec of gatewayToolSpecs) {
+      const declared = turn.tools.some((t) => t.name === spec.name || t.wireName === spec.name);
+      if (declared) continue;
+      turn.tools = [...turn.tools, { ...spec, inputSchema: { ...spec.inputSchema } }];
+      gatewayRunTools = [...(gatewayRunTools ?? []), spec.name];
+    }
+    // Outpost local tools (`local_*`, planned by the server): declared like run_python so the bridge
+    // whitelist accepts the call and the gateway tool loop runs it on the user's own machine.
+    for (const spec of turn.outpostLocalTools ?? []) {
       const declared = turn.tools.some((t) => t.name === spec.name || t.wireName === spec.name);
       if (declared) continue;
       turn.tools = [...turn.tools, { ...spec, inputSchema: { ...spec.inputSchema } }];

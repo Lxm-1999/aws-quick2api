@@ -159,6 +159,8 @@ export interface ParsedProtocolTurn {
   scope?: string;
   /** Runtime (hot-reloadable) task-lane toggle captured by the server so protocol helpers resolve models consistently. */
   taskLaneEnabled?: boolean;
+  /** Outpost local tools (`local_*`) planned by the server; declared like `run_python` and executed by the gateway tool loop. */
+  outpostLocalTools?: NormalizedTool[];
 }
 
 export interface TurnTokenMetrics {

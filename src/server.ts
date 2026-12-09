@@ -28,7 +28,26 @@ import {
   isGatewayPythonTool,
   runGatewayPython,
 } from "./core/gateway-python.js";
+import {
+  formatUrlFetchResult,
+  extractUrlFetchUrl,
+  GATEWAY_URL_FETCH_TOOL_NAME,
+  isGatewayUrlFetchEnabled,
+  isGatewayUrlFetchTool,
+  runGatewayUrlFetch,
+} from "./core/gateway-url-fetch.js";
 import { resolveGatewayToolLoop, wrapWithGatewayToolLoop } from "./core/gateway-tool-loop.js";
+import { getOutpostLocalToolDefinitions, invokeOutpostLocalTool, isOutpostLocalToolsExecuteEnabled } from "./aws-quick/outpost-singleton.js";
+import {
+  assertOutpostToolArgsAllowed,
+  emptyOutpostLocalToolPlan,
+  extractWorkingDirectory,
+  formatOutpostToolResult,
+  parseOutpostIncludeList,
+  planOutpostLocalTools,
+  resolveRelativeToolPaths,
+} from "./core/outpost-local-tools.js";
+import { isGatewayPowerShellEnabled as isGatewayPowerShellEnabledForLoop } from "./core/gateway-powershell.js";
 import { UpstreamKeyPool } from "./core/key-pool.js";
 import { GatewayError, type GatewayConfig, type GatewayStreamEvent } from "./core/types.js";
 import {
@@ -850,13 +869,57 @@ export function createGatewayServer(options: GatewayServerOptions): GatewayServe
           // Gateway-side tool execution: when the model emits a call for a tool the gateway runs
           // itself (`run_powershell`, local `run_python`), execute it here and feed the result back for
           // another round. Client-declared tools are forwarded untouched for the client's own tool loop.
+          // Outpost local tools: discovered from the user's quickwork-agent and exposed as `local_*` so the
+          // model stops calling the blocked cloud built-ins (`url_fetch`, ...). Only on turns that already
+          // carry client tools; a discovery failure just leaves this turn without them.
+          let outpostPlan = emptyOutpostLocalToolPlan();
+          if (isOutpostLocalToolsExecuteEnabled() && turn.tools.length > 0 && turn.toolChoice !== "none") {
+            try {
+              outpostPlan = planOutpostLocalTools(
+                await getOutpostLocalToolDefinitions(),
+                turn.tools,
+                parseOutpostIncludeList(process.env.OUTPOST_LOCAL_TOOLS_INCLUDE),
+              );
+              if (outpostPlan.tools.length > 0) turn.outpostLocalTools = outpostPlan.tools;
+            } catch (err) {
+              console.warn(
+                JSON.stringify({
+                  event: "outpost_local_tools_discovery_failed",
+                  message: redactSecrets(err instanceof Error ? err.message : String(err)).slice(0, 200),
+                }),
+              );
+            }
+          }
           const gatewayToolLoop = resolveGatewayToolLoop();
           const localPythonEnabled = isGatewayPythonEnabled();
+          const localUrlFetchEnabled = isGatewayUrlFetchEnabled();
           const events = wrapWithGatewayToolLoop(turn, {
-            enabled: gatewayToolLoop.enabled && turn.tools.length > 0 && turn.toolChoice !== "none",
-            isGatewayTool: (name) => isGatewayPowerShellTool(name) || (localPythonEnabled && isGatewayPythonTool(name)),
+            enabled:
+              (gatewayToolLoop.enabled || outpostPlan.originalByExposed.size > 0) &&
+              turn.tools.length > 0 &&
+              turn.toolChoice !== "none",
+            isGatewayTool: (name) =>
+              outpostPlan.originalByExposed.has(name) ||
+              (isGatewayPowerShellEnabledForLoop() && isGatewayPowerShellTool(name)) ||
+              (localPythonEnabled && isGatewayPythonTool(name)) ||
+              (localUrlFetchEnabled && isGatewayUrlFetchTool(name)),
             execute: async (call) => {
               const started = Date.now();
+              const outpostOriginal = outpostPlan.originalByExposed.get(call.name);
+              if (outpostOriginal) {
+                const args = resolveRelativeToolPaths(call.argsObject ?? {}, extractWorkingDirectory(turn.systemPrompt));
+                let ok = false;
+                try {
+                  assertOutpostToolArgsAllowed(outpostOriginal, args);
+                  const result = formatOutpostToolResult(await invokeOutpostLocalTool(outpostOriginal, args));
+                  ok = true;
+                  return result;
+                } finally {
+                  console.info(
+                    JSON.stringify({ event: "gateway_tool_executed", tool: call.name, durationMs: Date.now() - started, ok }),
+                  );
+                }
+              }
               if (localPythonEnabled && isGatewayPythonTool(call.name)) {
                 // Scoped by the caller's tenant key so one client's files are invisible to another.
                 const result = await runGatewayPython(extractPythonCode(call.argsObject), undefined, turn.scope ?? "");
@@ -871,6 +934,20 @@ export function createGatewayServer(options: GatewayServerOptions): GatewayServe
                   }),
                 );
                 return formatPythonResult(result);
+              }
+              if (localUrlFetchEnabled && isGatewayUrlFetchTool(call.name)) {
+                const result = await runGatewayUrlFetch(extractUrlFetchUrl(call.argsObject));
+                console.info(
+                  JSON.stringify({
+                    event: "gateway_tool_executed",
+                    tool: GATEWAY_URL_FETCH_TOOL_NAME,
+                    durationMs: Date.now() - started,
+                    ok: result.ok,
+                    status: result.status,
+                    bodyChars: result.body.length,
+                  }),
+                );
+                return formatUrlFetchResult(result);
               }
               const command = typeof call.argsObject?.command === "string" ? call.argsObject.command : "";
               const result = await runGatewayPowerShell(command);

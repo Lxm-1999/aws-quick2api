@@ -1,3 +1,4 @@
+import { isGatewayUrlFetchEnabled } from "../src/core/gateway-url-fetch.js";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
@@ -173,10 +174,14 @@ describe("gateway-powershell: real execution on this host", { skip: process.plat
 describe("gateway-tool-loop: helpers", () => {
   it("resolves the loop config: only a master switch, no round limit", () => {
     // Either local executor arms the loop; `isGatewayTool` decides which names it owns.
-    const anyLocalExecutor = process.platform === "win32" || isGatewayPythonEnabled({});
+    const anyLocalExecutor = process.platform === "win32" || isGatewayPythonEnabled({}) || isGatewayUrlFetchEnabled({});
     assert.deepEqual(resolveGatewayToolLoop({}), { enabled: anyLocalExecutor });
     assert.equal(
-      resolveGatewayToolLoop({ GATEWAY_POWERSHELL_ENABLED: "false", GATEWAY_PYTHON_ENABLED: "false" }).enabled,
+      resolveGatewayToolLoop({
+        GATEWAY_POWERSHELL_ENABLED: "false",
+        GATEWAY_PYTHON_ENABLED: "false",
+        GATEWAY_URL_FETCH_ENABLED: "false",
+      }).enabled,
       false,
       "both executors off means no loop",
     );
@@ -734,8 +739,10 @@ describe("gateway-powershell: engine declares it and lets the call through", () 
     if (process.platform !== "win32") return;
     const prev = process.env.GATEWAY_POWERSHELL_ENABLED;
     const prevPython = process.env.GATEWAY_PYTHON_ENABLED;
+    const prevUrlFetch = process.env.GATEWAY_URL_FETCH_ENABLED;
     process.env.GATEWAY_POWERSHELL_ENABLED = "false";
     process.env.GATEWAY_PYTHON_ENABLED = "false";
+    process.env.GATEWAY_URL_FETCH_ENABLED = "false";
     const h = await startHarness();
     try {
       const turn = parseChatCompletionsRequest({
@@ -759,6 +766,8 @@ describe("gateway-powershell: engine declares it and lets the call through", () 
       else process.env.GATEWAY_POWERSHELL_ENABLED = prev;
       if (prevPython === undefined) delete process.env.GATEWAY_PYTHON_ENABLED;
       else process.env.GATEWAY_PYTHON_ENABLED = prevPython;
+      if (prevUrlFetch === undefined) delete process.env.GATEWAY_URL_FETCH_ENABLED;
+      else process.env.GATEWAY_URL_FETCH_ENABLED = prevUrlFetch;
     }
   });
 

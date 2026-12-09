@@ -1,5 +1,6 @@
 import { isGatewayPowerShellEnabled } from "./gateway-powershell.js";
 import { isGatewayPythonEnabled } from "./gateway-python.js";
+import { isGatewayUrlFetchEnabled } from "./gateway-url-fetch.js";
 import type { GatewayStreamEvent, NormalizedToolCall } from "./types.js";
 
 /**
@@ -242,7 +243,9 @@ export interface ResolvedGatewayToolLoop {
 /** There is no round limit: the loop runs until the model answers, or until a brake below fires. */
 export function resolveGatewayToolLoop(env: NodeJS.ProcessEnv = process.env): ResolvedGatewayToolLoop {
   // Either local executor is enough to need the loop; `isGatewayTool` decides which names it owns.
-  return { enabled: isGatewayPowerShellEnabled(env) || isGatewayPythonEnabled(env) };
+  return {
+    enabled: isGatewayPowerShellEnabled(env) || isGatewayPythonEnabled(env) || isGatewayUrlFetchEnabled(env),
+  };
 }
 
 /**
