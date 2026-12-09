@@ -1063,6 +1063,50 @@ describe("task lane thread derivation", () => {
     reg.releaseInflight(p7.key, p7.threadId);
   });
 
+  it("stripped-system-prompt retry keeps the same key: next turn stays incremental and resyncs the full prompt once", () => {
+    for (const toolSignature of ["Bash,Read", ""]) {
+      const reg = new TaskLaneRegistry();
+      const base = {
+        anchorAgentId: ANCHOR,
+        conversationKey: `hdr_strip_resync_${toolSignature || "notools"}`,
+        scope: "s1",
+        systemPromptHash: "sysStable",
+        toolSignature,
+        incognito: false,
+        toolSpecEvery: 0,
+      };
+      // Hijack retry: forced cold replay that sent a stripped system prompt => completes with drifted=true.
+      const p1 = reg.plan({ ...base, priorAssistantTurns: 5, priorPrefixHash: "h5", forceColdReplay: true });
+      assert.equal(p1.incremental, false);
+      assert.ok(
+        reg.markCompleted(p1.key, p1.threadId, 5, ["h6"], p1.generation, toolSignature, undefined, p1.accountGeneration, {
+          sentFullToolSpec: true,
+          drifted: true,
+        }),
+      );
+      reg.releaseInflight(p1.key, p1.threadId);
+
+      // Next turn (same client system prompt => same key): must stay incremental, no `noState` cold replay.
+      const p2 = reg.plan({ ...base, priorAssistantTurns: 6, priorPrefixHash: "h6" });
+      assert.equal(p2.key, p1.key, "thread key must not change after a stripped retry");
+      assert.equal(p2.incremental, true, `expected warm continuation (tools=${toolSignature || "none"})`);
+      assert.equal(p2.threadId, p1.threadId);
+      assert.equal(p2.needsToolSpecRefresh, true);
+      assert.equal(p2.driftResync, true, "drifted thread must request a one-time full prompt resync");
+      reg.markCompleted(p2.key, p2.threadId, 6, ["h7"], p2.generation, toolSignature, undefined, p2.accountGeneration, {
+        sentFullToolSpec: true,
+        drifted: false,
+      });
+      reg.releaseInflight(p2.key, p2.threadId);
+
+      // After the resync the flag clears.
+      const p3 = reg.plan({ ...base, priorAssistantTurns: 7, priorPrefixHash: "h7" });
+      assert.equal(p3.incremental, true);
+      assert.equal(p3.driftResync, undefined);
+      reg.releaseInflight(p3.key, p3.threadId);
+    }
+  });
+
   it("warm reminder includes local-machine scope for workspace tools only, and /v1/admin/prompts + /v1/admin/settings persist & render live overrides", async () => {
     const wsTools = [
       { name: "Bash", description: "Run shell", inputSchema: { type: "object", properties: { command: { type: "string" } } } },

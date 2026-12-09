@@ -27,6 +27,8 @@ export interface ExecutionLanePrepareInput {
   hasActiveClientTools: boolean;
   overridePromptText?: string;
   forceColdReplay?: boolean;
+  /** This attempt sent a stripped system prompt (hijack retry); the next warm turn re-sends the full prompt once. */
+  systemPromptStripped?: boolean;
   runtimeConfig?: ExecutionLaneRuntimeConfig;
 }
 

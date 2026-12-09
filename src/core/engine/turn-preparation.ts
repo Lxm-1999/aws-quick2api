@@ -327,7 +327,10 @@ export async function prepareTaskLaneTurn(params: {
           toolBridgePrompt: "",
           sanitizeMode,
           hasActiveClientTools,
-          forceStripSystemPrompt: Boolean(forceStripSystemPrompt),
+          // Thread key must track the client's own system prompt only: a hijack retry's `forceStripSystemPrompt`
+          // used to change this hash, so the retried thread was stored under a different key and the next turn
+          // cold-replayed the whole transcript (`noState`). The stripped send is re-synced via `systemPromptStripped`.
+          forceStripSystemPrompt: false,
           slotId,
           disabledStages: TASK_HASH_DISABLED_STAGES,
         }).systemPromptText
@@ -364,6 +367,7 @@ export async function prepareTaskLaneTurn(params: {
     hasActiveClientTools,
     overridePromptText,
     forceColdReplay: Boolean(forceColdReplay),
+    ...(forceStripSystemPrompt ? { systemPromptStripped: true } : {}),
     runtimeConfig: laneRuntimeConfig,
   });
 }

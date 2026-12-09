@@ -83,6 +83,8 @@ export interface TaskLanePlan {
   generation: number;
   /** Per-account generation captured at plan time (fences late `markCompleted` after single-account clear-cloud-sessions without penalizing other accounts). */
   accountGeneration: number;
+  /** True => warm turn whose previous turn drifted (e.g. stripped system prompt on a hijack retry); resend full customPrompt even without client tools. */
+  driftResync?: boolean;
   /** Previous thread id replaced by this cold replay (if any). */
   retiredThreadId?: string;
   /** Verified attachment references from earlier completed turns on this stateful thread. */
@@ -422,6 +424,7 @@ export class TaskLaneRegistry {
         expectedNextPriorTurns: priorTurns + 1,
         generation: gen,
         accountGeneration: this.getAccountGeneration(state.accountKey),
+        ...(state.drifted ? { driftResync: true } : {}),
         ...(state.attachmentRefs && state.attachmentRefs.length > 0 ? { threadAttachments: state.attachmentRefs } : {}),
       };
     }
@@ -862,7 +865,10 @@ export class TaskLaneStrategy implements ExecutionLaneStrategy {
       let inlineCustomPromptMode: "caller_context" | "raw" | undefined;
       let sentFullToolSpec = false;
       const perTurnNotice = input.perTurnSystemPrompt?.trim() || "";
-      if (input.customPrompt && (!plan.incremental || (input.hasActiveClientTools && plan.needsToolSpecRefresh))) {
+      if (
+        input.customPrompt &&
+        (!plan.incremental || ((input.hasActiveClientTools || plan.driftResync) && plan.needsToolSpecRefresh))
+      ) {
         laneCustomPrompt = input.customPrompt;
         inlineCustomPromptMode = "caller_context";
         sentFullToolSpec = true;
@@ -919,10 +925,13 @@ export class TaskLaneStrategy implements ExecutionLaneStrategy {
             // Only mark drifted on genuine tool-protocol breakdown (talking about `<tool_call>`
             // without emitting one, or emitting a soft refusal). A normal final text answer after
             // `[TOOL_RESULT]` is expected task completion, NOT drift.
+            // A hijack retry sent a stripped system prompt on this thread: mark it drifted so the next warm turn
+            // re-sends the full system prompt + tool spec once (same key, so the thread stays incremental).
             const drifted =
-              input.hasActiveClientTools &&
-              emittedCount === 0 &&
-              (/<tool_call>|client_tool_call/i.test(proseRespText) || isLikelySoftRefusal(respText));
+              Boolean(input.systemPromptStripped) ||
+              (input.hasActiveClientTools &&
+                emittedCount === 0 &&
+                (/<tool_call>|client_tool_call/i.test(proseRespText) || isLikelySoftRefusal(respText)));
             completed = this.registry.markCompleted(
               plan.key,
               plan.threadId,
