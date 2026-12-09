@@ -1,0 +1,192 @@
+import assert from "node:assert/strict";
+import { describe, it } from "node:test";
+import { GatewayError } from "../src/core/types.js";
+
+/**
+ * `stochastic_filter_retry` (same slot) and `stochastic_filter_failover` (another account) are the two
+ * ways a stochastic content-filter / soft refusal is recovered without the user ever seeing a 400.
+ *
+ * Both are gated by `CONTENT_FILTER_RECOVERY=true` and must never fire for a *hard* guardrail, a DLP
+ * policy rejection, or after text has already been streamed (that would duplicate the answer).
+ */
+type Outcome = {
+  texts: string[];
+  calls: number;
+  keys: string[];
+  errCode?: string;
+  recoveryEvents: string[];
+  seenOpts: Array<Record<string, unknown> | undefined>;
+};
+
+// Distinct web ids: the pool deduplicates credentials that share one account id, so reusing the id
+// would silently leave a single account and turn the failover assertion into a no-op.
+const KEY_A = "web:unit-test-web-id-a|mbtc-fake-cookie-unit-a|aws-ds-access-token=unit-tok-a";
+const KEY_B = "web:unit-test-web-id-b|mbtc-fake-cookie-unit-b|aws-ds-access-token=unit-tok-b";
+
+async function runFilterScenario(opts: {
+  /** Failures before the request is allowed to succeed. */
+  failures: number;
+  /** Which accounts exist. One account = same-slot retry; two = failover. */
+  accounts?: "one" | "two";
+  recovery?: "true" | "false" | undefined;
+  /** The error the stubbed attempt throws. */
+  makeError?: (n: number) => unknown;
+  tools?: boolean;
+}): Promise<Outcome> {
+  const { executeTurnWithPoolCore } = await import("../src/core/engine/turn-failover.js");
+  const { UpstreamKeyPool } = await import("../src/core/key-pool.js");
+  const { WarmSessionPool } = await import("../src/core/warm-session-pool.js");
+  const { GatewayError } = await import("../src/core/types.js");
+
+  const prevEnv = process.env.CONTENT_FILTER_RECOVERY;
+  if (opts.recovery === undefined) delete process.env.CONTENT_FILTER_RECOVERY;
+  else process.env.CONTENT_FILTER_RECOVERY = opts.recovery;
+  try {
+    const pool = new UpstreamKeyPool({
+      quickTokens: opts.accounts === "two" ? [KEY_A, KEY_B] : [KEY_A],
+      disabledQuickTokens: [],
+      keyLabels: {},
+      keyProxies: {},
+      keyAddedAt: {},
+      keyAutoDisabled: {},
+      keyCooldownMs: 30_000,
+      lbStrategy: "quota-aware",
+      sessionAffinityEnabled: false,
+      sessionAffinityTtlMs: 3_600_000,
+      autoDisableExhaustedKeys: true,
+      incognitoMode: true,
+      autoEnsureCodingAgent: false,
+    } as unknown as ConstructorParameters<typeof UpstreamKeyPool>[0]);
+
+    const out: Outcome = { texts: [], calls: 0, keys: [], recoveryEvents: [], seenOpts: [] };
+    const turn = {
+      requestedModel: "quick-balanced",
+      stream: true,
+      systemPrompt: "",
+      fullTranscriptText: "Write a short poem about spring.",
+      incrementalUserText: "Write a short poem about spring.",
+      tools: opts.tools
+        ? [{ name: "Read", description: "Read a file", parameters: { type: "object", properties: { file_path: { type: "string" } }, required: ["file_path"] } }]
+        : [],
+      toolChoice: "auto" as const,
+      trailingToolResults: [],
+      estimatedInputTokens: 12,
+      rawBody: {},
+    };
+    const deps = {
+      warmPool: new WarmSessionPool({}),
+      autoEnsureCodingAgent: false,
+      getAutoEnsureFailure: () => undefined,
+      ensureCodingAgentForKey: async () => undefined,
+      scheduleStandbyWarmup: () => {},
+      executeTurnWithLease: async function* (
+        _t: unknown,
+        lease: { apiKey: string },
+        _inc: unknown,
+        _onExecMeta: unknown,
+        _agentId: unknown,
+        _kp: unknown,
+        attemptOpts?: Record<string, unknown>,
+      ) {
+        out.calls += 1;
+        out.keys.push(lease.apiKey);
+        out.seenOpts.push(attemptOpts ? { ...attemptOpts } : undefined);
+        if (out.calls <= opts.failures) {
+          throw (opts.makeError ?? (() => new GatewayError("blocked by content filter", 400, "content_filter")))(out.calls);
+        }
+        yield { type: "text", text: "SPRING" };
+        yield { type: "done", stopReason: "stop" };
+      },
+    };
+
+    try {
+      for await (const ev of executeTurnWithPoolCore(
+        deps as unknown as Parameters<typeof executeTurnWithPoolCore>[0],
+        turn as unknown as Parameters<typeof executeTurnWithPoolCore>[1],
+        pool,
+        () => {},
+      )) {
+        const e = ev as { type: string; text?: string };
+        if (e.type === "text" && typeof e.text === "string") out.texts.push(e.text);
+      }
+    } catch (e) {
+      out.errCode = (e as { code?: string }).code;
+    }
+    return out;
+  } finally {
+    if (prevEnv === undefined) delete process.env.CONTENT_FILTER_RECOVERY;
+    else process.env.CONTENT_FILTER_RECOVERY = prevEnv;
+  }
+}
+
+describe("stochastic content-filter recovery", () => {
+  it("single account: retries the same slot once and succeeds without surfacing an error", async () => {
+    const r = await runFilterScenario({ failures: 1, accounts: "one", recovery: "true" });
+    assert.equal(r.errCode, undefined);
+    assert.deepEqual(r.texts, ["SPRING"]);
+    assert.equal(r.calls, 2, "one retry on the same slot");
+    assert.equal(new Set(r.keys).size, 1, "the retry stays on the account that failed");
+  });
+
+  it("same-slot retry comes first: one filtered attempt is retried on the account that failed", async () => {
+    const r = await runFilterScenario({ failures: 1, accounts: "two", recovery: "true" });
+    assert.equal(r.errCode, undefined);
+    assert.deepEqual(r.texts, ["SPRING"]);
+    assert.equal(r.calls, 2);
+    assert.equal(r.keys[0], r.keys[1], "the cheap same-slot retry runs before spending another account");
+  });
+
+  it("two accounts: a repeatedly filtered account is abandoned for the other one", async () => {
+    // Two failures: the same-slot retry is exhausted, so recovery has to switch accounts.
+    const r = await runFilterScenario({ failures: 2, accounts: "two", recovery: "true" });
+    assert.equal(r.errCode, undefined);
+    assert.deepEqual(r.texts, ["SPRING"]);
+    assert.equal(r.calls, 3);
+    assert.equal(r.keys[0] === r.keys[2], false, "a stochastic filter must eventually switch accounts");
+  });
+
+  it("is off by default: without CONTENT_FILTER_RECOVERY=true the 400 surfaces immediately", async () => {
+    const r = await runFilterScenario({ failures: 1, accounts: "two" });
+    assert.equal(r.errCode, "content_filter");
+    assert.equal(r.calls, 1, "no retry, no failover");
+  });
+
+  it("CONTENT_FILTER_RECOVERY=false behaves exactly like unset", async () => {
+    const r = await runFilterScenario({ failures: 1, accounts: "one", recovery: "false" });
+    assert.equal(r.errCode, "content_filter");
+    assert.equal(r.calls, 1);
+  });
+
+  it("a hard guardrail is never retried, even with recovery on", async () => {
+    const r = await runFilterScenario({
+      failures: 5,
+      accounts: "two",
+      recovery: "true",
+      makeError: () => {
+        const err = new GatewayError("blocked by guardrail", 400, "content_filter") as
+          GatewayError & { isHardGuardrail?: boolean };
+        err.isHardGuardrail = true;
+        return err;
+      },
+    });
+    assert.equal(r.errCode, "content_filter");
+    assert.equal(r.calls, 1, "a deterministic guardrail block must not burn attempts");
+  });
+
+  it("a DLP policy rejection on attachments is never retried", async () => {
+    const r = await runFilterScenario({
+      failures: 5,
+      accounts: "two",
+      recovery: "true",
+      makeError: () => new GatewayError("Rejected: DLP policy on attachment", 400, "content_filter"),
+    });
+    assert.equal(r.errCode, "content_filter");
+    assert.equal(r.calls, 1, "DLP is deterministic, so retrying only costs latency");
+  });
+
+  it("bounds failover: never more than 2 extra accounts, then the error surfaces", async () => {
+    const r = await runFilterScenario({ failures: 99, accounts: "two", recovery: "true" });
+    assert.equal(r.errCode, "content_filter");
+    assert.ok(r.calls <= 3, `bounded attempts, got ${r.calls}`);
+  });
+});

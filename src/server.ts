@@ -21,6 +21,14 @@ import {
   isGatewayPowerShellTool,
   runGatewayPowerShell,
 } from "./core/gateway-powershell.js";
+import {
+  extractPythonCode,
+  formatPythonResult,
+  GATEWAY_PYTHON_TOOL_NAME,
+  isGatewayPythonEnabled,
+  isGatewayPythonTool,
+  runGatewayPython,
+} from "./core/gateway-python.js";
 import { resolveGatewayToolLoop, wrapWithGatewayToolLoop } from "./core/gateway-tool-loop.js";
 import { UpstreamKeyPool } from "./core/key-pool.js";
 import { GatewayError, type GatewayConfig, type GatewayStreamEvent } from "./core/types.js";
@@ -31,6 +39,7 @@ import {
   formatAnthropicError
 } from "./protocols/anthropic.js";
 import type { ProtocolAdapter } from "./protocols/common.js";
+import { createConverseAdapter, formatConverseError, keepAliveFrame, matchConverseRoute } from "./protocols/converse.js";
 import {
   formatOpenAiError,
   openAiChatAdapter,
@@ -108,11 +117,24 @@ const PROTOCOL_ROUTES: Record<string, { adapter: ProtocolAdapter; tag: RequestPr
   "/messages": { adapter: anthropicMessagesAdapter, tag: "anthropic-messages" }
 };
 
+/**
+ * Client credential from any of the headers an official AWS SDK actually sends.
+ *
+ * `Bearer` and `x-api-key` are the OpenAI/Anthropic conventions. Bedrock clients sign with SigV4
+ * (`Authorization: AWS4-HMAC-SHA256 Credential=<access key>/...`) and send no `x-api-key`, so without
+ * this branch a stock `boto3`/`@aws-sdk/client-bedrock-runtime` client can never authenticate — it would
+ * only ever collect 401s and, after 8 of them, an IP lockout. The access key ID is the credential:
+ * the gateway checks it against its own key ring, and the rest of the signature is not verified because
+ * the gateway has no AWS-side signing authority to verify against.
+ */
 function extractClientCredential(req: http.IncomingMessage): string {
   const auth = req.headers.authorization;
   if (typeof auth === "string") {
-    const m = /^Bearer\s+(.+)$/i.exec(auth.trim());
-    if (m?.[1]) return m[1].trim();
+    const trimmed = auth.trim();
+    const bearer = /^Bearer\s+(.+)$/i.exec(trimmed);
+    if (bearer?.[1]) return bearer[1].trim();
+    const sigv4 = /^AWS4-HMAC-SHA256\s+Credential=([^,\s/]+)/i.exec(trimmed);
+    if (sigv4?.[1]) return sigv4[1].trim();
   }
   const xApiKey = req.headers["x-api-key"];
   if (typeof xApiKey === "string" && xApiKey.trim()) {
@@ -301,9 +323,24 @@ async function pipeSseStream(
       subscribe(cb: (armed: boolean) => void): () => void;
     };
     postStartKeepAliveFrame?: string;
+    /** Frames are latin1 strings carrying raw bytes (AWS event stream); written as `Buffer`, and text keepalives are skipped. */
+    binary?: boolean;
+    /**
+     * Binary keepalive frame (latin1), used instead of the text `: keepalive` comment that a binary
+     * event stream cannot carry. Without it a silent upstream (failover, OOB upload, long thinking)
+     * sends zero bytes until the first event and the client's read timeout fires.
+     */
+    binaryKeepAliveFrame?: string;
   } = {}
 ): Promise<void> {
   const iterator = chunks[Symbol.asyncIterator]();
+  const wire = (s: string): string | Buffer => (opts.binary ? Buffer.from(s, "latin1") : s);
+  const keepAliveWire = (): string | Buffer => {
+    if (opts.binary) {
+      return opts.binaryKeepAliveFrame ? Buffer.from(opts.binaryKeepAliveFrame, "latin1") : Buffer.alloc(0);
+    }
+    return opts.postStartKeepAliveFrame && firstFrameSent ? opts.postStartKeepAliveFrame : ": keepalive\n\n";
+  };
   let headersCommitted = false;
   const commitHeaders = () => {
     if (headersCommitted) return;
@@ -311,7 +348,7 @@ async function pipeSseStream(
     res.socket?.setNoDelay(true);
     const resolvedExtra = typeof extraHeaders === "function" ? extraHeaders() : extraHeaders;
     res.writeHead(200, {
-      "content-type": "text/event-stream; charset=utf-8",
+      "content-type": opts.binary ? "application/vnd.amazon.eventstream" : "text/event-stream; charset=utf-8",
       "cache-control": "no-cache, no-transform",
       connection: "keep-alive",
       "x-accel-buffering": "no",
@@ -329,11 +366,9 @@ async function pipeSseStream(
     if (keepAlive) return;
     keepAlive = setInterval(() => {
       if (!res.writableEnded && !res.destroyed && !res.writableNeedDrain) {
-        const frame =
-          firstFrameSent && opts.postStartKeepAliveFrame
-            ? opts.postStartKeepAliveFrame
-            : ": keepalive\n\n";
-        res.write(frame);
+        const frame = keepAliveWire();
+        // An empty buffer means "this protocol has nothing safe to send yet".
+        if (typeof frame !== "string" || frame.length > 0) res.write(frame);
       }
     }, SSE_KEEPALIVE_INTERVAL_MS);
     keepAlive.unref?.();
@@ -364,7 +399,9 @@ async function pipeSseStream(
     const flushKeepAliveNow = () => {
       if (!settled && !headersCommitted && !res.writableEnded && !res.destroyed) {
         commitHeaders();
-        res.write(": keepalive\n\n");
+        // Binary streams cannot carry an SSE comment; send their own keepalive event instead.
+        const frame = opts.binary ? keepAliveWire() : ": keepalive\n\n";
+        if (typeof frame !== "string" || frame.length > 0) res.write(frame);
         startKeepAlive();
       }
     };
@@ -404,7 +441,7 @@ async function pipeSseStream(
       if (keepAlive) clearInterval(keepAlive);
       if (headersCommitted) {
         if (!res.writableEnded && !res.destroyed) {
-          res.write(onErrorChunk(mapSdkError(err)));
+          res.write(wire(onErrorChunk(mapSdkError(err))));
           res.end();
         }
         await iterator.return?.().catch(() => undefined);
@@ -456,7 +493,7 @@ async function pipeSseStream(
         await iterator.return?.().catch(() => undefined);
         break;
       }
-      if (!res.write(step.value)) {
+      if (!res.write(wire(step.value))) {
         await waitDrainOrClose();
         if (res.writableEnded || res.destroyed) {
           await iterator.return?.().catch(() => undefined);
@@ -469,7 +506,7 @@ async function pipeSseStream(
   } catch (err) {
     const gwErr = mapSdkError(err);
     if (!res.writableEnded && !res.destroyed) {
-      res.write(onErrorChunk(gwErr));
+      res.write(wire(onErrorChunk(gwErr)));
     }
   } finally {
     if (keepAlive) clearInterval(keepAlive);
@@ -951,7 +988,11 @@ export function createGatewayServer(options: GatewayServerOptions): GatewayServe
       return;
     }
 
-    const protocolEntry = PROTOCOL_ROUTES[route];
+    // Bedrock Runtime `Converse` routes carry the model ID in the path, so they cannot live in the static table.
+    const converseMatch = matchConverseRoute(route);
+    const protocolEntry: { adapter: ProtocolAdapter; tag: RequestProtocolTag } | undefined =
+      PROTOCOL_ROUTES[route] ??
+      (converseMatch ? { adapter: createConverseAdapter(converseMatch), tag: "bedrock-converse" } : undefined);
     const protocolAdapter = protocolEntry?.adapter;
     const isModelsRoute = /^(?:\/v1)?\/models(?:\/.+)?$/.test(route);
     const anthropicModels = isModelsRoute && isAnthropicCaller(req);
@@ -959,6 +1000,7 @@ export function createGatewayServer(options: GatewayServerOptions): GatewayServe
       || anthropicModels
       || route === "/v1/messages/count_tokens"
       || route === "/messages/count_tokens";
+    const useConverseError = protocolAdapter?.errorFormat === "converse";
 
     const abortController = new AbortController();
     req.on("aborted", () => abortController.abort(new Error("Client aborted HTTP request")));
@@ -1326,15 +1368,30 @@ export function createGatewayServer(options: GatewayServerOptions): GatewayServe
             );
 
           // Gateway-side tool execution: when the model emits a call for a tool the gateway runs
-          // itself (`run_powershell`), execute it here and feed the result back for another round.
-          // Client-declared tools are forwarded untouched for the client's own tool loop.
+          // itself (`run_powershell`, local `run_python`), execute it here and feed the result back for
+          // another round. Client-declared tools are forwarded untouched for the client's own tool loop.
           const gatewayToolLoop = resolveGatewayToolLoop();
+          const localPythonEnabled = isGatewayPythonEnabled();
           const events = wrapWithGatewayToolLoop(turn, {
             enabled: gatewayToolLoop.enabled && turn.tools.length > 0 && turn.toolChoice !== "none",
-            isGatewayTool: (name) => isGatewayPowerShellTool(name),
+            isGatewayTool: (name) => isGatewayPowerShellTool(name) || (localPythonEnabled && isGatewayPythonTool(name)),
             execute: async (call) => {
-              const command = typeof call.argsObject?.command === "string" ? call.argsObject.command : "";
               const started = Date.now();
+              if (localPythonEnabled && isGatewayPythonTool(call.name)) {
+                const result = await runGatewayPython(extractPythonCode(call.argsObject));
+                console.info(
+                  JSON.stringify({
+                    event: "gateway_tool_executed",
+                    tool: GATEWAY_PYTHON_TOOL_NAME,
+                    durationMs: Date.now() - started,
+                    exitCode: result.exitCode,
+                    timedOut: result.timedOut,
+                    stdoutChars: result.stdout.length,
+                  }),
+                );
+                return formatPythonResult(result);
+              }
+              const command = typeof call.argsObject?.command === "string" ? call.argsObject.command : "";
               const result = await runGatewayPowerShell(command);
               console.info(
                 JSON.stringify({
@@ -1375,6 +1432,9 @@ export function createGatewayServer(options: GatewayServerOptions): GatewayServe
                 ...(protocolEntry.tag === "anthropic-messages"
                   ? { postStartKeepAliveFrame: 'event: ping\ndata: {"type":"ping"}\n\n' }
                   : {}),
+                ...(protocolEntry.tag === "bedrock-converse"
+                  ? { binary: true, binaryKeepAliveFrame: keepAliveFrame().toString("latin1") }
+                  : {}),
               }
             );
           } else {
@@ -1408,10 +1468,13 @@ export function createGatewayServer(options: GatewayServerOptions): GatewayServe
       sendJson(
         res,
         gwErr.status,
-        useAnthropicError ? formatAnthropicError(gwErr) : formatOpenAiError(gwErr),
+        useConverseError
+          ? formatConverseError(gwErr).body
+          : useAnthropicError ? formatAnthropicError(gwErr) : formatOpenAiError(gwErr),
         {
           allowCors: !adminSurface,
           extraHeaders: {
+            ...(useConverseError ? { "x-amzn-errortype": formatConverseError(gwErr).type } : {}),
             ...(gwErr.status === 429
               ? { "retry-after": String(gwErr.retryAfter ?? (gwErr.code === "api_key_quota_exceeded" ? 3600 : 5)) }
               : gwErr.status === 503 && gwErr.retryAfter

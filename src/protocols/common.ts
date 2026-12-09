@@ -416,7 +416,7 @@ export function parseDataUrlOrRemoteImage(rawUrl: string): NormalizedImage | nul
  * Eliminates route boilerplate and double-parsing in `server.ts`.
  */
 export interface ProtocolAdapter {
-  readonly errorFormat: "openai" | "anthropic";
+  readonly errorFormat: "openai" | "anthropic" | "converse";
   parse(body: unknown, headers: Record<string, string | string[] | undefined>, signal?: AbortSignal): ParsedProtocolTurn;
   collectJson(events: AsyncIterable<GatewayStreamEvent>, turn: ParsedProtocolTurn): Promise<Record<string, unknown>>;
   streamSse(events: AsyncIterable<GatewayStreamEvent>, turn: ParsedProtocolTurn): AsyncGenerator<string, void, unknown>;

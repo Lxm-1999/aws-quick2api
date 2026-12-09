@@ -6,7 +6,8 @@ import type { ExecutionModeTag } from "../../services/usage-tracker.js";
 import { normalizeSystemPromptForHash } from "../../utils/hash.js";
 import { resolveEffectiveProxyUrl } from "../../utils/proxy-agent.js";
 import type { ExecutionLaneRegistry, ExecutionLaneTurnHandle } from "../execution-lanes.js";
-import { GATEWAY_POWERSHELL_TOOL, GATEWAY_POWERSHELL_TOOL_NAME, isGatewayPowerShellEnabled } from "../gateway-powershell.js";
+import { GATEWAY_POWERSHELL_TOOL, isGatewayPowerShellEnabled } from "../gateway-powershell.js";
+import { GATEWAY_PYTHON_TOOL, isGatewayPythonEnabled } from "../gateway-python.js";
 import type { UpstreamKeyPool } from "../key-pool.js";
 import { isInlineableNormalizedFile, jsonStringUtf8Bytes, MAX_INLINE_CUSTOM_PROMPT_BYTES, type QuickAttachment } from "../media-utils.js";
 import { applyTransientFastRetryHint, defaultPromptPipeline } from "../prompt-pipeline.js";
@@ -116,15 +117,18 @@ export function prepareTurnPrompts(params: {
       typeof turn.rawBody?.tool_choice === "object" &&
       (turn.rawBody.tool_choice as { type?: unknown }).type === "allowed_tools");
   let gatewayRunTools: string[] | undefined;
-  if (
-    hasActiveClientTools &&
-    !toolChoicePinsTools &&
-    isGatewayPowerShellEnabled() &&
-    !turn.tools.some((t) => t.name === GATEWAY_POWERSHELL_TOOL_NAME || t.wireName === GATEWAY_POWERSHELL_TOOL_NAME)
-  ) {
-    turn.tools = [...turn.tools, { ...GATEWAY_POWERSHELL_TOOL, inputSchema: { ...GATEWAY_POWERSHELL_TOOL.inputSchema } }];
-    // Tells the bridge prompt where this tool's results come from (see `gatewayRunTools` there).
-    gatewayRunTools = [GATEWAY_POWERSHELL_TOOL_NAME];
+  const gatewayToolSpecs: Array<typeof GATEWAY_POWERSHELL_TOOL | typeof GATEWAY_PYTHON_TOOL> = [];
+  if (isGatewayPowerShellEnabled()) gatewayToolSpecs.push(GATEWAY_POWERSHELL_TOOL);
+  // Local replacement for the blocked cloud sandbox `run_python`: the model gets a real local executor
+  // instead of being steered away from Python entirely (see `gateway-python.ts`).
+  if (isGatewayPythonEnabled()) gatewayToolSpecs.push(GATEWAY_PYTHON_TOOL);
+  if (hasActiveClientTools && !toolChoicePinsTools) {
+    for (const spec of gatewayToolSpecs) {
+      const declared = turn.tools.some((t) => t.name === spec.name || t.wireName === spec.name);
+      if (declared) continue;
+      turn.tools = [...turn.tools, { ...spec, inputSchema: { ...spec.inputSchema } }];
+      gatewayRunTools = [...(gatewayRunTools ?? []), spec.name];
+    }
   }
   const effectiveSysPromptWireBytes = (() => {
     let sysWire = 0;

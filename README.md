@@ -20,6 +20,7 @@
 ## 主要特性
 
 - **OpenAI & Anthropic 双协议接口**：同时提供 OpenAI（`/v1/chat/completions`、`/v1/responses`、`/v1/models`）与 Anthropic（`/v1/messages`、`/v1/messages/count_tokens`）端点，支持 SSE 流式输出、标准 `stop` / `stop_sequences` 流式停用词截断（命中立即发上游 `stop_generation` 省配额且不误伤思考块与工具 JSON）、工具调用（Tool/Function Calling）、思考链与多模态识图（Base64 及带 SSRF 防护的 10 MB 内远端图片）。
+- **Amazon Bedrock `Converse` / `ConverseStream` 原生端点**：额外提供 `POST /model/{modelId}/converse` 与 `/model/{modelId}/converse-stream`（也接受 `/v1/model/...` 前缀），把 Bedrock 的 `toolConfig` / `toolUse` / `toolResult`、`inferenceConfig`、`system` 块与 OpenAI / Anthropic 的工具调用统一映射到同一条上游管道：`toolUse`/`toolResult` 原生往返、流式输出走标准 `application/vnd.amazon.eventstream` 二进制帧（CRC 校验帧、`messageStart`→`contentBlockDelta`→`messageStop`→`metadata`），错误按 Bedrock 语义返回（`x-amzn-errortype` + `{"message": ...}`）。鉴权同时接受 `Authorization: Bearer`（`AWS_BEARER_TOKEN_BEDROCK`）、SigV4 签名请求头（取 `Credential=` 的 access key 作为网关密钥）与 `x-api-key`，`modelId` 会自动剥离 `us.`/`anthropic.` 等区域与厂商前缀以及 `-v1:0` 后缀。
 - **免客户端多账号接入**：
   - Web 管理台内置 **2 步 OAuth PKCE 网页授权**（自动发现租户分片、90 天自动续期、自动提取真实邮箱与用户名）。
   - 支持浏览器 `Copy as cURL` 导入 Cookie、JSON 批量导入导出，以及 macOS 本机 `local-outpost` 会话复用。
@@ -173,6 +174,7 @@ docker compose pull && docker compose up -d
 - **Web 管理台**：`http://127.0.0.1:3456/dashboard`
 - **OpenAI Base URL**：`http://127.0.0.1:3456/v1`
 - **Anthropic Base URL**：`http://127.0.0.1:3456`
+- **Bedrock Converse Base URL**：`http://127.0.0.1:3456`（`POST /model/{modelId}/converse[-stream]`，客户端 `endpoint_url` / `baseEndpoint` 指向此地址即可）
 
 ---
 
@@ -202,6 +204,8 @@ docker compose pull && docker compose up -d
 | `DISABLE_SELF_UPDATE` | `false` | 设为 `true` 可彻底禁用 Web 管理台一键热更新与回滚接口 |
 | `TASK_LANE_ENABLED` / `TASK_LANE_STATEFUL` / `TASK_LANE_AUTO_CLEANUP` | `false` / `true` / `true` | 实验性 Opus 5.5 任务流通道（`quick-opus55`，支持管理台实时热切换；默认关闭，关闭时目录隐藏且拦截调用）。开启后按账号维护 1 个命名锚点任务（`TASK_LANE_ANCHOR_NAME`，默认 `q2a-opus-anchor`），热会话默认闲置 30 分钟（`TASK_LANE_IDLE_TTL_MS=1800000`）自动软删并硬清；**注意：开启自动清理会调用账号级清理接口并同步清空该账号在官方端的云端回收站**，具体底层模型与可用性由 AWS Quick 上游策略决定 |
 | `GATEWAY_POWERSHELL_ENABLED` / `GATEWAY_POWERSHELL_TIMEOUT_MS` | `true` / `120000` | 网关内置 `run_powershell` 工具，仅在 Windows 网关主机上生效：由网关在本机执行模型发出的 PowerShell 命令并把真实输出回灌给模型（输出做密钥脱敏，单条输出上限 16000 字符）。**注意：该工具不拦截任何命令，持有网关令牌的客户端即可在网关主机上执行任意命令**，不希望开放时设为 `false`。超时为单条命令的执行时限（毫秒，默认 `120000`，下限 `1000`），超时会结束整个进程树 |
+| `GATEWAY_PYTHON_ENABLED` / `GATEWAY_PYTHON_BIN` / `GATEWAY_PYTHON_TIMEOUT_MS` | `true` / `python`(`win32`) 或 `python3` / `120000` | 网关内置本地 `run_python`：上游云端沙盒 `run_python` 因多租户隔离被拦截后，改由网关在**本机**执行模型发出的 Python 片段并把真实输出回灌给模型（工作目录 `%TEMP%/aq2a-python` 跨调用保留，输出脱敏且单条上限 16000 字符，超时杀整个进程树）。探测不到解释器时自动不声明该工具；`GATEWAY_PYTHON_ENABLED=false` 关闭。**注意：片段不做任何沙箱限制，持有网关令牌的客户端即可在网关主机上执行任意 Python** |
+| `CONTENT_FILTER_RECOVERY` / `CLOUD_SANDBOX_PLAIN_CHAT_RETRIES` | `false` / `2` | 内容过滤与拒答自动绕行：`CONTENT_FILTER_RECOVERY=true` 时，概率性 `content_filter` 先在同一账号重试（`stochastic_filter_retry`），再换号（`stochastic_filter_failover`，最多 2 个额外账号）；确定性 guardrail 与 DLP 策略拒绝永不重试。`CLOUD_SANDBOX_PLAIN_CHAT_RETRIES` 控制上游误用被拦截的云端沙盒工具后的重试次数（默认 2，上限 3，`0` 关闭），纯聊天与带客户端工具两条路径共用该预算 |
 
 ---
 

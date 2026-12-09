@@ -19,6 +19,7 @@ export type RequestProtocolTag =
   | "openai-chat"
   | "openai-responses"
   | "anthropic-messages"
+  | "bedrock-converse"
   | "playground";
 
 /** Strictly allowlisted metadata-only tags describing automatic recovery/self-healing events during a turn. */
@@ -497,6 +498,7 @@ export class RequestTraceLogger {
             r.protocol === "openai-chat" ||
               r.protocol === "openai-responses" ||
               r.protocol === "anthropic-messages" ||
+              r.protocol === "bedrock-converse" ||
               r.protocol === "playground"
               ? r.protocol
               : "openai-chat",

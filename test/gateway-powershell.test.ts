@@ -16,6 +16,7 @@ import {
   resolveGatewayPowerShellTimeoutMs,
   runGatewayPowerShell,
 } from "../src/core/gateway-powershell.js";
+import { isGatewayPythonEnabled } from "../src/core/gateway-python.js";
 import {
   capFeedback,
   collectToolCallsFromEvents,
@@ -171,10 +172,16 @@ describe("gateway-powershell: real execution on this host", { skip: process.plat
 
 describe("gateway-tool-loop: helpers", () => {
   it("resolves the loop config: only a master switch, no round limit", () => {
-    assert.deepEqual(resolveGatewayToolLoop({}), { enabled: process.platform === "win32" });
-    assert.equal(resolveGatewayToolLoop({ GATEWAY_POWERSHELL_ENABLED: "false" }).enabled, false);
+    // Either local executor arms the loop; `isGatewayTool` decides which names it owns.
+    const anyLocalExecutor = process.platform === "win32" || isGatewayPythonEnabled({});
+    assert.deepEqual(resolveGatewayToolLoop({}), { enabled: anyLocalExecutor });
+    assert.equal(
+      resolveGatewayToolLoop({ GATEWAY_POWERSHELL_ENABLED: "false", GATEWAY_PYTHON_ENABLED: "false" }).enabled,
+      false,
+      "both executors off means no loop",
+    );
     // A leftover GATEWAY_TOOL_MAX_ROUNDS in the environment is ignored, not read as a limit.
-    assert.deepEqual(resolveGatewayToolLoop({ GATEWAY_TOOL_MAX_ROUNDS: "3" }), { enabled: process.platform === "win32" });
+    assert.deepEqual(resolveGatewayToolLoop({ GATEWAY_TOOL_MAX_ROUNDS: "3" }), { enabled: anyLocalExecutor });
   });
 
   it("collects calls from batched and streamed events, deduplicated by id", () => {
@@ -723,10 +730,12 @@ describe("gateway-powershell: engine declares it and lets the call through", () 
     }
   });
 
-  it("with GATEWAY_POWERSHELL_ENABLED=false nothing is declared and the call is dropped", async () => {
+  it("with both local executors off nothing is declared and the call is dropped", async () => {
     if (process.platform !== "win32") return;
     const prev = process.env.GATEWAY_POWERSHELL_ENABLED;
+    const prevPython = process.env.GATEWAY_PYTHON_ENABLED;
     process.env.GATEWAY_POWERSHELL_ENABLED = "false";
+    process.env.GATEWAY_PYTHON_ENABLED = "false";
     const h = await startHarness();
     try {
       const turn = parseChatCompletionsRequest({
@@ -748,6 +757,8 @@ describe("gateway-powershell: engine declares it and lets the call through", () 
       await h.close();
       if (prev === undefined) delete process.env.GATEWAY_POWERSHELL_ENABLED;
       else process.env.GATEWAY_POWERSHELL_ENABLED = prev;
+      if (prevPython === undefined) delete process.env.GATEWAY_PYTHON_ENABLED;
+      else process.env.GATEWAY_PYTHON_ENABLED = prevPython;
     }
   });
 
