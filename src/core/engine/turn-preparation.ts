@@ -11,6 +11,7 @@ import type { UpstreamKeyPool } from "../key-pool.js";
 import { isInlineableNormalizedFile, jsonStringUtf8Bytes, MAX_INLINE_CUSTOM_PROMPT_BYTES, type QuickAttachment } from "../media-utils.js";
 import { applyTransientFastRetryHint, defaultPromptPipeline } from "../prompt-pipeline.js";
 import type { RequestAttachmentCache } from "../request-attachment-cache.js";
+import { isMaxEffortDirectiveEnabled } from "../task-lane.js";
 import {
   buildToolBridgePrompt,
   compactOverflowingSystemPromptForCustomSlot,
@@ -221,7 +222,13 @@ export function prepareTurnPrompts(params: {
     !hasActiveClientTools &&
     (!hasCustomAgent || allowAttempt1VisionForAutoAgent)
   ) {
-    const sandboxNote = turnOpts?.forceDisableCloudToolsNote
+    // Plain `-max` turns: the cross-check directive makes upstream reach for `run_python` on Attempt 1
+    // (measured 6/6 blocked), so use the strict Stage 3b wording up front instead of burning an attempt.
+    // Only reached when the client has no active tools; `MAX_EFFORT_DIRECTIVE=false` restores prior behavior.
+    const useStrictSandboxNote =
+      Boolean(turnOpts?.forceDisableCloudToolsNote) ||
+      (selection.thinkingEffort === "max" && isMaxEffortDirectiveEnabled());
+    const sandboxNote = useStrictSandboxNote
       ? hasTurnImagesForNote && hasTurnFilesForNote
         ? "Response preference: Please do not call run_python, shell, code execution, or directory listing tools; view attached images directly via file_read_image and inspect only files attached to this message directly (e.g. file_read or file_read_pdf)."
         : hasTurnImagesForNote

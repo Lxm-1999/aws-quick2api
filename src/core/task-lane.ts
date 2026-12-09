@@ -164,11 +164,30 @@ export function isTaskLaneEffortDirectiveEnabled(): boolean {
   return (process.env.TASK_LANE_EFFORT_DIRECTIVE ?? "true").trim().toLowerCase() !== "false";
 }
 
+/**
+ * Whether non-task-lane turns at `thinking_effort=max` get the max-tier reasoning directive appended to `custom_prompt`.
+ * Default: true. Measured: plain-lane `-max` turns (e.g. `claude-sonnet-5-5-max`) reasoned only ~2.5k-5k chars and
+ * repeated the same wrong answer, because the cross-check directive was only ever injected on the task lane.
+ * `MAX_EFFORT_DIRECTIVE=false` restores the previous behavior. Other tiers are never touched.
+ */
+export function isMaxEffortDirectiveEnabled(): boolean {
+  return (process.env.MAX_EFFORT_DIRECTIVE ?? "true").trim().toLowerCase() !== "false";
+}
+
+/** Appends the max-tier directive to a plain-lane `custom_prompt` (tail position survives `custom_prompt` overflow splitting). */
+export function applyMaxEffortDirective(customPrompt: string | null, effort: string | undefined): string | null {
+  if (effort !== "max" || !isMaxEffortDirectiveEnabled()) return customPrompt;
+  const directive = buildTaskLaneEffortDirective("max");
+  if (!directive) return customPrompt;
+  if (customPrompt && customPrompt.includes(directive)) return customPrompt;
+  return customPrompt && customPrompt.trim() ? `${customPrompt}\n\n${directive}` : directive;
+}
+
 /** Reasoning-length directive for an effort tier. `off` / unknown => no directive (empty string). */
 export function buildTaskLaneEffortDirective(effort: string | undefined): string {
   switch (effort) {
     case "max":
-      return "推理要求：最高强度。请充分深入地思考：先列出所有约束和可能的解法，至少比较两种不同思路；对每个关键步骤独立复核；最终答案给出前，用另一种方法或穷举交叉验证一次，发现矛盾就重新推导。";
+      return "推理要求：最高强度。请充分深入地思考：先列出所有约束和可能的解法，至少比较两种不同思路；对每个关键步骤独立复核；最终答案给出前，在思考中用另一种方法或穷举手算交叉验证一次，发现矛盾就重新推导。";
     case "low":
       return "推理要求：思考极简，直接给出结论和答案，不要展开多方案比较，不要反复验证。";
     case "medium":

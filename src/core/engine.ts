@@ -58,7 +58,7 @@ import {
   StreamingAccountPiiRedactor,
   type UpstreamAccountIdentity,
 } from "./stream/account-pii-redactor.js";
-import { TaskLaneStrategy } from "./task-lane.js";
+import { TaskLaneStrategy, applyMaxEffortDirective } from "./task-lane.js";
 import { resolveStreamSmoothOptions, smoothStream } from "./stream-smoother.js";
 import { deepSanitizeClientSystemPrompt } from "./tool-bridge.js";
 import {
@@ -640,6 +640,10 @@ export class QuickExecutionEngine {
       isWarmIncremental = laneHandle.incremental;
       customPrompt = laneHandle.customPrompt;
       effectiveOverridePromptText = laneHandle.overridePromptText;
+    } else {
+      // Plain lane: make `-max` effective (deep reasoning + independent cross-check) via native `custom_prompt`.
+      // The task lane already injects its own per-tier directive; `MAX_EFFORT_DIRECTIVE=false` disables this.
+      customPrompt = applyMaxEffortDirective(customPrompt, selection.thinkingEffort);
     }
 
     const inflightTracker = createInflightCloudThreadTracker(
