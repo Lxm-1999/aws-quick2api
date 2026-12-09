@@ -3283,7 +3283,8 @@ describe("src/core/stream/* direct unit tests", () => {
         assert.equal(capturedFrames.length, 1, "Case 3: traversal path must NOT retry");
         assert.equal((r3.json.error as { code?: string })?.code, "cloud_tool_blocked");
 
-        // Case 4: Attempt 2 still invokes load_skill -> strictly 1 retry, no loop, returns 403
+        // Case 4: Attempt 2 still invokes load_skill -> bounded retries (Stage 3 hijack + 1 Stage 3c retry under the
+        // default CLOUD_SANDBOX_PLAIN_CHAT_RETRIES=2 budget), no loop, returns 403
         mode = "load_skill_double_block";
         capturedFrames = [];
         const r4 = await postChat({
@@ -3293,7 +3294,7 @@ describe("src/core/stream/* direct unit tests", () => {
           tools: [{ type: "function", function: { name: "Write", parameters: { type: "object", properties: { path: { type: "string" } } } } }],
         });
         assert.equal(r4.status, 403, "Case 4: persistent Attempt-2 load_skill must return 403");
-        assert.equal(capturedFrames.length, 2, "Case 4: must cap strictly at 1 retry (2 WS turns total)");
+        assert.equal(capturedFrames.length, 3, "Case 4: must cap at the shared retry budget (3 WS turns total)");
         assert.equal((r4.json.error as { code?: string })?.code, "cloud_tool_blocked");
       } finally {
         globalThis.fetch = origFetch;

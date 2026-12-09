@@ -121,6 +121,8 @@ export async function* executeTurnWithPoolCore(
   let retriedSoftRefusal = false;
   let thinkingOnlyRetryCount = 0;
   let retriedCloudHijack = false;
+  /** Whether the Stage 3 hijack retry stripped the system prompt; Stage 3c reuses the same choice. */
+  let hijackRetryStripSystemPrompt = false;
   let cloudSandboxRetryCount = 0;
   const recoveryEvents: TurnRecoveryEventTag[] = [];
   let lastExecMetaSnapshot: TurnExecMeta | undefined;
@@ -517,6 +519,12 @@ export async function* executeTurnWithPoolCore(
           !turn.signal?.aborted
         ) {
           retriedCloudHijack = true;
+          hijackRetryStripSystemPrompt = Boolean(
+            (gwErr as { forceStripSystemPrompt?: boolean }).forceStripSystemPrompt ??
+              (gwErr.message.includes("smart mode") ||
+                gwErr.message.includes("balanced mode") ||
+                gwErr.message.includes("advanced mode")),
+          );
           recordRecoveryEvent("cloud_hijack_retry");
           const fallbackBalanced =
             process.env.FAST_HIJACK_FALLBACK_BALANCED?.trim().toLowerCase() === "true";
@@ -543,12 +551,7 @@ export async function* executeTurnWithPoolCore(
               onOobArchiveUsed: () => {
                 lastAttemptUsedOob = true;
               },
-              ...(((gwErr as { forceStripSystemPrompt?: boolean }).forceStripSystemPrompt ??
-                (gwErr.message.includes("smart mode") ||
-                  gwErr.message.includes("balanced mode") ||
-                  gwErr.message.includes("advanced mode")))
-                ? { forceStripSystemPrompt: true }
-                : {}),
+              ...(hijackRetryStripSystemPrompt ? { forceStripSystemPrompt: true } : {}),
               ...(fallbackBalanced ? { overrideAgentMode: "balanced" as const } : {}),
             });
             markTurnSuccess();
@@ -615,6 +618,60 @@ export async function* executeTurnWithPoolCore(
             disarmFlushEarly();
             err = sandboxRetryErr;
             gwErr = mapSdkError(sandboxRetryErr);
+          }
+        }
+
+        // Stage 3c: Client-tool turns. The Stage 3 hijack retry runs with `isHijackRetry` (cloud-tool guards off),
+        // so a repeated `run_python` surfaces as a retryable `cloud_tool_blocked` that Stage 3b skips for tool turns.
+        // Retry with the same hijack-retry wiring (client `<tool_call>` reminder, cold replay; system-prompt strip only
+        // if Stage 3 used it), sharing the `CLOUD_SANDBOX_PLAIN_CHAT_RETRIES` budget. Never after streamed output.
+        while (
+          ((gwErr.code === "cloud_tool_blocked" &&
+            (gwErr as CloudToolBlockedError).retryablePlainChat === true) ||
+            gwErr.code === "cloud_tool_hijack") &&
+          hasActiveClientToolsForTurn &&
+          // The Stage 3 hijack retry counts against the same budget, so tool turns get the same total attempts as
+          // plain chat (default 3) and `CLOUD_SANDBOX_PLAIN_CHAT_RETRIES=1` restores the previous single-retry behavior.
+          cloudSandboxRetryCount + (retriedCloudHijack ? 1 : 0) < maxCloudSandboxRetries &&
+          (!hasEmittedClientText || !turn.stream) &&
+          !turn.signal?.aborted
+        ) {
+          cloudSandboxRetryCount += 1;
+          recordRecoveryEvent("cloud_hijack_retry");
+          console.warn(
+            JSON.stringify({
+              event: "cloud_sandbox_client_tool_retry",
+              slotId: lease.slotId,
+              code: gwErr.code,
+              tool: (gwErr as CloudToolBlockedError).cloudToolName || "unknown",
+              attempt: cloudSandboxRetryCount,
+              maxAttempts: maxCloudSandboxRetries,
+            }),
+          );
+          try {
+            if (!turn.stream && (hasEmittedClientText || hasEmittedThinking)) {
+              yield resetBufferedNonStreamState();
+            }
+            yield* runLeaseAttempt({
+              attachmentCache,
+              expectedWarmGeneration,
+              forceColdReplay: true,
+              isHijackRetry: true,
+              suppressRoutedHeader: routedHeaderState.emitted,
+              prependThinkingRetrySeparator: Boolean(turn.stream && hasEmittedThinking),
+              onRecoveryEvent: recordRecoveryEvent,
+              onOobArchiveUsed: () => {
+                lastAttemptUsedOob = true;
+              },
+              ...(hijackRetryStripSystemPrompt ? { forceStripSystemPrompt: true } : {}),
+            });
+            markTurnSuccess();
+            deps.scheduleStandbyWarmup(keyPool, lease.slotId, 300, { ignoreBackoff: true });
+            return;
+          } catch (clientToolRetryErr) {
+            disarmFlushEarly();
+            err = clientToolRetryErr;
+            gwErr = mapSdkError(clientToolRetryErr);
           }
         }
 

@@ -3,11 +3,12 @@ import { describe, it } from "node:test";
 
 type Outcome = { texts: string[]; calls: number; errCode?: string; seenOpts: Array<Record<string, unknown> | undefined> };
 
-async function runScenario(blocksBeforeSuccess: number, opts: { retryable?: boolean; env?: string; reasonKind?: string } = {}): Promise<Outcome> {
+async function runScenario(blocksBeforeSuccess: number, opts: { retryable?: boolean; env?: string; reasonKind?: string; tools?: boolean; firstHijack?: boolean } = {}): Promise<Outcome> {
   const { executeTurnWithPoolCore } = await import("../src/core/engine/turn-failover.js");
   const { UpstreamKeyPool } = await import("../src/core/key-pool.js");
   const { WarmSessionPool } = await import("../src/core/warm-session-pool.js");
   const { createCloudToolBlockedError } = await import("../src/core/stream/cloud-tool-guard.js");
+  const { GatewayError } = await import("../src/core/types.js");
 
   const prevEnv = process.env.CLOUD_SANDBOX_PLAIN_CHAT_RETRIES;
   if (opts.env === undefined) delete process.env.CLOUD_SANDBOX_PLAIN_CHAT_RETRIES;
@@ -35,7 +36,9 @@ async function runScenario(blocksBeforeSuccess: number, opts: { retryable?: bool
       systemPrompt: "",
       fullTranscriptText: "For how many positive integers n <= 1000 is n^2 + n + 41 composite?",
       incrementalUserText: "For how many positive integers n <= 1000 is n^2 + n + 41 composite?",
-      tools: [],
+      tools: opts.tools
+        ? [{ name: "Read", description: "Read a file", parameters: { type: "object", properties: { file_path: { type: "string" } }, required: ["file_path"] } }]
+        : [],
       toolChoice: "auto" as const,
       trailingToolResults: [],
       estimatedInputTokens: 32,
@@ -53,6 +56,9 @@ async function runScenario(blocksBeforeSuccess: number, opts: { retryable?: bool
       ) {
         out.calls += 1;
         out.seenOpts.push(attemptOpts ? { ...attemptOpts } : undefined);
+        if (opts.firstHijack && out.calls === 1) {
+          throw new GatewayError("AWS Quick smart mode invoked cloud tool 'run_python' instead of client <tool_call>.", 502, "cloud_tool_hijack");
+        }
         if (out.calls <= blocksBeforeSuccess) {
           throw createCloudToolBlockedError({
             toolName: "run_python",
@@ -117,6 +123,59 @@ describe("Stage 3b cloud sandbox plain-chat retry", () => {
 
   it("non-retryable blocks (path violations) never retry", async () => {
     const r = await runScenario(1, { retryable: false, reasonKind: "path_violation" });
+    assert.equal(r.errCode, "cloud_tool_blocked");
+    assert.equal(r.calls, 1);
+  });
+});
+
+describe("Stage 3c cloud sandbox retry on client-tool turns", () => {
+  it("recovers after two blocks with hijack-retry wiring, never the no-tools note", async () => {
+    const r = await runScenario(2, { tools: true });
+    assert.equal(r.errCode, undefined);
+    assert.deepEqual(r.texts, ["RETRY_OK"]);
+    assert.equal(r.calls, 3);
+    for (const o of r.seenOpts.slice(1)) {
+      assert.equal(o?.isHijackRetry, true);
+      assert.equal(o?.forceDisableCloudToolsNote, undefined);
+      assert.equal(o?.forceStripSystemPrompt, undefined, "no strip unless Stage 3 stripped");
+    }
+  });
+
+  it("hijack retry blocked again (the reported failure) is recovered and keeps Stage 3 strip choice", async () => {
+    const r = await runScenario(2, { tools: true, firstHijack: true });
+    assert.equal(r.errCode, undefined);
+    assert.deepEqual(r.texts, ["RETRY_OK"]);
+    assert.equal(r.calls, 3);
+    assert.equal(r.seenOpts[2]?.isHijackRetry, true);
+    assert.equal(r.seenOpts[2]?.forceStripSystemPrompt, true);
+  });
+
+  it("gives up after the shared budget and surfaces cloud_tool_blocked", async () => {
+    const r = await runScenario(99, { tools: true });
+    assert.equal(r.errCode, "cloud_tool_blocked");
+    assert.equal(r.calls, 3);
+  });
+
+  it("CLOUD_SANDBOX_PLAIN_CHAT_RETRIES=0 disables it", async () => {
+    const r = await runScenario(1, { tools: true, env: "0" });
+    assert.equal(r.errCode, "cloud_tool_blocked");
+    assert.equal(r.calls, 1);
+  });
+
+  it("Stage 3 hijack retry counts against the budget: persistent blocks stop at 3 attempts", async () => {
+    const r = await runScenario(99, { tools: true, firstHijack: true });
+    assert.equal(r.errCode, "cloud_tool_blocked");
+    assert.equal(r.calls, 3);
+  });
+
+  it("CLOUD_SANDBOX_PLAIN_CHAT_RETRIES=1 keeps only the Stage 3 hijack retry on tool turns", async () => {
+    const r = await runScenario(99, { tools: true, firstHijack: true, env: "1" });
+    assert.equal(r.errCode, "cloud_tool_blocked");
+    assert.equal(r.calls, 2);
+  });
+
+  it("non-retryable blocks never retry on tool turns", async () => {
+    const r = await runScenario(1, { tools: true, retryable: false, reasonKind: "path_violation" });
     assert.equal(r.errCode, "cloud_tool_blocked");
     assert.equal(r.calls, 1);
   });
