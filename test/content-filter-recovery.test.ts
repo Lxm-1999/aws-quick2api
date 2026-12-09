@@ -300,6 +300,39 @@ describe("gateway-directive strip recovery", () => {
   });
 });
 
+/**
+ * `thinking_only_retry`: the upstream burned its reasoning budget and stopped before answering. The in-gateway
+ * continuation must not re-attach the gateway's effort directive (it contradicts the "answer now" hint and made
+ * every `-max` retry cost another 60-100s), but the first attempt keeps it.
+ */
+describe("thinking-only continuation drops the gateway effort directive", () => {
+  const thinkingOnly = () => new GatewayError("AWS Quick stopped after thinking without producing text or tool calls.", 502, "thinking_only_retry");
+
+  it("first attempt carries the directive, the continuation retry omits it, and the turn still answers", async () => {
+    resetRecoveryMetrics();
+    const r = await runFilterScenario({ failures: 1, accounts: "one", directive: true, makeError: thinkingOnly });
+    assert.equal(r.errCode, undefined);
+    assert.deepEqual(r.texts, ["SPRING"]);
+    assert.equal(r.calls, 2);
+    assert.equal(r.keys[0], r.keys[1], "the continuation stays on the same account");
+    assert.equal(r.seenOpts[0]?.skipEffortDirective, undefined, "first attempt keeps the requested effort directive");
+    assert.equal(r.seenOpts[1]?.skipEffortDirective, true, "the continuation drops it");
+    assert.equal(recoveryMetricsSnapshot().byEvent.thinking_only_retry, 1);
+  });
+
+  it("the second continuation retry also omits the directive", async () => {
+    resetRecoveryMetrics();
+    const r = await runFilterScenario({ failures: 2, accounts: "one", directive: true, makeError: thinkingOnly });
+    assert.equal(r.errCode, undefined);
+    assert.deepEqual(r.texts, ["SPRING"]);
+    assert.equal(r.calls, 3);
+    assert.equal(r.seenOpts[0]?.skipEffortDirective, undefined);
+    assert.equal(r.seenOpts[1]?.skipEffortDirective, true);
+    assert.equal(r.seenOpts[2]?.skipEffortDirective, true);
+    assert.equal(recoveryMetricsSnapshot().byEvent.thinking_only_retry, 2);
+  });
+});
+
 describe("blocked cloud sandbox tool: fresh-account failover before the soft-fail", () => {
   it("moves to another account once the same-slot retries are spent, and answers normally", async () => {
     const { createCloudToolBlockedError } = await import("../src/core/stream/cloud-tool-guard.js");

@@ -822,8 +822,10 @@ export async function* executeTurnWithPoolCore(
         }
 
         // Stage 4b: Upstream sometimes stops right after thinking (no text, no tool call). Continue the turn inside
-        // the gateway: retry up to twice on the same account on a fresh thread, preserving the caller's thinking
-        // effort verbatim. Only before any client answer text was streamed.
+        // the gateway: retry up to twice on the same account on a fresh thread, keeping the caller's requested
+        // thinking effort (`selection.thinkingEffort`) but omitting the gateway-added effort directive text, which
+        // would otherwise push the continuation into another full-length reasoning pass. Only before any client
+        // answer text was streamed.
         // A `while` (not `if`): a failed continuation that stops after thinking again must re-enter this check so the
         // second same-account retry (and its stronger hint) actually runs; any other error ends the loop and falls through.
         while (
@@ -858,6 +860,11 @@ export async function* executeTurnWithPoolCore(
               attachmentCache,
               expectedWarmGeneration,
               forceColdReplay: true,
+              // The upstream already spent its whole reasoning budget and stopped before answering. Keeping the
+              // gateway's effort directive ("think deeply, cross-check") on the continuation contradicts the
+              // "answer now" hint and makes every retry burn another 60-100s at max. Drop it for these retries
+              // only (not for the whole turn), so a later account failover still gets the requested effort.
+              skipEffortDirective: true,
               overridePromptText: `${basePrompt}${continuationHint}`,
               suppressRoutedHeader: routedHeaderState.emitted,
               prependThinkingRetrySeparator: Boolean(turn.stream && hasEmittedThinking),
