@@ -4072,9 +4072,8 @@ describe("v0.1.30 Red-Team P0/P1 comprehensive hardening regressions", () => {
           });
           return;
         }
-        if (scenario === "stochastic_cf_cap2" || scenario === "stochastic_cf_thinking_off") {
-          const stillBlocked =
-            scenario === "stochastic_cf_cap2" ? attempts <= 3 : String(inner.payload?.thinking_effort || "") !== "off";
+        if (scenario === "stochastic_cf_cap2" || scenario === "stochastic_cf_always_blocked") {
+          const stillBlocked = scenario === "stochastic_cf_cap2" ? attempts <= 3 : true;
           if (stillBlocked) {
             sendCloud(ws, {
               type: "text_delta",
@@ -4085,7 +4084,7 @@ describe("v0.1.30 Red-Team P0/P1 comprehensive hardening regressions", () => {
             sendCloud(ws, {
               type: "text_delta",
               thread_id: tid,
-              payload: { delta: scenario === "stochastic_cf_cap2" ? "Recovered-On-Slot3" : "Recovered-Thinking-Off" },
+              payload: { delta: "Recovered-On-Slot3" },
             });
           }
           sendCloud(ws, { type: "message_complete", thread_id: tid, payload: {} });
@@ -4279,25 +4278,37 @@ describe("v0.1.30 Red-Team P0/P1 comprehensive hardening regressions", () => {
         assert.equal(attempts, 4, "Slot1 initial + Slot1 replay + Slot2 + Slot3 = 4 attempts");
         assert.equal(hitSlotTokens.size, 3);
 
-        // Last resort: every account keeps blocking while thinking is on -> one final replay with thinking_effort=off.
-        scenario = "stochastic_cf_thinking_off";
+        // Every account keeps blocking: the request must end with the upstream content-filter error and the
+        // recovery chain must NEVER downgrade the caller's thinking effort (no `thinking_effort=off` replay).
+        scenario = "stochastic_cf_always_blocked";
         attempts = 0;
         hitSlotTokens.clear();
         observedEfforts.length = 0;
-        const tThinkOff = parseChatCompletionsRequest(
+        const tAlwaysBlocked = parseChatCompletionsRequest(
           { model: "quick-balanced-think", stream: true, messages: [{ role: "user", content: "Borderline check thinking" }] },
           {},
         );
-        let thinkOffText = "";
-        for await (const ev of engine3.executeTurnWithPool(tThinkOff, pool3, () => {})) {
-          if (ev.type === "text") thinkOffText += ev.text;
+        let blockedErr: unknown = null;
+        try {
+          for await (const _ev of engine3.executeTurnWithPool(tAlwaysBlocked, pool3, () => {})) {
+            void _ev;
+          }
+        } catch (e) {
+          blockedErr = e;
         }
-        assert.equal(thinkOffText, "Recovered-Thinking-Off");
-        assert.equal(attempts, 5, "Slot1 initial + Slot1 replay + Slot2 + Slot3 + thinking-off replay = 5 attempts");
-        assert.equal(observedEfforts[observedEfforts.length - 1], "off", "last-resort replay must send thinking_effort=off");
-        assert.ok(
-          observedEfforts.slice(0, -1).every((e) => e !== "off"),
-          "earlier attempts must keep thinking on",
+        assert.ok(blockedErr, "a request blocked on every account must fail instead of silently downgrading thinking");
+        assert.match(
+          String((blockedErr as { code?: unknown }).code ?? ""),
+          /^content_filter/,
+          `must fail with the content-filter error, got: ${String((blockedErr as Error)?.message ?? blockedErr)}`,
+        );
+        assert.equal(attempts, 4, "Slot1 initial + Slot1 replay + Slot2 + Slot3 = 4 attempts, no thinking-off replay");
+        // `quick-balanced-think` defaults to `medium`; every attempt must carry exactly that effort (a missing field
+        // would be recorded as "" and a downgrade as "low"/"off", all of which fail this check).
+        assert.deepEqual(
+          observedEfforts,
+          ["medium", "medium", "medium", "medium"],
+          "recovery must keep the caller's thinking effort unchanged on every attempt",
         );
       } finally {
         if (prevCfEnv === undefined) delete process.env.CONTENT_FILTER_RECOVERY;

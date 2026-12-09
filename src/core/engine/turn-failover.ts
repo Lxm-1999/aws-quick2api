@@ -84,9 +84,6 @@ export async function* executeTurnWithPoolCore(
   let stochasticFilterFailoverCount = 0;
   /** Cap on how many other accounts a `content_filter`ed request may try (bounds worst-case latency). */
   const STOCHASTIC_FILTER_MAX_FAILOVERS = 2;
-  let retriedStochasticThinkingOff = false;
-  /** Whether thinking was on for the last attempt, so the thinking-off last resort only fires when it can help. */
-  let stochasticThinkingOn = false;
   let emptyResponseFailoverCount = 0;
   let yieldedOutput = false;
   let hasEmittedClientText = false;
@@ -223,9 +220,6 @@ export async function* executeTurnWithPoolCore(
       };
       const wrappedMeta: OnTurnExecMeta = (meta) => {
         lastExecMode = meta.execMode;
-        if (typeof meta.thinkingEffort === "string") {
-          stochasticThinkingOn = meta.thinkingEffort !== "off" && meta.thinkingEffort !== "";
-        }
         const enriched: TurnExecMeta = {
           ...meta,
           ...(attempt > 0 ? { accountFailoverCount: attempt } : {}),
@@ -443,69 +437,6 @@ export async function* executeTurnWithPoolCore(
             disarmFlushEarly();
             err = sameSlotCfErr;
             gwErr = mapSdkError(sameSlotCfErr);
-          }
-        }
-
-        // Stage 2b: Last-resort content-filter recovery: replay once with thinking disabled when the same-slot
-        // retry was spent and no other account is left to fail over to.
-        if (
-          stochasticFilterRecoveryEnabled &&
-          retriedSameSlotStochasticFilter &&
-          !retriedStochasticThinkingOff &&
-          stochasticThinkingOn &&
-          (gwErr.code === "content_filter" || gwErr.code === "content_filtered") &&
-          !(gwErr as GatewayError & { isHardGuardrail?: boolean }).isHardGuardrail &&
-          !isHardGuardrailText(gwErr.message) &&
-          !/\bdlp\s+policy\b/i.test(gwErr.message) &&
-          lastExecMode !== "warm_incremental" &&
-          (!hasEmittedClientText || !turn.stream) &&
-          !turn.signal?.aborted &&
-          !(
-            stochasticFilterFailoverCount < STOCHASTIC_FILTER_MAX_FAILOVERS &&
-            attempt + 1 < maxAttempts &&
-            keyPool
-              .allManagedKeys()
-              .some(
-                (k) =>
-                  k.enabled &&
-                  (!requiredAccountGroup || k.group === requiredAccountGroup) &&
-                  !excluded.has(k.rawKey) &&
-                  k.rawKey !== lease.apiKey,
-              )
-          )
-        ) {
-          retriedStochasticThinkingOff = true;
-          recordRecoveryEvent("stochastic_filter_retry");
-          console.warn(JSON.stringify({ event: "content_filter_retry", slotId: lease.slotId, step: "thinking_off" }));
-          try {
-            if (!turn.stream && (hasEmittedClientText || hasEmittedThinking)) {
-              yield resetBufferedNonStreamState();
-            }
-            if (turn.stream) {
-              yield {
-                type: "thinking",
-                text: "\n[The content check kept blocking this reply; retrying once with thinking off.]\n",
-              };
-            }
-            yield* runLeaseAttempt({
-              attachmentCache,
-              expectedWarmGeneration,
-              suppressRoutedHeader: routedHeaderState.emitted,
-              prependThinkingRetrySeparator: Boolean(turn.stream && hasEmittedThinking),
-              onRecoveryEvent: recordRecoveryEvent,
-              onOobArchiveUsed: () => {
-                lastAttemptUsedOob = true;
-              },
-              overrideThinkingEffort: "off",
-              ...(lastAttemptUsedOob ? { forceColdReplay: true, forceOobArchive: true } : {}),
-            });
-            lease.markSuccess();
-            deps.scheduleStandbyWarmup(keyPool, lease.slotId, 300, { ignoreBackoff: true });
-            return;
-          } catch (thinkingOffErr) {
-            disarmFlushEarly();
-            err = thinkingOffErr;
-            gwErr = mapSdkError(thinkingOffErr);
           }
         }
 

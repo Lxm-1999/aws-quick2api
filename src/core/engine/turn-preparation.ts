@@ -58,12 +58,7 @@ export function applySelectionRetryOverrides(
     turnOpts?.overrideAgentMode && resolvedSelection.agentMode === "fast"
       ? { ...resolvedSelection, agentMode: turnOpts.overrideAgentMode }
       : resolvedSelection;
-  if (turnOpts?.overrideThinkingEffort === "off") {
-    // Last-resort `content_filter` recovery: replay once with thinking disabled (observed ~0% filter rate at `off`).
-    if (selection.agentMode !== "fast" && selection.thinkingEffort && selection.thinkingEffort !== "off") {
-      selection = { ...selection, thinkingEffort: "off" };
-    }
-  } else if (
+  if (
     turnOpts?.overrideThinkingEffort &&
     selection.agentMode === "smart" &&
     !resolvedSelection.explicitThinkingEffort &&

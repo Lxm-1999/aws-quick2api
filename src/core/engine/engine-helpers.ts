@@ -70,7 +70,7 @@ export interface TurnLeaseOptions {
   onOobArchiveUsed?: () => void;
   onRecoveryEvent?: (tag: TurnRecoveryEventTag) => void;
   overrideAgentMode?: "balanced";
-  overrideThinkingEffort?: "low" | "off";
+  overrideThinkingEffort?: "low";
   warmFallbackToCold?: boolean;
   editBranch?: TurnEditBranch;
 }
