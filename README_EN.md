@@ -104,96 +104,154 @@ Open the Web Console (`http://127.0.0.1:3456/dashboard`) and click **+ Add Crede
 
 ## Model Mapping & Observed Routing
 
-| Model ID | Mode | Default Reasoning | Observed Routed Model | Best For |
+| Model ID | Mode | Default Effort | Observed Routed Model | Best For |
 | :--- | :--- | :--- | :--- | :--- |
-| `quick-fast` | `fast` | `off` | `us.anthropic.claude-haiku-5-5` | Fast everyday Q&A and high concurrency |
-| `quick-balanced` | `balanced` | `off` | `us.anthropic.claude-sonnet-5-5` | **Recommended daily default for Claude Code / IDE tool workflows** |
-| `quick-balanced-think` | `balanced` | `medium` | `us.anthropic.claude-sonnet-5-5` | Balanced tasks with thinking enabled |
-| `quick-smart` | `smart` | `off` | `us.anthropic.claude-sonnet-5` / `us.anthropic.claude-opus-5-5` (dynamic) | Complex reasoning and architecture tasks |
-| `quick-smart-think` | `smart` | `high` | `us.anthropic.claude-sonnet-5` / `us.anthropic.claude-opus-5-5` (dynamic) | Deep reasoning with high thinking effort |
-| `quick-advanced` | `advanced` | `high` | Account-dependent | Requires Advanced entitlement; disable if unavailable on your plan |
-| `quick-opus55` | `smart` (task lane) | `off` (upgradeable per request) | `us.anthropic.claude-opus-5-5` (upstream-dependent) | **Opt-in (experimental)**: disabled by default; enable via `TASK_LANE_ENABLED=true` or Console hot toggle, see [task-lane-opus55.md](./docs/task-lane-opus55.md) |
+| `quick-fast` | `fast` | `off` | `claude-haiku-5-5` | Fast everyday Q&A and high concurrency |
+| **`quick-balanced`** | `balanced` | `off` | `claude-sonnet-5-5` | **Recommended Default**: best balance for Claude Code / IDE tool workflows |
+| `quick-balanced-think` | `balanced` | `medium` | `claude-sonnet-5-5` | Daily coding with extended thinking |
+| `quick-smart` | `smart` | `off` | `claude-sonnet-5` / `opus-5-5` (dynamic) | Complex reasoning and architecture tasks |
+| `quick-smart-think` | `smart` | `high` | `claude-sonnet-5` / `opus-5-5` (dynamic) | Deep reasoning with high thinking effort |
+| `quick-advanced` | `advanced` | `high` | Plan-dependent | Advanced workflows (hide in Console if unavailable on your plan) |
+| **`quick-opus55`** | `smart` (task lane) | `off` (upgradeable) | `claude-opus-5-5` (upstream-dependent) | **Experimental (opt-in)**: hot-enable in Console or set `TASK_LANE_ENABLED=true`, see [task-lane-opus55.md](./docs/task-lane-opus55.md) |
 
-> **Dynamic Routing (Important)**: Underlying models are assigned server-side by AWS Quick and cannot be pinned from the client. In live probes, `fast` typically lands on `claude-haiku-5-5` (1M context), `balanced` on `claude-sonnet-5-5`, and **`smart` is dynamically routed by AWS Quick to `claude-sonnet-5` or `claude-opus-5-5`** depending on upstream routing policies. **Client Model Tip**: `quick-balanced` (typically routed to the newer `claude-sonnet-5-5`) delivers the best balance of tool-calling reliability and low latency, making it the recommended daily default for Claude Code and IDE clients; use `quick-smart` / `quick-smart-think` when your subscription routes `smart` to `claude-opus-5-5` or for dedicated deep-reasoning turns. With `SHOW_ROUTED_MODEL_IN_THINKING=true` (default), line 1 of the opening thinking block surfaces mode, thinking effort, and the live observed routed model (`routed=` / `routed≈`; non-streaming responses always show exact `routed=`) on thinking-enabled turns (`effort != off` or upstream thinking) while keeping plain `effort=off` replies clean. Every request exposes `x-quick-mode` and `x-quick-effort` HTTP response headers (non-streaming requests and streaming requests on observed slots also return `x-quick-routed-model`; for the very first streaming turn on an unobserved cold slot before `turn_usage`, see the thinking header or console trace logs), OpenAI `system_fingerprint`, and console request logs. Hot-toggleable in **Routing & Strategy** (`true` / `always` / `false`).
->
-> **Aliases & Overrides**: Common Claude aliases (`claude-sonnet-4-6`, `claude-opus-4-6`, `claude-fable-5-2` / `fable`, etc.), Codex CLI default models (`gpt-5-codex`, `gpt-5.1-codex*`, `gpt-5.2-codex*`, `gpt-5.3-codex*`, `codex-latest` -> `quick-smart`; `codex-mini*` -> `quick-fast`), and parenthetical hints (e.g. `quick-balanced(Sonnet)`, `quick-smart(max)`) are accepted automatically. Reasoning effort (`off` / `low` / `medium` / `high` / `max`) can be overridden and passed through natively via `reasoning_effort`, `reasoning.effort`, `thinking.enabled`, `output_config.effort`, `enable_thinking`, `-max` suffixes, or bracket syntax (`quick-smart[effort=max]`).
+> **Quick Picking Guide**:
+> - **Start with `quick-balanced`**: highest tool-calling reliability and low latency for Claude Code, Codex CLI, and Cursor.
+> - **Opt-in `quick-opus55`**: hot-toggleable in Console → **Routing & Strategy**; availability and routed models depend on upstream AWS Quick policies.
+> - **Dynamic Server-Side Routing**: underlying models are assigned by AWS Quick based on mode and your subscription; thinking-enabled turns display the live observed model on line 1 of the thinking block and in console traces.
+
+<br>
+
+<details>
+<summary>Model Aliases, Reasoning Effort Overrides & Routing Headers (Advanced)</summary>
+
+- **Automatic Client Aliases**: accepts common Claude names (`claude-sonnet-4-6`, `claude-opus-4-6`, `claude-fable-5-2` / `fable`), Codex CLI models (`gpt-5-codex`, `gpt-5.1/5.2/5.3-codex*`, `codex-latest` → `quick-smart`; `codex-mini*` → `quick-fast`), and parenthetical hints (`quick-balanced(Sonnet)`, `quick-smart(max)`).
+- **Per-Request Effort Overrides**: supports `off` / `low` / `medium` / `high` / `max` via `reasoning_effort`, `reasoning.effort`, `thinking.enabled`, `output_config.effort`, `enable_thinking`, `-max` suffixes, or bracket syntax (`quick-smart[effort=max]`).
+- **Observability**: with `SHOW_ROUTED_MODEL_IN_THINKING=true` (default), thinking turns show `routed=` / `routed≈` while plain `effort=off` replies stay clean; every response includes `x-quick-mode`, `x-quick-effort`, `x-quick-routed-model` (on observed slots), OpenAI `system_fingerprint`, and console logs (hot-toggle `true` / `always` / `false`).
+
+</details>
 
 ---
 
 ## Quick Start
 
-### Requirements
-- Node.js `>= 22.13.0` (or Docker)
+### Option 1: Docker Compose (Recommended · amd64 / arm64)
 
-### Run Locally
+```bash
+git clone https://github.com/kuk-888/aws-quick2api.git
+cd aws-quick2api
+cp .env.example .env
+docker compose up -d
+```
+
+> Pulls the multi-arch GHCR image `ghcr.io/kuk-888/aws-quick2api:latest` by default (set a strong random `ADMIN_PASSWORD` in `.env` for remote servers).
+
+### Option 2: Run from Source (Node.js `>= 22.13.0`)
 
 ```bash
 git clone https://github.com/kuk-888/aws-quick2api.git
 cd aws-quick2api
 npm install
-npm test
-
 cp .env.example .env
-# Optional: set a strong random ADMIN_PASSWORD in .env (required on remote servers). Leave GATEWAY_TOKEN unset:
-# a random sk-aq-... key is generated on first start (copy it from Console -> Sub-Keys). Placeholder values are rejected at startup.
 npm start
 ```
 
-### Run with Docker Compose
+### Connect in 3 Steps
 
-Uses the published multi-arch (`linux/amd64`, `linux/arm64`) GHCR image (`ghcr.io/kuk-888/aws-quick2api:latest`) by default:
+1. **Add an Account**: open `http://127.0.0.1:3456/dashboard`, set your admin password, and click **+ Add Credential** to finish the 2-step web OAuth wizard.
+2. **Copy Your Key**: copy the auto-generated `sk-aq-...` key from **Sub-Keys** in the sidebar.
+3. **Configure Your Client**: point Claude Code, Codex CLI, Cursor, or Cherry Studio to the matching endpoint:
+
+| Endpoint | URL |
+| :--- | :--- |
+| **Web Console** | `http://127.0.0.1:3456/dashboard` |
+| **OpenAI Clients (Base URL)** | `http://127.0.0.1:3456/v1` |
+| **Anthropic / Claude Code (Base URL)** | `http://127.0.0.1:3456` |
+
+<br>
+
+<details>
+<summary>Copy-Paste 3-Line Snippets for Claude Code & Codex CLI</summary>
+
+**Claude Code (paste in terminal)**:
 
 ```bash
-cp .env.example .env
-docker compose up -d
+export ANTHROPIC_BASE_URL="http://127.0.0.1:3456"
+export ANTHROPIC_AUTH_TOKEN="<your sk-aq-... sub-key>"
+claude --model quick-balanced
 ```
 
-To upgrade later:
+**Codex CLI (add to `~/.codex/config.toml` and export key)**:
+
+```toml
+model_provider = "aws_quick"
+model = "quick-balanced"
+
+[model_providers.aws_quick]
+name = "AWS Quick Gateway"
+base_url = "http://127.0.0.1:3456/v1"
+env_key = "OPENAI_API_KEY"
+wire_api = "responses"
+```
 
 ```bash
-docker compose pull && docker compose up -d
+export OPENAI_API_KEY="<your sk-aq-... sub-key>"
+codex
 ```
 
-To build from local source instead, comment out `image:` and uncomment `build: .` in `docker-compose.yml`, then run `docker compose up -d --build`.
+</details>
 
-> **Lossless Upgrades & One-Click Web Self-Update (Zero Data Loss)**: All runtime state is decoupled from the code/image — upstream pool credentials and routing settings persist atomically in `./data/pool-state.json` (with debounced best-effort mirroring back to writable `.env` on structural edits and OAuth rotations), while client sub-keys (`gateway-keys.json`), model toggles (`model-access.json`), usage ledger (`usage-ledger.json`), metadata-only request audit logs (`request-traces.json`), and admin sessions stay in `./data/`:
-> - **One-Click Web Self-Update (Docker & Source, zero `docker.sock`)**: Once running under the `bootstrap.js` supervisor (pull the latest Docker image once, or start host installs via `npm start` / `node dist/src/bootstrap.js`), click the version pill in the Web Console → **Update & Restart**. Every update verifies `SHA256SUMS.txt`, checks the native dependency fingerprint (`depsHash`), flushes state cleanly, restarts in-place (~2–5s), and auto-rolls back if the new release crashes within startup grace (manual rollback is also one click away; releases that bump native dependencies like `sharp`/`ws` are safely blocked with terminal upgrade commands).
-> - **Docker CLI Upgrade**: Keep `./.env` and `./data`, then run `docker compose pull && docker compose up -d` (a newer built-in image automatically supersedes any older cached hot-update);
-> - **Source CLI Upgrade**: Keep `.env` and `data/`, then run `git pull && npm ci && npm run build` and restart (using `npm start` or `node dist/src/bootstrap.js`);
-> - **One-time permission step only when upgrading Docker from `<= v0.1.15`**: `v0.1.16+` runs as non-root (`node`, UID/GID `1000:1000`) with `cap_drop: [ALL]`. If your existing `./data` or `.env` is owned by `root`, run `chown -R 1000:1000 data .env` once before upgrading.
+<details>
+<summary>Lossless Upgrades & One-Click Web Self-Update</summary>
 
-- **Web Console**: `http://127.0.0.1:3456/dashboard`
-- **OpenAI Base URL**: `http://127.0.0.1:3456/v1`
-- **Anthropic Base URL**: `http://127.0.0.1:3456`
+All runtime state lives in `./data/` (credential pool `pool-state.json` mirrored to writable `.env`, sub-keys `gateway-keys.json`, model toggles, usage ledger, and metadata-only traces) so upgrades never lose accounts or settings:
+
+- **One-Click Web Self-Update (Docker & Source, zero `docker.sock`)**: click the version pill in the Web Console → **Update & Restart** (enforces `SHA256SUMS.txt` + `depsHash` checks with 5-second crash auto-rollback and one-click manual rollback).
+- **Docker CLI Upgrade**: keep `./.env` and `./data`, then run `docker compose pull && docker compose up -d`.
+- **Source CLI Upgrade**: keep `.env` and `data/`, then run `git pull && npm ci && npm run build` and restart (`npm start` or `node dist/src/bootstrap.js`).
+- **Build Locally**: comment out `image:` and uncomment `build: .` in `docker-compose.yml`, then run `docker compose up -d --build`.
+- **One-time step when upgrading Docker from `<= v0.1.15`**: `v0.1.16+` runs as non-root UID/GID `1000:1000`; run `chown -R 1000:1000 data .env` once before upgrading.
+
+</details>
 
 ---
 
 ## Environment Variables
 
-See [.env.example](./.env.example) for the full template:
+See [.env.example](./.env.example) for the full template. Most setups only need these **5 core variables** (many can also be hot-toggled in Console):
 
 | Variable | Default | Description |
 | :--- | :--- | :--- |
 | `HOST` / `PORT` | `127.0.0.1` / `3456` | Bind host and port (`0.0.0.0` inside Docker) |
-| `GATEWAY_TOKEN` | - | Optional bootstrap bearer token(s), comma-separated. Seeded once into the console and tagged `.env`; afterwards the console is authoritative: deleting it there revokes it permanently (not re-created on restart), while removing/changing it in `.env` removes/replaces that key on next restart. Unset = a random key is auto-generated. Placeholder values (e.g. `sk-aq-change-me`) are rejected at startup |
-| `ENABLE_DASHBOARD` | `true` | Enable Web Console (`false` disables all console routes) |
-| `ADMIN_PASSWORD` | - | Console login password (required on remote servers; if unset, first-time setup is restricted to localhost `127.0.0.1`/`::1`) |
-| `QUICK_TOKENS` | `local-outpost` | Upstream credentials (can also be added via OAuth/Cookie in Console) |
-| `DISABLED_MODELS` | - | Comma-separated model IDs to hide (e.g. `quick-advanced` if unavailable on your plan) |
-| `INCOGNITO` | `true` | Native incognito mode (zero AWS cloud history; hot-toggleable in Console). Keep `true` for **multi-credential routing / zero cloud history**; set `false` for **personal / high-concurrency** workloads (e.g. Claude Code subagents) so turns still resume via cloud `thread_id` even if a parked WS disconnects or is evicted |
-| `WEB_SEARCH_ENABLED` | `true` | Enable AWS Quick native web search |
-| `SHOW_ROUTED_MODEL_IN_THINKING` | `true` | Controls the routed-model & effort header inside thinking/reasoning blocks (compatibility alias `SHOW_THINKING_METADATA`; hot-toggleable in Console → **Routing & Strategy**, persisted to `pool-state.json`; downstream-only and never replayed upstream, zero content-filter impact): `true` (default: shows `routed=`/`routed≈` only on thinking-enabled turns, keeping plain `effort=off` and explicitly disabled thinking replies clean), `always` (forces display on every turn including `effort=off` and disabled thinking), `false` (off; `x-quick-*` HTTP headers & trace logs still remain) |
-| `AWS_QUICK_LOCALE` | `en-US` | Locale sent to upstream |
-| `AWS_QUICK_APP_VERSION` | `1.2.4759` | Desktop client version header override |
-| `HTTPS_PROXY` / `HTTP_PROXY` / `ALL_PROXY` | - | Global default outbound proxy (case-insensitive, respects `NO_PROXY`; per-account `http://`, `https://`, `socks5://` and shorthand proxies can override in Console) |
-| `SANITIZE_CLIENT_SYSTEM_PROMPT` | `whitelist` | 3 primary modes (hot-configurable in Console; `whitelist` by default): `whitelist` (whitelist diet: preserves plain chat & bespoke business prompts while extracting ONLY workspace env, official project rule files (`CLAUDE.md`/`CLAUDE.local.md`/`.claude/rules`, `AGENTS.md`/`AGENTS.override.md`/`AGENTS.local.md`, `.cursor/rules`, `.windsurf/rules`, `.clinerules`/`.cline/rules`, `.roo/rules`, `.kilo/rules`/`.kilocode/rules`, `GEMINI.md`/`.agents/rules`/`.agent/rules`, `.github/copilot-instructions.md`/`.github/instructions/`), custom `<skills>`, and `ToolSearch` index from 11 heavy coding IDE shells — **recommended for heavy IDEs / shared hubs / `smart`**), `false` (100% verbatim on plain chat; on tool turns only strips conflicting 3rd-party CLI/IDE brand identity lines & Codex boilerplate while keeping all business rules), `strip` (drop client `system` prose while preserving `<tool_call>` definitions & structured JSON constraints); legacy `true` remains silently supported for backward compatibility |
-| `TASK_LANE_ANCHOR_PROMPT` / `TASK_LANE_TOOL_SPEC_EVERY` / `PROACTIVE_WORKSPACE_TOOLS` / `TOOL_BRIDGE_EXTRA_NOTE` | default / `6` / `true` / - | Optional prompt & tool-bridge controls (all hot-configurable in Console → **Routing & Strategy → Prompt & Tool Strategy**): custom `prompt_override` for Opus 5.5 anchor, periodic full tool-schema refresh interval (`0` = drift-only), proactive local-workspace lookup hint toggle, and optional ≤600-char extra preference note |
-| `MAX_INFLIGHT_PER_KEY` / `RATE_LIMIT_COOLDOWN_MAX_MS` | `4` / `300000` | Max concurrent in-flight requests per account (`1–16`, default `4`, leaving headroom under upstream's 5-WS limit) and max exponential 429 cooldown cap in ms (default `300000` / 5 min; `0` uses default) |
-| `TRUST_PROXY` | `loopback` | Client IP proxy trust policy: `loopback` (default: `127.0.0.1`/`::1`), `private` (Docker bridge / LAN multi-hop ingress), `cloudflare`, `all` (trusts private/Docker multi-hop proxies & Cloudflare CIDRs while blocking direct public non-CF spoofing of `X-Forwarded-For`/`CF-Connecting-IP`), `off`, or comma-separated proxy IPs/CIDRs |
-| `WARM_SESSION_TTL_MS` / `PARKED_WS_IDLE_TTL_MS` / `MAX_WARM_SESSIONS` | `3600000` / `3600000` / `256` | Warm session cache & parked single-WS (16-thread multiplexed) idle keepalive TTL (60 min for direct OAuth; automatically capped at 25 min for proxied or Web Cookie/Outpost accounts to avoid proxy idle disconnects) |
-| `UPDATE_CHECK_REPO` | `kuk-888/aws-quick2api` | GitHub `owner/repo` for non-blocking release check in Console (set `off` to disable) |
-| `DISABLE_SELF_UPDATE` | `false` | Set to `true` to completely disable Web Console one-click hot-update & rollback endpoints |
+| `ADMIN_PASSWORD` | - | Console password (**required on remote servers**; if unset, first-time setup is localhost-only) |
+| `GATEWAY_TOKEN` | - | Optional bootstrap API key (leave unset to auto-generate a random `sk-aq-...` key; placeholders are rejected) |
+| `INCOGNITO` | `true` | Native incognito mode (zero AWS cloud history; hot-toggleable). Set `false` on personal single-user instances for cross-disconnect cloud resume |
+| `TASK_LANE_ENABLED` | `false` | Enable experimental Opus 5.5 task-lane route (`quick-opus55`; hot-toggleable in Console), see [task-lane-opus55.md](./docs/task-lane-opus55.md) |
 
+<br>
+
+<details>
+<summary>All Advanced, Proxy & Security Environment Variables</summary>
+
+| Variable | Default | Description |
+| :--- | :--- | :--- |
+| `ENABLE_DASHBOARD` | `true` | Enable Web Console (`false` disables all console routes) |
+| `QUICK_TOKENS` | `local-outpost` | Upstream credentials (recommended: add via Console OAuth / Cookie wizard after startup) |
+| `DISABLED_MODELS` | - | Comma-separated model IDs to hide (e.g. `quick-advanced` if unavailable on your plan) |
+| `WEB_SEARCH_ENABLED` | `true` | Enable AWS Quick native web search |
+| `SHOW_ROUTED_MODEL_IN_THINKING` | `true` | Thinking-block routed-model header (`true` on thinking turns / `always` / `false`; hot-toggleable) |
+| `SANITIZE_CLIENT_SYSTEM_PROMPT` | `whitelist` | IDE prompt policy (hot-toggleable): `whitelist` (default: keeps plain chat verbatim while extracting only workspace/rule files from 11 heavy IDEs), `false` (minimal), `strip` (clean) |
+| `HTTPS_PROXY` / `HTTP_PROXY` / `ALL_PROXY` | - | Global default outbound proxy (respects IPv6/wildcard `NO_PROXY`; per-account HTTP/SOCKS5 proxies override in Console) |
+| `ALLOW_CLOUD_SANDBOX_TOOLS` | `false` | Default-deny upstream cloud sandbox tools for multi-tenant isolation (opt-in only for single-tenant private setups) |
+| `REDACT_UPSTREAM_ACCOUNT_PII` | `true` | Per-slot dynamic streaming redaction of upstream account email / distinctive name / 12-digit ID |
+| `TRUST_PROXY` | `loopback` | Reverse-proxy IP trust policy: `loopback` / `private` / `cloudflare` / `all` / `off` or custom IPs/CIDRs |
+| `MAX_INFLIGHT_PER_KEY` / `RATE_LIMIT_COOLDOWN_MAX_MS` | `4` / `300000` | Max concurrent requests per slot (`1–16`) and exponential 429 cooldown cap in ms (default 5 min) |
+| `WARM_SESSION_TTL_MS` / `PARKED_WS_IDLE_TTL_MS` / `MAX_WARM_SESSIONS` | `3600000` / `3600000` / `256` | Warm session cache & parked 16-thread WS keepalive TTL (60 min direct OAuth; capped at 25 min for proxied/Cookie accounts) |
+| `TASK_LANE_STATEFUL` / `TASK_LANE_AUTO_CLEANUP` / `TASK_LANE_ANCHOR_NAME` | `true` / `true` / `q2a-opus-anchor` | Experimental `quick-opus55` state & cleanup controls (**note: auto-cleanup also empties the account's cloud trash on AWS Quick**) |
+| `TASK_LANE_ANCHOR_PROMPT` / `TASK_LANE_TOOL_SPEC_EVERY` / `PROACTIVE_WORKSPACE_TOOLS` / `TOOL_BRIDGE_EXTRA_NOTE` | default / `6` / `true` / - | Optional prompt & tool-bridge strategy overrides (all hot-configurable in Console → **Routing & Strategy**) |
+| `AWS_QUICK_LOCALE` / `AWS_QUICK_APP_VERSION` | `en-US` / `1.2.4759` | Upstream locale and desktop version header override |
+| `UPDATE_CHECK_REPO` / `DISABLE_SELF_UPDATE` | `kuk-888/aws-quick2api` / `false` | Release check repo (`off` to disable) and toggle to disable Web Console self-update endpoints |
+
+</details>
 ---
 
 ## Known Limitations
