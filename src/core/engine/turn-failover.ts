@@ -121,7 +121,7 @@ export async function* executeTurnWithPoolCore(
   let retriedSoftRefusal = false;
   let thinkingOnlyRetryCount = 0;
   let retriedCloudHijack = false;
-  let retriedCloudSandboxBlock = false;
+  let cloudSandboxRetryCount = 0;
   const recoveryEvents: TurnRecoveryEventTag[] = [];
   let lastExecMetaSnapshot: TurnExecMeta | undefined;
   const recordRecoveryEvent = (tag: TurnRecoveryEventTag): void => {
@@ -561,26 +561,35 @@ export async function* executeTurnWithPoolCore(
           }
         }
 
-        // Stage 3b: Plain-chat 1-shot UX recovery when upstream spontaneously tries a blocked
-        // cloud sandbox tool (e.g. `run_python` for simple arithmetic) before emitting text.
-        // Path-traversal / unverified-result violations set `retryablePlainChat = false` and never retry.
-        const cloudBlockErr = gwErr as CloudToolBlockedError;
+        // Stage 3b: Plain-chat UX recovery when upstream spontaneously tries a blocked cloud sandbox tool
+        // (e.g. `run_python` for heavy arithmetic) before emitting text. Retries up to
+        // `CLOUD_SANDBOX_PLAIN_CHAT_RETRIES` times (default 2, max 3; `1` = previous single-retry behavior,
+        // `0` = off), each with the "no tools, answer in text" note; the caller's prompt and thinking effort
+        // are kept verbatim. Path-traversal / unverified-result violations set `retryablePlainChat = false`
+        // and never retry.
         const hasActiveClientToolsForTurn = turn.tools.length > 0 && turn.toolChoice !== "none";
-        if (
+        const maxCloudSandboxRetries = (() => {
+          const n = Number.parseInt(process.env.CLOUD_SANDBOX_PLAIN_CHAT_RETRIES ?? "", 10);
+          return Number.isFinite(n) && n >= 0 ? Math.min(n, 3) : 2;
+        })();
+        // `while`, not `if`: a retry that is blocked again re-enters this stage until the budget is spent.
+        while (
           gwErr.code === "cloud_tool_blocked" &&
-          cloudBlockErr.retryablePlainChat === true &&
+          (gwErr as CloudToolBlockedError).retryablePlainChat === true &&
           !hasActiveClientToolsForTurn &&
-          !retriedCloudSandboxBlock &&
+          cloudSandboxRetryCount < maxCloudSandboxRetries &&
           (!hasEmittedClientText || !turn.stream) &&
           !turn.signal?.aborted
         ) {
-          retriedCloudSandboxBlock = true;
+          cloudSandboxRetryCount += 1;
           recordRecoveryEvent("cloud_hijack_retry");
           console.warn(
             JSON.stringify({
               event: "cloud_sandbox_plain_chat_retry",
               slotId: lease.slotId,
-              tool: cloudBlockErr.cloudToolName || "unknown",
+              tool: (gwErr as CloudToolBlockedError).cloudToolName || "unknown",
+              attempt: cloudSandboxRetryCount,
+              maxAttempts: maxCloudSandboxRetries,
             }),
           );
           try {
