@@ -1,6 +1,5 @@
 import "./utils/log-stamp.js";
 import { fork, type ChildProcess } from "node:child_process";
-import { realpathSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { readDotEnvRaw, resolveGatewayDataDir } from "./core/config.js";
@@ -14,6 +13,7 @@ import {
   saveSelfUpdateState,
 } from "./services/self-updater.js";
 import { compareSemver } from "./services/update-checker.js";
+import { isEntryModule } from "./utils/entry.js";
 
 export interface BootTarget {
   kind: "builtin" | "hot";
@@ -412,14 +412,8 @@ export async function runBootstrapSupervisor(opts: BootstrapSupervisorOptions): 
   }
 }
 
-const isMain = (() => {
-  if (!process.argv[1]) return false;
-  try {
-    return realpathSync(fileURLToPath(import.meta.url)) === realpathSync(process.argv[1]);
-  } catch {
-    return path.resolve(fileURLToPath(import.meta.url)) === path.resolve(process.argv[1]);
-  }
-})();
+// Also true under pm2, where argv[1] is pm2's ProcessContainerFork.js and the real entry is pm_exec_path.
+const isMain = isEntryModule(import.meta.url);
 if (isMain) {
   // Snapshot inherited process.env BEFORE reading `.env` hints so large vars like `QUICK_TOKENS`
   // (>128KB with 60–100 OAuth accounts) are NEVER passed through Linux execve `fork()` (avoids E2BIG)

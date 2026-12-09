@@ -1,9 +1,8 @@
 import "./utils/log-stamp.js";
 import crypto from "node:crypto";
-import { realpathSync } from "node:fs";
 import http from "node:http";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
+import { isEntryModule } from "./utils/entry.js";
 import type { SDKModel } from "./aws-quick/types.js";
 import { closeAllOAuthServers, isAccountSuspendedError, isPermanentOAuthRevocationError } from "./aws-quick/oauth-client.js";
 import {
@@ -1546,14 +1545,7 @@ export function createGatewayServer(options: GatewayServerOptions): GatewayServe
   };
 }
 
-const isMain = (() => {
-  if (!process.argv[1]) return false;
-  try {
-    return realpathSync(fileURLToPath(import.meta.url)) === realpathSync(process.argv[1]);
-  } catch {
-    return path.resolve(fileURLToPath(import.meta.url)) === path.resolve(process.argv[1]);
-  }
-})();
+const isMain = isEntryModule(import.meta.url);
 if (isMain) {
   let envFilePath: string | undefined;
   let config: GatewayConfig;
