@@ -1,0 +1,39 @@
+name: Nightly canary (optional, real upstream)
+
+# 可选的夜间真实上游探测：只在配置了 GW_BASE / GW_KEY 两个仓库 secret 时才会真正发请求，
+# 未配置时直接跳过，不会让 CI 变红。密钥只通过 secret 注入环境变量，脚本从不打印它。
+
+on:
+  schedule:
+    - cron: "17 19 * * *"
+  workflow_dispatch:
+    inputs:
+      models:
+        description: "Comma-separated model ids (default: claude-sonnet-5-5)"
+        required: false
+        default: "claude-sonnet-5-5"
+
+permissions:
+  contents: read
+
+jobs:
+  canary:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      GW_BASE: ${{ secrets.GW_BASE }}
+      GW_KEY: ${{ secrets.GW_KEY }}
+      CANARY_MODELS: ${{ github.event.inputs.models || 'claude-sonnet-5-5' }}
+    steps:
+      - name: Skip when no gateway secrets are configured
+        if: env.GW_BASE == '' || env.GW_KEY == ''
+        run: echo "GW_BASE / GW_KEY secrets are not set; skipping the real-upstream canary."
+      - uses: actions/checkout@v4
+        if: env.GW_BASE != '' && env.GW_KEY != ''
+      - uses: actions/setup-node@v4
+        if: env.GW_BASE != '' && env.GW_KEY != ''
+        with:
+          node-version: 22
+      - name: Run canary probe
+        if: env.GW_BASE != '' && env.GW_KEY != ''
+        run: node scripts/canary-probe.mjs

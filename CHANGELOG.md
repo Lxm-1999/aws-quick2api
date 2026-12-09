@@ -13,6 +13,7 @@
 - **输出上限**：客户端 `max_tokens` 会以 `stop_reason=max_tokens` / `finish_reason=length` 落实。
 - **自愈事件指标**：`runtimeStats().recovery` 按事件标签和账号槽位累计次数，见 `docs/operations.md`。
 - **金丝雀探针**：`npm run canary`，用于发现渠道被整体拦截。
+- **夜间真实上游探测**：`.github/workflows/nightly-canary.yml`，仅在配置了 `GW_BASE` / `GW_KEY` 两个仓库 secret 时运行，默认回归测试仍只用录制夹具。
 - **运维配置**：`ecosystem.config.cjs`（pm2）和 `docs/operations.md`。
 - **实时回环检查**：`scripts/live-roundtrip.py`，对真实上游跑两轮并行工具调用。
 

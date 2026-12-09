@@ -44,6 +44,7 @@ CANARY_MODELS=claude-sonnet-5-5,claude-sonnet-5-5-max npm run canary
 - `-max` 档位实测约 80–110 秒，`CANARY_TIMEOUT_MS` 默认 180000，按需调整。
 - 建议放进 cron 或任务计划程序，每 15–30 分钟跑一次，失败时由调度器告警。
 - 密钥只从环境变量读取，不会打印，不要写进脚本或命令行历史。
+- 夜间可选的真实上游探测：`.github/workflows/nightly-canary.yml`（每天一次，也可手动触发并指定模型）。仓库 secret `GW_BASE` / `GW_KEY` 没配置时会直接跳过，不会让 CI 变红；密钥只通过 secret 注入环境变量。
 
 ## 密钥管理
 
