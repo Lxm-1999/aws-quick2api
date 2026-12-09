@@ -21,6 +21,7 @@
 
 - `/v1/models` 的 `quick-balanced` / `quick-smart` 描述注明裸名默认不思考，README 增加“裸名与档位名的差异”说明。
 - README 已知限制注明：上游任务流的思考量不随 effort 缩放，`budget_tokens` 和指令长度都不影响思考深度。
+- 内容过滤的跨账号换号上限可通过 `CONTENT_FILTER_MAX_FAILOVERS` 配置（默认 2，范围 0 到 10，默认行为不变）。账号很多、且同一请求连续被过滤后仍返回 400 `content_filter` 时，可以调大它；每多一次换号都会增加上游延迟。
 
 ### 修复
 

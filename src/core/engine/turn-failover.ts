@@ -97,8 +97,14 @@ export async function* executeTurnWithPoolCore(
   let skipEffortDirectiveForTurn = false;
   let retriedWithoutEffortDirective = false;
   let stochasticFilterFailoverCount = 0;
-  /** Cap on how many other accounts a `content_filter`ed request may try (bounds worst-case latency). */
-  const STOCHASTIC_FILTER_MAX_FAILOVERS = 2;
+  /**
+   * Cap on how many other accounts a `content_filter`ed request may try (bounds worst-case latency).
+   * `CONTENT_FILTER_MAX_FAILOVERS` overrides the default of 2 (clamped to 0..10; 0 = no cross-account failover).
+   */
+  const STOCHASTIC_FILTER_MAX_FAILOVERS = (() => {
+    const n = Number.parseInt(process.env.CONTENT_FILTER_MAX_FAILOVERS ?? "", 10);
+    return Number.isFinite(n) ? Math.min(Math.max(n, 0), 10) : 2;
+  })();
   let emptyResponseFailoverCount = 0;
   let yieldedOutput = false;
   let hasEmittedClientText = false;
