@@ -1598,6 +1598,108 @@ describe("v0.1.30 Red-Team P0/P1 comprehensive hardening regressions", () => {
     }
   });
 
+  it("continues a thinking-only turn TWICE on the same account (second stop-after-thinking re-enters the retry loop instead of surfacing a 502)", async () => {
+    const { QuickExecutionEngine } = await import("../src/core/engine.js");
+    const { UpstreamKeyPool } = await import("../src/core/key-pool.js");
+    const { loadConfigFromEnv } = await import("../src/core/config.js");
+    const { UsageTracker } = await import("../src/services/usage-tracker.js");
+    const { serializeOAuthCredential } = await import("../src/aws-quick/oauth-client.js");
+    const { encodeEventStream } = await import("../src/aws-quick/event-stream-cbor.js");
+    const { parseAnthropicMessagesRequest } = await import("../src/protocols/anthropic.js");
+    const { WebSocketServer, default: WsClient } = await import("ws");
+
+    let wsTurnCount = 0;
+    const wss = new WebSocketServer({ host: "127.0.0.1", port: 0 });
+    await new Promise<void>((resolve) => wss.once("listening", () => resolve()));
+    const addr = wss.address();
+    const wsPort = typeof addr === "object" && addr ? addr.port : 0;
+
+    const sendCloud = (ws: import("ws").WebSocket, inner: Record<string, unknown>) => {
+      const esPayload = new TextEncoder().encode(
+        JSON.stringify({ payload: Buffer.from(JSON.stringify(inner), "utf8").toString("base64") }),
+      );
+      ws.send(encodeEventStream({ ":event-type": "rawOutputEvent", ":message-type": "event" }, esPayload));
+    };
+
+    wss.on("connection", (ws) => {
+      ws.on("message", (raw) => {
+        const outer = JSON.parse(raw.toString("utf8")) as { payload?: { payload?: string } };
+        const inner = JSON.parse(Buffer.from(outer.payload?.payload || "", "base64").toString("utf8")) as {
+          type: string;
+          payload?: Record<string, unknown>;
+        };
+        if (inner.type === "session_connect") {
+          sendCloud(ws, { type: "session_established", workingSessionId: "ws-think-only-2x" });
+          sendCloud(ws, { type: "connected", payload: { user: { email: "think-only-2x@example.com" } }, _transport: { version: 1, sequence: "1" } });
+          return;
+        }
+        if (inner.type !== "user_message") return;
+        wsTurnCount += 1;
+        const tid = String(inner.payload?.thread_id || "t-think-only-2x");
+        if (wsTurnCount >= 3) {
+          sendCloud(ws, { type: "text_delta", thread_id: tid, payload: { delta: "ANSWER-AFTER-TWO-STOPS" }, _transport: { sequence: "2" } });
+          sendCloud(ws, {
+            type: "turn_usage",
+            thread_id: tid,
+            payload: { input_tokens: 10, output_tokens: 5, total_tokens: 15 },
+            _transport: { sequence: "3" },
+          });
+          sendCloud(ws, { type: "message_complete", thread_id: tid, payload: { text: "ANSWER-AFTER-TWO-STOPS" }, _transport: { sequence: "4" } });
+          return;
+        }
+        sendCloud(ws, { type: "thinking_start", thread_id: tid, payload: {}, _transport: { sequence: "2" } });
+        sendCloud(ws, { type: "thinking_delta", thread_id: tid, payload: { delta: "planning the next step..." }, _transport: { sequence: "3" } });
+        sendCloud(ws, { type: "thinking_complete", thread_id: tid, payload: {}, _transport: { sequence: "4" } });
+        sendCloud(ws, {
+          type: "turn_usage",
+          thread_id: tid,
+          payload: { input_tokens: 10, output_tokens: 20, total_tokens: 30 },
+          _transport: { sequence: "5" },
+        });
+        sendCloud(ws, { type: "message_complete", thread_id: tid, payload: { text: "" }, _transport: { sequence: "6" } });
+      });
+    });
+
+    const oauthKey = serializeOAuthCredential({
+      region: "us-east-1",
+      issuerUrl: "https://view.awsapps.com/start",
+      wsHost: "qbs-cell-thinkonly2x.dp.appintegrations.us-east-1.prod.plato.ai.aws.dev",
+      clientId: "cid_think_only_2x",
+      clientSecret: "secret_think_only_2x",
+      refreshToken: "aor_think_only_2x_v1",
+      accessToken: "aoa_think_only_2x_valid",
+      expiresAt: Date.now() + 3_600_000,
+    });
+    const cfg = loadConfigFromEnv({ QUICK_TOKENS: oauthKey, AUTO_ENSURE_CODING_AGENT: "false" });
+    const pool = new UpstreamKeyPool(cfg);
+    const engine = new QuickExecutionEngine({
+      config: cfg,
+      usageTracker: new UsageTracker(),
+      webSocketFactory: () => new WsClient(`ws://127.0.0.1:${wsPort}`),
+    });
+
+    try {
+      const turn = parseAnthropicMessagesRequest({
+        model: "quick-balanced",
+        max_tokens: 128,
+        messages: [{ role: "user", content: "hello" }],
+      });
+      let outText = "";
+      let sawDone = false;
+      for await (const ev of engine.executeTurnWithPool(turn, pool)) {
+        if (ev.type === "text") outText += ev.text;
+        if (ev.type === "done") sawDone = true;
+      }
+      assert.equal(outText, "ANSWER-AFTER-TWO-STOPS", "gateway must keep continuing after a second thinking-only turn");
+      assert.ok(sawDone, "stream must finish normally");
+      assert.equal(wsTurnCount, 3, "original turn + exactly two same-account continuations");
+      assert.equal(pool.enabledKeyCount(), 1, "thinking-only turns must NOT disable or trip the account");
+    } finally {
+      await engine.disposeAll();
+      await new Promise<void>((resolve) => wss.close(() => resolve()));
+    }
+  });
+
   it("retry slimming: 1-account transient retry skips self-cooldown (<1.5s), 2-account pool fails fast without 3rd retry, 403 skips OIDC refresh, and HTTP retry callers pass maxRetries:0", async () => {
     const { QuickExecutionEngine } = await import("../src/core/engine.js");
     const { UpstreamKeyPool } = await import("../src/core/key-pool.js");

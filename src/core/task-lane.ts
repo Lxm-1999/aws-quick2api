@@ -231,6 +231,25 @@ export function buildTaskLaneEffortDirective(effort: string | undefined): string
   }
 }
 
+/**
+ * Task-lane effort directive for a turn. Same as `buildTaskLaneEffortDirective`, except that at `max` the
+ * tool-free variant is used when the turn has no active client tools or the prompt already forbids cloud
+ * tools: the plain `max` wording ("cross-check by exhaustive hand calculation") is what makes upstream reach
+ * for the blocked cloud `run_python` (measured: opus-5-5-max count probe, 1/6 aborted with cloud_tool_blocked).
+ * With active client tools the plain wording is kept, since "call no tools" would be wrong there.
+ */
+export function resolveTaskLaneEffortDirective(
+  effort: string | undefined,
+  opts: { hasActiveClientTools?: boolean; customPrompt?: string | null },
+): string {
+  if (effort === "max" && buildTaskLaneEffortDirective("max")) {
+    if (!opts.hasActiveClientTools || promptForbidsCloudTools(opts.customPrompt ?? null)) {
+      return buildMaxEffortDirectiveWithoutTools();
+    }
+  }
+  return buildTaskLaneEffortDirective(effort);
+}
+
 /** Idle TTL (ms) after which an inactive stateful task-lane thread is retired and cleaned up. Default: 30m. */
 export function getTaskLaneIdleTtlMs(): number {
   const raw = process.env.TASK_LANE_IDLE_TTL_MS;
@@ -922,7 +941,10 @@ export class TaskLaneStrategy implements ExecutionLaneStrategy {
       // per-tier directive (every turn, incl. incremental) beside the user's latest turn. `off`/unknown add nothing.
       const effortDirective =
         !input.skipEffortDirective && isTaskLaneEffortDirectiveEnabled()
-          ? buildTaskLaneEffortDirective(input.selection.thinkingEffort)
+          ? resolveTaskLaneEffortDirective(input.selection.thinkingEffort, {
+              hasActiveClientTools: input.hasActiveClientTools,
+              customPrompt: input.customPrompt,
+            })
           : "";
       if (effortDirective) {
         if (!laneCustomPrompt) {

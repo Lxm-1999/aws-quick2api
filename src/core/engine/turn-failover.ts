@@ -824,7 +824,9 @@ export async function* executeTurnWithPoolCore(
         // Stage 4b: Upstream sometimes stops right after thinking (no text, no tool call). Continue the turn inside
         // the gateway: retry up to twice on the same account on a fresh thread, preserving the caller's thinking
         // effort verbatim. Only before any client answer text was streamed.
-        if (
+        // A `while` (not `if`): a failed continuation that stops after thinking again must re-enter this check so the
+        // second same-account retry (and its stronger hint) actually runs; any other error ends the loop and falls through.
+        while (
           gwErr.code === "thinking_only_retry" &&
           thinkingOnlyRetryCount < 2 &&
           (!hasEmittedClientText || !turn.stream) &&
