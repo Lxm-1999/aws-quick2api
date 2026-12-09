@@ -649,7 +649,9 @@ export async function* executeTurnWithPoolCore(
         }
 
         // Stage 3b: Plain-chat UX recovery when upstream spontaneously tries a blocked cloud sandbox tool
-        // (e.g. `run_python` for heavy arithmetic) before emitting text. Retries up to
+        // (e.g. `run_python` for heavy arithmetic) before any client tool call was streamed. Preamble text that was
+        // already streamed is tolerated: it cannot be retracted, so a streamed retry is preceded by a paragraph
+        // boundary (non-stream turns get a `reset`). Retries up to
         // `CLOUD_SANDBOX_PLAIN_CHAT_RETRIES` times (default 2, max 3; `1` = previous single-retry behavior,
         // `0` = off), each with the "no tools, answer in text" note; the caller's prompt and thinking effort
         // are kept verbatim. Path-traversal / unverified-result violations set `retryablePlainChat = false`
