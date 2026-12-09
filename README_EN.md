@@ -19,15 +19,21 @@ Self-hosted **OpenAI & Anthropic dual-protocol API gateway** for **AWS Quick**. 
 
 ## Key Features
 
-- **🔌 Full OpenAI & Anthropic Compatibility**: Exposes OpenAI (`/v1/chat/completions`, `/v1/responses`, `/v1/models`) and Anthropic (`/v1/messages`, `/v1/messages/count_tokens`) endpoints with SSE streaming, tool/function calling (MCP), extended thinking, native web search, and multi-image / PDF parsing.
-- **💻 Ready for Modern AI Coding Clients**: Natively tested across 11+ clients including **Claude Code, Codex CLI, Cursor, Windsurf, Cline, Roo Code, Kilo Code, OpenCode, ZCode, and Cherry Studio** — with automatic tool-name normalization, JSON escape repair, large-scale MCP toolset support, and auto-managed Coding Agents.
-- **🚀 Multi-Tier Routing & Experimental Opus 5.5 Lane**: Supports `quick-fast` / `quick-balanced` / `quick-smart` tiers (`quick-balanced` recommended for daily coding; see routing table below) plus an opt-in **experimental Opus 5.5 task-lane route (`quick-opus55`)**, common Claude / Codex aliases, and per-request thinking effort overrides (`off` to `max`).
-- **🌐 Headless Setup · 2-Step Web OAuth**: Deploy anywhere via a single Docker command; add accounts through the built-in **2-step OAuth PKCE wizard** (90-day auto-refresh, automatic tenant & profile discovery), browser `Copy as cURL` Cookie import, or batch JSON backup/restore.
-- **⚡ Incognito Privacy & 1–3s Warm Follow-Ups**: Native incognito mode keeps your AWS Quick sidebar clean while dedicated WebSocket keepalive & incremental reuse deliver **1.2–3.2s** multi-turn TTFT, automatic out-of-band uploads for oversized contexts, Cloudflare anti-524 heartbeats, and seamless multi-account failover.
-- **🛡️ Multi-Tenant Isolation & Built-in Web Console**: Bilingual (EN/ZH) Light/Dark dashboard at `/dashboard` featuring quota-aware pool scheduling, per-account HTTP/SOCKS5 proxies, strict account-group & `sk-aq-...` sub-key scoping (model allowlist, concurrency, quota, expiry), default-deny cloud sandbox isolation, streaming upstream account PII redaction, metadata-only traces, and **one-click lossless Web self-update**.
+| Capability | Summary |
+| :--- | :--- |
+| **Dual-Protocol API** | Standard OpenAI (Chat / Responses) and Anthropic (Messages) APIs with SSE streaming, tool calling, extended thinking, web search, and multi-image / PDF parsing. |
+| **Coding Clients Ready** | Natively tested on **Claude Code, Codex CLI, Cursor, Windsurf, Cline, Roo / Kilo Code, Cherry Studio**, and 11+ clients with large-context & massive MCP support. |
+| **Multi-Tier & Opus 5.5 Lane** | Supports `quick-fast` / `quick-balanced` / `quick-smart` (`quick-balanced` recommended daily), an opt-in **experimental Opus 5.5 task lane (`quick-opus55`)**, aliases, and effort overrides. |
+| **Headless Web OAuth** | One-command Docker deployment with a built-in **2-step OAuth PKCE wizard** (90-day auto-refresh), browser Cookie import, and batch JSON backup/restore. |
+| **Incognito & 1–3s Warm Reuse** | Native incognito keeps cloud history clean while persistent WS incremental reuse achieves **1.2–3.2s** multi-turn TTFT, out-of-band large uploads, and seamless failover. |
+| **Security & Web Console** | Bilingual `/dashboard` with group scheduling, per-account proxies, scoped `sk-aq-...` sub-keys, default-deny cloud sandbox guard, streaming PII redaction, and **one-click Web self-update**. |
+
+<br>
 
 <details>
-<summary>Advanced Technical Details (For Developers & Operators)</summary>
+<summary>Advanced Technical Details & Endpoints (For Developers & Operators)</summary>
+
+- **Standard Endpoints**: OpenAI (`/v1/chat/completions`, `/v1/responses`, `/v1/models`) and Anthropic (`/v1/messages`, `/v1/messages/count_tokens`), with streaming `stop` / `stop_sequences` truncation and Base64 / SSRF-checked remote image inputs.
 
 - **Large Context & Extreme MCP Toolsets**: `59.6 KB` single-frame safe budget (`44 KB` inline system + tool-bridge slot with 8-tier progressive schema compaction and dynamic wire-byte budgeting) supporting Claude Code `2.1.x`, deferred `ToolSearch`, `100–350+` MCP tools, 196 KB Auto-Mode classifiers, and Codex CLI `apply_patch`; OAuth accounts stream oversized contexts via native out-of-band `.txt` uploads with speculative parallel WS dialing; large streaming requests emit early keepalive heartbeats to prevent Cloudflare `524` timeouts and support standard `stop` / `stop_sequences` truncation.
 - **Cross-Client Compatibility & Anti-False-Positive Hygiene**: Declarative `ClientProfileRegistry` covering 11 IDE/CLI ecosystems (including DeepSeek Harness, Antigravity / Gemini / GitHub Copilot, MiMo), unambiguous case-insensitive tool-name canonicalization, RFC-8259 invalid backslash / Windows path auto-repair, streaming `<decision>`/`<artifact>` XML-to-Markdown sanitizer, whitelist IDE prompt diet (`SANITIZE_CLIENT_SYSTEM_PROMPT=whitelist`), auto-provisioned `Coding Assistant` custom agents, and transparent cold retry on cloud-tool hijacks.

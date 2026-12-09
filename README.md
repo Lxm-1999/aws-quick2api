@@ -19,15 +19,21 @@
 
 ## 主要特性
 
-- **🔌 OpenAI & Anthropic 双协议全兼容**：一套服务同时提供 OpenAI（`/v1/chat/completions`、`/v1/responses`、`/v1/models`）与 Anthropic（`/v1/messages`、`/v1/messages/count_tokens`）标准接口，支持流式输出、工具调用（Function Calling / MCP）、深度思考、联网搜索，以及多图与 PDF 文档解析。
-- **💻 开箱适配主流 AI 编程客户端**：原生兼容 **Claude Code、Codex CLI、Cursor、Windsurf、Cline、Roo Code、Kilo Code、OpenCode、ZCode、Cherry Studio** 等 11+ 款客户端，自动适配工具名规范与 JSON 转义细节，支持百万级上下文、大规模 MCP 工具集与自动创建/绑定 Coding Agent。
-- **🚀 多档位路由与实验性 Opus 5.5 通道**：支持 `quick-fast` / `quick-balanced` / `quick-smart` 档位（日常编码推荐 `quick-balanced`，实测路由详见下方路由表），并内置可选开启的**实验性 Opus 5.5 任务流通道（`quick-opus55`）**；兼容常见 Claude / Codex 模型别名，支持按请求调节思考强度（`off` ~ `max`）。
-- **🌐 免装官方桌面端 · 网页 2 步授权**：一条 Docker 命令即可在 Linux / macOS / Windows 独立部署，管理台内置 **2 步网页 OAuth 授权**（90 天自动续期、自动识别租户与邮箱），也支持浏览器 `Copy as cURL` 导入 Cookie 与 JSON 批量备份恢复。
-- **⚡ 无痕隐私与秒级热续传**：默认开启原生无痕模式（不写入官方云端历史、不污染侧边栏），同时通过长连接增量复用将多轮首字延迟压至 **1.2–3.2 秒**；支持超长上下文自动带外上传、智能保活防 Cloudflare 超时与多账号故障无感切号。
-- **🛡️ 多租户安全隔离与可视化管理台**：内置中英双语/明暗主题 Web 管理台（`/dashboard`），支持多账号池调度、单账号独立 HTTP/SOCKS5 代理、账号分组与 `sk-aq-...` 子密钥严格隔离（限模型/限并发/限额/有效期）、默认禁用上游云端沙盒工具、流式账号隐私脱敏、纯元数据实时日志与**网页一键无损热更新**。
+| 核心能力 | 说明 |
+| :--- | :--- |
+| **双协议 API 兼容** | 同时提供 OpenAI（Chat / Responses）与 Anthropic（Messages）标准接口，支持流式输出、工具调用、深度思考、联网搜索与多图 / PDF 解析。 |
+| **主流编程客户端即插即用** | 原生适配 **Claude Code、Codex CLI、Cursor、Windsurf、Cline、Roo / Kilo Code、Cherry Studio** 等 11+ 款客户端，稳定支持大上下文与大规模 MCP 工具集。 |
+| **多档位与实验性 Opus 5.5** | 支持 `quick-fast` / `quick-balanced` / `quick-smart` 档位（日常编码推荐 `quick-balanced`），内置可选开启的**实验性 Opus 5.5 任务流通道（`quick-opus55`）**与思考强度调节。 |
+| **免装客户端 · 网页授权** | Docker 一行部署，管理台内置 **2 步网页 OAuth 授权**（90 天自动续期），同步支持浏览器 Cookie 导入与 JSON 批量备份恢复。 |
+| **无痕隐私与秒级热续传** | 默认无痕模式不留云端历史；长连接增量复用让多轮首字低至 **1.2–3.2 秒**，支持超长上下文自动带外上传与多账号故障无感切号。 |
+| **多租户隔离与 Web 管理台** | 自带中英双语管理台（`/dashboard`），支持账号池分组调度、单号独立代理、子密钥权限/并发管控、云沙盒默认拦截、账号 PII 流式脱敏与**网页一键无损热更新**。 |
+
+<br>
 
 <details>
-<summary>展开查看进阶技术细节（给开发者与高阶运维）</summary>
+<summary>展开查看进阶技术细节与完整端点列表（给开发者与高阶运维）</summary>
+
+- **完整标准端点**：OpenAI（`/v1/chat/completions`、`/v1/responses`、`/v1/models`）与 Anthropic（`/v1/messages`、`/v1/messages/count_tokens`），支持标准 `stop` / `stop_sequences` 流式停用词即时截断与 Base64 / SSRF 校验远端图片输入。
 
 - **超长上下文与极端工具集工程优化**：单帧安全上限 `59.6 KB`（系统 + 工具桥接内联槽位 `44 KB`），配合 8 档分级 Schema 压缩与动态线层字节预算，稳定承载 Claude Code `2.1.x`、`ToolSearch` 延迟加载、`100–350+` 个 MCP 工具、196 KB Auto-Mode 分类器及 Codex CLI `apply_patch`；OAuth 账号超长上下文自动走原生带外 `.txt` 上传并并行推测拨号 WS；流式大请求自动预发心跳避免 Cloudflare `524` 超时，并支持标准 `stop` / `stop_sequences` 流式停用词截断。
 - **跨客户端兼容与防误拦截策略**：通过声明式档案库原生适配 11 款 IDE/CLI（含 DeepSeek Harness、Antigravity / Gemini / GitHub Copilot、MiMo 等），内置流式/非流式工具名无歧义大小写归一、RFC-8259 非法反斜杠与 Windows 路径转义修复、AWS Quick 私有 `<decision>`/`<artifact>` XML 转 Markdown 净化器、白名单式重型 IDE 提示词瘦身（`SANITIZE_CLIENT_SYSTEM_PROMPT=whitelist`）、自动绑定 `Coding Assistant` 自定义 Agent 及云工具劫持透明冷重试。
