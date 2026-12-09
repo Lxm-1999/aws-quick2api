@@ -116,6 +116,7 @@ export class ClientGatewayKeyManager {
   private persistWriteChain: Promise<void> = Promise.resolve();
   private persistEpoch = 0;
   private persistTmpSeq = 0;
+  private asyncPersistInFlight = false;
   /** Notable startup reconciliation events (pruned / suppressed env keys) for the caller to log. */
   readonly startupEvents: Array<{ event: string; id: string; name: string }> = [];
 
@@ -312,17 +313,43 @@ export class ClientGatewayKeyManager {
       clearTimeout(this.persistTimer);
       this.persistTimer = null;
     }
-    this.persistEpoch += 1;
-    const dir = path.dirname(this.stateFilePath);
+    const targetPath = this.stateFilePath;
+    const syncEpoch = ++this.persistEpoch;
+    const serialized = this.serializeKeysPayload();
+    const dir = path.dirname(targetPath);
     mkdirSync(dir, { recursive: true });
-    const tmpPath = `${this.stateFilePath}.${process.pid}.${++this.persistTmpSeq}.tmp`;
-    writeFileSync(tmpPath, this.serializeKeysPayload(), { mode: 0o600 });
+    const tmpPath = `${targetPath}.${process.pid}.${++this.persistTmpSeq}.tmp`;
+    writeFileSync(tmpPath, serialized, { mode: 0o600 });
     try {
       chmodSync(tmpPath, 0o600);
     } catch {
       // Ignore
     }
-    renameSync(tmpPath, this.stateFilePath);
+    renameSync(tmpPath, targetPath);
+    // If an older libuv async rename was already in flight, queue a trailing reconciliation write
+    // so a stale async rename completing later can never resurrect deleted keys or clobber new ones.
+    if (this.asyncPersistInFlight) {
+      this.persistWriteChain = this.persistWriteChain
+        .then(async () => {
+          if (syncEpoch !== this.persistEpoch) return;
+          this.asyncPersistInFlight = true;
+          const reconcileTmp = `${targetPath}.${process.pid}.${++this.persistTmpSeq}.reconcile.tmp`;
+          try {
+            await writeFile(reconcileTmp, serialized, { mode: 0o600 });
+            await chmod(reconcileTmp, 0o600).catch(() => { });
+            if (syncEpoch !== this.persistEpoch) {
+              await unlink(reconcileTmp).catch(() => { });
+              return;
+            }
+            await rename(reconcileTmp, targetPath);
+          } catch {
+            await unlink(reconcileTmp).catch(() => { });
+          } finally {
+            this.asyncPersistInFlight = false;
+          }
+        })
+        .catch(() => { });
+    }
   }
 
   private enqueueAsyncPersist(): void {
@@ -333,6 +360,7 @@ export class ClientGatewayKeyManager {
     this.persistWriteChain = this.persistWriteChain
       .then(async () => {
         if (epoch !== this.persistEpoch) return;
+        this.asyncPersistInFlight = true;
         const tmpPath = `${targetPath}.${process.pid}.${++this.persistTmpSeq}.tmp`;
         try {
           await mkdir(path.dirname(targetPath), { recursive: true });
@@ -345,9 +373,20 @@ export class ClientGatewayKeyManager {
           await rename(tmpPath, targetPath);
         } catch {
           await unlink(tmpPath).catch(() => { });
+        } finally {
+          this.asyncPersistInFlight = false;
         }
       })
       .catch(() => { });
+  }
+
+  async flushAsync(): Promise<void> {
+    if (this.persistTimer) {
+      clearTimeout(this.persistTimer);
+      this.persistTimer = null;
+      this.enqueueAsyncPersist();
+    }
+    await this.persistWriteChain;
   }
 
   private schedulePersist(): void {

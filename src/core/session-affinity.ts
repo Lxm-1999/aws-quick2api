@@ -20,6 +20,21 @@ interface InternalAffinityRecord {
   slotId: string;
   maskedKey: string;
   hitCount: number;
+  /**
+   * Consecutive 400 / 502 `empty_response` failures observed for this sticky binding
+   * on the currently pinned slot with zero intervening successes.
+   *
+   * WHY this field exists:
+   * Sticky session affinity (1h TTL) is designed to accelerate healthy multi-turn sessions
+   * by keeping them on a warm thread, NEVER to trap a conversation onto a broken or
+   * cloud-environment-quirked account. Because `400` (e.g. content_filter / validation)
+   * and isolated `502 empty_response` errors intentionally do NOT immediately burn the whole
+   * account pool, without a per-conversation failure counter a conversation could remain
+   * permanently pinned to a single failing slot for up to an hour.
+   * Storing the counter directly on `InternalAffinityRecord` guarantees automatic TTL & LRU
+   * cleanup with zero extra unbounded Maps.
+   */
+  consecutiveFailures?: number;
   boundAtMs: number;
   lastHitAtMs: number;
   expiresAtMs: number;
@@ -145,8 +160,11 @@ export function deriveConversationAffinityKey(params: {
   return undefined;
 }
 
+export const DEFAULT_AVOID_SLOT_TTL_MS = 120_000;
+
 export class SessionAffinityTable {
   private readonly map = new Map<string, InternalAffinityRecord>();
+  private readonly avoidedSlotsByConv = new Map<string, Map<string, number>>();
   private readonly maxEntries: number;
 
   constructor(maxEntries = 2048) {
@@ -158,7 +176,7 @@ export class SessionAffinityTable {
     return this.map.size;
   }
 
-  lookup(conversationKey: string | undefined, ttlMs: number): string | null {
+  lookup(conversationKey: string | undefined, _ttlMs: number): string | null {
     if (!conversationKey) return null;
     const rec = this.map.get(conversationKey);
     if (!rec) return null;
@@ -167,13 +185,80 @@ export class SessionAffinityTable {
       this.map.delete(conversationKey);
       return null;
     }
-    // Refresh sliding TTL and LRU position
+    // Update LRU recency and hit count, but do NOT extend `expiresAtMs` on lookup:
+    // sliding TTL is refreshed only when a turn actually succeeds (`refreshOnSuccess`),
+    // so repeated failing retries never keep extending a broken slot's 1h sticky lock.
     rec.hitCount += 1;
     rec.lastHitAtMs = now;
-    rec.expiresAtMs = now + ttlMs;
     this.map.delete(conversationKey);
     this.map.set(conversationKey, rec);
     return rec.rawKey;
+  }
+
+  /**
+   * Refreshes sliding TTL and clears any consecutive failure streak after a real turn succeeds.
+   */
+  refreshOnSuccess(conversationKey: string | undefined, ttlMs: number): void {
+    if (!conversationKey) return;
+    const rec = this.map.get(conversationKey);
+    if (!rec) return;
+    const now = Date.now();
+    rec.consecutiveFailures = 0;
+    rec.lastHitAtMs = now;
+    rec.expiresAtMs = now + Math.max(1_000, ttlMs);
+    this.map.delete(conversationKey);
+    this.map.set(conversationKey, rec);
+  }
+
+  /**
+   * Temporarily avoids re-picking a recently failed slot for this specific conversation
+   * (soft preference in slot selection; never blocks fallback if no other slot exists).
+   */
+  avoidSlotForConversation(
+    conversationKey: string | undefined,
+    slotId: string | undefined,
+    ttlMs = DEFAULT_AVOID_SLOT_TTL_MS,
+  ): void {
+    if (!conversationKey || !slotId) return;
+    const now = Date.now();
+    let perConv = this.avoidedSlotsByConv.get(conversationKey);
+    if (!perConv) {
+      while (this.avoidedSlotsByConv.size >= this.maxEntries) {
+        const oldest = this.avoidedSlotsByConv.keys().next().value;
+        if (!oldest) break;
+        this.avoidedSlotsByConv.delete(oldest);
+      }
+      perConv = new Map<string, number>();
+      this.avoidedSlotsByConv.set(conversationKey, perConv);
+    } else {
+      // Refresh LRU position
+      this.avoidedSlotsByConv.delete(conversationKey);
+      this.avoidedSlotsByConv.set(conversationKey, perConv);
+    }
+    perConv.set(slotId, now + Math.max(1_000, ttlMs));
+  }
+
+  /**
+   * Returns active (non-expired) avoided slot IDs for a conversation, lazily pruning expired entries.
+   */
+  getAvoidedSlotIds(conversationKey: string | undefined): ReadonlySet<string> | undefined {
+    if (!conversationKey) return undefined;
+    const perConv = this.avoidedSlotsByConv.get(conversationKey);
+    if (!perConv || perConv.size === 0) return undefined;
+    const now = Date.now();
+    let active: Set<string> | undefined;
+    for (const [sid, exp] of perConv.entries()) {
+      if (exp <= now) {
+        perConv.delete(sid);
+      } else {
+        if (!active) active = new Set<string>();
+        active.add(sid);
+      }
+    }
+    if (perConv.size === 0) {
+      this.avoidedSlotsByConv.delete(conversationKey);
+    }
+    return active;
   }
 
   bind(params: {
@@ -208,14 +293,75 @@ export class SessionAffinityTable {
       slotId,
       maskedKey,
       hitCount: 1,
+      consecutiveFailures: 0,
       boundAtMs: now,
       lastHitAtMs: now,
       expiresAtMs: now + ttlMs
     });
   }
 
-  evictConversation(conversationKey: string | undefined): void {
-    if (conversationKey) this.map.delete(conversationKey);
+  /**
+   * Reset the consecutive failure streak for a sticky conversation binding after any
+   * successful turn.
+   *
+   * WHY: Only *consecutive* failures on the same slot indicate a stuck/poisoned binding;
+   * once a turn succeeds, historical hiccups must not accumulate and trigger premature
+   * affinity eviction on a healthy session.
+   */
+  clearFailureStreak(conversationKey: string | undefined): void {
+    if (!conversationKey) return;
+    const rec = this.map.get(conversationKey);
+    if (rec && rec.consecutiveFailures) {
+      rec.consecutiveFailures = 0;
+    }
+  }
+
+  /**
+   * Record a non-pool-penalizing failure (400 or 502 `empty_response`) on a sticky
+   * conversation's currently bound slot and evict the sticky binding once consecutive
+   * failures reach `threshold` (default: 2).
+   *
+   * WHY threshold = 2 (instead of 1 or never):
+   * - Threshold 1 would break warm-session locality on a single isolated client typo or
+   *   one-off guardrail hiccup.
+   * - Never evicting traps the user on a degraded/empty-responding slot for the full 1h
+   *   affinity TTL even when dozens of other healthy accounts are idle (community report).
+   * - Threshold 2 tolerates a single transient hiccup, then immediately breaks the sticky
+   *   lock on the 2nd consecutive failure so the next turn routes to a fresh healthy slot.
+   * - Matching `rec.slotId === slotId` prevents a stale in-flight failure from evicting a
+   *   conversation that was already rebound to a different healthy slot.
+   */
+  recordFailureAndEvictIfStuck(
+    conversationKey: string | undefined,
+    slotId: string,
+    threshold = 2,
+  ): { evicted: boolean; streak: number } {
+    if (!conversationKey) return { evicted: false, streak: 0 };
+    const rec = this.map.get(conversationKey);
+    if (!rec) return { evicted: false, streak: 0 };
+    if (rec.expiresAtMs <= Date.now()) {
+      this.map.delete(conversationKey);
+      return { evicted: false, streak: 0 };
+    }
+    if (rec.slotId !== slotId) {
+      return { evicted: false, streak: 0 };
+    }
+    const nextStreak = (rec.consecutiveFailures ?? 0) + 1;
+    rec.consecutiveFailures = nextStreak;
+    if (nextStreak >= Math.max(1, threshold)) {
+      this.map.delete(conversationKey);
+      this.avoidSlotForConversation(conversationKey, slotId);
+      return { evicted: true, streak: nextStreak };
+    }
+    return { evicted: false, streak: nextStreak };
+  }
+
+  evictConversation(conversationKey: string | undefined, avoidSlotId?: string): void {
+    if (!conversationKey) return;
+    this.map.delete(conversationKey);
+    if (avoidSlotId) {
+      this.avoidSlotForConversation(conversationKey, avoidSlotId);
+    }
   }
 
   evictAllForKey(rawKey: string): number {
@@ -236,6 +382,8 @@ export class SessionAffinityTable {
         rec.rawKey = newRawKey;
         rec.slotId = newSlotId;
         rec.maskedKey = newMaskedKey;
+        // Rekeying replaces the underlying credential, so any old failure streak no longer applies.
+        rec.consecutiveFailures = 0;
         updated += 1;
       }
     }
@@ -244,6 +392,7 @@ export class SessionAffinityTable {
 
   clearAll(): void {
     this.map.clear();
+    this.avoidedSlotsByConv.clear();
   }
 
   countBySlot(): Map<string, number> {

@@ -50,7 +50,7 @@ export async function tryHandleAdminAuthPublicRoutes(
 
   const normalizeHostForOriginCompare = (rawHost: string, protocol: string): string => {
     const clean = rawHost.trim().toLowerCase();
-    if (!clean) return "";
+    if (!clean || /[\s/@?#]/.test(clean)) return "";
     try {
       return new URL(`${protocol}//${clean}`).host.toLowerCase();
     } catch {
@@ -184,9 +184,11 @@ export async function tryHandleAdminAuthPublicRoutes(
       requireLoopbackOrigin: false,
       alwaysRequireJsonContentType: false,
     });
+    const loginIp = clientIpOf(req, config.trustProxy);
+    adminAuth.assertLoginAllowed(loginIp);
     const body = await readJsonBody(req, 16_384);
     const pwd = isRecord(body) && typeof body.password === "string" ? body.password : "";
-    const issued = adminAuth.verifyPasswordAndIssueSession(pwd, clientIpOf(req, config.trustProxy));
+    const issued = adminAuth.verifyPasswordAndIssueSession(pwd, loginIp);
     sendJson(
       res,
       200,

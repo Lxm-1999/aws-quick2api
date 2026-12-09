@@ -103,6 +103,21 @@ export interface InternalKeySlot {
   quotaExhaustedHits: number;
   authErrors: number;
   consecutiveAuthErrors: number;
+  /**
+   * Consecutive `502 empty_response` turns produced by this slot with zero intervening successes.
+   *
+   * WHY this field exists:
+   * A single `empty_response` is deliberately NOT treated as an immediate pool/proxy failure so
+   * one unusual prompt never burns multiple accounts. However, production telemetry showed that
+   * an individual AWS Quick account can enter a degraded state where every new turn returns an
+   * empty stream (`502 empty_response`) while staying `healthy: true, cooling: 0`.
+   * Tracking consecutive empty responses lets us keep single hiccups gentle while automatically
+   * short-cooling the slot (and failing over the 3rd request) once 3 consecutive empty turns
+   * occur without any intervening success. Reset to 0 on every `markSuccess` / renewal / revival.
+   */
+  consecutiveEmptyResponses?: number;
+  /** Consecutive transient 502/503/proxy hiccups without an intervening success (mild escalation at strike >=3). */
+  consecutiveTransientErrors?: number;
   /** True only when OIDC explicitly reported permanent revocation (e.g. `invalid_grant`) or account suspension (`403 sso-oauth:CreateToken`). */
   authPermanentlyRevoked?: boolean;
   authFailureCategory?: AuthFailureCategory;

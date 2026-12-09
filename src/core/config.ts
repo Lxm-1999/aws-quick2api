@@ -308,7 +308,10 @@ function stripEnvNewlines(val: string): string {
   return val.replace(/[\r\n]/g, "");
 }
 
+let envFileSyncWriteEpoch = 0;
+
 function writeEnvFileAtomic(envFilePath: string, content: string): void {
+  envFileSyncWriteEpoch += 1;
   const dir = path.dirname(envFilePath);
   mkdirSync(dir, { recursive: true });
   const tmpPath = `${envFilePath}.${process.pid}.tmp`;
@@ -491,33 +494,42 @@ export async function mirrorPoolConfigToEnvFileAsync(
   state: Parameters<typeof buildUpdatedPoolEnvContent>[1],
 ): Promise<boolean> {
   if (!envFilePath || !existsSync(envFilePath)) return false;
-  const tmpPath = `${envFilePath}.${process.pid}.${Date.now()}.mirror.tmp`;
-  try {
-    await fsPromises.access(envFilePath, fsConstants.W_OK);
-    const st = await fsPromises.stat(envFilePath);
-    if ((st.mode & 0o222) === 0) return false;
-    const content = await fsPromises.readFile(envFilePath, "utf8");
-    const cleaned = buildUpdatedPoolEnvContent(content, state);
-    if (cleaned === content) return true;
-    await fsPromises.writeFile(tmpPath, cleaned, { encoding: "utf8", mode: 0o600 });
-    try { await fsPromises.chmod(tmpPath, 0o600); } catch { }
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    const startEpoch = envFileSyncWriteEpoch;
+    const tmpPath = `${envFilePath}.${process.pid}.${Date.now()}.${attempt}.mirror.tmp`;
     try {
-      await fsPromises.rename(tmpPath, envFilePath);
-      return true;
-    } catch (renameErr) {
-      try { await fsPromises.unlink(tmpPath); } catch { }
-      const code = (renameErr as NodeJS.ErrnoException)?.code;
-      if (code === "EBUSY" || code === "EXDEV" || code === "EPERM") {
-        await fsPromises.writeFile(envFilePath, cleaned, { encoding: "utf8", mode: 0o600 });
-        try { await fsPromises.chmod(envFilePath, 0o600); } catch { }
-        return true;
+      await fsPromises.access(envFilePath, fsConstants.W_OK);
+      const st = await fsPromises.stat(envFilePath);
+      if ((st.mode & 0o222) === 0) return false;
+      const content = await fsPromises.readFile(envFilePath, "utf8");
+      const cleaned = buildUpdatedPoolEnvContent(content, state);
+      if (cleaned === content) return true;
+      await fsPromises.writeFile(tmpPath, cleaned, { encoding: "utf8", mode: 0o600 });
+      try { await fsPromises.chmod(tmpPath, 0o600); } catch { }
+      if (envFileSyncWriteEpoch !== startEpoch) {
+        try { await fsPromises.unlink(tmpPath); } catch { }
+        continue;
       }
+      try {
+        await fsPromises.rename(tmpPath, envFilePath);
+        return true;
+      } catch (renameErr) {
+        try { await fsPromises.unlink(tmpPath); } catch { }
+        if (envFileSyncWriteEpoch !== startEpoch) continue;
+        const code = (renameErr as NodeJS.ErrnoException)?.code;
+        if (code === "EBUSY" || code === "EXDEV" || code === "EPERM") {
+          await fsPromises.writeFile(envFilePath, cleaned, { encoding: "utf8", mode: 0o600 });
+          try { await fsPromises.chmod(envFilePath, 0o600); } catch { }
+          return true;
+        }
+        return false;
+      }
+    } catch {
+      try { await fsPromises.unlink(tmpPath); } catch { }
       return false;
     }
-  } catch {
-    try { await fsPromises.unlink(tmpPath); } catch { }
-    return false;
   }
+  return false;
 }
 
 /**

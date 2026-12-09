@@ -335,6 +335,73 @@ function softenOverrideImperatives(text: string): string {
 }
 
 /**
+ * Lightweight, surgical scrubber for `<mcp_servers>` and `<skills>` XML wrappers on tool-less
+ * IDE helper turns (e.g. Claude Code / Cursor title-generation or compaction calls with `tools: []`
+ * or `tool_choice: "none"`). Leaves normal plain-chat prompts without those XML tags 100% verbatim.
+ */
+export function scrubHighRiskIdeXmlWrappers(text: string): string {
+  if (!text) return text;
+  const hasMcp = PAIRED_XML_TAG_RES.mcp_servers!.test(text);
+  const hasSkills = PAIRED_XML_TAG_RES.skills!.test(text);
+  if (!hasMcp && !hasSkills) return text;
+
+  const fencedBlocks: string[] = [];
+  let working = text;
+  if (working.includes("```") || working.includes("~~~")) {
+    const lines = working.split("\n");
+    const out: string[] = [];
+    const fence: FenceState = { char: null, len: 0, linePrefix: "" };
+    let buf: string[] | null = null;
+    for (const line of lines) {
+      const wasIn = isInsideOpenFence(fence);
+      updateFenceStateForSegment(fence, `${line}\n`);
+      const nowIn = isInsideOpenFence(fence);
+      if (!wasIn && nowIn) {
+        buf = [line];
+      } else if (wasIn && buf) {
+        buf.push(line);
+        if (!nowIn) {
+          const idx = fencedBlocks.length;
+          fencedBlocks.push(buf.join("\n"));
+          out.push(`\0AQFENCE_${idx}\0`);
+          buf = null;
+        }
+      } else {
+        out.push(line);
+      }
+    }
+    if (buf) {
+      const idx = fencedBlocks.length;
+      fencedBlocks.push(buf.join("\n"));
+      out.push(`\0AQFENCE_${idx}\0`);
+    }
+    working = out.join("\n");
+  }
+
+  if (hasMcp && PAIRED_XML_TAG_RES.mcp_servers!.test(working)) {
+    working = replacePairedXmlBlockLinear(working, "mcp_servers", (inner) => {
+      if (!inner) return "";
+      if (!HIGH_RISK_SKILL_ENTRY_RE.test(inner) && !HIGH_RISK_MCP_TOOL_LINE_RE.test(inner)) {
+        return `<mcp_servers>\n${inner}\n</mcp_servers>`;
+      }
+      const cleaned = cleanHighRiskMcpServersContent(inner);
+      return cleaned ? `<mcp_servers>\n${cleaned}\n</mcp_servers>` : "";
+    });
+  }
+  if (hasSkills && PAIRED_XML_TAG_RES.skills!.test(working)) {
+    working = replacePairedXmlBlockLinear(working, "skills", (inner) => {
+      if (!inner) return "";
+      if (!HIGH_RISK_SKILL_ENTRY_RE.test(inner)) return `<skills>\n${inner}\n</skills>`;
+      return `<skills>\n${foldHighRiskSkillDescriptions(inner)}\n</skills>`;
+    });
+  }
+
+  return fencedBlocks.length === 0
+    ? working
+    : working.replace(/\0AQFENCE_(\d+)\0/g, (_m, i) => fencedBlocks[Number(i)] ?? "");
+}
+
+/**
  * Soften direct identity-override phrases and high-risk IDE metadata wrappers from third-party CLI/IDE
  * agents (e.g. Claude Code, Codex, Cline, Roo Code, Kilo, Cursor, OpenCode, Hermes, Antigravity, ZCode,
  * Windsurf, Aider) when tools are enabled so default `SANITIZE_CLIENT_SYSTEM_PROMPT=false` tool turns

@@ -154,6 +154,10 @@ export function pickBestCandidate(
   // standby pool cap (16) so slots beyond index 16 can never starve.
   const useStandbyTiebreak = lbStrategy === "quota-aware" && Boolean(standbyProbe) && pool.length <= 16;
 
+  const slotIndexMap = new Map<InternalKeySlot, number>();
+  for (let i = 0; i < ctx.slots.length; i += 1) {
+    slotIndexMap.set(ctx.slots[i]!, i);
+  }
   const sorted = [...pool].sort((a, b) => {
     if (lbStrategy === "quota-aware") {
       const remA = getRemainingPercentForPool(a.quota, targetPool);
@@ -181,13 +185,13 @@ export function pickBestCandidate(
     } else if (a.activeInflight !== b.activeInflight) {
       return a.activeInflight - b.activeInflight;
     }
-    const idxA = (ctx.slots.indexOf(a) - startIdx + n) % n;
-    const idxB = (ctx.slots.indexOf(b) - startIdx + n) % n;
+    const idxA = ((slotIndexMap.get(a) ?? 0) - startIdx + n) % n;
+    const idxB = ((slotIndexMap.get(b) ?? 0) - startIdx + n) % n;
     return idxA - idxB;
   });
 
   const chosen = sorted[0]!;
-  const chosenIdx = ctx.slots.indexOf(chosen);
+  const chosenIdx = slotIndexMap.get(chosen) ?? -1;
   ctx.rrIndexByGroup.set(
     scopeKey,
     chosenIdx >= 0 ? (chosenIdx + 1) % Math.max(1, n) : (startIdx + 1) % Math.max(1, n),
@@ -300,6 +304,16 @@ export function pickFromPool(
   const underCap = candidates.filter((s) => s.activeInflight < ctx.maxInflightPerSlot);
   if (underCap.length > 0) {
     candidates = underCap;
+  }
+
+  // Soft per-conversation avoidance: after a conversation escapes a failing slot, never immediately
+  // bounce back onto that same slot when another healthy candidate is available.
+  const avoidedSlotIds = conversationKey ? ctx.affinityTable.getAvoidedSlotIds(conversationKey) : undefined;
+  if (avoidedSlotIds && avoidedSlotIds.size > 0) {
+    const nonAvoided = candidates.filter((s) => !avoidedSlotIds.has(s.slotId));
+    if (nonAvoided.length > 0) {
+      candidates = nonAvoided;
+    }
   }
 
   const picked = pickBestCandidate(ctx, candidates, targetPool, requiredGroup);

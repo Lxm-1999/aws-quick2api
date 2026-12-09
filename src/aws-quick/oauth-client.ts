@@ -100,15 +100,29 @@ export function getCachedOAuthUserIdentity(clientId: string): OAuthUserIdentity 
   return identityCache.get(clientId);
 }
 
+const tokenCacheGeneration = new Map<string, number>();
+const supersededRefreshTokensByClient = new Map<string, Set<string>>();
+
+function bumpTokenCacheGeneration(clientId: string): number {
+  const next = (tokenCacheGeneration.get(clientId) ?? 0) + 1;
+  tokenCacheGeneration.set(clientId, next);
+  return next;
+}
+
 export function evictOAuthTokenCache(clientId: string): void {
   if (!clientId) return;
+  bumpTokenCacheGeneration(clientId);
+  inFlightRefresh.delete(clientId);
   tokenCache.delete(clientId);
+  supersededRefreshTokensByClient.delete(clientId);
   identityCache.delete(clientId);
   identityNegativeCache.delete(clientId);
 }
 
 export function syncOAuthTokenCacheFromCredential(cred: OAuthCredential): void {
   if (!cred?.clientId) return;
+  bumpTokenCacheGeneration(cred.clientId);
+  inFlightRefresh.delete(cred.clientId);
   identityNegativeCache.delete(cred.clientId);
   if (cred.email || cred.name || cred.accountId) {
     cacheOAuthUserIdentity(cred.clientId, {
@@ -117,11 +131,18 @@ export function syncOAuthTokenCacheFromCredential(cred: OAuthCredential): void {
       ...(cred.accountId ? { accountId: cred.accountId } : {}),
     });
   }
+  const existingSuperseded = supersededRefreshTokensByClient.get(cred.clientId);
+  if (cred.refreshToken && existingSuperseded) {
+    existingSuperseded.delete(cred.refreshToken);
+  }
   if (cred.accessToken && typeof cred.expiresAt === "number" && cred.expiresAt > Date.now() + 60_000) {
     tokenCache.set(cred.clientId, {
       accessToken: cred.accessToken,
       refreshToken: cred.refreshToken,
       expiresAt: cred.expiresAt,
+      ...(existingSuperseded && existingSuperseded.size > 0
+        ? { supersededRefreshTokens: new Set(existingSuperseded) }
+        : {}),
     });
   } else {
     tokenCache.delete(cred.clientId);
@@ -534,6 +555,7 @@ async function exchangeAuthCode(flow: PendingOAuthFlow, code: string): Promise<O
       }),
     },
     flow.proxyUrl,
+    { maxRetries: 0 },
   );
   const text = await resp.text();
   if (!resp.ok) {
@@ -869,11 +891,17 @@ export async function resolveOAuthAccessToken(
 ): Promise<{ accessToken: string; expiresAt: number; rotatedRefreshToken?: string }> {
   const now = Date.now();
   let cached = tokenCache.get(cred.clientId);
+  const rememberedSuperseded = supersededRefreshTokensByClient.get(cred.clientId);
   if (cached && cred.refreshToken && cred.refreshToken !== cached.refreshToken) {
     // Only preserve `cached.refreshToken` when `cred.refreshToken` was superseded by an in-memory
     // OIDC rotation on this clientId; otherwise `cred` is a newer re-imported credential and must
     // never be poisoned by an older/dead cached refreshToken.
-    if (!cached.supersededRefreshTokens?.has(cred.refreshToken)) {
+    const isSuperseded = Boolean(
+      cached.supersededRefreshTokens?.has(cred.refreshToken) || rememberedSuperseded?.has(cred.refreshToken),
+    );
+    if (!isSuperseded) {
+      bumpTokenCacheGeneration(cred.clientId);
+      inFlightRefresh.delete(cred.clientId);
       if (cred.accessToken && typeof cred.expiresAt === "number" && cred.expiresAt > now + 60_000) {
         cached = {
           accessToken: cred.accessToken,
@@ -910,10 +938,13 @@ export async function resolveOAuthAccessToken(
     const existing = inFlightRefresh.get(cred.clientId);
     if (existing) return existing;
 
+    const startedGen = tokenCacheGeneration.get(cred.clientId) ?? 0;
     const refreshPromise = (async () => {
       let resp!: Awaited<ReturnType<typeof fetchViaOptionalProxy>>;
       let text = "";
       for (let attempt = 0; attempt < 2; attempt++) {
+        // Non-idempotent single-use refresh_token POST must NEVER auto-retry on transport reset
+        // (maxRetries: 0), because AWS OIDC may have already rotated the token before the proxy dropped TCP.
         resp = await fetchViaOptionalProxy(
           `${oidcBaseUrl(cred.region)}/token`,
           {
@@ -927,7 +958,7 @@ export async function resolveOAuthAccessToken(
             }),
           },
           proxyUrl,
-          { maxRetries: attempt === 0 ? 1 : 0 },
+          { maxRetries: 0 },
         );
         text = await resp.text();
         if ((resp.status === 429 || resp.status >= 500) && attempt < 1) {
@@ -940,6 +971,13 @@ export async function resolveOAuthAccessToken(
         if (resp.status === 400 || resp.status === 401 || isPermanentOAuthRevocationError(text)) {
           const curCached = tokenCache.get(cred.clientId);
           if (curCached && curCached.refreshToken === currentRefresh) {
+            // Preserve superseded refresh token history across transient cache clear so concurrent callers
+            // holding pre-rotation snapshots do not replay revoked single-use refresh tokens.
+            if (curCached.supersededRefreshTokens && curCached.supersededRefreshTokens.size > 0) {
+              const saved = supersededRefreshTokensByClient.get(cred.clientId) ?? new Set<string>();
+              for (const tok of curCached.supersededRefreshTokens) saved.add(tok);
+              supersededRefreshTokensByClient.set(cred.clientId, saved);
+            }
             tokenCache.delete(cred.clientId);
           }
         }
@@ -956,7 +994,10 @@ export async function resolveOAuthAccessToken(
       const nextRefresh = data.refreshToken || currentRefresh;
       const refreshedAt = Date.now();
       const nextExpiry = refreshedAt + Math.max(300, Number(data.expiresIn || 3600)) * 1000;
-      const superseded = new Set<string>(cached?.supersededRefreshTokens);
+      const superseded = new Set<string>([
+        ...(cached?.supersededRefreshTokens ?? []),
+        ...(supersededRefreshTokensByClient.get(cred.clientId) ?? []),
+      ]);
       if (cred.refreshToken && cred.refreshToken !== nextRefresh) superseded.add(cred.refreshToken);
       if (currentRefresh && currentRefresh !== nextRefresh) superseded.add(currentRefresh);
       superseded.delete(nextRefresh);
@@ -965,13 +1006,18 @@ export async function resolveOAuthAccessToken(
         if (oldest === undefined) break;
         superseded.delete(oldest);
       }
-      tokenCache.set(cred.clientId, {
-        accessToken: data.accessToken,
-        refreshToken: nextRefresh,
-        expiresAt: nextExpiry,
-        lastRefreshedAt: refreshedAt,
-        ...(superseded.size > 0 ? { supersededRefreshTokens: superseded } : {}),
-      });
+      if ((tokenCacheGeneration.get(cred.clientId) ?? 0) === startedGen) {
+        if (superseded.size > 0) {
+          supersededRefreshTokensByClient.set(cred.clientId, new Set(superseded));
+        }
+        tokenCache.set(cred.clientId, {
+          accessToken: data.accessToken,
+          refreshToken: nextRefresh,
+          expiresAt: nextExpiry,
+          lastRefreshedAt: refreshedAt,
+          ...(superseded.size > 0 ? { supersededRefreshTokens: superseded } : {}),
+        });
+      }
       const rotated = Boolean(data.refreshToken && data.refreshToken !== currentRefresh);
       if (rotated && data.refreshToken) {
         const ev: OAuthRefreshRotationEvent = {

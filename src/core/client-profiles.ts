@@ -162,15 +162,15 @@ export const BUILTIN_CLIENT_PROFILES: readonly ClientProfile[] = [
     ],
     structuralMarkers: [
       /<(?:available_skills|hermes_memory|agent_teams|delegate_task)\b/i,
-      /\b(?:browser_exec|delegate_task)\b/,
+      /\bbrowser_exec\b/,
     ],
   },
 ];
 
 const COMMON_IDE_CORROBORATORS: readonly RegExp[] = [
-  /^[ \t]*(?:[-*•][ \t]+)?(?:Working directory|Current working directory|Primary working directory):/im,
+  /^[ \t]*(?:[-*•][ \t]+)?(?:Working directory|Current working directory):/im,
   /^Instructions from:[ \t]*\S+/im,
-  /^Contents of [^\n]{1,300}\b(?:CLAUDE|AGENTS|GEMINI|MEMORY|SOUL|USER|IDENTITY|rules|copilot-instructions)/im,
+  /^Contents of [^\n]{1,300}\b(?:CLAUDE|AGENTS|GEMINI|MEMORY|SOUL|USER|IDENTITY|TOOLS|rules|copilot-instructions)/im,
   /^#{1,2}[ \t]+(?:Doing tasks|Using your tools|Output efficiency|Tone and style|Executing actions)[ \t]*$/im,
   /<workspace_context>/i,
   /<user_information>/i,
@@ -184,7 +184,7 @@ const COMMON_IDE_CORROBORATORS: readonly RegExp[] = [
  */
 const GENERIC_LARGE_CODING_AGENT_MARKERS: readonly RegExp[] = [
   /^#{1,3}[ \t]+(?:Tools?[ \t]+(?:Usage|Guidelines|Definitions|Calling|Reference)|Available[ \t]+Tools|System[ \t]+Environment|Workspace[ \t]+(?:Rules|Context)|Task[ \t]+Management|Subagents?|File[ \t]+(?:Operations|Editing))[ \t]*$/im,
-  /<(?:available_skills|tool_definitions|agent_instructions|memory_context|session_context|system_info|skills_instructions)\b/i,
+  /<(?:tool_definitions|agent_instructions|memory_context|session_context|system_info|skills_instructions)\b/i,
   /\b(?:autonomous\s+coding\s+agent|software\s+engineering\s+agent|AI\s+coding\s+(?:assistant|agent))\b/i,
   /^[ \t]*(?:[-*•][ \t]+)?(?:Operating System|OS Version|Default Shell|Platform|Workspace Root):/im,
 ];

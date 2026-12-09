@@ -568,7 +568,10 @@ export function isHighDistinctivenessAccountName(rawName: string | undefined): b
   return false;
 }
 
-function buildTargets(identity: UpstreamAccountIdentity, callerInputLower: string): RedactionTarget[] {
+function buildTargets(
+  identity: UpstreamAccountIdentity,
+  callerContainsLower: (needleLower: string) => boolean,
+): RedactionTarget[] {
   const out: RedactionTarget[] = [];
   const seen = new Set<string>();
 
@@ -578,7 +581,7 @@ function buildTargets(identity: UpstreamAccountIdentity, callerInputLower: strin
     const needleLower = trimmed.toLowerCase();
     if (seen.has(needleLower)) return;
     // User-originated echo exemption: never redact strings the caller explicitly supplied in their own prompt.
-    if (callerInputLower && callerInputLower.includes(needleLower)) return;
+    if (callerContainsLower(needleLower)) return;
     seen.add(needleLower);
     out.push({ needleLower, replacement, boundary });
   };
@@ -967,6 +970,98 @@ export interface AccountPiiRedactorOptions {
   initialIdentity?: UpstreamAccountIdentity;
   /** Raw caller-supplied prompt/system text used for user-originated echo exemption. */
   callerInputText?: string;
+  /** Lazy un-concatenated caller prompt segments (avoids multi-MB string concatenation on every turn). */
+  callerInputParts?: readonly (string | undefined)[];
+}
+
+const STREAMING_AWS_ARN_RE = /\barn:aws(?:-[a-z0-9-]+)?:[a-z0-9-]+:[a-z0-9-]*:\d{12}:[^\s"'`<>)}\]\\]+/gi;
+const STREAMING_S3_USER_PATH_RE = /\/data\/s3files\/users\/[0-9a-f-]{16,64}/gi;
+const STREAMING_PATTERN_PREFIXES = ["arn:aws", "/data/s3files/users/"] as const;
+const MAX_STREAMING_PATTERN_TOKEN_LEN = 180;
+
+/**
+ * Lightweight streaming filter for cloud-internal AWS ARNs and `/data/s3files/users/<uuid>` paths
+ * that must never leak to clients even when account identity hints are empty or partial.
+ * Zero holdback on normal text; only holds trailing bytes if a chunk ends inside a partial
+ * `arn:aws...` or `/data/s3files/users/...` prefix/token.
+ */
+class StreamingCloudPatternFilter {
+  private pending = "";
+
+  feed(
+    chunk: string,
+    callerContains: (needleLower: string) => boolean,
+    onRedacted: () => void,
+    isEof: boolean,
+  ): string {
+    const buf = this.pending ? this.pending + chunk : chunk;
+    this.pending = "";
+    if (!buf) return "";
+
+    const lower = buf.toLowerCase();
+    const hasArnPrefix = lower.includes("arn:aws");
+    const hasS3Prefix = lower.includes("/data/s3files/users/");
+
+    let safeEnd = buf.length;
+    if (!isEof) {
+      // 1) If an active `arn:aws...` or `/data/s3files/users/...` token reaches the end of `buf`
+      // without a closing delimiter yet, hold it back until the delimiter or EOF arrives.
+      if (hasArnPrefix) {
+        const lastArn = lower.lastIndexOf("arn:aws");
+        if (lastArn >= 0 && buf.length - lastArn <= MAX_STREAMING_PATTERN_TOKEN_LEN) {
+          const tail = buf.slice(lastArn);
+          if (!/[\s"'`<>)}\]\\]/.test(tail)) {
+            safeEnd = Math.min(safeEnd, lastArn);
+          }
+        }
+      }
+      if (hasS3Prefix) {
+        const lastS3 = lower.lastIndexOf("/data/s3files/users/");
+        if (lastS3 >= 0 && buf.length - lastS3 <= 96) {
+          const afterPrefix = buf.slice(lastS3 + "/data/s3files/users/".length);
+          if (/^[0-9a-f-]*$/i.test(afterPrefix)) {
+            safeEnd = Math.min(safeEnd, lastS3);
+          }
+        }
+      }
+      // 2) Check if the remaining suffix before `safeEnd` is a proper prefix of `"arn:aws"` or `"/data/s3files/users/"`.
+      if (safeEnd === buf.length) {
+        for (const pfx of STREAMING_PATTERN_PREFIXES) {
+          const maxLen = Math.min(buf.length, pfx.length - 1);
+          for (let len = maxLen; len >= 1; len -= 1) {
+            if (pfx.startsWith(lower.slice(buf.length - len))) {
+              safeEnd = Math.min(safeEnd, buf.length - len);
+              break;
+            }
+          }
+        }
+      }
+    }
+
+    const work = safeEnd === buf.length ? buf : buf.slice(0, safeEnd);
+    if (safeEnd < buf.length) {
+      this.pending = buf.slice(safeEnd);
+    }
+    if (!work) return "";
+
+    const workLower = work.toLowerCase();
+    let out = work;
+    if (workLower.includes("arn:aws")) {
+      out = out.replace(STREAMING_AWS_ARN_RE, (match) => {
+        if (callerContains(match.toLowerCase())) return match;
+        onRedacted();
+        return "[REDACTED_ARN]";
+      });
+    }
+    if (out.toLowerCase().includes("/data/s3files/users/")) {
+      out = out.replace(STREAMING_S3_USER_PATH_RE, (match) => {
+        if (callerContains(match.toLowerCase())) return match;
+        onRedacted();
+        return "/data/s3files/users/[REDACTED_USER_ID]";
+      });
+    }
+    return out;
+  }
 }
 
 /**
@@ -980,22 +1075,46 @@ export interface AccountPiiRedactorOptions {
  */
 export class StreamingAccountPiiRedactor {
   private readonly enabled: boolean;
-  private readonly callerInputLower: string;
+  private readonly callerRawParts: string[];
+  private callerLowerParts: string[] | null = null;
   private identity: UpstreamAccountIdentity = {};
   private targets: RedactionTarget[] = [];
   private maxTargetLen = 0;
   private redactedAny = false;
   private readonly textChannel = new StreamingPiiChannel();
+  private readonly textPatternFilter = new StreamingCloudPatternFilter();
   private readonly thinkingChannel = new StreamingPiiChannel();
+  private readonly thinkingPatternFilter = new StreamingCloudPatternFilter();
   private readonly toolDeltaChannels = new Map<number, StreamingPiiChannel>();
+  private readonly toolPatternFilters = new Map<number, StreamingCloudPatternFilter>();
 
   constructor(options: AccountPiiRedactorOptions) {
     this.enabled = Boolean(options.enabled);
-    this.callerInputLower = this.enabled && options.callerInputText ? options.callerInputText.toLowerCase() : "";
+    const parts: string[] = [];
+    if (this.enabled) {
+      if (options.callerInputText) parts.push(options.callerInputText);
+      if (options.callerInputParts) {
+        for (const p of options.callerInputParts) {
+          if (p) parts.push(p);
+        }
+      }
+    }
+    this.callerRawParts = parts;
     if (this.enabled && options.initialIdentity) {
       this.updateIdentity(options.initialIdentity);
     }
   }
+
+  private readonly callerContainsLower = (needleLower: string): boolean => {
+    if (!needleLower || this.callerRawParts.length === 0) return false;
+    if (this.callerLowerParts === null) {
+      this.callerLowerParts = this.callerRawParts.map((p) => p.toLowerCase());
+    }
+    for (const part of this.callerLowerParts) {
+      if (part.includes(needleLower)) return true;
+    }
+    return false;
+  };
 
   updateIdentity(partial: UpstreamAccountIdentity | undefined): void {
     if (!this.enabled || !partial) return;
@@ -1014,7 +1133,13 @@ export class StreamingAccountPiiRedactor {
       ...(nextName ? { name: nextName } : {}),
       ...(nextAccountId ? { accountId: nextAccountId } : {}),
     };
-    this.targets = buildTargets(this.identity, this.callerInputLower);
+    const hasAnyCandidate = Boolean(this.identity.email || this.identity.accountId || this.identity.name);
+    if (!hasAnyCandidate) {
+      this.targets = [];
+      this.maxTargetLen = 0;
+      return;
+    }
+    this.targets = buildTargets(this.identity, this.callerContainsLower);
     this.maxTargetLen = this.targets.reduce((acc, t) => Math.max(acc, t.needleLower.length), 0);
   }
 
@@ -1032,50 +1157,72 @@ export class StreamingAccountPiiRedactor {
 
   feedText(chunk: string): string {
     if (!this.enabled || !chunk) return chunk;
-    return this.textChannel.feed(chunk, this.targets, this.maxTargetLen, this.markRedacted, false);
+    const step1 = this.textChannel.feed(chunk, this.targets, this.maxTargetLen, this.markRedacted, false);
+    return this.textPatternFilter.feed(step1, this.callerContainsLower, this.markRedacted, false);
   }
 
   flushText(): string {
     if (!this.enabled) return "";
-    return this.textChannel.feed("", this.targets, this.maxTargetLen, this.markRedacted, true);
+    const step1 = this.textChannel.feed("", this.targets, this.maxTargetLen, this.markRedacted, true);
+    return this.textPatternFilter.feed(step1, this.callerContainsLower, this.markRedacted, true);
   }
 
   feedThinking(chunk: string): string {
     if (!this.enabled || !chunk) return chunk;
-    return this.thinkingChannel.feed(chunk, this.targets, this.maxTargetLen, this.markRedacted, false);
+    const step1 = this.thinkingChannel.feed(chunk, this.targets, this.maxTargetLen, this.markRedacted, false);
+    return this.thinkingPatternFilter.feed(step1, this.callerContainsLower, this.markRedacted, false);
   }
 
   flushThinking(): string {
     if (!this.enabled) return "";
-    return this.thinkingChannel.feed("", this.targets, this.maxTargetLen, this.markRedacted, true);
+    const step1 = this.thinkingChannel.feed("", this.targets, this.maxTargetLen, this.markRedacted, true);
+    return this.thinkingPatternFilter.feed(step1, this.callerContainsLower, this.markRedacted, true);
   }
 
   feedToolDelta(index: number, chunk: string): string {
     if (!this.enabled || !chunk) return chunk;
-    if (this.targets.length === 0 && !this.toolDeltaChannels.has(index)) return chunk;
-    let ch = this.toolDeltaChannels.get(index);
-    if (!ch) {
-      ch = new StreamingPiiChannel(true);
-      this.toolDeltaChannels.set(index, ch);
+    let step1 = chunk;
+    if (this.targets.length > 0 || this.toolDeltaChannels.has(index)) {
+      let ch = this.toolDeltaChannels.get(index);
+      if (!ch) {
+        ch = new StreamingPiiChannel(true);
+        this.toolDeltaChannels.set(index, ch);
+      }
+      step1 = ch.feed(chunk, this.targets, this.maxTargetLen, this.markRedacted, false);
     }
-    return ch.feed(chunk, this.targets, this.maxTargetLen, this.markRedacted, false);
+    let pf = this.toolPatternFilters.get(index);
+    if (!pf) {
+      pf = new StreamingCloudPatternFilter();
+      this.toolPatternFilters.set(index, pf);
+    }
+    return pf.feed(step1, this.callerContainsLower, this.markRedacted, false);
   }
 
   flushToolDelta(index: number): string {
     if (!this.enabled) return "";
     const ch = this.toolDeltaChannels.get(index);
-    if (!ch) return "";
-    this.toolDeltaChannels.delete(index);
-    return ch.feed("", this.targets, this.maxTargetLen, this.markRedacted, true);
+    let step1 = "";
+    if (ch) {
+      this.toolDeltaChannels.delete(index);
+      step1 = ch.feed("", this.targets, this.maxTargetLen, this.markRedacted, true);
+    }
+    const pf = this.toolPatternFilters.get(index);
+    if (!pf) return step1;
+    this.toolPatternFilters.delete(index);
+    return pf.feed(step1, this.callerContainsLower, this.markRedacted, true);
   }
 
   redactString(text: string): string {
-    if (!this.enabled || this.targets.length === 0 || !text) return text;
-    return new StreamingPiiChannel().feed(text, this.targets, this.maxTargetLen, this.markRedacted, true);
+    if (!this.enabled || !text) return text;
+    const step1 =
+      this.targets.length > 0
+        ? new StreamingPiiChannel().feed(text, this.targets, this.maxTargetLen, this.markRedacted, true)
+        : text;
+    return new StreamingCloudPatternFilter().feed(step1, this.callerContainsLower, this.markRedacted, true);
   }
 
   redactObjectStrings<T>(val: T, depth = 0, seen?: WeakSet<object>): T {
-    if (!this.enabled || this.targets.length === 0 || depth > 64 || val === null || val === undefined) {
+    if (!this.enabled || depth > 64 || val === null || val === undefined) {
       return val;
     }
     if (typeof val === "string") {

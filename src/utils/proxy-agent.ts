@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import dns from "node:dns";
 import http from "node:http";
 import https from "node:https";
@@ -85,12 +86,24 @@ function pushProxyTlsSession(key: string, session: Buffer): void {
   list.push(session);
 }
 
-function connectTunneledTls(socket: Duplex, servername: string, targetPort: number): tls.TLSSocket {
-  const sessionKey = `${servername.toLowerCase()}:${targetPort}`;
+function hashProxyScope(proxyUrl: URL | string): string {
+  return crypto.createHash("sha256").update(String(proxyUrl)).digest("hex").slice(0, 16);
+}
+
+function connectTunneledTls(
+  socket: Duplex,
+  servername: string,
+  targetPort: number,
+  proxyScope: string,
+): tls.TLSSocket {
+  const cleanServername = stripIpv6Brackets(servername);
+  const isIpLiteral = net.isIP(cleanServername) !== 0;
+  // Isolate TLS 1.3 session tickets per proxy URL so distinct accounts on separate proxies never correlate.
+  const sessionKey = `${proxyScope}|${cleanServername.toLowerCase()}:${targetPort}`;
   const session = popProxyTlsSession(sessionKey);
   const tlsSocket = tls.connect({
     socket,
-    servername,
+    ...(!isIpLiteral && cleanServername ? { servername: cleanServername } : {}),
     ...(session ? { session } : {}),
   });
   tlsSocket.setNoDelay?.(true);
@@ -323,15 +336,22 @@ class HttpConnectTunnelAgent extends https.Agent {
         done(new Error(`Proxy CONNECT failed (${res.statusCode} ${res.statusMessage || ""})`), socket);
         return;
       }
+      socket.setTimeout?.(0);
       socket.setNoDelay?.(true);
       if (head && head.length > 0) {
+        socket.pause();
         socket.unshift(head);
       }
       if (options.protocol === "http:") {
         done(null, socket);
         return;
       }
-      const tlsSocket = connectTunneledTls(socket, options.servername || targetHost, targetPort);
+      const tlsSocket = connectTunneledTls(
+        socket,
+        options.servername || targetHost,
+        targetPort,
+        hashProxyScope(this.proxyUrl),
+      );
       done(null, tlsSocket);
     });
 
@@ -382,13 +402,25 @@ export function establishSocks5Tunnel(
       reject(err);
     };
 
-    const succeed = () => {
+    const onHandoffError = () => {
+      // Absorb transient errors emitted between promise resolution and caller listener attachment
+      // so the microtask handoff window can never crash the process with an uncaught EventEmitter error.
+    };
+
+    const succeed = (extra?: Buffer) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
+      // Pause BEFORE removing data listeners and unshifting extra bytes so readableFlowing becomes false
+      // and coalesced tunneled bytes stay safely buffered until the caller (e.g. tls.connect) reads them.
+      socket.pause();
       socket.removeAllListeners("data");
       socket.removeAllListeners("error");
       socket.removeAllListeners("close");
+      socket.once("error", onHandoffError);
+      if (extra && extra.length > 0) {
+        socket.unshift(extra);
+      }
       resolve(socket);
     };
 
@@ -496,8 +528,7 @@ export function establishSocks5Tunnel(
         }
         if (buf.length < expectedLen) return;
         const extra = buf.subarray(expectedLen);
-        succeed();
-        if (extra.length > 0) socket.unshift(extra);
+        succeed(extra);
       }
     });
 
@@ -519,7 +550,7 @@ class Socks5TunnelAgent extends https.Agent {
     options: https.RequestOptions,
     callback?: (err: Error | null, stream: Duplex) => void,
   ): Duplex | null | undefined {
-    const targetHost = String(options.host || options.hostname || "");
+    const targetHost = stripIpv6Brackets(String(options.host || options.hostname || ""));
     const targetPort = Number(options.port || (options.protocol === "http:" ? 80 : 443));
     establishSocks5Tunnel(this.proxyUrl, targetHost, targetPort)
       .then((socket) => {
@@ -528,7 +559,12 @@ class Socks5TunnelAgent extends https.Agent {
           callback?.(null, socket);
           return;
         }
-        const tlsSocket = connectTunneledTls(socket, options.servername || targetHost, targetPort);
+        const tlsSocket = connectTunneledTls(
+          socket,
+          options.servername || targetHost,
+          targetPort,
+          hashProxyScope(this.proxyUrl),
+        );
         callback?.(null, tlsSocket);
       })
       .catch((err) => {

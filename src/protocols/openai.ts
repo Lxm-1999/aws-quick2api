@@ -43,7 +43,7 @@ function parseOpenAiFileObject(src: Record<string, unknown>, fileIndex: number):
   const rawData = hasFileDataProp ? (src.file_data as string).trim() : "";
 
   if (rawData) {
-    const dataMatch = /^data:([^;,]+)(?:;[^,]*)?;base64,(.*)$/s.exec(rawData);
+    const dataMatch = /^data:([^;,]+)(?:;[^,]*)?;base64,(.*)$/is.exec(rawData);
     if (dataMatch) {
       const mimeType = (dataMatch[1] || "").trim().toLowerCase() || inferFileMimeFromName(rawName || "file.pdf");
       const filename = rawName || `file_${fileIndex + 1}.${mimeType === "application/pdf" ? "pdf" : mimeType.startsWith("text/") ? "txt" : "bin"}`;
@@ -64,7 +64,7 @@ function parseOpenAiFileObject(src: Record<string, unknown>, fileIndex: number):
     return { filename, mimeType: inferFileMimeFromName(filename), data: clean };
   }
   if (rawUrl) {
-    const dataUrlMatch = /^data:([^;,]+)(?:;[^,]*)?;base64,(.*)$/s.exec(rawUrl);
+    const dataUrlMatch = /^data:([^;,]+)(?:;[^,]*)?;base64,(.*)$/is.exec(rawUrl);
     if (dataUrlMatch) {
       const mimeType = (dataUrlMatch[1] || "").trim().toLowerCase() || inferFileMimeFromName(rawName || "file.pdf");
       const filename = rawName || `file_${fileIndex + 1}.${mimeType === "application/pdf" ? "pdf" : "bin"}`;
@@ -586,13 +586,20 @@ export function parseChatCompletionsRequest(
   let idx = body.messages.length - 1;
 
   const roleOf = (m: unknown): string => (isRecord(m) && typeof m.role === "string" ? m.role.toLowerCase() : "");
+  // Skip trailing mid-conversation `system` / `developer` notices so parked tool-result resume still matches.
+  while (idx >= 0 && (roleOf(body.messages[idx]) === "system" || roleOf(body.messages[idx]) === "developer")) {
+    idx -= 1;
+  }
   if (idx >= 1 && roleOf(body.messages[idx]) === "user") {
-    const prev = body.messages[idx - 1];
-    if (roleOf(prev) === "tool") {
+    let prevIdx = idx - 1;
+    while (prevIdx >= 0 && (roleOf(body.messages[prevIdx]) === "system" || roleOf(body.messages[prevIdx]) === "developer")) {
+      prevIdx -= 1;
+    }
+    if (prevIdx >= 0 && roleOf(body.messages[prevIdx]) === "tool") {
       const trailing = extractContentParts((body.messages[idx] as Record<string, unknown>).content);
       trailingUserText = trailing.text;
       if (trailing.images.length) trailingImages.push(...trailing.images);
-      idx -= 1;
+      idx = prevIdx;
     }
   }
 
@@ -1058,15 +1065,11 @@ export const openAiChatAdapter: ProtocolAdapter = {
     const disableParallel = turn.rawBody?.parallel_tool_calls === false;
 
     let sentRole = false;
-    let sentReasoning = false;
-    let sentContent = false;
+    let sentToolCall = false;
     let sentDone = false;
     const allowedStreamIndices = new Set<number>();
 
     for await (const ev of events) {
-      if (ev.type === "thinking" && !sentReasoning && sentContent) {
-        continue;
-      }
       if (
         !sentRole &&
         (ev.type === "thinking" ||
@@ -1078,15 +1081,13 @@ export const openAiChatAdapter: ProtocolAdapter = {
         yield makeChunk({ role: "assistant", content: "" });
       }
       if (ev.type === "thinking") {
-        sentReasoning = true;
         yield makeChunk({ reasoning_content: ev.text });
       } else if (ev.type === "text") {
-        if (ev.text) sentContent = true;
         yield makeChunk({ content: ev.text });
       } else if (ev.type === "tool_call_start") {
         if (disableParallel && allowedStreamIndices.size >= 1) continue;
         allowedStreamIndices.add(ev.index);
-        sentContent = true;
+        sentToolCall = true;
         yield makeChunk({
           tool_calls: [{
             index: ev.index,
@@ -1109,7 +1110,9 @@ export const openAiChatAdapter: ProtocolAdapter = {
         // Already streamed start + deltas; nothing extra required for OpenAI Chat Completions.
       } else if (ev.type === "tool_calls") {
         const calls = disableParallel ? ev.calls.slice(0, 1) : ev.calls;
-        if (calls.length > 0) sentContent = true;
+        if (calls.length > 0) {
+          sentToolCall = true;
+        }
         yield makeChunk({
           tool_calls: calls.map((tc, idx) => ({
             index: idx,
@@ -1134,7 +1137,7 @@ export const openAiChatAdapter: ProtocolAdapter = {
     }
     if (!sentDone) {
       if (!sentRole) yield makeChunk({ role: "assistant", content: "" });
-      yield makeChunk({}, "stop");
+      yield makeChunk({}, sentToolCall ? "tool_calls" : "stop");
       if (turn.includeStreamUsage) {
         yield makeChunk({}, null, formatOpenAiUsageObject(lastMetrics ?? fallbackMetrics()));
       }

@@ -220,7 +220,7 @@ export async function buildPromptAndAttachmentsForTurn(
                 uploadTimeoutSignal,
               );
           return reqAttCache
-            ? reqAttCache.getOrUploadAttachment(slotId, threadId, f.buf, doUpload)
+            ? reqAttCache.getOrUploadAttachment(slotId, threadId, f.buf, doUpload, f.filename, f.mimeType)
             : doUpload();
         });
         fileAtts.push(...uploaded);

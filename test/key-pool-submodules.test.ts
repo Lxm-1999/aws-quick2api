@@ -2643,4 +2643,370 @@ describe("src/core/key-pool/* direct unit tests", () => {
       );
     });
   });
+
+  describe("sticky affinity escape & consecutive 502 empty_response circuit breaker", () => {
+    it("SessionAffinityTable evicts sticky binding on 2nd consecutive failure on same slot and resets on success/rekey", () => {
+      const table = new SessionAffinityTable();
+      const ttlMs = 60_000;
+      table.bind({
+        conversationKey: "conv-sticky-1",
+        rawKey: "tok-alpha",
+        slotId: "slot-alpha",
+        maskedKey: "tok-***pha",
+        ttlMs,
+      });
+
+      // Mismatched slotId must never touch an existing binding
+      assert.deepEqual(table.recordFailureAndEvictIfStuck("conv-sticky-1", "slot-other", 2), {
+        evicted: false,
+        streak: 0,
+      });
+      assert.equal(table.lookup("conv-sticky-1", ttlMs), "tok-alpha");
+
+      // 1st failure on bound slot stays gentle (keeps sticky binding)
+      assert.deepEqual(table.recordFailureAndEvictIfStuck("conv-sticky-1", "slot-alpha", 2), {
+        evicted: false,
+        streak: 1,
+      });
+      assert.equal(table.lookup("conv-sticky-1", ttlMs), "tok-alpha");
+
+      // Any intervening success resets the failure streak back to 0
+      table.clearFailureStreak("conv-sticky-1");
+      assert.deepEqual(table.recordFailureAndEvictIfStuck("conv-sticky-1", "slot-alpha", 2), {
+        evicted: false,
+        streak: 1,
+      });
+      assert.equal(table.lookup("conv-sticky-1", ttlMs), "tok-alpha");
+
+      // Rekeying resets failure streak as well
+      table.rekeyEntries("tok-alpha", "tok-alpha-v2", "slot-alpha-v2", "tok-***-v2");
+      assert.deepEqual(table.recordFailureAndEvictIfStuck("conv-sticky-1", "slot-alpha-v2", 2), {
+        evicted: false,
+        streak: 1,
+      });
+      assert.equal(table.lookup("conv-sticky-1", ttlMs), "tok-alpha-v2");
+
+      // 2nd consecutive failure on the bound slot breaks the sticky lock immediately
+      assert.deepEqual(table.recordFailureAndEvictIfStuck("conv-sticky-1", "slot-alpha-v2", 2), {
+        evicted: true,
+        streak: 2,
+      });
+      assert.equal(table.lookup("conv-sticky-1", ttlMs), null);
+    });
+
+    it("UpstreamKeyPool.reportEmptyResponse cools slot only on 3rd consecutive empty turn and resets on markSuccess", () => {
+      const pool = new UpstreamKeyPool(
+        makeBaseConfig({
+          quickTokens: ["empty-slot-key-11111111", "empty-slot-key-22222222"],
+          keyCooldownMs: 30_000,
+        }),
+      );
+      const keyA = "empty-slot-key-11111111";
+
+      // 1st and 2nd empty responses stay gentle (no cooldown)
+      assert.equal(pool.reportEmptyResponse(keyA, 3), false);
+      assert.equal(pool.reportEmptyResponse(keyA, 3), false);
+      const snapAfter2 = pool.statusSnapshot().find((s) => s.slotId === computeKeySlotId(keyA))!;
+      assert.equal(snapAfter2.cooldownRemainingMs, 0, "1st/2nd empty response must not cool down the slot");
+
+      // Intervening real success resets consecutiveEmptyResponses back to 0
+      const lease = pool.leaseSpecificKey(keyA);
+      lease.markSuccess();
+      lease.release();
+
+      assert.equal(pool.reportEmptyResponse(keyA, 3), false);
+      assert.equal(pool.reportEmptyResponse(keyA, 3), false);
+      assert.equal(
+        pool.statusSnapshot().find((s) => s.slotId === computeKeySlotId(keyA))!.cooldownRemainingMs,
+        0,
+      );
+
+      // 3rd consecutive empty response trips short (~30s) cooldown and resets counter to 0
+      assert.equal(pool.reportEmptyResponse(keyA, 3), true);
+      const snapAfter3 = pool.statusSnapshot().find((s) => s.slotId === computeKeySlotId(keyA))!;
+      assert.ok(
+        snapAfter3.cooldownRemainingMs >= 29_000,
+        `expected >=29000ms short cooldown after 3 consecutive empty responses, got ${snapAfter3.cooldownRemainingMs}ms`,
+      );
+      assert.equal(snapAfter3.enabled, true, "short cooldown must NOT auto-disable the account");
+
+      // After admin clears cooldown, streak is reset so 1st empty response does not immediately re-trip
+      pool.updateSlotMeta(snapAfter3.slotId, { clearCooldown: true });
+      assert.equal(pool.reportEmptyResponse(keyA, 3), false);
+    });
+
+    it("executeTurnWithPoolCore breaks sticky affinity after 2 consecutive 400 errors so next request routes to healthy slot", async () => {
+      const { executeTurnWithPoolCore } = await import("../src/core/engine/turn-failover.js");
+      const { WarmSessionPool } = await import("../src/core/warm-session-pool.js");
+
+      const keyA = "sticky-400-slot-A-111111";
+      const keyB = "sticky-400-slot-B-222222";
+      const slotAId = computeKeySlotId(keyA);
+      const slotBId = computeKeySlotId(keyB);
+      const pool = new UpstreamKeyPool(
+        makeBaseConfig({
+          quickTokens: [keyA, keyB],
+          lbStrategy: "round-robin",
+          sessionAffinityEnabled: true,
+        }),
+      );
+      const warmPool = new WarmSessionPool({});
+
+      const visitedSlots: string[] = [];
+      const deps: import("../src/core/engine/turn-failover.js").TurnFailoverDeps = {
+        warmPool,
+        autoEnsureCodingAgent: false,
+        getAutoEnsureFailure: () => undefined,
+        ensureCodingAgentForKey: async () => undefined,
+        scheduleStandbyWarmup: () => {},
+        async *executeTurnWithLease(_turn, lease) {
+          visitedSlots.push(lease.slotId);
+          if (lease.slotId === slotAId) {
+            throw new GatewayError("Blocked by guardrail_intervention", 502, "content_filter");
+          }
+          yield { type: "text", text: "recovered-on-slot-B" };
+          yield { type: "done", stopReason: "stop" };
+        },
+      };
+
+      const makeTurn = (): import("../src/core/types.js").ParsedProtocolTurn => ({
+        requestedModel: "claude-sonnet-4.6",
+        rawBody: {},
+        fullTranscriptText: "hello",
+        images: [],
+        tools: [],
+        toolChoice: "auto",
+        trailingToolResults: [],
+        stream: false,
+        estimatedInputTokens: 10,
+        conversationKey: "conv-stuck-400",
+      });
+
+      const runOnce = async () => {
+        let out = "";
+        for await (const ev of executeTurnWithPoolCore(deps, makeTurn(), pool)) {
+          if (ev.type === "text") out += ev.text;
+        }
+        return out;
+      };
+
+      try {
+        // Turn 1: binds conv -> Slot A, hits 400 (strike 1 -> keeps binding gently)
+        await assert.rejects(() => runOnce(), (err: unknown) => err instanceof GatewayError && err.status === 400);
+        assert.equal(pool.affinityTable.lookup("conv-stuck-400", 60_000), keyA);
+
+        // Turn 2: hits sticky Slot A again, fails with 400 (strike 2 -> evicts sticky affinity)
+        await assert.rejects(() => runOnce(), (err: unknown) => err instanceof GatewayError && err.status === 400);
+        assert.equal(pool.affinityTable.lookup("conv-stuck-400", 60_000), null);
+
+        // Turn 3: sticky lock broken -> routes to healthy Slot B and succeeds!
+        const text = await runOnce();
+        assert.equal(text, "recovered-on-slot-B");
+        assert.deepEqual(visitedSlots, [slotAId, slotAId, slotBId]);
+      } finally {
+        warmPool.disposeAll();
+      }
+    });
+
+    it("executeTurnWithPoolCore cools down and immediately fails over on a slot's 3rd consecutive 502 empty_response", async () => {
+      const { executeTurnWithPoolCore } = await import("../src/core/engine/turn-failover.js");
+      const { WarmSessionPool } = await import("../src/core/warm-session-pool.js");
+
+      const keyA = "empty-502-slot-A-111111";
+      const keyB = "empty-502-slot-B-222222";
+      const slotAId = computeKeySlotId(keyA);
+      const slotBId = computeKeySlotId(keyB);
+      const pool = new UpstreamKeyPool(
+        makeBaseConfig({
+          quickTokens: [keyA, keyB],
+          lbStrategy: "round-robin",
+          sessionAffinityEnabled: true,
+          keyCooldownMs: 30_000,
+        }),
+      );
+      const warmPool = new WarmSessionPool({});
+
+      // Pin 3 separate conversations to Slot A to simulate 3 consecutive turns landing on one broken slot
+      for (const ck of ["conv-empty-1", "conv-empty-2", "conv-empty-3"]) {
+        pool.affinityTable.bind({
+          conversationKey: ck,
+          rawKey: keyA,
+          slotId: slotAId,
+          maskedKey: maskSecretKey(keyA),
+          ttlMs: 60_000,
+        });
+      }
+
+      const visitedSlots: string[] = [];
+      const deps: import("../src/core/engine/turn-failover.js").TurnFailoverDeps = {
+        warmPool,
+        autoEnsureCodingAgent: false,
+        getAutoEnsureFailure: () => undefined,
+        ensureCodingAgentForKey: async () => undefined,
+        scheduleStandbyWarmup: () => {},
+        async *executeTurnWithLease(_turn, lease) {
+          visitedSlots.push(lease.slotId);
+          if (lease.slotId === slotAId) {
+            throw new GatewayError("Upstream returned an empty response.", 502, "empty_response");
+          }
+          yield { type: "text", text: "failover-success-slot-B" };
+          yield { type: "done", stopReason: "stop" };
+        },
+      };
+
+      const runConv = async (conversationKey: string) => {
+        const turn: import("../src/core/types.js").ParsedProtocolTurn = {
+          requestedModel: "claude-sonnet-4.6",
+          rawBody: {},
+          fullTranscriptText: "hello",
+          images: [],
+          tools: [],
+          toolChoice: "auto",
+          trailingToolResults: [],
+          stream: false,
+          estimatedInputTokens: 10,
+          conversationKey,
+        };
+        let out = "";
+        for await (const ev of executeTurnWithPoolCore(deps, turn, pool)) {
+          if (ev.type === "text") out += ev.text;
+        }
+        return out;
+      };
+
+      try {
+        // 1st and 2nd empty responses on Slot A: immediately fail over inside the same request to healthy Slot B
+        // (zero visible 502 retries for the user), while keeping Slot A uncooled on strikes 1-2.
+        const text1 = await runConv("conv-empty-1");
+        assert.equal(text1, "failover-success-slot-B");
+        const text2 = await runConv("conv-empty-2");
+        assert.equal(text2, "failover-success-slot-B");
+        assert.equal(
+          pool.statusSnapshot().find((s) => s.slotId === slotAId)!.cooldownRemainingMs,
+          0,
+          "Slot A must remain uncooled on 1st and 2nd empty responses",
+        );
+
+        // 3rd consecutive empty response on Slot A: trips 3-strike circuit breaker, cools Slot A (~30s),
+        // evicts conv-empty-3 affinity, AND immediately fails over to Slot B returning 200 text!
+        const text3 = await runConv("conv-empty-3");
+        assert.equal(text3, "failover-success-slot-B");
+        assert.deepEqual(visitedSlots, [slotAId, slotBId, slotAId, slotBId, slotAId, slotBId]);
+        assert.ok(
+          pool.statusSnapshot().find((s) => s.slotId === slotAId)!.cooldownRemainingMs >= 29_000,
+          "Slot A must be placed into ~30s cooldown on 3rd consecutive empty_response",
+        );
+        assert.equal(
+          pool.affinityTable.lookup("conv-empty-3", 60_000),
+          keyB,
+          "conv-empty-3 should now be bound to healthy Slot B",
+        );
+      } finally {
+        warmPool.disposeAll();
+      }
+    });
+
+    it("seamless sticky rotation: lookup does not extend TTL, avoidSlotIds prevents bounce-back, 403/500 evict immediately, and transient cooldown separates from connLimit", async () => {
+      const { executeTurnWithPoolCore } = await import("../src/core/engine/turn-failover.js");
+      const { WarmSessionPool } = await import("../src/core/warm-session-pool.js");
+
+      // 1) lookup() does not extend TTL; refreshOnSuccess() extends TTL and clears failure streak
+      const table = new SessionAffinityTable();
+      table.bind({
+        conversationKey: "conv-ttl",
+        rawKey: "tok-ttl-1",
+        slotId: "slot-ttl-1",
+        maskedKey: "tok-***1",
+        ttlMs: 1_000,
+      });
+      const snapBefore = table.snapshot(10).find((e) => e.conversationKey === "conv-ttl")!;
+      assert.equal(table.lookup("conv-ttl", 600_000), "tok-ttl-1");
+      const snapAfterLookup = table.snapshot(10).find((e) => e.conversationKey === "conv-ttl")!;
+      assert.ok(snapAfterLookup.expiresInSeconds <= snapBefore.expiresInSeconds + 1, "lookup must not extend TTL");
+      table.refreshOnSuccess("conv-ttl", 600_000);
+      const snapAfterRefresh = table.snapshot(10).find((e) => e.conversationKey === "conv-ttl")!;
+      assert.ok(snapAfterRefresh.expiresInSeconds >= 590, "refreshOnSuccess must extend sliding TTL");
+
+      // 2) avoidSlotIds prevents quota-aware + standby from immediately re-picking an escaped failing slot
+      const keyA = "avoid-slot-A-1111111111";
+      const keyB = "avoid-slot-B-2222222222";
+      const slotAId = computeKeySlotId(keyA);
+      const slotBId = computeKeySlotId(keyB);
+      const pool = new UpstreamKeyPool(
+        makeBaseConfig({
+          quickTokens: [keyA, keyB],
+          lbStrategy: "quota-aware",
+          sessionAffinityEnabled: true,
+        }),
+      );
+      pool.setStandbyProbe((sid) => sid === slotAId);
+      pool.affinityTable.avoidSlotForConversation("conv-avoid", slotAId, 60_000);
+      const picked = pool.leaseKey("claude-sonnet-4.6", undefined, "conv-avoid");
+      assert.equal(picked.slotId, slotBId, "avoidSlotIds must prevent bouncing back onto escaped slot A");
+      picked.release();
+
+      // 3) 403 cloud_tool_blocked and HTTP 500 evict sticky affinity on strike 1 (zero permanent 1h lock)
+      const warmPool = new WarmSessionPool({});
+      try {
+        pool.affinityTable.bind({
+          conversationKey: "conv-403-trap",
+          rawKey: keyA,
+          slotId: slotAId,
+          maskedKey: maskSecretKey(keyA),
+          ttlMs: 60_000,
+        });
+        const deps403: import("../src/core/engine/turn-failover.js").TurnFailoverDeps = {
+          warmPool,
+          autoEnsureCodingAgent: false,
+          getAutoEnsureFailure: () => undefined,
+          ensureCodingAgentForKey: async () => undefined,
+          scheduleStandbyWarmup: () => {},
+          async *executeTurnWithLease(_turn, lease) {
+            if (lease.slotId === slotAId) {
+              throw new GatewayError("Blocked cloud tool", 403, "cloud_tool_blocked");
+            }
+            yield { type: "text", text: "ok-slot-B" };
+            yield { type: "done", stopReason: "stop" };
+          },
+        };
+        const turn403: import("../src/core/types.js").ParsedProtocolTurn = {
+          requestedModel: "claude-sonnet-4.6",
+          rawBody: {},
+          fullTranscriptText: "hi",
+          images: [],
+          tools: [],
+          toolChoice: "auto",
+          trailingToolResults: [],
+          stream: false,
+          estimatedInputTokens: 5,
+          conversationKey: "conv-403-trap",
+        };
+        await assert.rejects(
+          async () => {
+            for await (const _ of executeTurnWithPoolCore(deps403, turn403, pool)) {
+              // noop
+            }
+          },
+          (err: unknown) => err instanceof GatewayError && err.status === 403 && err.code === "cloud_tool_blocked",
+        );
+        assert.equal(pool.affinityTable.lookup("conv-403-trap", 60_000), null, "403 cloud_tool_blocked must evict sticky on strike 1");
+        assert.ok(pool.affinityTable.getAvoidedSlotIds("conv-403-trap")?.has(slotAId));
+      } finally {
+        warmPool.disposeAll();
+      }
+
+      // 4) reportTransientErrorInPool does NOT pollute connLimitCooldownUntil and escalates mildly at strike 3 on multi-slot pools
+      const kTrans = makeOAuthKey({ clientId: "cid-trans-esc" });
+      const kTransBackup = makeOAuthKey({ clientId: "cid-trans-backup" });
+      const slotT = makeSlot(kTrans);
+      const slotTBackup = makeSlot(kTransBackup);
+      const hT = makeHealthHarness([slotT, slotTBackup]);
+      reportTransientErrorInPool(hT.ctx, kTrans);
+      assert.equal(slotT.connLimitCooldownUntil, 0, "transient error must not write connLimitCooldownUntil");
+      reportTransientErrorInPool(hT.ctx, kTrans);
+      const before3 = Date.now();
+      reportTransientErrorInPool(hT.ctx, kTrans);
+      assert.ok(slotT.cooldownUntil >= before3 + 15_000, "3rd consecutive transient error must escalate to >=15s");
+    });
+  });
 });

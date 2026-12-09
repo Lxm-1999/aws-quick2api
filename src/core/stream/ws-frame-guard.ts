@@ -21,6 +21,10 @@ export const THREAD_SCOPED_TURN_EVENTS: ReadonlySet<string> = new Set([
   "stream_ended",
   "session_end",
   "turn_aborted",
+  "permission_request",
+  "approval_requested",
+  "auto_install_request",
+  "graph_auth_request",
 ]);
 
 export interface ExtractedFrameThreadIds {
@@ -143,9 +147,13 @@ export class WsFrameGuard {
     }
 
     // Strict per-thread S2C isolation: ignore any stale/late frames from another thread_id
-    // (no wildcard `branch-*` pass-through) and reject threadless content/terminal frames
+    // (no wildcard `branch-*` pass-through, and once an edit branch is adopted, reject sibling branches
+    // even when sharing the same root_session_id) and reject threadless content/terminal/error frames
     // once the upstream has tagged this turn with a matching thread_id.
     if (evThreadId) {
+      if (this.adoptedEditBranchId && evThreadId.startsWith("branch-") && evThreadId !== this.adoptedEditBranchId) {
+        return false;
+      }
       if (!this.isKnownThreadId(evThreadId) && !(payloadRootId && this.isKnownRootId(payloadRootId))) {
         return false;
       }

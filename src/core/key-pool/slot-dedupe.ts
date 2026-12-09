@@ -192,6 +192,8 @@ function resetSlotHealthForRenewal(existing: InternalKeySlot, ctx: SlotDedupeCon
   existing.connLimitCooldownUntil = 0;
   existing.consecutiveRateLimits = 0;
   existing.consecutiveAuthErrors = 0;
+  existing.consecutiveEmptyResponses = 0;
+  existing.consecutiveTransientErrors = 0;
   existing.authPermanentlyRevoked = false;
   existing.authFailureCategory = undefined;
   if (

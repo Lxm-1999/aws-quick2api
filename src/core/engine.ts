@@ -789,7 +789,8 @@ export class QuickExecutionEngine {
         prependThinkingRetrySeparator: turnOpts?.prependThinkingRetrySeparator,
         guardFastCloudToolHijack: selection.agentMode === "fast" && allowCloudToolGuards,
         guardCloudToolStartEarlyStop:
-          (selection.agentMode === "smart" || selection.agentMode === "balanced") && allowCloudToolGuards,
+          (selection.agentMode === "smart" || selection.agentMode === "balanced" || selection.agentMode === "advanced") &&
+          allowCloudToolGuards,
         guardSandboxHijackWithAttachments,
         guardSoftRefusal: hasActiveClientTools && allowRetryGuards,
         threadId,

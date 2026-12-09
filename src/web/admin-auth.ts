@@ -240,17 +240,15 @@ export function clientIpOf(
       policy === "cloudflare" || policy === "all" || policy === "true" || policy === "1";
 
     if (externalEdgeHop) {
-      if (checkBlockList(CLOUDFLARE_CIDRS, externalEdgeHop)) {
+      if (allowCfPreHopFallback && checkBlockList(CLOUDFLARE_CIDRS, externalEdgeHop)) {
         const validCf = readValidCfHeader();
         if (validCf) return validCf;
         // If `CF-Connecting-IP` was stripped by an intermediate proxy, check the hop right before Cloudflare in XFF
         // only when Cloudflare proxy peeling is explicitly authorized by `TRUST_PROXY`.
-        if (allowCfPreHopFallback) {
-          const cfIdx = rawTokens.length - parsedRightToLeft.length;
-          if (cfIdx > 0) {
-            const clientBeforeCf = normalizeCandidateIp(rawTokens[cfIdx - 1]);
-            if (clientBeforeCf) return clientBeforeCf;
-          }
+        const cfIdx = rawTokens.length - parsedRightToLeft.length;
+        if (cfIdx > 0) {
+          const clientBeforeCf = normalizeCandidateIp(rawTokens[cfIdx - 1]);
+          if (clientBeforeCf) return clientBeforeCf;
         }
       }
       return policy === "cloudflare" ? fallbackPeer : externalEdgeHop;
@@ -476,6 +474,10 @@ export class AdminAuthManager {
 
   isPasswordConfigured(): boolean {
     return Boolean(this.adminPassword);
+  }
+
+  assertLoginAllowed(ip = "unknown"): void {
+    this.throttle.assertAllowed(ip);
   }
 
   verifyPasswordAndIssueSession(candidatePassword: string, ip = "unknown"): {

@@ -97,35 +97,53 @@ export function extractThreadAttachmentRefs(attachments: readonly QuickAttachmen
   return refs;
 }
 
-const MAX_THREAD_ATTACHMENT_REFS = 64;
+const MAX_THREAD_ATTACHMENT_REFS = 256;
 
 export function mergeThreadAttachmentRefs(
   prior: readonly ThreadAttachmentRef[] | undefined,
   current: readonly ThreadAttachmentRef[] | undefined,
 ): ThreadAttachmentRef[] {
-  const out: ThreadAttachmentRef[] = [];
+  const normalizeRef = (item: ThreadAttachmentRef): { key: string; ref: ThreadAttachmentRef } | null => {
+    if (!item || typeof item.name !== "string") return null;
+    const fallback = item.kind === "image" ? "image_1.png" : "attached_file";
+    const safePath =
+      item.path && !containsUnsafePathSyntax(item.path)
+        ? normalizeSafeRelativeOrAbsPath(item.path)
+        : undefined;
+    const serverBasename = safePath ? safePath.split("/").filter(Boolean).pop() : undefined;
+    const name = serverBasename
+      ? sanitizeAttachmentFilename(serverBasename, sanitizeAttachmentFilename(item.name, fallback))
+      : sanitizeAttachmentFilename(item.name, fallback);
+    const key = `${item.kind}:${name.toLowerCase()}:${(safePath || "").toLowerCase()}`;
+    return { key, ref: { kind: item.kind, name, ...(safePath ? { path: safePath } : {}) } };
+  };
+
+  // Prioritize current turn's attachments first, then keep the most-recent prior entries up to
+  // MAX_THREAD_ATTACHMENT_REFS so long warm sessions (>64 cumulative uploads) never evict fresh files.
   const seen = new Set<string>();
-  for (const list of [prior, current]) {
-    if (!list) continue;
-    for (const item of list) {
-      if (!item || typeof item.name !== "string") continue;
-      const fallback = item.kind === "image" ? "image_1.png" : "attached_file";
-      const safePath =
-        item.path && !containsUnsafePathSyntax(item.path)
-          ? normalizeSafeRelativeOrAbsPath(item.path)
-          : undefined;
-      const serverBasename = safePath ? safePath.split("/").filter(Boolean).pop() : undefined;
-      const name = serverBasename
-        ? sanitizeAttachmentFilename(serverBasename, sanitizeAttachmentFilename(item.name, fallback))
-        : sanitizeAttachmentFilename(item.name, fallback);
-      const key = `${item.kind}:${name.toLowerCase()}:${(safePath || "").toLowerCase()}`;
-      if (seen.has(key)) continue;
-      seen.add(key);
-      out.push({ kind: item.kind, name, ...(safePath ? { path: safePath } : {}) });
-      if (out.length >= MAX_THREAD_ATTACHMENT_REFS) return out;
+  const keptCurrent: ThreadAttachmentRef[] = [];
+  if (current) {
+    for (const item of current) {
+      const norm = normalizeRef(item);
+      if (!norm || seen.has(norm.key)) continue;
+      seen.add(norm.key);
+      keptCurrent.push(norm.ref);
+      if (keptCurrent.length >= MAX_THREAD_ATTACHMENT_REFS) return keptCurrent;
     }
   }
-  return out;
+  const keptPriorRev: ThreadAttachmentRef[] = [];
+  const remainingBudget = MAX_THREAD_ATTACHMENT_REFS - keptCurrent.length;
+  if (prior && remainingBudget > 0) {
+    for (let i = prior.length - 1; i >= 0; i -= 1) {
+      const norm = normalizeRef(prior[i]!);
+      if (!norm || seen.has(norm.key)) continue;
+      seen.add(norm.key);
+      keptPriorRev.push(norm.ref);
+      if (keptPriorRev.length >= remainingBudget) break;
+    }
+  }
+  keptPriorRev.reverse();
+  return [...keptPriorRev, ...keptCurrent];
 }
 
 /** Harmless stateless read-only utility tools built into AWS Quick (zero filesystem, workspace, or network access). */
@@ -147,6 +165,12 @@ const WEB_FETCH_TOOLS: ReadonlySet<string> = new Set([
   "fetch_url",
   "url_fetch",
 ]);
+
+/** Single source of truth for cloud web-search + web-fetch tool names (reused by `tool-bridge/schema-budget.ts`). */
+export const CLOUD_WEB_TOOL_NAMES: readonly string[] = [
+  ...PUBLIC_WEB_SEARCH_TOOLS,
+  ...WEB_FETCH_TOOLS,
+];
 
 const URL_ARG_KEYS: ReadonlySet<string> = new Set([
   "url",
@@ -486,6 +510,21 @@ function extractSafeSameSessionRasterPaths(
         const norm = normalizeSafeRelativeOrAbsPath(trimmed);
         const parsed = CONTAINER_SESSION_RASTER_RE.exec(norm);
         if (parsed && ownThreadIds.has(parsed[1]!)) {
+          candidates.push(norm);
+        }
+      }
+    }
+    // Support task_stream container CWD raster outputs (`/outposts/backend/(workspace|attached_files)/...png`)
+    const cwdMatches = text.match(
+      /\/outposts\/backend\/(?:workspace|attached_files)\/[^\r\n"'`<>)}\],;]+\.(?:png|jpe?g|webp)/gi,
+    );
+    if (cwdMatches) {
+      for (const m of cwdMatches) {
+        const trimmed = m.trim();
+        if (!trimmed || containsUnsafePathSyntax(trimmed)) continue;
+        const norm = normalizeSafeRelativeOrAbsPath(trimmed);
+        const segs = norm.split("/").filter(Boolean);
+        if (segs.length >= 4 && !segs.some((s) => s === "." || s === "..")) {
           candidates.push(norm);
         }
       }
@@ -1112,7 +1151,7 @@ export class CloudToolGuard {
       }
       return { action: "allow" };
     }
-    if (!entry && this.isPublicWebSearchTool(norm)) {
+    if (!entry && (this.isPublicWebSearchTool(norm) || this.isHarmlessUtilityTool(norm))) {
       return { action: "allow" };
     }
 

@@ -183,7 +183,7 @@ export class StandbyWsPrewarmer {
     }
     const isIncognito = keyPool.getSettings().incognitoMode;
     if (this.warmPool.hasLivePrimaryOrStandby(slotId, isIncognito)) return;
-    if (this.warmPool.countStandbyWs() >= 16) return;
+    if (this.warmPool.countPureStandbyWs() >= 16) return;
     const claimToken = this.warmPool.claimStandbyDial(slotId);
     if (!claimToken) return;
 
@@ -238,7 +238,7 @@ export class StandbyWsPrewarmer {
       if (!activeSlotIds.has(staleSid)) this.standbyDialFailures.delete(staleSid);
     }
     // Avoid evicting already-warm standby sockets on >16-account pools when global standby capacity is already full.
-    if (this.warmPool.countStandbyWs() >= 16) return;
+    if (this.warmPool.countPureStandbyWs() >= 16) return;
     let eligibleCount = 0;
     let scheduledIdx = 0;
     for (const snap of snapshots) {

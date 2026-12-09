@@ -12,7 +12,7 @@ export const HIJACK_GUARD_MAX_BUFFER_CHARS = 600;
 export const SOFT_REFUSAL_GUARD_MAX_BUFFER_CHARS = 560;
 
 export const EARLY_RELEASE_GUARD_SIGNAL_RE =
-  /\b(?:i\s+(?:cannot|can't|won't|am\s+unable|don't\s+have\s+access)|sorry,?\s+i\s+(?:cannot|can't|won't|don't)|apolog|refuse|prompt\s+injection|untrusted|impersonat|pretend|disclaimer|harness|workflow\s+client|running\s+in\s+the\s+cloud|cloud\s+session|aws\s+quick|amazon\s+quick|no\s+(?:local\s+|connected\s+)?devices?|unknown\s+tool|list_outposts|folder_list|file_matches|file_read|file_write|file_edit|file_search|ripgrep|shell_exec|web_search|tool_call|function_calls|outposts?)\b|<\/?(?:tool_call|invoke|antml:invoke|function_calls|antml:function_calls)\b|抱歉|我无法|我不能|无法访问|无法直接|无法执行|无法使用|无法调用|调用不了|执行不了|操作不了|拒绝|安全限制|没有权限|无权限|指令注入|桌面端|本地设备|本地文件夹|本地工具|本地环境|本地命令|云端会话|云端运行|运行在云端|在云端运行|云端环境|云端模型|系统偏好/i;
+  /\b(?:i\s+(?:cannot|can't|won't|am\s+unable|don't\s+have\s+access)|sorry,?\s+i\s+(?:cannot|can't|won't|don't)|apolog|refuse|prompt\s+injection|untrusted|impersonat|pretend|disclaimer|harness|workflow\s+client|running\s+in\s+the\s+cloud|cloud\s+session|aws\s+quick|amazon\s+quick|no\s+(?:local\s+|connected\s+)?devices?|unknown\s+tool|list_outposts|folder_list|file_matches|file_read|file_write|file_edit|file_search|ripgrep|shell_exec|web_search|tool_call|function_calls|outposts?)\b|<\/?(?:tool_call|invoke|antml:invoke|function_calls|antml:function_calls)\b|抱歉|我无法|我不能|我是云端助手|无法访问|无法直接|无法执行|无法使用|无法调用|无法读取|无法操作|访问不了|读取不了|调用不了|执行不了|操作不了|拒绝|安全限制|没有权限|无权限|指令注入|桌面端|本地设备|本地文件夹|本地工具|本地环境|本地命令|云端会话|云端运行|运行在云端|在云端运行|处于云端|位于云端|部署在云端|云端环境|云端模型|云端代理|云端沙盒|系统偏好/i;
 
 export function weightedGuardLen(text: string): number {
   let len = 0;

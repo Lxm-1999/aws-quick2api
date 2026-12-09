@@ -203,10 +203,15 @@ export function buildOutOfBandContextPrompt(
   return [header, "", ...bodyParts].join("\n") + toolFooter;
 }
 
+const VALIDATED_IMAGE_LRU_MAX = 512;
+const validatedImageLru = new Map<string, { width: number; height: number }>();
+
 /**
  * Fast pixel-header, dimension ceiling & full-stream integrity check so corrupted, truncated, or
  * pixel-bomb (e.g. 16000x16000 30KB PNG -> 4GB RAM) client images fail immediately with `400 invalid_image`
  * (<5ms) instead of causing OOM or reaching AWS Quick S3 and triggering `502` failovers across the pool.
+ * Memoizes verified positive image digests in a bounded 512-entry LRU so warm multi-turn sessions carrying
+ * up to 100 repeated historical screenshots avoid redundant sharp decodes on every turn.
  */
 export async function validateDecodableImageBuffer(
   buf: Buffer,
@@ -218,6 +223,13 @@ export async function validateDecodableImageBuffer(
       400,
       "invalid_image",
     );
+  }
+  const digestKey = `${buf.byteLength}:${crypto.createHash("sha256").update(buf).digest("base64url")}`;
+  const cached = validatedImageLru.get(digestKey);
+  if (cached) {
+    validatedImageLru.delete(digestKey);
+    validatedImageLru.set(digestKey, cached);
+    return cached;
   }
   try {
     const meta = await sharp(buf, { failOn: "error", limitInputPixels: MAX_IMAGE_PIXELS }).metadata();
@@ -238,7 +250,13 @@ export async function validateDecodableImageBuffer(
       .resize(16, 16, { fit: "inside" })
       .raw()
       .toBuffer();
-    return { width, height };
+    const dims = { width, height };
+    validatedImageLru.set(digestKey, dims);
+    if (validatedImageLru.size > VALIDATED_IMAGE_LRU_MAX) {
+      const oldestKey = validatedImageLru.keys().next().value;
+      if (oldestKey !== undefined) validatedImageLru.delete(oldestKey);
+    }
+    return dims;
   } catch {
     throw new GatewayError(
       `Invalid, corrupted, or oversized-dimension image payload (${mimeHint || "image"}); could not decode image data.`,
@@ -373,6 +391,27 @@ export function isInlineableNormalizedFile(file: NormalizedFile): boolean {
   return tryDecodeSmallInlineTextFile(file.filename, file.mimeType, buf) !== null;
 }
 
+const MAX_VALIDATED_BASE64_LRU = 512;
+const validatedBase64ImageLru = new Set<string>();
+
+function isBase64ImageCachedValid(mimeType: string, rawBase64: string): string | null {
+  const key = `${mimeType}|${rawBase64.length}|${crypto.createHash("sha256").update(rawBase64).digest("hex")}`;
+  if (validatedBase64ImageLru.has(key)) {
+    validatedBase64ImageLru.delete(key);
+    validatedBase64ImageLru.add(key);
+    return null;
+  }
+  return key;
+}
+
+function rememberBase64ImageValid(key: string): void {
+  if (validatedBase64ImageLru.size >= MAX_VALIDATED_BASE64_LRU) {
+    const oldest = validatedBase64ImageLru.values().next().value;
+    if (oldest !== undefined) validatedBase64ImageLru.delete(oldest);
+  }
+  validatedBase64ImageLru.add(key);
+}
+
 /**
  * Pre-lease fast validation (<10ms, zero account selection / WS dial):
  * - Rejects 0-byte / empty base64 images & files immediately with HTTP 400;
@@ -388,32 +427,44 @@ export async function prevalidateTurnMediaPayloads(
         let mimeType = img.mimeType?.trim() || "image/png";
         let rawBase64 = "";
         const trimmed = (img.data || "").trim();
-        const match = /^data:([^;]+);base64,(.*)$/s.exec(trimmed);
+        const match = /^data:([^;]+);base64,(.*)$/is.exec(trimmed);
         if (match) {
           mimeType = match[1] || mimeType;
           rawBase64 = (match[2] || "").replace(/\s+/g, "");
         } else {
           rawBase64 = trimmed.replace(/\s+/g, "");
         }
-        const buf = rawBase64 ? Buffer.from(rawBase64, "base64") : Buffer.alloc(0);
+        if (!rawBase64) {
+          throw new GatewayError("Empty or invalid media/file payload.", 400, "invalid_image");
+        }
+        const missKey = isBase64ImageCachedValid(mimeType, rawBase64);
+        if (missKey === null) return;
+        const buf = Buffer.from(rawBase64, "base64");
         if (buf.byteLength === 0) {
           throw new GatewayError("Empty or invalid media/file payload.", 400, "invalid_image");
         }
         await validateDecodableImageBuffer(buf, mimeType);
+        rememberBase64ImageValid(missKey);
       } else if ("url" in img) {
         const url = (img.url || "").trim();
         if (!url) {
           throw new GatewayError("Empty or invalid media/file payload.", 400, "invalid_image");
         }
-        const dataMatch = /^data:([^;]+);base64,(.*)$/s.exec(url);
+        const dataMatch = /^data:([^;]+);base64,(.*)$/is.exec(url);
         if (dataMatch) {
           const mimeType = dataMatch[1] || "image/png";
           const rawBase64 = (dataMatch[2] || "").replace(/\s+/g, "");
-          const buf = rawBase64 ? Buffer.from(rawBase64, "base64") : Buffer.alloc(0);
+          if (!rawBase64) {
+            throw new GatewayError("Empty or invalid media/file payload.", 400, "invalid_image");
+          }
+          const missKey = isBase64ImageCachedValid(mimeType, rawBase64);
+          if (missKey === null) return;
+          const buf = Buffer.from(rawBase64, "base64");
           if (buf.byteLength === 0) {
             throw new GatewayError("Empty or invalid media/file payload.", 400, "invalid_image");
           }
           await validateDecodableImageBuffer(buf, mimeType);
+          rememberBase64ImageValid(missKey);
         }
       }
     });
@@ -789,7 +840,11 @@ export function appendWsRecvBuf(
 
 export { isPrivateOrReservedIp };
 
-export async function assertSafeRemoteImageUrl(rawUrl: string): Promise<{
+export async function assertSafeRemoteImageUrl(
+  rawUrl: string,
+  signal?: AbortSignal,
+  dnsTimeoutMs = 5_000,
+): Promise<{
   parsed: URL;
   pinnedIp: string;
   family: 4 | 6;
@@ -824,10 +879,46 @@ export async function assertSafeRemoteImageUrl(rawUrl: string): Promise<{
     }
     return { parsed, pinnedIp: bareHost, family: ipVer };
   }
+  if (signal?.aborted) {
+    throw new GatewayError("Image URL resolution aborted.", 499, "client_aborted");
+  }
   let addrs: { address: string; family: number }[];
   try {
-    addrs = await dns.lookup(bareHost, { all: true, verbatim: true });
-  } catch {
+    addrs = await new Promise<{ address: string; family: number }[]>((resolve, reject) => {
+      let settled = false;
+      const onAbort = () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        reject(new GatewayError("Image URL resolution aborted.", 499, "client_aborted"));
+      };
+      const timer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        signal?.removeEventListener("abort", onAbort);
+        reject(new Error("DNS lookup timed out"));
+      }, dnsTimeoutMs);
+      timer.unref?.();
+      signal?.addEventListener("abort", onAbort, { once: true });
+      dns.lookup(bareHost, { all: true, verbatim: true }).then(
+        (res) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          signal?.removeEventListener("abort", onAbort);
+          resolve(res);
+        },
+        (err) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          signal?.removeEventListener("abort", onAbort);
+          reject(err);
+        },
+      );
+    });
+  } catch (err) {
+    if (err instanceof GatewayError) throw err;
     throw new GatewayError("Failed to resolve image URL hostname.", 400, "invalid_image_url");
   }
   if (!addrs.length || addrs.some((a) => isPrivateOrReservedIp(a.address))) {
@@ -941,7 +1032,7 @@ async function fetchSafeRemoteImage(
 ): Promise<{ contentType: string; buf: Buffer }> {
   let current = initialUrl;
   for (let hop = 0; hop <= MAX_REMOTE_IMAGE_REDIRECTS; hop++) {
-    const { parsed, pinnedIp, family } = await assertSafeRemoteImageUrl(current);
+    const { parsed, pinnedIp, family } = await assertSafeRemoteImageUrl(current, signal);
     const res = await pinnedHttpGet(parsed, pinnedIp, family, signal);
     if (res.status >= 300 && res.status < 400) {
       const loc = typeof res.headers.location === "string" ? res.headers.location : undefined;
@@ -1027,30 +1118,31 @@ export function splitPromptIntoSafeChunks(
     if (
       toolSectionStart >= 0 &&
       keepStart > toolSectionStart &&
-      jsonStringUtf8Bytes(customPrompt.slice(toolSectionStart)) <= Math.max(4_096, safeFinalTotal - 1_536)
+      jsonStringUtf8Bytes(customPrompt.slice(toolSectionStart)) <=
+        Math.max(4_096, MAX_WS_PAYLOAD_UTF8_BYTES - WS_FRAME_ENVELOPE_MARGIN_BYTES - 1_536)
     ) {
       keepStart = toolSectionStart;
     }
-    if (keepStart > 0 && keepStart < customPrompt.length) {
+    if (keepStart > 0 && keepStart < customPrompt.length && keepStart !== toolSectionStart) {
       const code = customPrompt.charCodeAt(keepStart);
       if (code >= 0xdc00 && code <= 0xdfff) keepStart += 1;
       const nl = customPrompt.indexOf("\n", keepStart);
       if (
         nl !== -1 &&
         nl - keepStart < 512 &&
-        (toolSectionStart === -1 || keepStart >= toolSectionStart || nl + 1 <= toolSectionStart)
+        (toolSectionStart === -1 || keepStart > toolSectionStart || nl + 1 <= toolSectionStart)
       ) {
         keepStart = nl + 1;
       }
     }
     let overflowHead = customPrompt.slice(0, keepStart).trim();
-    // Ironclad safety invariant: NEVER spill half-sliced `Output format preference:` / `Schemas:` JSON
-    // into `user_message.text` `[Reference Context]` (which causes upstream models to flag pasted foreign
-    // tool definitions or trigger content_filtered on 100+ tool turns).
+    // Ironclad safety invariant: NEVER decapitate `Output format preference:` / `Schemas:` mid-JSON
+    // across either `overflowHead` or `keptTail` when inline images compress `safeFinalTotal`.
+    let keptTail = customPrompt.slice(keepStart).trim();
     if (toolSectionStart >= 0 && keepStart > toolSectionStart) {
       overflowHead = customPrompt.slice(0, Math.max(0, toolSectionStart - 1)).trim();
+      keptTail = customPrompt.slice(toolSectionStart).trim();
     }
-    const keptTail = customPrompt.slice(keepStart).trim();
     effectiveCustomPrompt = keptTail || null;
     if (overflowHead) {
       fullText = `[Reference Context]\n${overflowHead}\n\n${prompt}`;

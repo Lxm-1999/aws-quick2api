@@ -349,6 +349,7 @@ const TOOL_BRIDGE_META_PREAMBLE_PATTERNS: readonly RegExp[] = [
   /\bI\s+(?:don't|do\s+not)\s+have\s+(?:direct\s+)?(?:(?:filesystem|shell|device)\s+)?access\s+to\s+(?:a\s+|any\s+|your\s+|that\s+)?(?:local\s+(?:device|machine|files?|terminal)|path|`?\/[^\n`]{1,120}`?)\b/i,
   /\b(?:As\s+an|I(?:'m|\s+am)\s+actually)\s+(?:Amazon|AWS)\s+Quick\b/i,
   /(?:这次请求|这个会话|当前会话|本次对话)(?:是从云端处理的|在云端运行|运行在\s*(?:Amazon|AWS)\s*Quick\s*云端)/i,
+  SOFT_DIRECT_LOCAL_ACCESS_RE_ZH,
   SOFT_CLOUD_RUNTIME_REFUSAL_RE_ZH,
   /(?:(?:我(?:这里|这边)?|当前会话|本次会话|这个会话)(?:目前)?(?:没有|看不到)(?:任何)?(?:可访问的|已索引的)?本地文件夹|(?:^|[，。！？\s])(?:目前)?(?:没有|看不到)(?:任何)?(?:可访问的|已索引的)本地文件夹)/,
   /(?:我这边|我这里|当前会话|本次会话|这个会话)(?:现在|目前)?没有(?:任何)?(?:本地)?设备(?:连着|在线|连接)/,

@@ -87,6 +87,7 @@ export async function* executeTurnWithPoolCore(
   let retriedStochasticThinkingOff = false;
   /** Whether thinking was on for the last attempt, so the thinking-off last resort only fires when it can help. */
   let stochasticThinkingOn = false;
+  let emptyResponseFailoverCount = 0;
   let yieldedOutput = false;
   let hasEmittedClientText = false;
   let hasEmittedThinking = false;
@@ -173,6 +174,51 @@ export async function* executeTurnWithPoolCore(
       let receivedUpstreamStreamDelta = false;
       let lastAttemptUsedOob = false;
       let lastExecMode: ExecutionModeTag | undefined;
+      // Helper shared across the main path and every same-slot recovery stage (Stages 1-5 + mid-stream abort).
+      // WHY: Resets both the slot's health streaks (including `consecutiveEmptyResponses`) AND this
+      // conversation's sticky-affinity failure streak whenever a real turn succeeds, so isolated past
+      // errors never accumulate and evict a healthy sticky session later.
+      const markTurnSuccess = (): void => {
+        lease.markSuccess();
+        keyPool.affinityTable.refreshOnSuccess(
+          turn.conversationKey,
+          Math.max(1, poolSettings.sessionAffinityTtlSeconds) * 1_000,
+        );
+      };
+      // Guard so one failing attempt never double-increments the conversation's sticky failure streak.
+      let recordedStickyFailureThisAttempt = false;
+      // Per-conversation sticky-affinity escape hatch for repeated 400 / 502 `empty_response`
+      // and immediate escape for `403 cloud_tool_blocked` / HTTP `500` so conversations never stay
+      // trapped on a single degraded or cloud-quirked account for the 1h sticky TTL.
+      const recordStickyEscapeIfRepeated = (errObj: GatewayError): void => {
+        if (recordedStickyFailureThisAttempt || !turn.conversationKey) return;
+        const isImmediateEscape = errObj.code === "cloud_tool_blocked" || errObj.status === 500;
+        const isStickyEscapeTrigger =
+          isImmediateEscape ||
+          errObj.status === 400 ||
+          errObj.code === "empty_response" ||
+          errObj.code === "content_filter" ||
+          errObj.code === "content_filtered";
+        if (!isStickyEscapeTrigger) return;
+        recordedStickyFailureThisAttempt = true;
+        const threshold = isImmediateEscape ? 1 : 2;
+        const { evicted, streak } = keyPool.affinityTable.recordFailureAndEvictIfStuck(
+          turn.conversationKey,
+          lease.slotId,
+          threshold,
+        );
+        if (evicted) {
+          console.warn(
+            JSON.stringify({
+              event: "sticky_affinity_evicted_on_repeated_error",
+              slotId: lease.slotId,
+              status: errObj.status,
+              code: errObj.code,
+              consecutiveFailures: streak,
+            }),
+          );
+        }
+      };
       const wrappedMeta: OnTurnExecMeta = (meta) => {
         lastExecMode = meta.execMode;
         if (typeof meta.thinkingEffort === "string") {
@@ -245,9 +291,11 @@ export async function* executeTurnWithPoolCore(
               const liveSlot = keyPool.statusSnapshot().find((s) => s.slotId === lease.slotId);
               const liveAgentId = normalizeChatAgentShortId(liveSlot?.chatAgentId || "") || undefined;
               const liveProxy = keyPool.proxyUrlForKey(lease.apiKey) || "";
+              const liveIncognito = keyPool.getSettings().incognitoMode;
               if (
                 liveSlot &&
                 liveSlot.enabled &&
+                liveIncognito === isIncognito &&
                 (!requiredAccountGroup || liveSlot.group === requiredAccountGroup) &&
                 (!liveAgentId || liveAgentId === effectiveChatAgentId) &&
                 liveProxy === (lease.proxyUrl || "")
@@ -273,7 +321,7 @@ export async function* executeTurnWithPoolCore(
         };
 
         yield* runLeaseAttempt(initialLeaseOpts);
-        lease.markSuccess();
+        markTurnSuccess();
         deps.scheduleStandbyWarmup(keyPool, lease.slotId, 300, { ignoreBackoff: true });
         return;
       } catch (err) {
@@ -344,7 +392,7 @@ export async function* executeTurnWithPoolCore(
                 lastAttemptUsedOob = true;
               },
             });
-            lease.markSuccess();
+            markTurnSuccess();
             deps.scheduleStandbyWarmup(keyPool, lease.slotId, 300, { ignoreBackoff: true });
             return;
           } catch (oobRetryErr) {
@@ -386,7 +434,7 @@ export async function* executeTurnWithPoolCore(
               },
               ...(lastAttemptUsedOob ? { forceColdReplay: true, forceOobArchive: true } : {}),
             });
-            lease.markSuccess();
+            markTurnSuccess();
             deps.scheduleStandbyWarmup(keyPool, lease.slotId, 300, { ignoreBackoff: true });
             return;
           } catch (sameSlotCfErr) {
@@ -495,12 +543,15 @@ export async function* executeTurnWithPoolCore(
               onOobArchiveUsed: () => {
                 lastAttemptUsedOob = true;
               },
-              ...(gwErr.message.includes("smart mode") || gwErr.message.includes("balanced mode")
+              ...(((gwErr as { forceStripSystemPrompt?: boolean }).forceStripSystemPrompt ??
+                (gwErr.message.includes("smart mode") ||
+                  gwErr.message.includes("balanced mode") ||
+                  gwErr.message.includes("advanced mode")))
                 ? { forceStripSystemPrompt: true }
                 : {}),
               ...(fallbackBalanced ? { overrideAgentMode: "balanced" as const } : {}),
             });
-            lease.markSuccess();
+            markTurnSuccess();
             deps.scheduleStandbyWarmup(keyPool, lease.slotId, 300, { ignoreBackoff: true });
             return;
           } catch (hijackRetryErr) {
@@ -548,7 +599,7 @@ export async function* executeTurnWithPoolCore(
                 lastAttemptUsedOob = true;
               },
             });
-            lease.markSuccess();
+            markTurnSuccess();
             deps.scheduleStandbyWarmup(keyPool, lease.slotId, 300, { ignoreBackoff: true });
             return;
           } catch (sandboxRetryErr) {
@@ -595,7 +646,7 @@ export async function* executeTurnWithPoolCore(
                 lastAttemptUsedOob = true;
               },
             });
-            lease.markSuccess();
+            markTurnSuccess();
             deps.scheduleStandbyWarmup(keyPool, lease.slotId, 300, { ignoreBackoff: true });
             return;
           } catch (softRefusalRetryErr) {
@@ -680,6 +731,7 @@ export async function* executeTurnWithPoolCore(
           !preClass.isConnLimitErr &&
           !preClass.isRateLimitErr &&
           !preClass.isAuthErr &&
+          !(preClass.isProxyOrConnErr && maxAttempts > 1) &&
           (isDeletedTaskAnchorErr || !preClass.isClientOrFilterErr)
         ) {
           try {
@@ -699,7 +751,7 @@ export async function* executeTurnWithPoolCore(
                 lastAttemptUsedOob = true;
               },
             });
-            lease.markSuccess();
+            markTurnSuccess();
             deps.scheduleStandbyWarmup(keyPool, lease.slotId, 300, { ignoreBackoff: true });
             return;
           } catch (fallbackErr) {
@@ -725,8 +777,12 @@ export async function* executeTurnWithPoolCore(
 
         // Oversized payloads/contexts and deterministic upstream validation/guardrail errors are client-side 400s:
         // fail fast without burning the account pool or leaking HTTP 502.
+        // We still notify `recordStickyEscapeIfRepeated` so repeated 400s on the same conversation never
+        // stay locked to one potentially quirked slot for the entire 1h sticky TTL.
         if (isPayloadOrContextSizeErr && canRecoverBeforeText) {
-          throw new GatewayError(finalErr.message, 400, "invalid_request_error");
+          const clientErr = new GatewayError(finalErr.message, 400, "invalid_request_error");
+          recordStickyEscapeIfRepeated(clientErr);
+          throw clientErr;
         }
         const finalIsStochasticFilter =
           (finalErr.code === "content_filter" || finalErr.code === "content_filtered") &&
@@ -747,11 +803,13 @@ export async function* executeTurnWithPoolCore(
           const isFilterMsg = /\b(?:guardrail_blocked|guardrail_intervention|content_filter(?:ed)?|blocked\s+by\s+guardrail|built_in|dlp\s+policy)\b/i.test(
             msg,
           );
-          throw new GatewayError(
+          const clientErr = new GatewayError(
             finalErr.message,
             400,
             isFilterMsg ? "content_filter" : "invalid_request_error",
           );
+          recordStickyEscapeIfRepeated(clientErr);
+          throw clientErr;
         }
 
         // Targeted 1-shot OAuth force-refresh ONLY for non-403 auth errors (e.g. reused/standby WS
@@ -797,17 +855,21 @@ export async function* executeTurnWithPoolCore(
                 isProxyOrConnErr,
               } = classifyUpstreamError(finalErr));
               if (isPayloadOrContextSizeErr && canRecoverBeforeText) {
-                throw new GatewayError(finalErr.message, 400, "invalid_request_error");
+                const clientErr = new GatewayError(finalErr.message, 400, "invalid_request_error");
+                recordStickyEscapeIfRepeated(clientErr);
+                throw clientErr;
               }
               if (isClientOrFilterErr && finalErr.status >= 500 && canRecoverBeforeText) {
                 const isFilterMsg = /\b(?:guardrail_blocked|guardrail_intervention|content_filter(?:ed)?|blocked\s+by\s+guardrail|built_in|dlp\s+policy)\b/i.test(
                   msg,
                 );
-                throw new GatewayError(
+                const clientErr = new GatewayError(
                   finalErr.message,
                   400,
                   isFilterMsg ? "content_filter" : "invalid_request_error",
                 );
+                recordStickyEscapeIfRepeated(clientErr);
+                throw clientErr;
               }
             }
           }
@@ -856,6 +918,8 @@ export async function* executeTurnWithPoolCore(
         const slotReplacedMidAttempt =
           lease.slotId !== attemptInitialSlotId &&
           deps.warmPool.getSlotGeneration(attemptInitialSlotId) !== expectedWarmGeneration;
+        const isEmptyResponseErr = finalErr.code === "empty_response";
+        let trippedConsecutiveEmpty = false;
         if (!isClientOrFilterErr && !slotReplacedMidAttempt) {
           if (isQuotaErr) {
             keyPool.reportQuotaExhausted(lease.apiKey, turn.requestedModel, msg);
@@ -870,9 +934,18 @@ export async function* executeTurnWithPoolCore(
               keyPool.reportTransientError(lease.apiKey);
             }
             // Evict ONLY this failed conversation's sticky binding (leaving all other healthy
-            // conversations on this account untouched) so retries never stay stuck on a busy/broken slot.
+            // conversations on this account untouched) and softly avoid this slot for 120s.
             if (turn.conversationKey) {
-              keyPool.affinityTable.evictConversation(turn.conversationKey);
+              keyPool.affinityTable.evictConversation(turn.conversationKey, lease.slotId);
+            }
+          } else if (isEmptyResponseErr) {
+            // Per-slot 3-strike circuit breaker for `502 empty_response`, paired with bounded
+            // single-hop in-request failover on multi-account pools so users never suffer 2-3
+            // visible 502 retries before escaping a degraded account (while capping prompt-induced
+            // empties at 1 failover so a broken prompt never cascades across all 10 accounts).
+            trippedConsecutiveEmpty = keyPool.reportEmptyResponse(lease.apiKey, 3);
+            if (turn.conversationKey && (trippedConsecutiveEmpty || maxAttempts > 1)) {
+              keyPool.affinityTable.evictConversation(turn.conversationKey, lease.slotId);
             }
           } else if (isAuthErr) {
             keyPool.reportAuthFailure(lease.apiKey, msg, { softCooldownFirst: true });
@@ -880,6 +953,10 @@ export async function* executeTurnWithPoolCore(
         }
 
         const isModelNotAvailable = finalErr.code === "model_not_available";
+        const canFailoverEmptyResponse =
+          isEmptyResponseErr &&
+          !isClientOrFilterErr &&
+          (trippedConsecutiveEmpty || emptyResponseFailoverCount < 1);
         const canFailover =
           canRecoverBeforeText &&
           !turn.signal?.aborted &&
@@ -890,7 +967,8 @@ export async function* executeTurnWithPoolCore(
               isRateLimitErr ||
               isAuthErr ||
               isProxyOrConnErr ||
-              isSessionLifecycleErr)) ||
+              isSessionLifecycleErr ||
+              canFailoverEmptyResponse)) ||
             isModelNotAvailable ||
             canFailoverStochasticFilter) &&
           attempt + 1 < maxAttempts;
@@ -923,6 +1001,7 @@ export async function* executeTurnWithPoolCore(
               }),
             );
           }
+          if (canFailoverEmptyResponse) emptyResponseFailoverCount += 1;
           excluded.add(attemptInitialApiKey);
           if (!slotReplacedMidAttempt) {
             excluded.add(lease.apiKey);
@@ -959,12 +1038,21 @@ export async function* executeTurnWithPoolCore(
         }
 
         // If the client aborted (`499`) mid-stream AFTER upstream already authenticated and streamed deltas,
-        // clear any transient `consecutiveAuthErrors` on the slot so user Esc/Cancel never penalizes healthy accounts.
+        // clear any transient `consecutiveAuthErrors` / empty-response / sticky streaks so user Esc/Cancel
+        // never penalizes healthy accounts or conversations.
         if ((finalErr.status === 499 || turn.signal?.aborted) && (yieldedOutput || receivedUpstreamStreamDelta)) {
-          lease.markSuccess();
+          markTurnSuccess();
         }
 
-        throw normalizeCallerGatewayError(finalErr, { isConnLimitErr, isRateLimitErr, isQuotaErr });
+        const normalizedErr = normalizeCallerGatewayError(finalErr, {
+          isConnLimitErr,
+          isRateLimitErr,
+          isQuotaErr,
+        });
+        // Catch direct upstream 400s and non-tripped (1st/2nd) 502 `empty_response` errors before throwing
+        // so the same conversation breaks its sticky binding after 2 consecutive failures on one slot.
+        recordStickyEscapeIfRepeated(normalizedErr);
+        throw normalizedErr;
       } finally {
         lease.release();
       }

@@ -1,6 +1,6 @@
 import crypto from "node:crypto";
 import { jsonStringUtf8Bytes, MAX_INLINE_CUSTOM_PROMPT_BYTES } from "../media-utils.js";
-import { CLOUD_ATTACHMENT_READ_TOOLS } from "../stream/cloud-tool-guard.js";
+import { CLOUD_ATTACHMENT_READ_TOOLS, CLOUD_WEB_TOOL_NAMES } from "../stream/cloud-tool-guard.js";
 import { aliasToolNameForUpstream } from "../tool-call-normalizer.js";
 import type { NormalizedTool, ToolChoiceMode } from "../types.js";
 import { lruGet, lruSet, TOOL_CALL_CLOSE, TOOL_CALL_OPEN } from "./shared.js";
@@ -102,11 +102,7 @@ export function isCloudAttachmentReadTool(toolName: string | undefined): boolean
  */
 export const CLOUD_SANDBOX_NON_SALVAGEABLE_TOOLS: ReadonlySet<string> = new Set([
   ...CLOUD_SANDBOX_BASE_TOOLS,
-  "web_search",
-  "search_web",
-  "web_fetch",
-  "fetch_url",
-  "url_fetch",
+  ...CLOUD_WEB_TOOL_NAMES,
 ]);
 
 export function isCloudLocalHijackTool(toolName: string | undefined): boolean {
@@ -161,7 +157,8 @@ export function buildFastClientToolPromptReminder(
   if (grepTool) {
     const wire = aliasToolNameForUpstream(grepTool.name, takenLowerNames);
     const patKey = firstPropOf(grepTool, ["pattern", "query", "regex"], "pattern");
-    examples.push(`<tool_call>{"name":"${wire}","arguments":{"${patKey}":"...","path":"..."}}</tool_call>`);
+    const pathKey = firstPropOf(grepTool, ["path", "directory", "dir", "root"], "path");
+    examples.push(`<tool_call>{"name":"${wire}","arguments":{"${patKey}":"...","${pathKey}":"..."}}</tool_call>`);
   }
   const shellTool = findTool(
     /^(?:bash|shell|shell_command|local_shell|exec|exec_command|run_command|execute_command|run_terminal_cmd|run_bash|run_shell|terminal)$/i,
@@ -183,6 +180,9 @@ export function buildFastClientToolPromptReminder(
   }
   const exText = examples.join(" or ");
   if (escalated) {
+    if (!hasLocalWorkspaceTools(tools)) {
+      return `[Client tool formatting note: My local client handles these external API tools after I review and approve them. Please format any matching tool step in plain text using ${exText}, or reply directly in plain text if no tool is needed.]`;
+    }
     const actionPhrase = shellTool
       ? "Please format any file, search, script, or command step for my local client"
       : "Please format any matching tool step for my local client";
@@ -192,7 +192,7 @@ export function buildFastClientToolPromptReminder(
 }
 
 const LOCAL_WORKSPACE_TOOL_NAME_RE =
-  /^(?:bash|shell|shell_command|local_shell|exec_command|run_command|execute_command|run_terminal_cmd|run_bash|run_shell|terminal|read|read_file|view_file|view_file_outline|write|write_file|write_to_file|create_file|edit|edit_file|multiedit|multi_edit|str_replace|replace_in_file|replace_file_content|multi_replace_file_content|search_and_replace|insert_content|apply_patch|apply_diff|patch|grep|grep_search|ripgrep|glob|codebase_search|ls|list_dir|list_directory|list_files|find_files|find_by_name|file_search|search_files|notebookedit|notebook_edit)$/i;
+  /^(?:bash|shell|shell_command|local_shell|exec|exec_command|run_command|execute_command|run_terminal_cmd|run_bash|run_shell|terminal|read|read_file|view_file|view_file_outline|write|write_file|write_to_file|create_file|edit|edit_file|multiedit|multi_edit|str_replace|replace_in_file|replace_file_content|multi_replace_file_content|search_and_replace|insert_content|apply_patch|apply_diff|patch|grep|grep_search|ripgrep|glob|codebase_search|ls|list_dir|list_directory|list_files|find_files|find_by_name|find_in_files|file_search|search_files|notebookedit|notebook_edit)$/i;
 
 /**
  * Returns `true` when the caller's toolset includes local workspace/code/shell tools

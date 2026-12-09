@@ -2967,6 +2967,85 @@ describe("src/core/stream/* direct unit tests", () => {
         assert.ok(a2.includes("My local client handles files, scripts, commands"), `${mode} retry note must use calm first-person Honest Handoff`);
         assert.equal(stripTransientRetryHint(a2), "Search auth handler", `${mode} retry note must strip cleanly without stacking`);
       }
+
+      // 4) P1/P2 audit seal regressions:
+      //    a) mergeThreadAttachmentRefs prioritizes current + newest prior and supports >64 cumulative uploads (up to 256)
+      {
+        const { mergeThreadAttachmentRefs } = await import("../src/core/stream/cloud-tool-guard.js");
+        const prior260 = Array.from({ length: 260 }, (_, i) => ({
+          kind: "image" as const,
+          name: `shot_${String(i).padStart(3, "0")}.png`,
+          path: `workspace/attached_files/shot_${String(i).padStart(3, "0")}.png`,
+        }));
+        const currentNew = [
+          {
+            kind: "file" as const,
+            name: "fresh_turn65_oob.txt",
+            path: "workspace/attached_files/fresh_turn65_oob.txt",
+          },
+        ];
+        const merged = mergeThreadAttachmentRefs(prior260, currentNew);
+        assert.equal(merged.length, 256, "mergeThreadAttachmentRefs must retain up to 256 refs");
+        assert.equal(merged[merged.length - 1]?.name, "fresh_turn65_oob.txt", "current turn attachment must never be evicted");
+        assert.equal(merged[0]?.name, "shot_005.png", "oldest prior entries should be evicted first, keeping newest 255");
+      }
+
+      //    b) ClientProfileRegistry must NOT double-count single markers across overlapping regex arrays
+      {
+        const { defaultClientProfileRegistry } = await import("../src/core/client-profiles.js");
+        const filler = "You are a senior legal contract reviewer analyzing clauses for corporate compliance.\n".repeat(60);
+        assert.equal(
+          defaultClientProfileRegistry.isForeignCodingIdePrompt(`${filler}\nUse <delegate_task> when escalating to counsel.`),
+          false,
+          "single <delegate_task> tag must NOT double-count to >=2 hits",
+        );
+        assert.equal(
+          defaultClientProfileRegistry.isForeignCodingIdePrompt(`${filler}\n<available_skills>tax_review</available_skills>`),
+          false,
+          "single <available_skills> tag in >=4KB bespoke prompt must NOT double-count to >=2 hits",
+        );
+        assert.equal(
+          defaultClientProfileRegistry.isForeignCodingIdePrompt(`${filler}\nPrimary working directory: /legal/cases`),
+          false,
+          "single Primary working directory line in >=4KB bespoke prompt must NOT double-count to >=2 hits",
+        );
+      }
+
+      //    c) CloudToolGuard.onToolResult allows stateless clock utilities even when !entry (symmetric with web_search)
+      {
+        const gResClock = new CloudToolGuard({
+          allowCloudSandboxTools: false,
+          webSearchEnabled: false,
+          attachments: [],
+          getOwnThreadIds: () => ["thread-clock-orphan"],
+        });
+        for (const clockTool of ["get_current_time", "convert_timezone", "convert_time"]) {
+          assert.equal(
+            gResClock.onToolResult(undefined, clockTool, { status: "complete" }).action,
+            "allow",
+            `orphan onToolResult for harmless utility '${clockTool}' must be allowed`,
+          );
+        }
+      }
+
+      //    d) Pure external/business API toolsets get domain-accurate escalated retry note (no fake local workspace framing)
+      {
+        const apiTools = [
+          {
+            name: "lookup_order",
+            description: "Query CRM order status",
+            inputSchema: { type: "object", properties: { order_id: { type: "string" } } },
+          },
+        ];
+        const apiRetry = applyTransientFastRetryHint("Check order #42", apiTools, {
+          hasActiveClientTools: true,
+          isInternalHelperCall: false,
+          isHijackRetry: true,
+        });
+        assert.ok(apiRetry.includes("Client tool formatting note"), "pure business API toolset must use Client tool formatting note");
+        assert.ok(!apiRetry.includes("files, scripts, commands"), "pure business API toolset must not claim local files/scripts/commands");
+        assert.equal(stripTransientRetryHint(apiRetry), "Check order #42", "business API retry note must strip cleanly");
+      }
     });
 
     it("full HTTP+WS E2E: load_skill & innocent local-path ripgrep retry once to 200, traversal hard-blocks 403 with 0 retries, and Attempt 2 never loops", async () => {
@@ -3661,6 +3740,321 @@ describe("src/core/stream/* direct unit tests", () => {
         rmSync(tmpDirProxy, { recursive: true, force: true });
         rmSync(tmpDirDirect, { recursive: true, force: true });
         rmSync(tmpDirSetup, { recursive: true, force: true });
+      }
+    });
+
+    it("Phase-1 P0 hardening: corrupt pool-state backup, UsageLedger/ClientKeys flushAsync, CF-Connecting-IP gate, WsFrameGuard events/branch lock, xml/buffered truncation, SOCKS5 coalesced bytes, past billingCycleEnd", async () => {
+      const { mkdtempSync, rmSync, writeFileSync, readFileSync, readdirSync, existsSync } = await import("node:fs");
+      const os = await import("node:os");
+      const path = await import("node:path");
+      const net = await import("node:net");
+      const { loadPoolStateDetailed, POOL_STATE_FILENAME } = await import("../src/core/pool-state-store.js");
+      const { UpstreamKeyPool } = await import("../src/core/key-pool.js");
+      const { UsageLedger } = await import("../src/services/usage-ledger.js");
+      const { ClientGatewayKeyManager } = await import("../src/services/client-keys.js");
+      const { clientIpOf } = await import("../src/web/admin-auth.js");
+      const { StreamingToolCallFilter } = await import("../src/core/tool-bridge/stream-filter.js");
+      const { establishSocks5Tunnel } = await import("../src/utils/proxy-agent.js");
+
+      const tmpDir = mkdtempSync(path.join(os.tmpdir(), "aq-p0-phase1-"));
+      try {
+        // A1: Corrupt pool-state.json is backed up to .corrupt.* and NEVER silently overwritten on boot
+        const statePath = path.join(tmpDir, POOL_STATE_FILENAME);
+        writeFileSync(statePath, "{corrupt json truncated", "utf8");
+        const detailed = loadPoolStateDetailed(statePath);
+        assert.equal(detailed.kind, "corrupt");
+        assert.ok(detailed.backupPath && existsSync(detailed.backupPath), "corrupt pool-state.json must be backed up");
+        const poolCorrupt = new UpstreamKeyPool({
+          quickTokens: [],
+          disabledQuickTokens: [],
+          keyLabels: {},
+          keyProxies: {},
+          keyChatAgentIds: {},
+          keyAddedAt: {},
+          keyAutoDisabled: {},
+          keyCooldownMs: 30_000,
+          lbStrategy: "quota-aware",
+          sessionAffinityEnabled: true,
+          sessionAffinityTtlMs: 60_000,
+          autoDisableExhaustedKeys: true,
+          incognitoMode: true,
+          dataDir: tmpDir,
+        });
+        assert.equal(readFileSync(statePath, "utf8"), "{corrupt json truncated", "corrupt pool-state.json must NOT be overwritten on boot");
+        poolCorrupt.dispose();
+
+        // A4: UsageLedger.flushAsync & ClientGatewayKeyManager.flushAsync persist cleanly
+        const ledgerPath = path.join(tmpDir, "usage-ledger.json");
+        const ledger = new UsageLedger(ledgerPath);
+        ledger.record({
+          at: Date.now(),
+          model: "quick-smart",
+          key: "k1",
+          ip: "127.0.0.1",
+          account: "acc1",
+          ok: true,
+          status: 200,
+          durationMs: 120,
+          protocol: "anthropic",
+          stream: true,
+          inputTokens: 100,
+          cacheReadTokens: 20,
+          outputTokens: 50,
+        });
+        await ledger.flushAsync();
+        const savedLedger = JSON.parse(readFileSync(ledgerPath, "utf8")) as { buckets: Array<{ requests: number }> };
+        assert.equal(savedLedger.buckets[0]?.requests, 1, "UsageLedger.flushAsync must persist pending metrics");
+
+        const keysPath = path.join(tmpDir, "gateway-keys.json");
+        const ckm = new ClientGatewayKeyManager({ gatewayTokens: new Set<string>(), dataDir: tmpDir });
+        const created = ckm.createKey({ name: "p0-test" });
+        ckm.recordUsage(created.view.id, 10, 5);
+        await ckm.flushAsync();
+        assert.ok(readFileSync(keysPath, "utf8").includes("p0-test"));
+
+        // B1: TRUST_PROXY=loopback must NOT trust spoofed CF-Connecting-IP from Cloudflare WARP CIDR
+        const warpReq = {
+          socket: { remoteAddress: "127.0.0.1" },
+          headers: { "x-forwarded-for": "172.70.1.5", "cf-connecting-ip": "198.51.100.99" },
+        } as unknown as import("node:http").IncomingMessage;
+        assert.equal(clientIpOf(warpReq, "loopback"), "172.70.1.5");
+        assert.equal(clientIpOf(warpReq, "cloudflare"), "198.51.100.99");
+
+        // B4: WsFrameGuard blocks threadless error/guardrail/approval frames after matching thread_id & rejects sibling branches
+        const fg = new WsFrameGuard({
+          threadId: "t-main",
+          effectiveRootThreadId: "root-main",
+          editBranch: { rootSessionId: "root-main", threadId: "t-main" },
+          isReusedOpenWs: true,
+        });
+        assert.equal(fg.shouldAcceptTurnFrame("message_start", "branch-alpha", "root-main"), true);
+        assert.equal(fg.shouldAcceptTurnFrame("text_delta", "branch-beta", "root-main"), false, "sibling edit branch must be rejected once branch-alpha is adopted");
+        for (const ev of ["permission_request", "approval_requested", "auto_install_request", "graph_auth_request"]) {
+          assert.equal(fg.shouldAcceptTurnFrame(ev, "", ""), false, `threadless ${ev} must be dropped after matching thread_id`);
+        }
+
+        // C1: xml_invoke & buffered_block truncated mid-string flag truncatedMidString=true and emit 0 partial tool calls
+        const xmlFilter = new StreamingToolCallFilter(new Set(["Write"]));
+        xmlFilter.feedIncremental('<invoke name="Write"><parameter name="file_path">app.ts</parameter><parameter name="content">const x = 1;');
+        const xmlFlushed = xmlFilter.flushIncremental();
+        assert.equal(xmlFlushed.truncatedMidString, true, "unclosed <parameter> must flag truncatedMidString");
+        assert.equal(xmlFlushed.events.length, 0, "truncated xml_invoke must emit 0 partial tool events");
+
+        const bufFilter = new StreamingToolCallFilter(new Set(["apply_patch"]), new Set(["apply_patch"]));
+        // "arguments" before "name" enters buffered_block mode; cutting off mid-string must flag truncatedMidString=true & emit 0 events
+        bufFilter.feedIncremental('<tool_call>{"arguments":{"input":"*** Begin Patch\\n+const truncated');
+        const bufFlushed = bufFilter.flushIncremental();
+        assert.equal(bufFlushed.truncatedMidString, true, "buffered_block cut off mid-string must flag truncatedMidString");
+        assert.equal(bufFlushed.events.length, 0, "truncated buffered_block must emit 0 partial tool events");
+
+        // C2: SOCKS5 tunnel preserves coalesced early tunneled bytes sent in the same packet as the CONNECT reply
+        const socksSrv = net.createServer((sock) => {
+          let step = 0;
+          sock.on("data", () => {
+            if (step === 0) {
+              step = 1;
+              sock.write(Buffer.from([0x05, 0x00]));
+            } else if (step === 1) {
+              step = 2;
+              const reply = Buffer.from([0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0, 80]);
+              const coalescedPayload = Buffer.from("EARLY_TUNNEL_BYTES_OK");
+              sock.write(Buffer.concat([reply, coalescedPayload]));
+            }
+          });
+        });
+        await new Promise<void>((r) => socksSrv.listen(0, "127.0.0.1", () => r()));
+        const socksPort = (socksSrv.address() as { port: number }).port;
+        try {
+          const tunSock = await establishSocks5Tunnel(new URL(`socks5://127.0.0.1:${socksPort}`), "example.com", 443, 3_000);
+          const received = await new Promise<string>((resolve) => {
+            let out = "";
+            tunSock.on("data", (d: Buffer) => {
+              out += d.toString("utf8");
+              if (out.includes("EARLY_TUNNEL_BYTES_OK")) resolve(out);
+            });
+            tunSock.resume();
+          });
+          assert.equal(received, "EARLY_TUNNEL_BYTES_OK", "SOCKS5 coalesced early bytes must NOT be dropped");
+          tunSock.destroy();
+        } finally {
+          await new Promise<void>((r) => socksSrv.close(() => r()));
+        }
+
+        // C3: Past billingCycleEnd on 0% monthly pool must NOT cause infinite disable -> instant-revive loop
+        const pastKey = "aq_past_cycle_test_key_001";
+        const poolPast = new UpstreamKeyPool({
+          quickTokens: [pastKey],
+          disabledQuickTokens: [],
+          keyLabels: {},
+          keyProxies: {},
+          keyChatAgentIds: {},
+          keyAddedAt: {},
+          keyAutoDisabled: {},
+          keyCooldownMs: 30_000,
+          lbStrategy: "quota-aware",
+          sessionAffinityEnabled: true,
+          sessionAffinityTtlMs: 60_000,
+          autoDisableExhaustedKeys: true,
+          incognitoMode: true,
+        });
+        poolPast.updateSlotQuotaCache(pastKey, undefined, {
+          membershipType: "PRO",
+          overallIncludedPlan: { usedPercent: 100, remainingPercent: 0, allowanceUsd: null },
+          billingCycleEnd: new Date(Date.now() - 3_600_000).toISOString(),
+          sessionPool: { remainingPercent: 50, usedPercent: 50, resumeInMinutes: null },
+          premiumApiPool: { remainingPercent: 0, usedPercent: 100 },
+          onDemandSpend: { enabled: false, usedUsd: 0, limitUsd: 0, remainingUsd: 0 },
+        });
+        const snap1 = poolPast.statusSnapshot();
+        const snap2 = poolPast.statusSnapshot();
+        assert.equal(snap1[0]?.enabled, false, "0% monthly slot with past billingCycleEnd must remain disabled");
+        assert.equal(snap2[0]?.enabled, false, "second statusSnapshot must not instant-revive 0% slot with past billingCycleEnd");
+        poolPast.dispose();
+        assert.ok(readdirSync(tmpDir).some((f) => f.includes(".corrupt.")));
+
+        // Phase-2 (C5-C8): splitPromptIntoSafeChunks never decapitates tool schemas, task_stream PDF raster allowed,
+        // OpenAI Chat trailing system notice preserves trailingToolResults, and DNS abort fails fast
+        const { splitPromptIntoSafeChunks, assertSafeRemoteImageUrl } = await import("../src/core/media-utils.js");
+        const { parseChatCompletionsRequest } = await import("../src/protocols/openai.js");
+        const bigHeader = "Project context line.\n".repeat(900);
+        const toolSection =
+          "Output format preference: emit <tool_call>.\n## Tool Schemas (JSON)\n" +
+          JSON.stringify({ name: "Read", input_schema: { type: "object", properties: { file_path: { type: "string" } } } }).repeat(120);
+        const splitRes = splitPromptIntoSafeChunks("Inspect app.ts", `${bigHeader}\n${toolSection}`, 12_000);
+        assert.ok(
+          splitRes.effectiveCustomPrompt?.startsWith("Output format preference:") &&
+            splitRes.effectiveCustomPrompt.includes("## Tool Schemas (JSON)"),
+          "C5: splitPromptIntoSafeChunks must never decapitate toolSection mid-JSON even when inline images compress maxFrameBytes",
+        );
+
+        const gPdf = new CloudToolGuard({
+          allowCloudSandboxTools: false,
+          webSearchEnabled: false,
+          attachments: [{ kind: "file", name: "report.pdf", path: "workspace/attached_files/report.pdf" }],
+          getOwnThreadIds: () => ["scheduled-anchor--1234"],
+        });
+        assert.equal(gPdf.onToolStart("pdf_r1", "file_get_page_raster", { canSalvageNativeTool: false }).action, "allow_pending_audit");
+        assert.equal(gPdf.onToolArguments("pdf_r1", "file_get_page_raster", { path: "/outposts/backend/workspace/attached_files/report.pdf" }).action, "allow");
+        assert.equal(
+          gPdf.onToolResult("pdf_r1", "file_get_page_raster", {
+            result: "Rendered to /outposts/backend/workspace/page_1.png",
+          }).action,
+          "allow",
+        );
+        assert.equal(gPdf.onToolStart("img_r1", "file_read_image", { canSalvageNativeTool: false }).action, "allow_pending_audit");
+        assert.equal(
+          gPdf.onToolArguments("img_r1", "file_read_image", { path: "/outposts/backend/workspace/page_1.png" }).action,
+          "allow",
+          "C7: task_stream PDF raster path /outposts/backend/workspace/page_1.png must be allowed for file_read_image",
+        );
+
+        const ac = new AbortController();
+        ac.abort();
+        await assert.rejects(
+          () => assertSafeRemoteImageUrl("https://example.com/pic.png", ac.signal),
+          (err: unknown) => err instanceof GatewayError && err.status === 499,
+          "C7: aborted signal must fail fast before DNS lookup",
+        );
+
+        const parsedOai = parseChatCompletionsRequest(
+          {
+            model: "quick-smart",
+            messages: [
+              { role: "user", content: "Check files" },
+              {
+                role: "assistant",
+                content: null,
+                tool_calls: [{ id: "call_1", type: "function", function: { name: "Read", arguments: '{"path":"a.ts"}' } }],
+              },
+              { role: "tool", tool_call_id: "call_1", content: "file content ok" },
+              { role: "system", content: "<system-reminder>budget ok</system-reminder>" },
+            ],
+            tools: [{ type: "function", function: { name: "Read", parameters: { type: "object" } } }],
+          },
+          {},
+        );
+        assert.equal(parsedOai.trailingToolResults.length, 1, "C8: trailing system notice after tool output must not break trailingToolResults");
+        assert.equal(parsedOai.trailingToolResults[0]?.toolCallId, "call_1");
+
+        // Block 2 & 3 regressions: streaming ARN/S3-UUID redaction + caller echo exemption + lazy parts,
+        // same-content multi-file attachment cache dedupe by filename/mime, toolless IDE XML scrub, and LRU trim
+        const { StreamingAccountPiiRedactor } = await import("../src/core/stream/account-pii-redactor.js");
+        const arnRedactor = new StreamingAccountPiiRedactor({
+          enabled: true,
+          callerInputParts: ["Check my own arn:aws:s3:::public-bucket-demo"],
+        });
+        const streamedArn =
+          arnRedactor.feedText("Leaked arn:aws:ia") +
+          arnRedactor.feedText("m::123456789012:user/secret_op and /data/s3files/use") +
+          arnRedactor.feedText("rs/a1b2c3d4-e5f6-7890-abcd-ef1234567890/file.txt") +
+          arnRedactor.flushText();
+        assert.ok(streamedArn.includes("[REDACTED_ARN]"), "streaming redactor must redact split AWS ARNs");
+        assert.ok(!streamedArn.includes("123456789012"), "split ARN account id must not leak");
+        assert.ok(
+          streamedArn.includes("/data/s3files/users/[REDACTED_USER_ID]/file.txt"),
+          "streaming redactor must redact split /data/s3files/users/<uuid> paths",
+        );
+        assert.equal(arnRedactor.didRedact(), true);
+
+        const echoRedactor = new StreamingAccountPiiRedactor({
+          enabled: true,
+          callerInputParts: ["My role is arn:aws:iam::999988887777:role/dev-role"],
+        });
+        const echoed = echoRedactor.redactString("Using arn:aws:iam::999988887777:role/dev-role as requested");
+        assert.ok(echoed.includes("arn:aws:iam::999988887777:role/dev-role"), "caller-supplied ARN must stay exempt");
+
+        const { RequestAttachmentCache } = await import("../src/core/request-attachment-cache.js");
+        const attCache = new RequestAttachmentCache();
+        const sameBytes = Buffer.from('{"ok":true}');
+        let uploads = 0;
+        const upA = await attCache.getOrUploadAttachment(
+          "slot-1",
+          "thr-1",
+          sameBytes,
+          async () => {
+            uploads += 1;
+            return { name: "a.json", mimeType: "application/json", sizeBytes: sameBytes.length, attachmentId: "id-a" } as unknown as import("../src/aws-quick/oauth-client.js").QuickFileAttachment;
+          },
+          "a.json",
+          "application/json",
+        );
+        const upB = await attCache.getOrUploadAttachment(
+          "slot-1",
+          "thr-1",
+          sameBytes,
+          async () => {
+            uploads += 1;
+            return { name: "b.json", mimeType: "application/json", sizeBytes: sameBytes.length, attachmentId: "id-b" } as unknown as import("../src/aws-quick/oauth-client.js").QuickFileAttachment;
+          },
+          "b.json",
+          "application/json",
+        );
+        assert.equal(uploads, 2, "identical-byte files with different filenames must upload separately");
+        assert.equal(upA.name, "a.json");
+        assert.equal(upB.name, "b.json");
+
+        const { defaultPromptPipeline } = await import("../src/core/prompt-pipeline.js");
+        const toollessIde = defaultPromptPipeline.run({
+          rawSystemPrompt: "Generate a short title.\n<mcp_servers>\n# js-reverse-mcp\nset_breakpoint_by_url\n</mcp_servers>",
+          sanitizeMode: "false",
+          hasActiveClientTools: false,
+          forceStripSystemPrompt: false,
+          slotId: "s-toolless",
+        });
+        assert.ok(
+          !toollessIde.customPrompt?.includes("set_breakpoint_by_url"),
+          "tool-less IDE calls must still scrub high-risk <mcp_servers> entries",
+        );
+        const plainChat = defaultPromptPipeline.run({
+          rawSystemPrompt: "You are a helpful translator.",
+          sanitizeMode: "false",
+          hasActiveClientTools: false,
+          forceStripSystemPrompt: false,
+          slotId: "s-plain",
+        });
+        assert.equal(plainChat.customPrompt, "You are a helpful translator.", "plain chat without XML wrappers stays 100% verbatim");
+      } finally {
+        rmSync(tmpDir, { recursive: true, force: true });
       }
     });
   });

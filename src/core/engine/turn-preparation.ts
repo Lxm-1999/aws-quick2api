@@ -189,13 +189,18 @@ export function prepareTurnPrompts(params: {
     slotId,
   });
   if (pipelineOut.compactionEvent) {
-    console.warn(
-      JSON.stringify({
-        event: "system_prompt_overflow_compacted",
-        slotId,
-        ...pipelineOut.compactionEvent,
-      }),
-    );
+    const isRoutineIdeDiet =
+      pipelineOut.compactionEvent.reason === "whitelist_ide_diet" ||
+      pipelineOut.compactionEvent.reason === "ide_boilerplate_trimmed";
+    if (!isRoutineIdeDiet || process.env.DEBUG_PROMPT_COMPACTION?.trim().toLowerCase() === "true") {
+      console.warn(
+        JSON.stringify({
+          event: "system_prompt_overflow_compacted",
+          slotId,
+          ...pipelineOut.compactionEvent,
+        }),
+      );
+    }
   }
   const allowCloudSandboxTools = Boolean(config.allowCloudSandboxTools);
   let finalCustomPrompt = pipelineOut.customPrompt;

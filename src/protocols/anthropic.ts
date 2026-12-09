@@ -133,7 +133,7 @@ function parseAnthropicDocumentBlock(block: Record<string, unknown>, docIndex: n
     if (!url) {
       throw new GatewayError("Empty or invalid media/file payload.", 400, "invalid_request_error");
     }
-    const dataMatch = /^data:([^;,]+)(?:;[^,]*)?;base64,(.*)$/s.exec(url);
+    const dataMatch = /^data:([^;,]+)(?:;[^,]*)?;base64,(.*)$/is.exec(url);
     if (dataMatch) {
       const mimeType = (dataMatch[1] || "application/pdf").trim().toLowerCase();
       const cleanB64 = (dataMatch[2] || "").replace(/\s+/g, "");
@@ -996,6 +996,7 @@ export const anthropicMessagesAdapter: ProtocolAdapter = {
           openBlockKind = "tool_use";
           openToolStreamIndex = ev.index;
           emittedAnyBlock = true;
+          emittedToolUse = true;
           yield sse("content_block_start", {
             type: "content_block_start",
             index: blockIndex,
@@ -1023,6 +1024,7 @@ export const anthropicMessagesAdapter: ProtocolAdapter = {
           for (const tc of calls) {
             blockIndex += 1;
             emittedAnyBlock = true;
+            emittedToolUse = true;
             yield sse("content_block_start", {
               type: "content_block_start",
               index: blockIndex,
