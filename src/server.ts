@@ -147,7 +147,12 @@ function assertJsonContentType(req: http.IncomingMessage): void {
   throw new GatewayError("Content-Type must be application/json.", 415, "unsupported_media_type");
 }
 
-async function readJsonBody(req: http.IncomingMessage, res: http.ServerResponse, maxBytes: number): Promise<unknown> {
+async function readJsonBody(
+  req: http.IncomingMessage,
+  res: http.ServerResponse,
+  maxBytes: number,
+  bodyTimeoutMs = maxBytes <= 32_768 ? 10_000 : 30_000,
+): Promise<unknown> {
   const declared = Number.parseInt(String(req.headers["content-length"] ?? ""), 10);
   if (Number.isFinite(declared) && declared > maxBytes) {
     req.pause();
@@ -159,6 +164,15 @@ async function readJsonBody(req: http.IncomingMessage, res: http.ServerResponse,
   assertJsonContentType(req);
   const chunks: Buffer[] = [];
   let total = 0;
+  let timedOut = false;
+  const bodyTimer =
+    bodyTimeoutMs > 0
+      ? setTimeout(() => {
+          timedOut = true;
+          if (!req.destroyed) req.destroy(new Error("Request body timed out"));
+        }, bodyTimeoutMs)
+      : null;
+  bodyTimer?.unref?.();
   try {
     for await (const chunk of req) {
       const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
@@ -173,8 +187,13 @@ async function readJsonBody(req: http.IncomingMessage, res: http.ServerResponse,
       chunks.push(buf);
     }
   } catch (err) {
+    if (timedOut) {
+      throw new GatewayError("Request body timed out.", 408, "request_timeout");
+    }
     if (err instanceof GatewayError) throw err;
     throw new GatewayError("Failed to read request body.", 400, "invalid_request_error");
+  } finally {
+    if (bodyTimer) clearTimeout(bodyTimer);
   }
   const raw = Buffer.concat(chunks).toString("utf8").trim();
   if (!raw) return {};
@@ -301,7 +320,7 @@ async function pipeSseStream(
   const startKeepAlive = () => {
     if (keepAlive) return;
     keepAlive = setInterval(() => {
-      if (!res.writableEnded && !res.destroyed) {
+      if (!res.writableEnded && !res.destroyed && !res.writableNeedDrain) {
         const frame =
           firstFrameSent && opts.postStartKeepAliveFrame
             ? opts.postStartKeepAliveFrame
@@ -402,13 +421,22 @@ async function pipeSseStream(
     startKeepAlive();
   }
 
-  const waitDrainOrClose = (): Promise<void> =>
+  const waitDrainOrClose = (timeoutMs = 30_000): Promise<void> =>
     new Promise<void>((resolve) => {
+      let settled = false;
       const done = () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(stallTimer);
         res.off("drain", done);
         res.off("close", done);
         resolve();
       };
+      const stallTimer = setTimeout(() => {
+        if (!res.destroyed) res.destroy();
+        done();
+      }, timeoutMs);
+      stallTimer.unref?.();
       res.once("drain", done);
       res.once("close", done);
     });
@@ -1383,13 +1411,17 @@ export function createGatewayServer(options: GatewayServerOptions): GatewayServe
       if (!closePromise) {
         closePromise = (async () => {
           closeAllOAuthServers();
+          // Stop accepting new HTTP requests first before disposing upstream engine & draining sockets
+          const serverCloseDone = new Promise<void>((resolve) => server.close(() => resolve()));
           await engine.disposeAll();
           server.closeAllConnections?.();
-          await new Promise<void>((resolve) => server.close(() => resolve()));
+          await serverCloseDone;
           await keyPool.flushStateAsync().catch(() => { });
           await keyPool.flushEnvMirrorAsync().catch(() => { });
           keyPool.dispose();
+          await clientKeys.flushAsync().catch(() => { });
           clientKeys.flushStatsToDisk();
+          await usageLedger.flushAsync().catch(() => { });
           usageLedger.flush();
           await traceLogger.flushAsync().catch(() => { });
           traceLogger.flush();
@@ -1575,28 +1607,43 @@ if (isMain) {
     standbyStartTimer.unref?.();
   });
 
-  process.on("unhandledRejection", (reason) => {
-    const msg = reason instanceof Error ? reason.message : String(reason);
-    console.error(JSON.stringify({ event: "unhandled_rejection", message: redactSecrets(msg) }));
-  });
-  process.on("uncaughtException", (err) => {
-    console.error(JSON.stringify({ event: "uncaught_exception", message: redactSecrets(err.message) }));
-  });
-
   let shutdownPromise: Promise<void> | null = null;
-  const shutdown = (sig: string) => {
+  const shutdown = (sig: string, exitCode = 0) => {
     if (shutdownPromise) return shutdownPromise;
-    console.log(JSON.stringify({ event: "gateway_shutdown", signal: sig }));
+    console.log(JSON.stringify({ event: "gateway_shutdown", signal: sig, exitCode }));
+    const hardExitTimer = setTimeout(() => {
+      process.exit(exitCode || 1);
+    }, 5_000);
+    hardExitTimer.unref?.();
     shutdownPromise = (async () => {
       try {
         await instance.close();
       } finally {
-        process.exit(0);
+        clearTimeout(hardExitTimer);
+        process.exit(exitCode);
       }
     })();
     return shutdownPromise;
   };
 
-  process.on("SIGINT", () => void shutdown("SIGINT"));
-  process.on("SIGTERM", () => void shutdown("SIGTERM"));
+  process.on("unhandledRejection", (reason) => {
+    const msg = reason instanceof Error ? reason.message : String(reason);
+    console.error(JSON.stringify({ event: "unhandled_rejection", message: redactSecrets(msg) }));
+  });
+  process.on("uncaughtException", (err) => {
+    console.error(
+      JSON.stringify({
+        event: "uncaught_exception",
+        message: redactSecrets(err.message),
+        stack: redactSecrets((err.stack || "").slice(0, 1200)),
+      }),
+    );
+    // Fail-fast exit so corrupted in-memory state never persists and bootstrap.ts auto-rollback triggers cleanly.
+    const crashExitTimer = setTimeout(() => process.exit(1), 2_500);
+    crashExitTimer.unref?.();
+    void shutdown("uncaughtException", 1);
+  });
+
+  process.on("SIGINT", () => void shutdown("SIGINT", 0));
+  process.on("SIGTERM", () => void shutdown("SIGTERM", 0));
 }

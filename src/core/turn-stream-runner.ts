@@ -537,15 +537,14 @@ export async function* runTurnStream(
     push({ type: "done", stopReason: "stop_sequence", stopSequence: matched });
   };
 
-  const callerInputForPiiExemption = `${turn.systemPrompt || ""}\n${turn.fullTranscriptText || ""}\n${turn.incrementalUserText || ""}`;
   const piiRedactor = new StreamingAccountPiiRedactor({
     enabled: redactUpstreamAccountPii !== false,
     initialIdentity: upstreamAccountIdentity,
-    callerInputText: callerInputForPiiExemption,
+    callerInputParts: [turn.systemPrompt, turn.fullTranscriptText, turn.incrementalUserText],
   });
 
   const redactGatewayErrorMessage = <T extends GatewayError>(err: T): T => {
-    if (!piiRedactor.hasActiveTargets() || !err.message) return err;
+    if (!err.message) return err;
     const safeMessage = piiRedactor.redactString(err.message);
     if (safeMessage === err.message) return err;
     return err.withMessage(safeMessage) as T;
@@ -638,10 +637,14 @@ export async function* runTurnStream(
       : hasActiveClientToolsForGuard && !forceWebSearchWithToolsForGuard
         ? false
         : webSearchEnabled;
-  // Mirrors `buildOutboundChatFrame`'s `effectiveDirectChat`: when false, AWS Quick mounts its
-  // cloud workspace container, so native tool salvage MUST be disabled under V11 default-deny.
+  // Mirrors `buildOutboundChatFrame`'s `effectiveDirectChat`: when false (or on `task_stream` where
+  // AWS Quick mounts its cloud container regardless of `direct_chat`), native tool salvage MUST be disabled under V11 default-deny.
   const effectiveDirectChatForGuard =
-    hasActiveClientToolsForGuard && !hasThreadAttachments && attachments.length === 0 && !effectiveWebSearchForGuard;
+    hasActiveClientToolsForGuard &&
+    !hasThreadAttachments &&
+    attachments.length === 0 &&
+    !effectiveWebSearchForGuard &&
+    !params.allowTaskStreamScope;
   const allowNativeToolSalvage = Boolean(allowCloudSandboxTools) || effectiveDirectChatForGuard;
   const cloudToolGuard = new CloudToolGuard({
     allowCloudSandboxTools: Boolean(allowCloudSandboxTools),
@@ -664,9 +667,13 @@ export async function* runTurnStream(
     } else {
       drainManager.safeCloseWs();
     }
+    const hijackErr = new GatewayError(reason, 502, "cloud_tool_hijack") as GatewayError & {
+      forceStripSystemPrompt?: boolean;
+    };
+    hijackErr.forceStripSystemPrompt = selection.agentMode !== "fast";
     push({
       type: "__error",
-      error: new GatewayError(reason, 502, "cloud_tool_hijack"),
+      error: hijackErr,
     });
   };
 

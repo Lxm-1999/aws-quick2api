@@ -90,11 +90,13 @@ const totalTokens = (c: LedgerCounters): number => c.inputTokens + c.cacheReadTo
 export class UsageLedger {
   private buckets = new Map<string, Bucket>();
   private recent: LedgerRecord[] = [];
-  private dirty = false;
+  private dirtyVersion = 0;
+  private flushedVersion = 0;
   private timer: NodeJS.Timeout | null = null;
   private writeChain: Promise<void> = Promise.resolve();
   private writeEpoch = 0;
   private tmpSeq = 0;
+  private asyncFlushInFlight = false;
 
   constructor(
     private readonly filePath: string | undefined,
@@ -217,28 +219,64 @@ export class UsageLedger {
       clearTimeout(this.timer);
       this.timer = null;
     }
-    this.writeEpoch += 1;
-    if (!this.dirty || !this.filePath) return;
-    this.dirty = false;
+    if (this.flushedVersion >= this.dirtyVersion || !this.filePath) return;
+    const filePath = this.filePath;
+    const syncEpoch = ++this.writeEpoch;
+    const targetVersion = this.dirtyVersion;
+    const payload = JSON.stringify({ v: 1, buckets: [...this.buckets.values()], recent: this.recent.slice(0, 30) });
     try {
-      mkdirSync(path.dirname(this.filePath), { recursive: true });
-      const tmp = `${this.filePath}.${process.pid}.${++this.tmpSeq}.tmp`;
-      writeFileSync(tmp, JSON.stringify({ v: 1, buckets: [...this.buckets.values()], recent: this.recent.slice(0, 30) }), { mode: 0o600 });
-      renameSync(tmp, this.filePath);
+      mkdirSync(path.dirname(filePath), { recursive: true });
+      const tmp = `${filePath}.${process.pid}.${++this.tmpSeq}.tmp`;
+      writeFileSync(tmp, payload, { mode: 0o600 });
+      renameSync(tmp, filePath);
+      this.flushedVersion = Math.max(this.flushedVersion, targetVersion);
+      if (this.asyncFlushInFlight) {
+        this.writeChain = this.writeChain
+          .then(async () => {
+            if (syncEpoch !== this.writeEpoch) return;
+            this.asyncFlushInFlight = true;
+            const reconcileTmp = `${filePath}.${process.pid}.${++this.tmpSeq}.reconcile.tmp`;
+            try {
+              await writeFile(reconcileTmp, payload, { mode: 0o600 });
+              if (syncEpoch !== this.writeEpoch) {
+                await unlink(reconcileTmp).catch(() => { });
+                return;
+              }
+              await rename(reconcileTmp, filePath);
+            } catch {
+              await unlink(reconcileTmp).catch(() => { });
+            } finally {
+              this.asyncFlushInFlight = false;
+            }
+          })
+          .catch(() => { });
+      }
     } catch {
-      this.dirty = true; // keep counting in memory; retry on the next flush
+      // Keep dirtyVersion > flushedVersion so next flush retries cleanly
     }
   }
 
+  async flushAsync(): Promise<void> {
+    if (this.timer) {
+      clearTimeout(this.timer);
+      this.timer = null;
+    }
+    if (this.flushedVersion < this.dirtyVersion && this.filePath) {
+      this.enqueueAsyncFlush();
+    }
+    await this.writeChain;
+  }
+
   private enqueueAsyncFlush(): void {
-    if (!this.dirty || !this.filePath) return;
-    this.dirty = false;
+    if (this.flushedVersion >= this.dirtyVersion || !this.filePath) return;
     const filePath = this.filePath;
     const epoch = ++this.writeEpoch;
+    const targetVersion = this.dirtyVersion;
     const payload = JSON.stringify({ v: 1, buckets: [...this.buckets.values()], recent: this.recent.slice(0, 30) });
     this.writeChain = this.writeChain
       .then(async () => {
         if (epoch !== this.writeEpoch) return;
+        this.asyncFlushInFlight = true;
         const tmp = `${filePath}.${process.pid}.${++this.tmpSeq}.tmp`;
         try {
           await mkdir(path.dirname(filePath), { recursive: true });
@@ -248,16 +286,18 @@ export class UsageLedger {
             return;
           }
           await rename(tmp, filePath);
+          this.flushedVersion = Math.max(this.flushedVersion, targetVersion);
         } catch {
           await unlink(tmp).catch(() => { });
-          if (epoch === this.writeEpoch) this.dirty = true;
+        } finally {
+          this.asyncFlushInFlight = false;
         }
       })
       .catch(() => { });
   }
 
   private markDirty(): void {
-    this.dirty = true;
+    this.dirtyVersion += 1;
     if (this.timer || !this.filePath) return;
     this.timer = setTimeout(() => {
       this.timer = null;
@@ -270,8 +310,11 @@ export class UsageLedger {
     const cutoff = nowHour - RETENTION_HOURS;
     for (const [id, b] of this.buckets) if (b.hour < cutoff) this.buckets.delete(id);
     if (this.buckets.size <= MAX_BUCKETS) return;
+    // Evict a 10% headroom batch so reaching MAX_BUCKETS does not trigger an O(N log N) sort on every insert.
+    const targetSize = Math.floor(MAX_BUCKETS * 0.9);
+    const toRemove = Math.max(1, this.buckets.size - targetSize);
     const sorted = [...this.buckets.entries()].sort((a, b) => a[1].hour - b[1].hour);
-    for (const [id] of sorted.slice(0, this.buckets.size - MAX_BUCKETS)) this.buckets.delete(id);
+    for (const [id] of sorted.slice(0, toRemove)) this.buckets.delete(id);
   }
 
   private load(): void {

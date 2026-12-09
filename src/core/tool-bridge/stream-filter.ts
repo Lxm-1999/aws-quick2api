@@ -1592,30 +1592,63 @@ export class StreamingToolCallFilter {
       this.resetXmlInvokeScan();
       this.resetInlineCodeState();
       this.mode = "text";
+      const truncatedInsideParam = /<parameter\b[^>]*>(?![\s\S]*<\/parameter>)/i.test(rawXml);
+      if (truncatedInsideParam) {
+        return { remainingText: "", events, ordered, truncated: true, truncatedMidString: true };
+      }
       const parsedXml = parseToolCallsFromText(rawXml, this.allowedToolNames, this.customToolNames, this.allDeclaredToolNames);
-      if (parsedXml.cleanText) ordered.push({ kind: "text", text: parsedXml.cleanText });
+      const filteredXmlText = this.stripDisallowedBlocksFromText(parsedXml.cleanText);
+      if (filteredXmlText) ordered.push({ kind: "text", text: filteredXmlText });
       for (const tc of parsedXml.toolCalls) {
         if (this.isToolAllowed(tc.name)) {
           this.emitBufferedToolCall(tc, events, ordered);
         }
       }
-      return { remainingText: parsedXml.cleanText, events, ordered };
+      return { remainingText: filteredXmlText, events, ordered, truncated: true };
     }
     // `header` or `buffered_block` truncated without `</tool_call>`
     const rawBuffered =
       this.mode === "buffered_block" && this.bufferedChunks.length > 0
         ? this.bufferedChunks.join("")
         : this.blockBuf;
+    let bufInString = false;
+    let bufEscaped = false;
+    let bufBraceDepth = 0;
+    let bufSawBrace = false;
+    for (let i = 0; i < rawBuffered.length; i += 1) {
+      const ch = rawBuffered[i]!;
+      if (bufInString) {
+        if (bufEscaped) {
+          bufEscaped = false;
+        } else if (ch === "\\") {
+          bufEscaped = true;
+        } else if (ch === "\"") {
+          bufInString = false;
+        }
+      } else if (ch === "\"") {
+        bufInString = true;
+      } else if (ch === "{") {
+        bufSawBrace = true;
+        bufBraceDepth += 1;
+      } else if (ch === "}" && bufBraceDepth > 0) {
+        bufBraceDepth -= 1;
+      }
+    }
+    const bufTruncatedMidString = bufSawBrace && bufInString;
+    const bufIncompleteObject = bufSawBrace && bufBraceDepth > 0;
+    this.blockBuf = "";
+    this.resetBufferedBlockScan();
+    this.resetInlineCodeState();
+    this.mode = "text";
+    if (bufTruncatedMidString) {
+      return { remainingText: "", events, ordered, truncated: true, truncatedMidString: true };
+    }
     const { cleanText, toolCalls } = parseToolCallsFromText(
       `${TOOL_CALL_OPEN}${rawBuffered}`,
       this.allowedToolNames,
       this.customToolNames,
       this.allDeclaredToolNames,
     );
-    this.blockBuf = "";
-    this.resetBufferedBlockScan();
-    this.resetInlineCodeState();
-    this.mode = "text";
     const filteredCleanText = this.stripDisallowedBlocksFromText(cleanText).trim();
     if (filteredCleanText) ordered.push({ kind: "text", text: filteredCleanText });
     for (const tc of toolCalls) {
@@ -1623,7 +1656,12 @@ export class StreamingToolCallFilter {
         this.emitBufferedToolCall(tc, events, ordered);
       }
     }
-    return { remainingText: filteredCleanText, events, ordered };
+    return {
+      remainingText: filteredCleanText,
+      events,
+      ordered,
+      ...(bufIncompleteObject ? { truncated: true } : {}),
+    };
   }
 
   feed(delta: string): string {

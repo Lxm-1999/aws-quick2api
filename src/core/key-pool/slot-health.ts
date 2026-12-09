@@ -62,6 +62,8 @@ export function reviveCycleResetAccountsInPool(ctx: SlotHealthContext): void {
       s.cooldownUntil = 0;
       s.connLimitCooldownUntil = 0;
       s.consecutiveRateLimits = 0;
+      s.consecutiveEmptyResponses = 0;
+      s.consecutiveTransientErrors = 0;
       // Clear stale 0% quota snapshot so `quota-aware` does not starve the freshly revived slot.
       if (s.quota && (s.quota.sessionPool.remainingPercent === 0 || s.quota.premiumApiPool.remainingPercent === 0)) {
         s.quota = undefined;
@@ -105,9 +107,11 @@ export function reportConnLimitInPool(
 }
 
 /**
- * Brief non-escalating jittered backoff for transient upstream 502/503 or residential-proxy
- * TCP/TLS hiccups. Does NOT escalate to 30s-300s rate-limit penalty and does NOT wipe all
- * sticky sessions on the account (elastic sticky borrowing handles failover cleanly).
+ * Jittered backoff for transient upstream 502/503 or residential-proxy TCP/TLS hiccups.
+ * - Intentionally does NOT write `connLimitCooldownUntil` so `slot-selector.ts` never mistakes a
+ *   failing 502/503 slot for a healthy slot under brief 5-WS concurrency cap.
+ * - Strikes 1-2 stay brief (~2.5-4.5s) and gentle without wiping unrelated sticky sessions;
+ *   sustained strikes >=3 escalate mildly (15s -> 45s) and reset to 0 on any `markSuccess()`.
  */
 export function reportTransientErrorInPool(
   ctx: SlotHealthContext,
@@ -116,10 +120,72 @@ export function reportTransientErrorInPool(
 ): void {
   const slot = ctx.findSlotByRawKeyOrClientId(rawKey);
   if (!slot) return;
+  const nextCount = (slot.consecutiveTransientErrors ?? 0) + 1;
+  slot.consecutiveTransientErrors = nextCount;
+  let effectiveBaseMs = Math.max(500, baseBackoffMs);
+  const hasOtherEnabledSlots = ctx.slots.some((s) => s !== slot && s.enabled);
+  if (hasOtherEnabledSlots && baseBackoffMs === DEFAULT_CONN_LIMIT_COOLDOWN_MS && nextCount >= 3) {
+    effectiveBaseMs = nextCount === 3 ? 15_000 : 45_000;
+  }
   const jitterMs = Math.floor(Math.random() * 2_000);
-  const until = Date.now() + Math.max(500, baseBackoffMs) + jitterMs;
-  if (until > slot.connLimitCooldownUntil) slot.connLimitCooldownUntil = until;
+  const until = Date.now() + effectiveBaseMs + jitterMs;
   if (until > slot.cooldownUntil) slot.cooldownUntil = until;
+}
+
+export const DEFAULT_CONSECUTIVE_EMPTY_RESPONSE_THRESHOLD = 3;
+export const DEFAULT_EMPTY_RESPONSE_COOLDOWN_MS = 30_000;
+
+/**
+ * Circuit-breaker for slots repeatedly returning `502 empty_response` with zero intervening
+ * successes.
+ *
+ * WHY this exists:
+ * `upstream-errors.ts` intentionally excludes `empty_response` from `isProxyOrConnErr` so a
+ * single weird prompt cannot cascade across healthy accounts. The unintended side effect was
+ * that an upstream account stuck in a silent-empty state stayed `healthy: true` forever,
+ * repeatedly failing new sessions as well as sticky ones.
+ *
+ * Behavior:
+ * - Strikes 1..2: increments `slot.consecutiveEmptyResponses` and returns `false` (zero slot
+ *   penalty; healthy accounts are never punished for isolated empty turns).
+ * - Strike >= `threshold` (default 3): resets the counter to `0`, applies a brief non-escalating
+ *   transient cooldown (~30s + 0-2s jitter, NOT an exponential 300s rate-limit penalty and NOT
+ *   an auto-disable), and returns `true` so `turn-failover.ts` can immediately fail over that
+ *   3rd request to another untried healthy slot.
+ * - Any intervening successful turn resets `slot.consecutiveEmptyResponses` to `0` via
+ *   `lease.markSuccess()`.
+ */
+export function reportEmptyResponseInPool(
+  ctx: SlotHealthContext,
+  rawKey: string,
+  threshold = DEFAULT_CONSECUTIVE_EMPTY_RESPONSE_THRESHOLD,
+  cooldownMs?: number,
+): boolean {
+  const slot = ctx.findSlotByRawKeyOrClientId(rawKey);
+  if (!slot) return false;
+  const effectiveThreshold = Math.max(1, Math.floor(threshold));
+  const nextCount = (slot.consecutiveEmptyResponses ?? 0) + 1;
+  slot.consecutiveEmptyResponses = nextCount;
+  if (nextCount < effectiveThreshold) {
+    return false;
+  }
+  // Reset streak before cooling down so the slot gets a fresh budget once its short cooldown expires.
+  slot.consecutiveEmptyResponses = 0;
+  const appliedCooldownMs = Math.max(
+    500,
+    cooldownMs ?? Math.max(ctx.baseCooldownMs, DEFAULT_EMPTY_RESPONSE_COOLDOWN_MS),
+  );
+  reportTransientErrorInPool(ctx, rawKey, appliedCooldownMs);
+  console.warn(
+    JSON.stringify({
+      event: "slot_consecutive_empty_cooldown",
+      slotId: slot.slotId,
+      consecutiveEmptyResponses: nextCount,
+      threshold: effectiveThreshold,
+      cooldownMs: appliedCooldownMs,
+    }),
+  );
+  return true;
 }
 
 /**
@@ -429,8 +495,12 @@ export function updateSlotQuotaCacheInPool(
       Number.isFinite(rawSessionResumeMs) && rawSessionResumeMs > now
         ? rawSessionResumeMs
         : now + 5 * 60 * 60 * 1000;
-  } else if (Number.isFinite(billingEndMs)) {
+  } else if (Number.isFinite(billingEndMs) && billingEndMs > now) {
     slot.autoResetAtMs = billingEndMs;
+  } else if (slot.apiPoolExhausted && (!slot.autoResetAtMs || slot.autoResetAtMs <= now)) {
+    // Guard against stale/past billingCycleEnd from upstream so reviveCycleResetAccountsInPool
+    // never enters an infinite disable -> instant-revive loop on a 0% monthly account.
+    slot.autoResetAtMs = undefined;
   }
 
   // Proactive auto-disable if either Session burst pool or Monthly 10h pool hits 0% (unless on-demand spend is enabled).

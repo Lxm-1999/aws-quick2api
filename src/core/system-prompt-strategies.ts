@@ -7,6 +7,7 @@ import {
   extractCompactCustomSkillsFromRaw,
   normalizeSystemReminderTagsForUpstream,
   sanitizeClientSystemPromptForQuick,
+  scrubHighRiskIdeXmlWrappers,
   trimRedundantIdeBoilerplateWhenToolsActive,
 } from "./tool-bridge/prompt-sanitize.js";
 import { type FenceState, isInsideOpenFence, updateFenceStateForSegment } from "./tool-bridge/shared.js";
@@ -498,7 +499,7 @@ export class MinimalCompatStrategy implements SystemPromptStrategy {
   transform(ctx: SystemPromptStrategyContext): SystemPromptStrategyResult {
     if (!ctx.sysText) return { sysText: "" };
     if (!ctx.hasTools) {
-      return { sysText: normalizeSystemReminderTagsForUpstream(ctx.sysText) };
+      return { sysText: scrubHighRiskIdeXmlWrappers(normalizeSystemReminderTagsForUpstream(ctx.sysText)) };
     }
     return { sysText: sanitizeClientSystemPromptForQuick(ctx.sysText, true) };
   }
@@ -525,7 +526,7 @@ export class WhitelistDietStrategy implements SystemPromptStrategy {
   transform(ctx: SystemPromptStrategyContext): SystemPromptStrategyResult {
     if (!ctx.sysText) return { sysText: "" };
     if (!ctx.hasTools) {
-      return { sysText: normalizeSystemReminderTagsForUpstream(ctx.sysText) };
+      return { sysText: scrubHighRiskIdeXmlWrappers(normalizeSystemReminderTagsForUpstream(ctx.sysText)) };
     }
     const beforeBytes = jsonStringUtf8Bytes(ctx.sysText);
     const extracted = extractWhitelistClientSystemPrompt(ctx.sysText);
@@ -602,25 +603,52 @@ export function createDefaultSystemPromptStrategyRegistry(): SystemPromptStrateg
 
 export const defaultSystemPromptStrategyRegistry = createDefaultSystemPromptStrategyRegistry();
 
+const MAX_IDE_BOILERPLATE_CACHE = 256;
+const ideBoilerplateTrimCache = new Map<
+  string,
+  { sysText: string; compactionEvent?: SystemPromptStrategyCompaction }
+>();
+
 /**
  * Helper used by the budget stage (`fingerprint_trim_ide_boilerplate`) for modes that keep
  * full IDE prose (`false` / `true`) rather than allowlist extraction (`whitelist`).
+ * Uses a bounded SHA-256 LRU cache so repeated >=6KB IDE system prompts avoid per-turn regex & JSON sizing churn.
  */
 export function runIdeBoilerplateTrim(sysText: string): {
   sysText: string;
   compactionEvent?: SystemPromptStrategyCompaction;
 } {
+  const cacheKey =
+    sysText.length >= 256
+      ? crypto.createHash("sha256").update(sysText).digest("hex")
+      : "";
+  if (cacheKey) {
+    const cached = ideBoilerplateTrimCache.get(cacheKey);
+    if (cached) {
+      ideBoilerplateTrimCache.delete(cacheKey);
+      ideBoilerplateTrimCache.set(cacheKey, cached);
+      return cached;
+    }
+  }
   const beforeBytes = jsonStringUtf8Bytes(sysText);
   const trimmed = trimRedundantIdeBoilerplateWhenToolsActive(sysText);
-  if (trimmed.length < sysText.length) {
-    return {
-      sysText: trimmed,
-      compactionEvent: {
-        reason: "ide_boilerplate_trimmed",
-        beforeBytes,
-        afterBytes: jsonStringUtf8Bytes(trimmed),
-      },
-    };
+  const result =
+    trimmed.length < sysText.length
+      ? {
+          sysText: trimmed,
+          compactionEvent: {
+            reason: "ide_boilerplate_trimmed" as const,
+            beforeBytes,
+            afterBytes: jsonStringUtf8Bytes(trimmed),
+          },
+        }
+      : { sysText };
+  if (cacheKey) {
+    if (ideBoilerplateTrimCache.size >= MAX_IDE_BOILERPLATE_CACHE) {
+      const oldest = ideBoilerplateTrimCache.keys().next().value;
+      if (oldest !== undefined) ideBoilerplateTrimCache.delete(oldest);
+    }
+    ideBoilerplateTrimCache.set(cacheKey, result);
   }
-  return { sysText };
+  return result;
 }

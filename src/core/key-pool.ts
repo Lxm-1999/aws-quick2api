@@ -54,6 +54,7 @@ import {
   recheckSlotInPool,
   reportAuthFailureInPool,
   reportConnLimitInPool,
+  reportEmptyResponseInPool,
   reportQuotaExhaustedInPool,
   reportRateLimitInPool,
   reportTransientErrorInPool,
@@ -72,7 +73,7 @@ import {
 } from "./key-pool/slot-selector.js";
 import {
   hashEnvKeyForSeedTracking,
-  loadPoolStateFromDisk,
+  loadPoolStateDetailed,
   POOL_STATE_FILENAME,
   PoolStateWriter,
   type PersistedPoolState,
@@ -198,17 +199,24 @@ export class UpstreamKeyPool {
     };
 
     let persistedState: PersistedPoolState | null = null;
+    let persistedStateCorrupt = false;
     if (config.dataDir) {
       this.identityFilePath = path.join(config.dataDir, "account-identities.json");
       this.loadSavedIdentities();
       const statePath = path.join(config.dataDir, POOL_STATE_FILENAME);
       this.poolStateWriter = new PoolStateWriter(statePath, { envFilePath: config.envFilePath });
-      persistedState = loadPoolStateFromDisk(statePath);
+      const loadRes = loadPoolStateDetailed(statePath);
+      if (loadRes.kind === "ok") {
+        persistedState = loadRes.state;
+      } else if (loadRes.kind === "corrupt") {
+        persistedStateCorrupt = true;
+      }
     }
 
     hydratePoolOnBoot({
       config,
       persistedState,
+      persistedStateCorrupt,
       routing: this.routingSettings,
       slots: this.slots,
       accountGroups: this.accountGroups,
@@ -229,9 +237,9 @@ export class UpstreamKeyPool {
     });
   }
 
-  flushStateToDisk(): void {
+  flushStateToDisk(options?: { skipEnvMirror?: boolean }): void {
     if (this.poolStateWriter) {
-      this.poolStateWriter.flushSync(this.buildPersistedState());
+      this.poolStateWriter.flushSync(this.buildPersistedState(), options);
     }
   }
 
@@ -402,9 +410,9 @@ export class UpstreamKeyPool {
       });
       this.rekeySlotCredential(slot, updatedRawKey, true);
       this.persist();
-      // Immediately persist rotated single-use OAuth refresh tokens to disk so a crash within
-      // the 150ms debounce window can never orphan the account with an invalidated refresh token.
-      this.flushStateToDisk();
+      // Immediately persist rotated single-use OAuth refresh tokens to pool-state.json so a crash within
+      // the 150ms debounce window can never orphan the account, while keeping `.env` mirroring async.
+      this.flushStateToDisk({ skipEnvMirror: true });
       return true;
     }
     return false;
@@ -752,6 +760,9 @@ export class UpstreamKeyPool {
         if (slot) {
           slot.consecutiveRateLimits = 0;
           slot.consecutiveAuthErrors = 0;
+          // Any real successful turn proves the slot is responsive, clearing prior empty/transient streaks.
+          slot.consecutiveEmptyResponses = 0;
+          slot.consecutiveTransientErrors = 0;
           slot.authPermanentlyRevoked = false;
           this.lastAuthFailureBySlot.delete(slot.slotId);
         }
@@ -845,6 +856,14 @@ export class UpstreamKeyPool {
 
   reportTransientError(rawKey: string, baseBackoffMs = DEFAULT_CONN_LIMIT_COOLDOWN_MS): void {
     reportTransientErrorInPool(this.healthCtx, rawKey, baseBackoffMs);
+  }
+
+  /**
+   * Record a `502 empty_response` on a slot; returns `true` once consecutive empty responses
+   * hit `threshold` (default 3) and the slot has been placed into a short transient cooldown.
+   */
+  reportEmptyResponse(rawKey: string, threshold = 3, cooldownMs?: number): boolean {
+    return reportEmptyResponseInPool(this.healthCtx, rawKey, threshold, cooldownMs);
   }
 
   reportRateLimit(rawKey: string, retryAfterMs?: number): void {
@@ -948,6 +967,8 @@ export class UpstreamKeyPool {
       slot.connLimitCooldownUntil = 0;
       slot.consecutiveRateLimits = 0;
       slot.consecutiveAuthErrors = 0;
+      slot.consecutiveEmptyResponses = 0;
+      slot.consecutiveTransientErrors = 0;
       this.lastAuthFailureBySlot.delete(slot.slotId);
       this.lastRateLimitEscalatedBySlot.delete(slot.slotId);
     }
@@ -990,6 +1011,8 @@ export class UpstreamKeyPool {
         slot.connLimitCooldownUntil = 0;
         slot.consecutiveRateLimits = 0;
         slot.consecutiveAuthErrors = 0;
+        slot.consecutiveEmptyResponses = 0;
+        slot.consecutiveTransientErrors = 0;
         slot.authPermanentlyRevoked = false;
         this.lastAuthFailureBySlot.delete(slot.slotId);
         this.lastRateLimitEscalatedBySlot.delete(slot.slotId);

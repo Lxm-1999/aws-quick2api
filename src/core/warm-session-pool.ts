@@ -113,6 +113,8 @@ interface WarmThreadEntry {
   priority: number;
   /** Dedicated per-conversation parked WS (used for auxiliary burst turns). */
   parkedWs?: ParkedWsHandle;
+  /** Mutable credential reference for auxiliary parked WS token refresh (kept in sync by `rekeySlot`). */
+  apiKey?: string;
   /** ID of the slot's Primary Shared WS (`SharedSlotWs.wsId`) backing this warm thread. */
   sharedWsId?: number;
   siblingKeys: string[];
@@ -616,6 +618,7 @@ export class WarmSessionPool {
         if (this.warmThreads.get(k) === entry) this.warmThreads.delete(k);
       }
       entry.slotId = newSlotId;
+      if (newApiKey) entry.apiKey = newApiKey;
       entry.siblingKeys = entry.siblingKeys.map((k) => k.replace(oldMarker, newMarker));
       if (entry.editKey) {
         entry.editKey = entry.editKey.replace(oldMarker, newMarker);
@@ -824,6 +827,27 @@ export class WarmSessionPool {
     return true;
   }
 
+  /** Counts idle pure standby sockets (0 warm threads) + overflow standbys for global standby throttling. */
+  countPureStandbyWs(): number {
+    const readySlots = new Set<string>();
+    for (const [sid, p] of this.primaryBySlot.entries()) {
+      if (
+        !p.borrowed &&
+        !p.deadHandled &&
+        p.handle.ws.readyState === WebSocket.OPEN &&
+        this.countWarmEntriesForSharedWs(p.wsId) === 0
+      ) {
+        readySlots.add(sid);
+      }
+    }
+    for (const [sid, st] of this.standbyBySlot.entries()) {
+      if (!st.deadHandled && st.ws.readyState === WebSocket.OPEN) {
+        readySlots.add(sid);
+      }
+    }
+    return readySlots.size;
+  }
+
   countStandbyWs(): number {
     const readySlots = new Set<string>();
     for (const [sid, p] of this.primaryBySlot.entries()) {
@@ -951,7 +975,7 @@ export class WarmSessionPool {
     const existingPrimary = this.primaryBySlot.get(slotId);
     if (!existingPrimary || existingPrimary.deadHandled || existingPrimary.handle.ws.readyState !== WebSocket.OPEN) {
       if (existingPrimary) this.handlePrimaryDead(existingPrimary, "closed", false);
-      while (this.countStandbyWs() >= MAX_STANDBY_WS_GLOBAL) {
+      while (this.countPureStandbyWs() >= MAX_STANDBY_WS_GLOBAL) {
         let evictedGlobal = false;
         for (const p of this.primaryBySlot.values()) {
           if (!p.borrowed && this.countWarmEntriesForSharedWs(p.wsId) === 0) {
@@ -962,7 +986,7 @@ export class WarmSessionPool {
         }
         if (!evictedGlobal) {
           const oldestOverflow = this.standbyBySlot.keys().next().value;
-          if (!oldestOverflow) break;
+          if (!oldestOverflow) return false;
           this.evictOverflowStandbyForSlot(oldestOverflow);
         }
       }
@@ -988,10 +1012,21 @@ export class WarmSessionPool {
       this.standbyBySlot.delete(slotId);
       this.detachParkedWs(existing.parked, true);
     }
-    while (this.countStandbyWs() >= MAX_STANDBY_WS_GLOBAL) {
+    while (this.countPureStandbyWs() >= MAX_STANDBY_WS_GLOBAL) {
       const oldestSid = this.standbyBySlot.keys().next().value;
-      if (!oldestSid) break;
-      this.evictOverflowStandbyForSlot(oldestSid);
+      if (oldestSid) {
+        this.evictOverflowStandbyForSlot(oldestSid);
+        continue;
+      }
+      let evictedPrimary = false;
+      for (const p of this.primaryBySlot.values()) {
+        if (!p.borrowed && this.countWarmEntriesForSharedWs(p.wsId) === 0) {
+          this.handlePrimaryDead(p, "closed", false);
+          evictedPrimary = true;
+          break;
+        }
+      }
+      if (!evictedPrimary) return false;
     }
 
     let entryRef: InternalStandbyEntry | undefined;
@@ -1448,6 +1483,7 @@ export class WarmSessionPool {
     const activeOnSlot = this.activeWsBySlot.get(slotId) || 0;
 
     // Case 2: Promoting a newly dialed live WS into the slot's Primary Shared WS (when none exists yet).
+    const maxPrimaryGlobal = Math.max(this.maxParkedWs, MAX_STANDBY_WS_GLOBAL);
     if (
       ws &&
       ws.readyState === WebSocket.OPEN &&
@@ -1457,6 +1493,26 @@ export class WarmSessionPool {
       activeOnSlot + this.countIdleWsForSlot(slotId) <= 4
     ) {
       if (existingPrimary) this.handlePrimaryDead(existingPrimary, "closed", false);
+      // Bound global primaryBySlot sockets so 100-500 account pools never accumulate unbounded idle WS + timers.
+      while (this.primaryBySlot.size >= maxPrimaryGlobal) {
+        let victim: SharedSlotWs | undefined;
+        for (const p of this.primaryBySlot.values()) {
+          if (!p.borrowed && this.countWarmEntriesForSharedWs(p.wsId) === 0) {
+            victim = p;
+            break;
+          }
+        }
+        if (!victim) {
+          for (const p of this.primaryBySlot.values()) {
+            if (!p.borrowed) {
+              victim = p;
+              break;
+            }
+          }
+        }
+        if (!victim) break;
+        this.handlePrimaryDead(victim, "closed", false);
+      }
       const safeApiKey = apiKey && !this.slotIdAliases.has(rawSlotId) ? apiKey : undefined;
       const shared: SharedSlotWs = {
         wsId: ++this.nextWsId,
@@ -1527,6 +1583,7 @@ export class WarmSessionPool {
         }
       };
       const safeAuxApiKey = apiKey && !this.slotIdAliases.has(rawSlotId) ? apiKey : undefined;
+      entry.apiKey = safeAuxApiKey;
       let auxHandle: ParkedWsHandle | undefined;
       auxHandle = this.attachIdleWatchdog({
         ws,
@@ -1534,7 +1591,7 @@ export class WarmSessionPool {
         encodeFrame,
         pingIntervalMs: 25_000,
         idleTtlMs: this.computeParkedWsIdleTtlMs(safeAuxApiKey, proxyUrl),
-        getApiKey: () => safeAuxApiKey,
+        getApiKey: () => entry.apiKey,
         getProxyUrl: () => proxyUrl,
         getLastAckSeq: () => lastAckSeq,
         isStillActive: () => entry.parkedWs === auxHandle,

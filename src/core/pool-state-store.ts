@@ -1,5 +1,5 @@
 import crypto from "node:crypto";
-import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, copyFileSync, existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import fsPromises from "node:fs/promises";
 import path from "node:path";
 import { mirrorPoolConfigToEnvFileAsync, mirrorPoolConfigToEnvFileSyncBestEffort } from "./config.js";
@@ -138,78 +138,108 @@ function sanitizeStringArray(raw: unknown): string[] {
   return out;
 }
 
+export type PoolStateLoadResult =
+  | { kind: "ok"; state: PersistedPoolState }
+  | { kind: "missing" }
+  | { kind: "corrupt"; error: string; backupPath?: string };
+
 /**
- * Reads and validates `${dataDir}/pool-state.json`. Returns `null` if the file does not exist
- * (first boot / fresh upgrade from `.env`), or logs a warning and returns `null` if unreadable/corrupt.
+ * Reads and validates `${dataDir}/pool-state.json`, explicitly distinguishing first-boot missing
+ * files (`kind: "missing"`) from unreadable/corrupt files (`kind: "corrupt"`). When corrupt,
+ * creates a best-effort `.corrupt.<ts>` backup so rotated OAuth tokens are never silently wiped.
  */
-export function loadPoolStateFromDisk(stateFilePath: string): PersistedPoolState | null {
-  if (!existsSync(stateFilePath)) return null;
+export function loadPoolStateDetailed(stateFilePath: string): PoolStateLoadResult {
+  if (!existsSync(stateFilePath)) return { kind: "missing" };
   try {
     const raw = readFileSync(stateFilePath, "utf8");
     const parsed = JSON.parse(raw);
-    if (!isPlainRecord(parsed)) return null;
+    if (!isPlainRecord(parsed)) {
+      throw new Error("root JSON value is not an object");
+    }
     const lbRaw = typeof parsed.lbStrategy === "string" ? parsed.lbStrategy.trim().toLowerCase() : "";
     const lbStrategy: LbStrategy =
       lbRaw === "round-robin" || lbRaw === "least-busy" || lbRaw === "quota-aware"
         ? lbRaw
         : "quota-aware";
     return {
-      version: typeof parsed.version === "number" ? parsed.version : POOL_STATE_VERSION,
-      updatedAt: typeof parsed.updatedAt === "string" ? parsed.updatedAt : new Date().toISOString(),
-      ...(typeof parsed.migratedFromEnvAt === "string" ? { migratedFromEnvAt: parsed.migratedFromEnvAt } : {}),
-      seenEnvKeyHashes: sanitizeStringArray(parsed.seenEnvKeyHashes),
-      activeKeys: sanitizeStringArray(parsed.activeKeys),
-      disabledKeys: sanitizeStringArray(parsed.disabledKeys),
-      keyLabels: sanitizeStringRecord(parsed.keyLabels),
-      keyProxies: sanitizeStringRecord(parsed.keyProxies),
-      accountGroups: sanitizeStringArray(parsed.accountGroups),
-      keyGroups: sanitizeStringRecord(parsed.keyGroups),
-      chatAgentId: typeof parsed.chatAgentId === "string" ? parsed.chatAgentId : "",
-      keyChatAgentIds: sanitizeStringRecord(parsed.keyChatAgentIds),
-      ...(isPlainRecord(parsed.keyChatAgentAutoManaged)
-        ? { keyChatAgentAutoManaged: sanitizeBooleanRecord(parsed.keyChatAgentAutoManaged) }
-        : {}),
-      keyAddedAt: sanitizeNumberRecord(parsed.keyAddedAt),
-      keyAutoDisabled: sanitizeAutoDisabledRecord(parsed.keyAutoDisabled),
-      lbStrategy,
-      sessionAffinityEnabled: typeof parsed.sessionAffinityEnabled === "boolean" ? parsed.sessionAffinityEnabled : true,
-      sessionAffinityTtlMs:
-        typeof parsed.sessionAffinityTtlMs === "number" && Number.isFinite(parsed.sessionAffinityTtlMs) && parsed.sessionAffinityTtlMs > 0
-          ? Math.floor(parsed.sessionAffinityTtlMs)
-          : 60 * 60 * 1000,
-      autoDisableExhaustedKeys:
-        typeof parsed.autoDisableExhaustedKeys === "boolean" ? parsed.autoDisableExhaustedKeys : true,
-      incognitoMode: typeof parsed.incognitoMode === "boolean" ? parsed.incognitoMode : true,
-      ...(typeof parsed.taskLaneEnabled === "boolean" ? { taskLaneEnabled: parsed.taskLaneEnabled } : {}),
-      ...(typeof parsed.taskLaneStateful === "boolean" ? { taskLaneStateful: parsed.taskLaneStateful } : {}),
-      autoEnsureCodingAgent: typeof parsed.autoEnsureCodingAgent === "boolean" ? parsed.autoEnsureCodingAgent : true,
-      ...(typeof parsed.customAgentPrompt === "string" ? { customAgentPrompt: parsed.customAgentPrompt } : {}),
-      ...(typeof parsed.customAgentPromptBaseHash === "string" && parsed.customAgentPromptBaseHash.trim()
-        ? { customAgentPromptBaseHash: parsed.customAgentPromptBaseHash.trim().slice(0, 16) }
-        : {}),
-      ...(typeof parsed.taskLaneAnchorPrompt === "string" ? { taskLaneAnchorPrompt: parsed.taskLaneAnchorPrompt } : {}),
-      ...(typeof parsed.taskLaneAnchorPromptBaseHash === "string" && parsed.taskLaneAnchorPromptBaseHash.trim()
-        ? { taskLaneAnchorPromptBaseHash: parsed.taskLaneAnchorPromptBaseHash.trim().slice(0, 16) }
-        : {}),
-      ...(typeof parsed.taskLaneToolSpecEvery === "number" && Number.isFinite(parsed.taskLaneToolSpecEvery)
-        ? { taskLaneToolSpecEvery: Math.max(0, Math.min(50, Math.trunc(parsed.taskLaneToolSpecEvery))) }
-        : {}),
-      ...(typeof parsed.proactiveWorkspaceTools === "boolean" ? { proactiveWorkspaceTools: parsed.proactiveWorkspaceTools } : {}),
-      ...(typeof parsed.toolBridgeExtraNote === "string" ? { toolBridgeExtraNote: parsed.toolBridgeExtraNote } : {}),
-      ...(parsed.sanitizeClientSystemPrompt !== undefined
-        ? { sanitizeClientSystemPrompt: parseSanitizeClientSystemPromptMode(parsed.sanitizeClientSystemPrompt) }
-        : {}),
-      ...(parsed.showRoutedModelInThinking !== undefined
-        ? { showRoutedModelInThinking: parseRoutedModelThinkingMode(parsed.showRoutedModelInThinking) }
-        : {}),
+      kind: "ok",
+      state: {
+        version: typeof parsed.version === "number" ? parsed.version : POOL_STATE_VERSION,
+        updatedAt: typeof parsed.updatedAt === "string" ? parsed.updatedAt : new Date().toISOString(),
+        ...(typeof parsed.migratedFromEnvAt === "string" ? { migratedFromEnvAt: parsed.migratedFromEnvAt } : {}),
+        seenEnvKeyHashes: sanitizeStringArray(parsed.seenEnvKeyHashes),
+        activeKeys: sanitizeStringArray(parsed.activeKeys),
+        disabledKeys: sanitizeStringArray(parsed.disabledKeys),
+        keyLabels: sanitizeStringRecord(parsed.keyLabels),
+        keyProxies: sanitizeStringRecord(parsed.keyProxies),
+        accountGroups: sanitizeStringArray(parsed.accountGroups),
+        keyGroups: sanitizeStringRecord(parsed.keyGroups),
+        chatAgentId: typeof parsed.chatAgentId === "string" ? parsed.chatAgentId : "",
+        keyChatAgentIds: sanitizeStringRecord(parsed.keyChatAgentIds),
+        ...(isPlainRecord(parsed.keyChatAgentAutoManaged)
+          ? { keyChatAgentAutoManaged: sanitizeBooleanRecord(parsed.keyChatAgentAutoManaged) }
+          : {}),
+        keyAddedAt: sanitizeNumberRecord(parsed.keyAddedAt),
+        keyAutoDisabled: sanitizeAutoDisabledRecord(parsed.keyAutoDisabled),
+        lbStrategy,
+        sessionAffinityEnabled: typeof parsed.sessionAffinityEnabled === "boolean" ? parsed.sessionAffinityEnabled : true,
+        sessionAffinityTtlMs:
+          typeof parsed.sessionAffinityTtlMs === "number" && Number.isFinite(parsed.sessionAffinityTtlMs) && parsed.sessionAffinityTtlMs > 0
+            ? Math.floor(parsed.sessionAffinityTtlMs)
+            : 60 * 60 * 1000,
+        autoDisableExhaustedKeys:
+          typeof parsed.autoDisableExhaustedKeys === "boolean" ? parsed.autoDisableExhaustedKeys : true,
+        incognitoMode: typeof parsed.incognitoMode === "boolean" ? parsed.incognitoMode : true,
+        ...(typeof parsed.taskLaneEnabled === "boolean" ? { taskLaneEnabled: parsed.taskLaneEnabled } : {}),
+        ...(typeof parsed.taskLaneStateful === "boolean" ? { taskLaneStateful: parsed.taskLaneStateful } : {}),
+        autoEnsureCodingAgent: typeof parsed.autoEnsureCodingAgent === "boolean" ? parsed.autoEnsureCodingAgent : true,
+        ...(typeof parsed.customAgentPrompt === "string" ? { customAgentPrompt: parsed.customAgentPrompt } : {}),
+        ...(typeof parsed.customAgentPromptBaseHash === "string" && parsed.customAgentPromptBaseHash.trim()
+          ? { customAgentPromptBaseHash: parsed.customAgentPromptBaseHash.trim().slice(0, 16) }
+          : {}),
+        ...(typeof parsed.taskLaneAnchorPrompt === "string" ? { taskLaneAnchorPrompt: parsed.taskLaneAnchorPrompt } : {}),
+        ...(typeof parsed.taskLaneAnchorPromptBaseHash === "string" && parsed.taskLaneAnchorPromptBaseHash.trim()
+          ? { taskLaneAnchorPromptBaseHash: parsed.taskLaneAnchorPromptBaseHash.trim().slice(0, 16) }
+          : {}),
+        ...(typeof parsed.taskLaneToolSpecEvery === "number" && Number.isFinite(parsed.taskLaneToolSpecEvery)
+          ? { taskLaneToolSpecEvery: Math.max(0, Math.min(50, Math.trunc(parsed.taskLaneToolSpecEvery))) }
+          : {}),
+        ...(typeof parsed.proactiveWorkspaceTools === "boolean" ? { proactiveWorkspaceTools: parsed.proactiveWorkspaceTools } : {}),
+        ...(typeof parsed.toolBridgeExtraNote === "string" ? { toolBridgeExtraNote: parsed.toolBridgeExtraNote } : {}),
+        ...(parsed.sanitizeClientSystemPrompt !== undefined
+          ? { sanitizeClientSystemPrompt: parseSanitizeClientSystemPromptMode(parsed.sanitizeClientSystemPrompt) }
+          : {}),
+        ...(parsed.showRoutedModelInThinking !== undefined
+          ? { showRoutedModelInThinking: parseRoutedModelThinkingMode(parsed.showRoutedModelInThinking) }
+          : {}),
+      },
     };
   } catch (err) {
-    console.warn(
-      `[pool-state] Failed to parse ${stateFilePath}; falling back to .env bootstrap:`,
-      err instanceof Error ? err.message : String(err),
+    const message = err instanceof Error ? err.message : String(err);
+    let backupPath: string | undefined;
+    try {
+      const candidate = `${stateFilePath}.corrupt.${Date.now()}`;
+      copyFileSync(stateFilePath, candidate);
+      try {
+        chmodSync(candidate, 0o600);
+      } catch { }
+      backupPath = candidate;
+    } catch {
+      // Best-effort backup only (e.g. if read-only / EACCES)
+    }
+    console.error(
+      `[pool-state] Failed to read/parse ${stateFilePath} (${message});${backupPath ? ` backed up to ${backupPath};` : ""} refusing to overwrite existing state file with .env bootstrap.`,
     );
-    return null;
+    return { kind: "corrupt", error: message, ...(backupPath ? { backupPath } : {}) };
   }
+}
+
+/**
+ * Reads and validates `${dataDir}/pool-state.json`. Returns `null` if missing or unreadable/corrupt.
+ */
+export function loadPoolStateFromDisk(stateFilePath: string): PersistedPoolState | null {
+  const res = loadPoolStateDetailed(stateFilePath);
+  return res.kind === "ok" ? res.state : null;
 }
 
 /**
@@ -387,18 +417,22 @@ export class PoolStateWriter {
    * Synchronous atomic flush used during graceful process shutdown (`SIGINT`/`SIGTERM`/`dispose`).
    * Guarantees zero state loss even if a debounced write or `.env` mirror has not fired yet.
    */
-  flushSync(explicitState?: PersistedPoolState): void {
+  flushSync(explicitState?: PersistedPoolState, options?: { skipEnvMirror?: boolean }): void {
     if (this.timer) {
       clearTimeout(this.timer);
       this.timer = null;
     }
-    const hadPendingEnvMirror = Boolean(this.envMirrorTimer || this.pendingEnvMirrorState);
-    if (this.envMirrorTimer) {
-      clearTimeout(this.envMirrorTimer);
-      this.envMirrorTimer = null;
+    const skipEnvMirror = options?.skipEnvMirror === true;
+    const hadPendingEnvMirror = !skipEnvMirror && Boolean(this.envMirrorTimer || this.pendingEnvMirrorState);
+    let pendingMirror: PersistedPoolState | null = null;
+    if (!skipEnvMirror) {
+      if (this.envMirrorTimer) {
+        clearTimeout(this.envMirrorTimer);
+        this.envMirrorTimer = null;
+      }
+      pendingMirror = this.pendingEnvMirrorState;
+      this.pendingEnvMirrorState = null;
     }
-    const pendingMirror = this.pendingEnvMirrorState;
-    this.pendingEnvMirrorState = null;
 
     const state = explicitState ?? this.pendingState;
     this.pendingState = null;
@@ -432,6 +466,12 @@ export class PoolStateWriter {
                 await fsPromises.chmod(reconcileTmp, 0o600);
               } catch {
                 // Non-POSIX filesystems
+              }
+              if (syncEpoch !== this.writeEpoch) {
+                try {
+                  await fsPromises.unlink(reconcileTmp);
+                } catch { }
+                return;
               }
               await fsPromises.rename(reconcileTmp, this.filePath);
             } catch {

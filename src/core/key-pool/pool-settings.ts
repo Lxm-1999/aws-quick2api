@@ -317,6 +317,7 @@ export function buildPersistedPoolState(ctx: {
 export interface HydratePoolOnBootContext {
   config: UpstreamKeyPoolConfig;
   persistedState: PersistedPoolState | null;
+  persistedStateCorrupt?: boolean;
   routing: PoolRoutingState;
   slots: InternalKeySlot[];
   accountGroups: Set<string>;
@@ -546,7 +547,7 @@ export function hydratePoolOnBoot(ctx: HydratePoolOnBootContext): void {
     };
     for (const k of config.quickTokens) hydrateEnvBootSlot(k, true);
     for (const k of config.disabledQuickTokens) hydrateEnvBootSlot(k, false);
-    if (ctx.hasPoolStateWriter) {
+    if (ctx.hasPoolStateWriter && !ctx.persistedStateCorrupt) {
       ctx.setMigratedFromEnvAt(new Date().toISOString());
       ctx.flushSync();
     }

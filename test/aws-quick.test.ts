@@ -10249,13 +10249,15 @@ setInterval(() => {}, 10_000);
     const codeProseFence = '```\nconst s = "<tool_call>{\\"name\\":\\"read_file\\",\\"arguments\\":{}}</tool_call>";\n```';
     assert.equal(parseToolCallsFromText(codeProseFence, new Set(["read_file"])).toolCalls.length, 0, "code line inside bare fence must stay ignored");
 
-    // 7) clientIpOf prioritizes cf-connecting-ip behind trusted proxy (Cloudflare -> Nginx -> gateway)
+    // 7) clientIpOf honors cf-connecting-ip ONLY when Cloudflare proxy peeling is authorized by TRUST_PROXY
     const { clientIpOf } = await import("../src/web/admin-auth.js");
     const fakeReq = {
       socket: { remoteAddress: "127.0.0.1" },
       headers: { "cf-connecting-ip": "198.51.100.77", "x-forwarded-for": "172.70.1.5" },
     } as unknown as import("node:http").IncomingMessage;
-    assert.equal(clientIpOf(fakeReq, "loopback"), "198.51.100.77");
+    assert.equal(clientIpOf(fakeReq, "loopback"), "172.70.1.5", "loopback must NOT trust spoofable CF-Connecting-IP without Cloudflare opt-in");
+    assert.equal(clientIpOf(fakeReq, "cloudflare"), "198.51.100.77");
+    assert.equal(clientIpOf(fakeReq, "all"), "198.51.100.77");
     assert.equal(clientIpOf(fakeReq, "off"), "127.0.0.1");
   });
 });
@@ -10729,7 +10731,7 @@ describe("v0.1.25 P0 & P1 audit regression suite", () => {
       "x-forwarded-proto": "https",
     });
     assert.equal(clientIpOf(multiHopCf, "loopback"), "172.18.0.2", "loopback must NOT trust Docker bridge peer");
-    assert.equal(clientIpOf(multiHopCf, "private"), "198.51.100.42", "private peels 10.0.1.5 -> verifies 172.70.1.5 in CF -> trusts CF-Connecting-IP");
+    assert.equal(clientIpOf(multiHopCf, "private"), "172.70.1.5", "private must NOT trust CF-Connecting-IP without explicit cloudflare/all opt-in");
     assert.equal(clientIpOf(multiHopCf, "all"), "198.51.100.42");
     assert.equal(clientIpOf(multiHopCf, "cloudflare"), "198.51.100.42");
     assert.equal(requestIsHttps(multiHopCf, "private"), true);

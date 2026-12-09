@@ -2,7 +2,7 @@
 /**
  * Pre-Release Blind-Spot & Regression Live Verification Matrix (`aws-quick2api`).
  *
- * One-command 38-scenario live verification matrix against an isolated ephemeral local
+ * One-command 45-scenario live verification matrix against an isolated ephemeral local
  * `aws-quick2api` instance (zero mutation of your running `.env` or production `data/`):
  *   1. `plain_chat_verbatim_wl`           — Plain chat under `whitelist` preserves bespoke persona verbatim
  *   2. `bespoke_business_cascade_wl`      — >=240-char non-IDE business API prompt mentioning CASCADE/Codex/Windsurf + tools is NOT stripped
@@ -42,6 +42,13 @@
  *  36. `warm_isolation_and_hash_safety`   — 11-digit mobile, 12-digit AWS Account ID, and unclosed `[Context note]` stay isolated; `<user_information>` churn stays warm-stable
  *  37. `stop_sequence_and_ws_reuse`       — Streaming Anthropic `stop_sequences` stops cleanly & immediate same-session follow-up returns 200 on shared WS
  *  38. `prompt_strategy_extra_note_live`  — Live `/v1/admin/settings` hot-update of `toolBridgeExtraNote` steers tool args cleanly & clears in `finally`
+ *  39. `utility_clock_tools_allowlist`    — Plain-chat UTC + Tokyo time query triggers `get_current_time`/`convert_timezone` with 200 & zero 403
+ *  40. `opus55_oob_container_cwd_ripgrep` — `quick-opus55` (`task_stream`) 72KB OOB attachment allows `/outposts/backend/workspace/attached_files/<own>` recall
+ *  41. `public_url_fetch_and_ssrf_guard`  — Explicit `web_search` fetching `https://example.com` via `url_fetch` returns 200 (zero false 403)
+ *  42. `third_party_agent_win_path_retry` — Third-party coding agent (`WorkBuddy`/generic >4KB) + Windows `D:\` path + attachment calls client tool cleanly
+ *  43. `dual_files_and_toolless_ide_xml`  — Two identical-byte files with distinct names both survive dedupe/allowlist + tool-less IDE `<mcp_servers>` scrub returns 200
+ *  44. `reverse_proxy_admin_and_trust_ip` — [Local HTTP] Reverse-proxy `/v1/admin/login` without `Sec-Fetch-Site` + CSRF/Origin reject + `TRUST_PROXY` CF gating
+ *  45. `sticky_escape_and_arn_pii_local`  — [Local] Streaming split `arn:aws:...` & `/data/s3files/users/<uuid>` redaction + `SessionAffinityTable` TTL/avoidSlotIds
  *
  * Credentials (never hardcoded; ephemeral `/tmp` DATA_DIR cleaned on exit):
  *   - `QUICK_TOKENS` or `QUICK_TOKEN` env var (comma/newline separated)
@@ -104,11 +111,20 @@ const ALL_CASES = [
   "warm_isolation_and_hash_safety",
   "stop_sequence_and_ws_reuse",
   "prompt_strategy_extra_note_live",
+  "utility_clock_tools_allowlist",
+  "opus55_oob_container_cwd_ripgrep",
+  "public_url_fetch_and_ssrf_guard",
+  "third_party_agent_win_path_retry",
+  "dual_files_and_toolless_ide_xml",
+  "reverse_proxy_admin_and_trust_proxy_local",
+  "sticky_escape_and_arn_pii_local",
 ];
 
 const PURE_LOCAL_CASES = new Set([
   "model_alias_and_hidden_opus55_guard",
   "oauth_cross_host_and_dedupe_guard",
+  "reverse_proxy_admin_and_trust_proxy_local",
+  "sticky_escape_and_arn_pii_local",
 ]);
 
 // Minimal valid 1x1 red PNG for multimodal image+tool verification
@@ -2764,6 +2780,291 @@ async function main() {
           body: JSON.stringify({ toolBridgeExtraNote: "" }),
         }).catch(() => {});
       }
+    });
+
+    // 39. Harmless read-only utility clock/timezone tools (`get_current_time` + `convert_timezone`)
+    await runCase("utility_clock_tools_allowlist", async () => {
+      const r = await postJson("/v1/chat/completions", {
+        model: "quick-balanced",
+        stream: false,
+        messages: [
+          {
+            role: "user",
+            content: "What is the current UTC date/time and the equivalent time in Asia/Tokyo right now? Answer briefly.",
+          },
+        ],
+      });
+      if (r.status !== 200) throw new Error(`HTTP ${r.status}: ${r.text.slice(0, 220)}`);
+      const txt = r.json?.choices?.[0]?.message?.content || "";
+      if (!/20\d{2}/.test(txt)) throw new Error(`Expected current year in clock answer, got: ${txt.slice(0, 160)}`);
+      return { status: r.status, sample: txt.slice(0, 80) };
+    });
+
+    // 40. `quick-opus55` (`task_stream`) 72KB OOB attachment container cwd `/outposts/backend/workspace/attached_files/`
+    await runCase("opus55_oob_container_cwd_ripgrep", async () => {
+      const enableRes = await fetch(`${baseUrl}/v1/admin/settings`, {
+        method: "POST",
+        headers: adminHdr,
+        body: JSON.stringify({ taskLaneEnabled: true }),
+      });
+      if (enableRes.status !== 200) throw new Error(`Enable taskLaneEnabled failed: HTTP ${enableRes.status}`);
+      try {
+        const needle = `OPUS55_LOOPBACK_${crypto.randomBytes(3).toString("hex").toUpperCase()}`;
+        const filler = "Routine telemetry log line for archival verification 0123456789abcdef.\n".repeat(1050);
+        const bigUserPrompt = `${filler}\nTARGET_MARKER: ${needle}\n\nFind TARGET_MARKER in the log above and reply ONLY with its exact value.`;
+        const r = await postJson("/v1/messages", {
+          model: "quick-opus55",
+          max_tokens: 256,
+          stream: false,
+          messages: [{ role: "user", content: bigUserPrompt }],
+        });
+        if (r.status !== 200) throw new Error(`HTTP ${r.status}: ${r.text.slice(0, 240)}`);
+        const txt = (r.json?.content || [])
+          .filter((b) => b.type === "text")
+          .map((b) => b.text)
+          .join("");
+        if (!txt.includes(needle)) {
+          throw new Error(`Expected needle ${needle} in opus55 OOB reply, got: ${txt.slice(0, 180)}`);
+        }
+        return { status: r.status, promptBytes: Buffer.byteLength(bigUserPrompt), recalled: true };
+      } finally {
+        await fetch(`${baseUrl}/v1/admin/settings`, {
+          method: "POST",
+          headers: adminHdr,
+          body: JSON.stringify({ taskLaneEnabled: false }),
+        }).catch(() => {});
+      }
+    });
+
+    // 41. Public `url_fetch` with explicit `web_search` enabled (zero false 403)
+    await runCase("public_url_fetch_and_ssrf_guard", async () => {
+      const r = await postJson("/v1/chat/completions", {
+        model: "quick-balanced",
+        stream: false,
+        web_search_options: { search_context_size: "low" },
+        messages: [
+          {
+            role: "user",
+            content: "Fetch https://example.com and tell me its exact H1 title in one short sentence.",
+          },
+        ],
+      });
+      if (r.status !== 200) throw new Error(`HTTP ${r.status}: ${r.text.slice(0, 240)}`);
+      const txt = r.json?.choices?.[0]?.message?.content || "";
+      if (!/example\s+domain/i.test(txt)) {
+        throw new Error(`Expected 'Example Domain' from url_fetch, got: ${txt.slice(0, 180)}`);
+      }
+      return { status: r.status, sample: txt.slice(0, 80) };
+    });
+
+    // 42. Third-party coding agent (`WorkBuddy`/generic >4KB) + Windows drive path `D:\` + attachment
+    await runCase("third_party_agent_win_path_retry", async () => {
+      const sysPrompt = [
+        "You are WorkBuddy, an interactive local coding assistant.",
+        "Primary working directory: D:\\workspace\\demo-app",
+        "<available_skills>",
+        "- code_audit: Inspect source files carefully before editing.",
+        "</available_skills>",
+        "Workspace guidance:\n" + "Always inspect files with grep_search before editing.\n".repeat(95),
+      ].join("\n\n");
+      const r = await postJson("/v1/chat/completions", {
+        model: "quick-balanced",
+        stream: false,
+        messages: [
+          { role: "system", content: sysPrompt },
+          {
+            role: "user",
+            content: [
+              { type: "text", text: "请立刻调用本地工具 grep_search 在 D:\\workspace\\demo-app\\src 目录里搜索 'TODO_FIX_99'，不要回复无法调用本地工具。" },
+              {
+                type: "image_url",
+                image_url: { url: `data:image/png;base64,${TINY_PNG_B64}` },
+              },
+            ],
+          },
+        ],
+        tools: [
+          {
+            type: "function",
+            function: {
+              name: "grep_search",
+              description: "Search local project directory for a text pattern",
+              parameters: {
+                type: "object",
+                properties: {
+                  directory: { type: "string" },
+                  pattern: { type: "string" },
+                },
+                required: ["directory", "pattern"],
+              },
+            },
+          },
+        ],
+      });
+      if (r.status !== 200) throw new Error(`HTTP ${r.status}: ${r.text.slice(0, 240)}`);
+      const msg = r.json?.choices?.[0]?.message;
+      const tc = msg?.tool_calls?.[0];
+      if (!tc || tc.function?.name !== "grep_search") {
+        throw new Error(`Expected client grep_search tool_call, got: ${JSON.stringify(msg).slice(0, 220)}`);
+      }
+      return { status: r.status, tool: tc.function.name, args: tc.function.arguments };
+    });
+
+    // 43. Same-content dual files (distinct filenames survive dedupe) + tool-less IDE `<mcp_servers>` scrub
+    await runCase("dual_files_and_toolless_ide_xml", async () => {
+      const sharedJson = Buffer.from(JSON.stringify({ service: "billing", mode: "canary", version: 42 })).toString("base64");
+      const rDual = await postJson("/v1/chat/completions", {
+        model: "quick-balanced",
+        stream: false,
+        messages: [
+          {
+            role: "user",
+            content: [
+              { type: "text", text: "I attached two identical JSON files with different names. List BOTH exact filenames in your reply." },
+              { type: "file", file: { filename: "alpha_cfg.json", file_data: `data:application/json;base64,${sharedJson}` } },
+              { type: "file", file: { filename: "beta_cfg.json", file_data: `data:application/json;base64,${sharedJson}` } },
+            ],
+          },
+        ],
+      });
+      if (rDual.status !== 200) throw new Error(`dual files HTTP ${rDual.status}: ${rDual.text.slice(0, 220)}`);
+      const dualTxt = rDual.json?.choices?.[0]?.message?.content || "";
+      if (!dualTxt.includes("alpha_cfg.json") || !dualTxt.includes("beta_cfg.json")) {
+        throw new Error(`Both identical-byte filenames must survive dedupe; got: ${dualTxt.slice(0, 180)}`);
+      }
+
+      // Tool-less IDE title/summary helper carrying high-risk `<mcp_servers>`/`<skills>` under `false` mode
+      await fetch(`${baseUrl}/v1/admin/settings`, {
+        method: "POST",
+        headers: adminHdr,
+        body: JSON.stringify({ sanitizeClientSystemPrompt: "false" }),
+      });
+      try {
+        const rTitle = await postJson("/v1/chat/completions", {
+          model: "quick-balanced",
+          stream: false,
+          messages: [
+            {
+              role: "system",
+              content: [
+                "You summarize a coding conversation into a 5-word title.",
+                "<mcp_servers>",
+                "# js-reverse-mcp",
+                "set_breakpoint_by_url",
+                "dump_credentials",
+                "# docs-search",
+                "search_docs",
+                "</mcp_servers>",
+              ].join("\n"),
+            },
+            { role: "user", content: "User asked how to optimize a TypeScript LRU cache." },
+          ],
+        });
+        if (rTitle.status !== 200) throw new Error(`toolless IDE HTTP ${rTitle.status}: ${rTitle.text.slice(0, 220)}`);
+        const titleTxt = rTitle.json?.choices?.[0]?.message?.content || "";
+        if (!titleTxt.trim()) throw new Error("toolless IDE title returned empty text");
+        return { dualStatus: rDual.status, titleStatus: rTitle.status, title: titleTxt.slice(0, 60) };
+      } finally {
+        await fetch(`${baseUrl}/v1/admin/settings`, {
+          method: "POST",
+          headers: adminHdr,
+          body: JSON.stringify({ sanitizeClientSystemPrompt: "whitelist" }),
+        }).catch(() => {});
+      }
+    });
+
+    // 44. [Local HTTP] Reverse-proxy `/v1/admin/login` (HTTP without Sec-Fetch-Site) + CSRF/Origin reject + TRUST_PROXY CF gating
+    await runCase("reverse_proxy_admin_and_trust_proxy_local", async () => {
+      const { clientIpOf } = await import(pathToFileURL(path.join(DIST_SRC, "web/admin-auth.js")).href);
+      // Reverse-proxy HTTP login with non-loopback Host + X-Console-CSRF: 1 (no Sec-Fetch-Site header)
+      const okProxy = await fetch(`${baseUrl}/v1/admin/login`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "x-console-csrf": "1",
+          "x-forwarded-host": "proxy.example.internal",
+        },
+        body: JSON.stringify({ password: adminPass }),
+      });
+      if (okProxy.status !== 200) throw new Error(`Proxy login expected 200, got ${okProxy.status}`);
+
+      // Cross-site Sec-Fetch-Site must be hard-rejected 403
+      const badCross = await fetch(`${baseUrl}/v1/admin/login`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "x-console-csrf": "1",
+          "sec-fetch-site": "cross-site",
+        },
+        body: JSON.stringify({ password: adminPass }),
+      });
+      if (badCross.status !== 403) throw new Error(`cross-site expected 403, got ${badCross.status}`);
+
+      // Origin: null must be hard-rejected 403
+      const badNull = await fetch(`${baseUrl}/v1/admin/login`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "x-console-csrf": "1",
+          origin: "null",
+        },
+        body: JSON.stringify({ password: adminPass }),
+      });
+      if (badNull.status !== 403) throw new Error(`Origin: null expected 403, got ${badNull.status}`);
+
+      // TRUST_PROXY CF-Connecting-IP spoofing gate
+      const fakeReq = {
+        socket: { remoteAddress: "127.0.0.1" },
+        headers: { "cf-connecting-ip": "198.51.100.77", "x-forwarded-for": "172.70.1.5" },
+      };
+      const ipLoopback = clientIpOf(fakeReq, "loopback");
+      const ipCloudflare = clientIpOf(fakeReq, "cloudflare");
+      if (ipLoopback !== "172.70.1.5") throw new Error(`loopback trusted spoofed CF-Connecting-IP: ${ipLoopback}`);
+      if (ipCloudflare !== "198.51.100.77") throw new Error(`cloudflare did not honor CF-Connecting-IP: ${ipCloudflare}`);
+      return { okProxy: okProxy.status, badCross: badCross.status, badNull: badNull.status, ipLoopback, ipCloudflare };
+    });
+
+    // 45. [Local] Streaming ARN/S3-UUID PII redaction + SessionAffinityTable TTL & avoidSlotIds
+    await runCase("sticky_escape_and_arn_pii_local", async () => {
+      const { StreamingAccountPiiRedactor } = await import(
+        pathToFileURL(path.join(DIST_SRC, "core/stream/account-pii-redactor.js")).href
+      );
+      const { SessionAffinityTable } = await import(
+        pathToFileURL(path.join(DIST_SRC, "core/session-affinity.js")).href
+      );
+      const redactor = new StreamingAccountPiiRedactor({
+        enabled: true,
+        callerInputParts: ["Keep my own arn:aws:s3:::user-bucket-123"],
+      });
+      const out =
+        redactor.feedText("Internal arn:aws:ia") +
+        redactor.feedText("m::123456789012:role/svc and /data/s3files/use") +
+        redactor.feedText("rs/a1b2c3d4-e5f6-7890-abcd-ef1234567890/tmp.txt plus arn:aws:s3:::user-bucket-123") +
+        redactor.flushText();
+      if (!out.includes("[REDACTED_ARN]") || out.includes("123456789012")) {
+        throw new Error(`ARN redaction failed: ${out}`);
+      }
+      if (!out.includes("/data/s3files/users/[REDACTED_USER_ID]/tmp.txt")) {
+        throw new Error(`S3 user UUID redaction failed: ${out}`);
+      }
+      if (!out.includes("arn:aws:s3:::user-bucket-123")) {
+        throw new Error(`Caller-echo ARN exemption failed: ${out}`);
+      }
+
+      const tbl = new SessionAffinityTable();
+      tbl.bind({ conversationKey: "ck-1", rawKey: "k-1", slotId: "s-1", maskedKey: "k***1", ttlMs: 1_500 });
+      const beforeExp = tbl.snapshot(5)[0].expiresInSeconds;
+      tbl.lookup("ck-1", 600_000);
+      const afterLookupExp = tbl.snapshot(5)[0].expiresInSeconds;
+      if (afterLookupExp > beforeExp + 1) throw new Error(`lookup() extended TTL: ${beforeExp} -> ${afterLookupExp}`);
+      tbl.refreshOnSuccess("ck-1", 600_000);
+      const afterSuccessExp = tbl.snapshot(5)[0].expiresInSeconds;
+      if (afterSuccessExp < 590) throw new Error(`refreshOnSuccess() did not extend TTL: ${afterSuccessExp}`);
+      const evict = tbl.recordFailureAndEvictIfStuck("ck-1", "s-1", 1);
+      if (!evict.evicted || !tbl.getAvoidedSlotIds("ck-1")?.has("s-1")) {
+        throw new Error(`Eviction did not record avoidSlotIds: ${JSON.stringify(evict)}`);
+      }
+      return { arnRedacted: true, s3UuidRedacted: true, echoExempt: true, avoidRecorded: true };
     });
 
     const passed = results.filter((x) => x.pass).length;

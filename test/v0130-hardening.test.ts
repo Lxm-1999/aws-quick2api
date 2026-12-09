@@ -1621,7 +1621,8 @@ describe("v0.1.30 Red-Team P0/P1 comprehensive hardening regressions", () => {
     //    (preserves single keep-alive ECONNRESET tolerance on attempt 0 while preventing multiplicative retry stacking)
     const oauthSrc = readFileSync(path.resolve("src/aws-quick/oauth-client.ts"), "utf8");
     const webSrc = readFileSync(path.resolve("src/aws-quick/web-client.ts"), "utf8");
-    assert.ok((oauthSrc.match(/maxRetries:\s*attempt === 0 \? 1 : 0/g) || []).length >= 3, "oauth-client retry loops must bound transport retry to attempt 0");
+    assert.ok((oauthSrc.match(/maxRetries:\s*attempt === 0 \? 1 : 0/g) || []).length >= 2, "oauth-client idempotent retry loops must bound transport retry to attempt 0");
+    assert.ok((oauthSrc.match(/maxRetries:\s*0/g) || []).length >= 2, "oauth-client non-idempotent OIDC token POSTs must set maxRetries: 0");
     assert.ok((webSrc.match(/maxRetries:\s*attempt === 0 \? 1 : 0/g) || []).length >= 2, "web-client retry loops must bound transport retry to attempt 0");
   });
 

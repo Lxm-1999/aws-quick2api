@@ -165,9 +165,22 @@ export async function runBootstrapSupervisor(opts: BootstrapSupervisorOptions): 
   process.on("SIGTERM", onSigTerm);
   opts.signal?.addEventListener("abort", onAbort, { once: true });
 
+  const failedHotVersionsInMemory = new Set<string>();
+  let consecutiveRollbackSaveFailures = 0;
+
   try {
     while (!shuttingDown) {
-      const target = resolveBootTarget({ dataDir: resolvedDataDir, builtinAppRoot: builtin.appRoot });
+      let target = resolveBootTarget({ dataDir: resolvedDataDir, builtinAppRoot: builtin.appRoot });
+      if (target.kind === "hot" && failedHotVersionsInMemory.has(target.version)) {
+        // Disk state persistence previously failed (e.g. ENOSPC/EROFS); force fallback to built-in version
+        // in memory instead of fork-bombing the same crashing hot release forever.
+        target = {
+          kind: "builtin",
+          version: builtin.version,
+          entryPath: path.join(builtin.appRoot, "dist", "src", "server.js"),
+          isPendingVerification: false,
+        };
+      }
       const childEnv: NodeJS.ProcessEnv = {
         ...(opts.baseEnv ?? process.env),
         ...(opts.extraEnv ?? {}),
@@ -335,6 +348,7 @@ export async function runBootstrapSupervisor(opts: BootstrapSupervisorOptions): 
             reason,
           }),
         );
+        failedHotVersionsInMemory.add(target.version);
         try {
           saveSelfUpdateState(resolvedDataDir, {
             ...st,
@@ -345,8 +359,21 @@ export async function runBootstrapSupervisor(opts: BootstrapSupervisorOptions): 
             lastRollbackReason: reason,
             lastUpdatedAt: new Date().toISOString(),
           });
-        } catch {
-          // ignore
+          consecutiveRollbackSaveFailures = 0;
+        } catch (saveErr) {
+          consecutiveRollbackSaveFailures += 1;
+          console.error(
+            JSON.stringify({
+              event: "self_update_rollback_state_save_failed",
+              failedVersion: target.version,
+              attempts: consecutiveRollbackSaveFailures,
+              error: saveErr instanceof Error ? saveErr.message : String(saveErr),
+            }),
+          );
+          if (consecutiveRollbackSaveFailures >= 3) {
+            return outcome.code || 1;
+          }
+          await new Promise((r) => setTimeout(r, 1_000 * consecutiveRollbackSaveFailures));
         }
         continue;
       }

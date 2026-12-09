@@ -75,9 +75,11 @@ export class RequestAttachmentCache {
     threadId: string,
     buf: Uint8Array,
     uploader: () => Promise<QuickFileAttachment>,
+    filename?: string,
+    mimeType?: string,
   ): Promise<QuickFileAttachment> {
     const sha256 = crypto.createHash("sha256").update(buf).digest("hex");
-    const key = `${slotId}|${threadId}|${sha256}`;
+    const key = `${slotId}|${threadId}|${filename || ""}|${mimeType || ""}|${sha256}`;
     const existing = this.uploadedByScopeAndHash.get(key);
     if (existing) return existing;
     const inflight = uploader().catch((err) => {

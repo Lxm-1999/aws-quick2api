@@ -11,6 +11,7 @@ import {
   normalizeSystemReminderTagsForUpstream,
   stripHighRiskClientHeaders,
 } from "./tool-bridge.js";
+import { scrubHighRiskIdeXmlWrappers } from "./tool-bridge/prompt-sanitize.js";
 import type { NormalizedTool, SanitizeClientSystemPromptMode } from "./types.js";
 
 /**
@@ -452,7 +453,7 @@ export function createDefaultPromptPipeline(
         !ctx.hasActiveClientTools &&
         ctx.sanitizeMode !== "true",
       apply: (ctx) => {
-        ctx.sysText = normalizeSystemReminderTagsForUpstream(ctx.sysText);
+        ctx.sysText = scrubHighRiskIdeXmlWrappers(normalizeSystemReminderTagsForUpstream(ctx.sysText));
       },
     })
     .registerStage({
@@ -544,7 +545,7 @@ export function stripTransientRetryHint(prompt: string): string {
 export function applyTransientFastRetryHint(
   basePrompt: string,
   tools: readonly NormalizedTool[],
-  opts: { agentMode: string; hasActiveClientTools: boolean; isInternalHelperCall: boolean; isHijackRetry: boolean },
+  opts: { agentMode?: string; hasActiveClientTools: boolean; isInternalHelperCall: boolean; isHijackRetry: boolean },
 ): string {
   if (!basePrompt || !opts.isHijackRetry) return basePrompt;
   if (!opts.hasActiveClientTools || opts.isInternalHelperCall) {
