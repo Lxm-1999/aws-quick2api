@@ -123,15 +123,27 @@ export async function* executeTurnWithPoolCore(
   let emptyResponseFailoverCount = 0;
   let yieldedOutput = false;
   let hasEmittedClientText = false;
+  /**
+   * True once a client tool call (start/delta/end/batch) was streamed. Plain preamble text alone leaves this false, so a
+   * blocked cloud sandbox tool can still be recovered (nothing ran, no client tool call is half-delivered).
+   */
+  let hasEmittedClientToolCall = false;
   let hasEmittedThinking = false;
   const routedHeaderState = { emitted: false };
   const resetBufferedNonStreamState = (): GatewayStreamEvent => {
     yieldedOutput = false;
     hasEmittedClientText = false;
+    hasEmittedClientToolCall = false;
     hasEmittedThinking = false;
     routedHeaderState.emitted = false;
     return { type: "reset" };
   };
+  /**
+   * Streaming has no `reset` (already-sent text cannot be retracted). When a retry or account failover starts after
+   * preamble text was streamed, emit a paragraph boundary so the new attempt's output does not run into the old text.
+   */
+  const streamRetryBoundary = (): GatewayStreamEvent | undefined =>
+    turn.stream && hasEmittedClientText ? { type: "text", text: "\n\n" } : undefined;
   const trackYieldedStreamEvent = (ev: GatewayStreamEvent): void => {
     if (
       ev.type === "text" ||
@@ -142,6 +154,7 @@ export async function* executeTurnWithPoolCore(
     ) {
       yieldedOutput = true;
       hasEmittedClientText = true;
+      if (ev.type !== "text") hasEmittedClientToolCall = true;
     } else if (ev.type === "thinking") {
       yieldedOutput = true;
       hasEmittedThinking = true;
@@ -274,6 +287,10 @@ export async function* executeTurnWithPoolCore(
         lastExecMetaSnapshot = enriched;
         onExecMeta?.(enriched);
       };
+      // A filtered `warm_incremental` attempt only sent the incremental text on a reused upstream thread; retrying it
+      // as-is would re-send the same fragment to the thread that was just filtered. Replay cold instead.
+      const coldReplayIfWarm = (): Pick<TurnLeaseOptions, "forceColdReplay" | "warmFallbackToCold"> =>
+        lastExecMode === "warm_incremental" ? { forceColdReplay: true, warmFallbackToCold: true } : {};
 
       async function* runLeaseAttempt(
         rawLeaseOpts: TurnLeaseOptions,
@@ -482,7 +499,6 @@ export async function* executeTurnWithPoolCore(
         if (
           directiveCausedFilter &&
           !retriedWithoutEffortDirective &&
-          lastExecMode !== "warm_incremental" &&
           (!hasEmittedClientText || !turn.stream) &&
           !turn.signal?.aborted
         ) {
@@ -502,6 +518,7 @@ export async function* executeTurnWithPoolCore(
             yield* runLeaseAttempt({
               attachmentCache,
               expectedWarmGeneration,
+              ...coldReplayIfWarm(),
               suppressRoutedHeader: routedHeaderState.emitted,
               prependThinkingRetrySeparator: Boolean(turn.stream && hasEmittedThinking),
               onRecoveryEvent: recordRecoveryEvent,
@@ -527,7 +544,6 @@ export async function* executeTurnWithPoolCore(
           stochasticFilterRecoveryEnabled &&
           isStochasticContentFilterErr &&
           !retriedSameSlotStochasticFilter &&
-          lastExecMode !== "warm_incremental" &&
           (!hasEmittedClientText || !turn.stream) &&
           !turn.signal?.aborted
         ) {
@@ -540,6 +556,7 @@ export async function* executeTurnWithPoolCore(
             yield* runLeaseAttempt({
               attachmentCache,
               expectedWarmGeneration,
+              ...coldReplayIfWarm(),
               suppressRoutedHeader: routedHeaderState.emitted,
               prependThinkingRetrySeparator: Boolean(turn.stream && hasEmittedThinking),
               onRecoveryEvent: recordRecoveryEvent,
@@ -603,6 +620,9 @@ export async function* executeTurnWithPoolCore(
           try {
             if (!turn.stream && (hasEmittedClientText || hasEmittedThinking)) {
               yield resetBufferedNonStreamState();
+            } else {
+              const boundary = streamRetryBoundary();
+              if (boundary) yield boundary;
             }
             yield* runLeaseAttempt({
               attachmentCache,
@@ -645,7 +665,7 @@ export async function* executeTurnWithPoolCore(
           (gwErr as CloudToolBlockedError).retryablePlainChat === true &&
           !hasActiveClientToolsForTurn &&
           cloudSandboxRetryCount < maxCloudSandboxRetries &&
-          (!hasEmittedClientText || !turn.stream) &&
+          (!hasEmittedClientToolCall || !turn.stream) &&
           !turn.signal?.aborted
         ) {
           cloudSandboxRetryCount += 1;
@@ -662,6 +682,9 @@ export async function* executeTurnWithPoolCore(
           try {
             if (!turn.stream && (hasEmittedClientText || hasEmittedThinking)) {
               yield resetBufferedNonStreamState();
+            } else {
+              const boundary = streamRetryBoundary();
+              if (boundary) yield boundary;
             }
             yield* runLeaseAttempt({
               attachmentCache,
@@ -688,7 +711,8 @@ export async function* executeTurnWithPoolCore(
         // Stage 3c: Client-tool turns. The Stage 3 hijack retry runs with `isHijackRetry` (cloud-tool guards off),
         // so a repeated `run_python` surfaces as a retryable `cloud_tool_blocked` that Stage 3b skips for tool turns.
         // Retry with the same hijack-retry wiring (client `<tool_call>` reminder, cold replay; system-prompt strip only
-        // if Stage 3 used it), sharing the `CLOUD_SANDBOX_PLAIN_CHAT_RETRIES` budget. Never after streamed output.
+        // if Stage 3 used it), sharing the `CLOUD_SANDBOX_PLAIN_CHAT_RETRIES` budget. Never after a client tool call was streamed; streamed
+        // preamble text cannot be retracted, so the retry is preceded by a paragraph boundary instead of a `reset`.
         while (
           ((gwErr.code === "cloud_tool_blocked" &&
             (gwErr as CloudToolBlockedError).retryablePlainChat === true) ||
@@ -697,7 +721,7 @@ export async function* executeTurnWithPoolCore(
           // The Stage 3 hijack retry counts against the same budget, so tool turns get the same total attempts as
           // plain chat (default 3) and `CLOUD_SANDBOX_PLAIN_CHAT_RETRIES=1` restores the previous single-retry behavior.
           cloudSandboxRetryCount + (retriedCloudHijack ? 1 : 0) < maxCloudSandboxRetries &&
-          (!hasEmittedClientText || !turn.stream) &&
+          (!hasEmittedClientToolCall || !turn.stream) &&
           !turn.signal?.aborted
         ) {
           cloudSandboxRetryCount += 1;
@@ -715,6 +739,9 @@ export async function* executeTurnWithPoolCore(
           try {
             if (!turn.stream && (hasEmittedClientText || hasEmittedThinking)) {
               yield resetBufferedNonStreamState();
+            } else {
+              const boundary = streamRetryBoundary();
+              if (boundary) yield boundary;
             }
             yield* runLeaseAttempt({
               attachmentCache,
@@ -948,7 +975,6 @@ export async function* executeTurnWithPoolCore(
         const canFailoverStochasticFilter =
           stochasticFilterRecoveryEnabled &&
           isStochasticContentFilterError(finalErr) &&
-          lastExecMode !== "warm_incremental" &&
           stochasticFilterFailoverCount < STOCHASTIC_FILTER_MAX_FAILOVERS;
         const deterministicClientErr = maybeNormalizeDeterministicClientError({
           finalErr,
@@ -1220,7 +1246,7 @@ export async function* executeTurnWithPoolCore(
           (finalErr as CloudToolBlockedError).reasonKind === "sandbox_tool" &&
           !cloudBlockSoftFailOff &&
           cloudToolBlockFailoverCount < CLOUD_TOOL_BLOCK_MAX_FAILOVERS &&
-          canRecoverBeforeText &&
+          (!hasEmittedClientToolCall || !turn.stream) &&
           !turn.signal?.aborted &&
           attempt + 1 < maxAttempts
         ) {
@@ -1248,6 +1274,9 @@ export async function* executeTurnWithPoolCore(
             );
             if (yieldedOutput && !turn.stream) {
               yield resetBufferedNonStreamState();
+            } else {
+              const boundary = streamRetryBoundary();
+              if (boundary) yield boundary;
             }
             continue;
           }
@@ -1257,14 +1286,14 @@ export async function* executeTurnWithPoolCore(
         // Nothing was executed and nothing reached the client yet, so end the turn with a normal text reply
         // instead of a hard `403 cloud_tool_blocked` that aborts the client's whole task loop. Only `sandbox_tool`
         // blocks soften (incl. malformed/anonymous-argument ones: nothing ran, nothing leaks); path violations and
-        // blocks after streamed text keep throwing. `CLOUD_TOOL_BLOCK_SOFT_FAIL=false` restores 403.
+        // blocks after a streamed client tool call keep throwing. `CLOUD_TOOL_BLOCK_SOFT_FAIL=false` restores 403.
         const softFailEnv = (process.env.CLOUD_TOOL_BLOCK_SOFT_FAIL ?? "").trim().toLowerCase();
         if (
           finalErr.code === "cloud_tool_blocked" &&
           (finalErr as CloudToolBlockedError).reasonKind === "sandbox_tool" &&
           softFailEnv !== "false" &&
           softFailEnv !== "0" &&
-          canRecoverBeforeText &&
+          (!hasEmittedClientToolCall || !turn.stream) &&
           !turn.signal?.aborted
         ) {
           const blockedTool = (finalErr as CloudToolBlockedError).cloudToolName || "unknown";

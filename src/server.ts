@@ -903,7 +903,7 @@ export function createGatewayServer(options: GatewayServerOptions): GatewayServe
               (isGatewayPowerShellEnabledForLoop() && isGatewayPowerShellTool(name)) ||
               (localPythonEnabled && isGatewayPythonTool(name)) ||
               (localUrlFetchEnabled && isGatewayUrlFetchTool(name)),
-            execute: async (call) => {
+            execute: async (call, signal) => {
               const started = Date.now();
               const outpostOriginal = outpostPlan.originalByExposed.get(call.name);
               if (outpostOriginal) {
@@ -911,7 +911,7 @@ export function createGatewayServer(options: GatewayServerOptions): GatewayServe
                 let ok = false;
                 try {
                   assertOutpostToolArgsAllowed(outpostOriginal, args);
-                  const result = formatOutpostToolResult(await invokeOutpostLocalTool(outpostOriginal, args));
+                  const result = formatOutpostToolResult(await invokeOutpostLocalTool(outpostOriginal, args, signal));
                   ok = true;
                   return result;
                 } finally {

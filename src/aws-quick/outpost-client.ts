@@ -439,6 +439,7 @@ export class OutpostHandle {
     endpoint: string,
     body?: Record<string, unknown>,
     timeoutMs = LOCAL_LIST_TIMEOUT_MS,
+    signal?: AbortSignal,
   ): Promise<unknown> {
     let resp: Response;
     try {
@@ -449,7 +450,8 @@ export class OutpostHandle {
           ...(body ? { 'Content-Type': 'application/json' } : {}),
         },
         ...(body ? { body: JSON.stringify(body) } : {}),
-        signal: AbortSignal.timeout(timeoutMs),
+        // Caller signal (client disconnect) is merged with the timeout so an abort frees the agent-side request.
+        signal: signal ? AbortSignal.any([AbortSignal.timeout(timeoutMs), signal]) : AbortSignal.timeout(timeoutMs),
       });
     } catch (err) {
       const detail = err instanceof Error ? err.message : String(err);
@@ -472,8 +474,14 @@ export class OutpostHandle {
   }
 
   /** POST /local/invoke_tool — invoke a local tool by name. */
-  async invokeLocalTool(toolName: string, args: Record<string, unknown>): Promise<unknown> {
-    return this.localRequest('POST', '/local/invoke_tool', buildInvokeLocalToolBody(toolName, args), LOCAL_INVOKE_TIMEOUT_MS);
+  async invokeLocalTool(toolName: string, args: Record<string, unknown>, signal?: AbortSignal): Promise<unknown> {
+    return this.localRequest(
+      'POST',
+      '/local/invoke_tool',
+      buildInvokeLocalToolBody(toolName, args),
+      LOCAL_INVOKE_TIMEOUT_MS,
+      signal,
+    );
   }
 
   isAlive(): boolean {

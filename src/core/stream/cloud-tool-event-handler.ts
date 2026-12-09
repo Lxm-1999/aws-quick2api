@@ -145,6 +145,7 @@ export function handleCloudToolLifecycleEvent(
     if (
       !hasEmittedToolCall &&
       isCloudLocalHijackTool(cloudToolName) &&
+      !ctx.cloudToolGuard.isHarmlessReadOnlyTool(cloudToolName) &&
       !isSalvageCandidate &&
       canEarlyStopCloudTool
     ) {
@@ -317,7 +318,7 @@ export function handleCloudToolLifecycleEvent(
     if (
       !ctx.getSalvagedNativeToolCall() &&
       !ctx.getHasEmittedToolCall() &&
-      (isCloudLocalHijackTool(finishedToolName) || wasSalvageCandidate) &&
+      ((isCloudLocalHijackTool(finishedToolName) && !ctx.cloudToolGuard.isHarmlessReadOnlyTool(finishedToolName)) || wasSalvageCandidate) &&
       (ctx.leadGuard.isHijackGuardActive() || (ctx.guardCloudToolStartEarlyStop && !ctx.getHasEmittedText()))
     ) {
       ctx.abortForCloudToolHijack(

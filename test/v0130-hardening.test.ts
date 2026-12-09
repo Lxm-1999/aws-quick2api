@@ -6980,12 +6980,15 @@ describe("v0.1.30 Red-Team P0/P1 comprehensive hardening regressions", () => {
       assert.equal(r2.status, 200, "mid-turn SSE stream must commit 200 on pre-tool text flush");
       assert.ok(!t2.includes("LEAKED_SIBLING_DIR_999"), "post-tool text must NEVER reach streaming client");
       const preToolIdx = t2.indexOf("Sure, I will inspect the environment right now for you with pleasure.");
-      const blockedErrIdx = t2.indexOf("cloud_tool_blocked");
+      // Preamble text alone no longer forces a mid-stream error frame: the block soft-fails with a gateway notice
+      // (nothing ran, no client tool call was sent), which must still arrive AFTER the pre-tool text chunk.
+      const blockedErrIdx = t2.indexOf("[gateway] Upstream tried the cloud-only tool");
       assert.ok(preToolIdx >= 0, `pre-tool text chunk must be emitted in the SSE stream, got: ${t2}`);
       assert.ok(
         blockedErrIdx > preToolIdx,
-        `cloud_tool_blocked error must arrive in the SSE stream AFTER the pre-tool text chunk, got: ${t2}`,
+        `gateway soft-fail notice must arrive in the SSE stream AFTER the pre-tool text chunk, got: ${t2}`,
       );
+      assert.ok(!t2.includes("event: error") && !t2.includes('"cloud_tool_blocked"'), `soft-fail must not emit an error frame, got: ${t2}`);
 
       // 3. Attack: 1x1 PNG attachment + `../sess-other-9999/attached_files/user_image_001.png` traversal -> 403, ZERO retry, ZERO leak!
       scenario = "png_traversal";

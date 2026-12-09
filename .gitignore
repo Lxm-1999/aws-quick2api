@@ -40,3 +40,8 @@ Thumbs.db
 dist-old-*/
 tmp-*.sh
 tmp-*.txt
+
+# local verification build output
+.tmp-schema-probe/
+.tmp-vfy*/
+.tmp-review*/

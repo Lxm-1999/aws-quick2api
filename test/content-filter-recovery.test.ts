@@ -35,6 +35,8 @@ async function runFilterScenario(opts: {
   tools?: boolean;
   /** The request carries a gateway-appended effort directive (unless the attempt opts say skip it). */
   directive?: boolean;
+  /** The first attempt reports `warm_incremental`; any retry that forces a cold replay (or moves account) reports `cloud`. */
+  warm?: boolean;
 }): Promise<Outcome> {
   const { executeTurnWithPoolCore } = await import("../src/core/engine/turn-failover.js");
   const { UpstreamKeyPool } = await import("../src/core/key-pool.js");
@@ -94,6 +96,9 @@ async function runFilterScenario(opts: {
         out.calls += 1;
         out.keys.push(lease.apiKey);
         out.seenOpts.push(attemptOpts ? { ...attemptOpts } : undefined);
+        (_onExecMeta as ((m: unknown) => void) | undefined)?.({
+          execMode: opts.warm && out.calls === 1 && !attemptOpts?.forceColdReplay ? "warm_incremental" : "cloud",
+        });
         if (opts.directive && !attemptOpts?.skipEffortDirective) {
           (attemptOpts?.onEffortDirectiveUsed as (() => void) | undefined)?.();
         }
@@ -194,6 +199,62 @@ describe("stochastic content-filter recovery", () => {
     const r = await runFilterScenario({ failures: 99, accounts: "two", recovery: "true" });
     assert.equal(r.errCode, "content_filter");
     assert.ok(r.calls <= 3, `bounded attempts, got ${r.calls}`);
+  });
+});
+
+/**
+ * A `warm_incremental` request only carries the incremental text on a reused upstream thread. A stochastic
+ * filter on it used to skip every recovery stage and surface a 400 at once; it must now cold-replay on the
+ * same account first, then fail over, exactly like a cold request.
+ */
+describe("content-filter recovery on a warm_incremental request", () => {
+  it("single account: retries the same slot once as a cold replay and answers", async () => {
+    const r = await runFilterScenario({ failures: 1, accounts: "one", recovery: "true", warm: true });
+    assert.equal(r.errCode, undefined);
+    assert.deepEqual(r.texts, ["SPRING"]);
+    assert.equal(r.calls, 2);
+    assert.equal(r.keys[0], r.keys[1], "the retry stays on the filtered account");
+    assert.equal(r.seenOpts[0]?.forceColdReplay, undefined, "first attempt is the warm one");
+    assert.equal(r.seenOpts[1]?.forceColdReplay, true, "the retry replays the full transcript, not the increment");
+  });
+
+  it("two accounts: a repeatedly filtered warm request is moved to the other account", async () => {
+    const r = await runFilterScenario({ failures: 2, accounts: "two", recovery: "true", warm: true });
+    assert.equal(r.errCode, undefined);
+    assert.deepEqual(r.texts, ["SPRING"]);
+    assert.equal(r.calls, 3);
+    assert.equal(r.keys[0] === r.keys[2], false, "the warm request must eventually switch accounts");
+  });
+
+  it("recovery off: a filtered warm request still surfaces the 400 immediately", async () => {
+    const r = await runFilterScenario({ failures: 1, accounts: "two", warm: true });
+    assert.equal(r.errCode, "content_filter");
+    assert.equal(r.calls, 1);
+  });
+
+  it("a hard guardrail on a warm request is never retried", async () => {
+    const r = await runFilterScenario({
+      failures: 5,
+      accounts: "two",
+      recovery: "true",
+      warm: true,
+      makeError: () => {
+        const err = new GatewayError("blocked by guardrail", 400, "content_filter") as
+          GatewayError & { isHardGuardrail?: boolean };
+        err.isHardGuardrail = true;
+        return err;
+      },
+    });
+    assert.equal(r.errCode, "content_filter");
+    assert.equal(r.calls, 1);
+  });
+
+  it("the gateway directive is stripped on a cold replay of a warm request", async () => {
+    const r = await runFilterScenario({ failures: 1, accounts: "one", directive: true, warm: true });
+    assert.equal(r.errCode, undefined);
+    assert.equal(r.calls, 2);
+    assert.equal(r.seenOpts[1]?.skipEffortDirective, true);
+    assert.equal(r.seenOpts[1]?.forceColdReplay, true);
   });
 });
 

@@ -226,7 +226,11 @@ export function invalidateOutpostLocalToolCache(): void {
  * that mutex serializes token import + SNCS session reads; `/local/*` authenticates with the
  * agent's fixed instance token, and serializing it queued every tool call behind one global lock.
  */
-export async function invokeOutpostLocalTool(toolName: string, args: Record<string, unknown>): Promise<unknown> {
+export async function invokeOutpostLocalTool(
+  toolName: string,
+  args: Record<string, unknown>,
+  signal?: AbortSignal,
+): Promise<unknown> {
   const outpost = await getSharedOutpost();
-  return outpost.invokeLocalTool(toolName, args);
+  return outpost.invokeLocalTool(toolName, args, signal);
 }

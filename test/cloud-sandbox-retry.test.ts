@@ -3,7 +3,7 @@ import { describe, it } from "node:test";
 
 type Outcome = { texts: string[]; calls: number; errCode?: string; seenOpts: Array<Record<string, unknown> | undefined> };
 
-async function runScenario(blocksBeforeSuccess: number, opts: { retryable?: boolean; env?: string; reasonKind?: string; tools?: boolean; firstHijack?: boolean; softFail?: string } = {}): Promise<Outcome> {
+async function runScenario(blocksBeforeSuccess: number, opts: { retryable?: boolean; env?: string; reasonKind?: string; tools?: boolean; firstHijack?: boolean; softFail?: string; preamble?: "text" | "tool_call" } = {}): Promise<Outcome> {
   const { executeTurnWithPoolCore } = await import("../src/core/engine/turn-failover.js");
   const { UpstreamKeyPool } = await import("../src/core/key-pool.js");
   const { WarmSessionPool } = await import("../src/core/warm-session-pool.js");
@@ -63,6 +63,9 @@ async function runScenario(blocksBeforeSuccess: number, opts: { retryable?: bool
           throw new GatewayError("AWS Quick smart mode invoked cloud tool 'run_python' instead of client <tool_call>.", 502, "cloud_tool_hijack");
         }
         if (out.calls <= blocksBeforeSuccess) {
+          // Streamed output that reached the client BEFORE the upstream cloud tool was blocked.
+          if (opts.preamble === "text") yield { type: "text", text: "PREAMBLE" };
+          if (opts.preamble === "tool_call") yield { type: "tool_call_start", index: 0, id: "call_x", name: "Read" };
           throw createCloudToolBlockedError({
             toolName: "run_python",
             reason: "blocked",
@@ -197,5 +200,41 @@ describe("Stage 3c cloud sandbox retry on client-tool turns", () => {
     const r = await runScenario(1, { tools: true, retryable: false, reasonKind: "path_violation" });
     assert.equal(r.errCode, "cloud_tool_blocked");
     assert.equal(r.calls, 1);
+  });
+});
+
+describe("cloud sandbox block after streamed preamble text (req_6d39923bb8)", () => {
+  it("tool turn: preamble text streamed before the block does not disable the retry", async () => {
+    const r = await runScenario(2, { tools: true, preamble: "text" });
+    assert.equal(r.errCode, undefined, "preamble text alone must not turn a recoverable block into a 403");
+    assert.equal(r.calls, 3);
+    assert.equal(r.texts[r.texts.length - 1], "RETRY_OK");
+    // Streaming cannot retract sent text: every retry must start after a paragraph boundary, never glued on.
+    const joined = r.texts.join("");
+    assert.ok(!/PREAMBLEPREAMBLE/.test(joined) && !joined.includes("PREAMBLERETRY_OK"), `retried output glued to preamble: ${JSON.stringify(joined)}`);
+    assert.ok(joined.endsWith("PREAMBLE\n\nRETRY_OK"), `missing boundary before retry output: ${JSON.stringify(joined)}`);
+  });
+
+  it("plain chat: preamble text streamed before the block does not disable the retry", async () => {
+    const r = await runScenario(2, { preamble: "text" });
+    assert.equal(r.errCode, undefined);
+    assert.equal(r.calls, 3);
+    assert.equal(r.texts[r.texts.length - 1], "RETRY_OK");
+    const joined = r.texts.join("");
+    assert.ok(!/PREAMBLEPREAMBLE/.test(joined) && !joined.includes("PREAMBLERETRY_OK"), `retried output glued to preamble: ${JSON.stringify(joined)}`);
+    assert.ok(joined.endsWith("PREAMBLE\n\nRETRY_OK"), `missing boundary before retry output: ${JSON.stringify(joined)}`);
+  });
+
+  it("tool turn: exhausted retries after preamble text soft-fail instead of a 403", async () => {
+    const r = await runScenario(99, { tools: true, preamble: "text" });
+    assert.equal(r.errCode, undefined, "must soft-fail, not abort the client's task loop");
+    assert.equal(r.calls, 3);
+    assert.match(r.texts[r.texts.length - 1] ?? "", /\[gateway\][\s\S]*'run_python'/);
+  });
+
+  it("tool turn: once a client tool call was streamed the block stays a hard 403 (no half-delivered tool call)", async () => {
+    const r = await runScenario(1, { tools: true, preamble: "tool_call" });
+    assert.equal(r.errCode, "cloud_tool_blocked");
+    assert.equal(r.calls, 1, "no retry may follow a streamed client tool call");
   });
 });

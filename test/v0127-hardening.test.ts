@@ -2677,7 +2677,10 @@ describe("v0.1.27 hardening, Issue #19 compaction, and PR #20 fast-mode hijack r
       } catch (err) {
         blockedErr = err;
       }
-      assert.ok(blockedErr instanceof GatewayError && blockedErr.status === 403 && blockedErr.code === "cloud_tool_blocked");
+      // Preamble text already streamed no longer forces a hard 403: nothing ran and no client tool call was sent, so the turn
+      // soft-fails with a gateway notice (an abort here would kill the client's whole task loop).
+      assert.equal(blockedErr, undefined, "mid-stream cloud tool block after preamble text must soft-fail, not throw");
+      assert.ok(blockedOut.includes("[gateway]") && blockedOut.includes("'folder_list'"), `expected gateway soft-fail notice, got: ${blockedOut}`);
       assert.ok(!blockedOut.includes("Done inspecting."), "post-tool text must never leak after mid-stream cloud tool block");
 
       // Opt-in single-user mode (`allowCloudSandboxTools: true`) still completes gracefully without raw cloud_tool_hijack.

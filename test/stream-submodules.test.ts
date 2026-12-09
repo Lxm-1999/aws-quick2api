@@ -2679,7 +2679,7 @@ describe("src/core/stream/* direct unit tests", () => {
       }
 
       // 1) Sandbox tools (known + future unknown) get retryableClientToolHijack = true
-      for (const tool of ["load_skill", "save_to_memory", "recall_memories", "url_fetch", "kg_search", "task_react", "future_unknown_cloud_tool"]) {
+      for (const tool of ["save_to_memory", "recall_memories", "url_fetch", "kg_search", "task_react", "future_unknown_cloud_tool"]) {
         const g = new CloudToolGuard({
           allowCloudSandboxTools: false,
           webSearchEnabled: false,
@@ -2690,6 +2690,14 @@ describe("src/core/stream/* direct unit tests", () => {
         assert.equal(d.action, "block");
         assert.equal(d.reasonKind, "sandbox_tool");
         assert.equal(d.retryableClientToolHijack, true, `${tool} should allow 1-shot pre-text client-tool hijack retry`);
+      }
+
+      // 1a) `load_skill` only returns static skill text, so it is allowed instead of being blocked
+      {
+        const g = new CloudToolGuard({ allowCloudSandboxTools: false, webSearchEnabled: false, attachments: [], getOwnThreadIds: () => ["thread-1"] });
+        const d = g.onToolStart("t_load_skill", "load_skill", { canSalvageNativeTool: false });
+        assert.equal(d.action, "allow", "load_skill must be allowed as a harmless read-only utility");
+        assert.equal(g.onToolResult("t_load_skill", "load_skill", { ok: true }).action, "allow", "load_skill result must pass through");
       }
 
       // 1b) `url_fetch` with webSearchEnabled=true allows public https:// URLs and blocks SSRF/file/loopback/RFC1918
@@ -3048,7 +3056,7 @@ describe("src/core/stream/* direct unit tests", () => {
       }
     });
 
-    it("full HTTP+WS E2E: load_skill & innocent local-path ripgrep retry once to 200, traversal hard-blocks 403 with 0 retries, and Attempt 2 never loops", async () => {
+    it("full HTTP+WS E2E: save_to_memory & innocent local-path ripgrep retry once to 200, traversal hard-blocks 403 with 0 retries, and Attempt 2 never loops", async () => {
       const { mkdtempSync, rmSync } = await import("node:fs");
       const os = await import("node:os");
       const path = await import("node:path");
@@ -3072,8 +3080,8 @@ describe("src/core/stream/* direct unit tests", () => {
         );
       };
 
-      type CaseMode = "load_skill_recover" | "att_ripgrep_local_recover" | "att_ripgrep_traversal_block" | "load_skill_double_block";
-      let mode: CaseMode = "load_skill_recover";
+      type CaseMode = "save_to_memory_recover" | "att_ripgrep_local_recover" | "att_ripgrep_traversal_block" | "save_to_memory_double_block";
+      let mode: CaseMode = "save_to_memory_recover";
       let capturedFrames: Array<Record<string, unknown>> = [];
 
       wss.on("connection", (ws) => {
@@ -3106,9 +3114,9 @@ describe("src/core/stream/* direct unit tests", () => {
           const tid = String(p.thread_id || "th-hijack-e2e");
           sendCloud(ws, { type: "message_start", thread_id: tid, message_id: `asst-${attemptNum}`, payload: {} });
 
-          if (mode === "load_skill_recover") {
+          if (mode === "save_to_memory_recover") {
             if (attemptNum === 1) {
-              sendCloud(ws, { type: "tool_start", thread_id: tid, payload: { tool_id: "ls_1", tool_name: "load_skill" } });
+              sendCloud(ws, { type: "tool_start", thread_id: tid, payload: { tool_id: "ls_1", tool_name: "save_to_memory" } });
             } else {
               sendCloud(ws, {
                 type: "text_delta",
@@ -3142,8 +3150,8 @@ describe("src/core/stream/* direct unit tests", () => {
               thread_id: tid,
               payload: { tool_id: "rg_evil", tool_name: "ripgrep", arguments: { path: "../secret.txt", pattern: "key" } },
             });
-          } else if (mode === "load_skill_double_block") {
-            sendCloud(ws, { type: "tool_start", thread_id: tid, payload: { tool_id: `ls_dup_${attemptNum}`, tool_name: "load_skill" } });
+          } else if (mode === "save_to_memory_double_block") {
+            sendCloud(ws, { type: "tool_start", thread_id: tid, payload: { tool_id: `ls_dup_${attemptNum}`, tool_name: "save_to_memory" } });
           }
         });
       });
@@ -3227,8 +3235,8 @@ describe("src/core/stream/* direct unit tests", () => {
           return { status: r.status, json: (await r.json()) as Record<string, unknown> };
         };
 
-        // Case 1: load_skill on quick-balanced retries once with guidance -> 200 + client Write tool_call
-        mode = "load_skill_recover";
+        // Case 1: save_to_memory on quick-balanced retries once with guidance -> 200 + client Write tool_call
+        mode = "save_to_memory_recover";
         capturedFrames = [];
         const r1 = await postChat({
           model: "quick-balanced",
@@ -3237,7 +3245,7 @@ describe("src/core/stream/* direct unit tests", () => {
           tools: [{ type: "function", function: { name: "Write", parameters: { type: "object", properties: { path: { type: "string" }, content: { type: "string" } } } } }],
         });
         assert.equal(r1.status, 200);
-        assert.equal(capturedFrames.length, 2, "Case 1: load_skill must trigger exactly 1 silent retry");
+        assert.equal(capturedFrames.length, 2, "Case 1: save_to_memory must trigger exactly 1 silent retry");
         assert.ok(!String(capturedFrames[0]!.text || "").includes("Workspace tool formatting note"), "Case 1: Attempt 1 zero-mutation");
         assert.ok(String(capturedFrames[1]!.text || "").includes("My local client handles files, scripts, commands"), "Case 1: Attempt 2 carries first-person local client steer note");
         const c1Tool = ((r1.json.choices as Array<{ message?: { tool_calls?: Array<{ function?: { name?: string } }> } }>)[0]?.message?.tool_calls?.[0]?.function?.name);
@@ -3283,9 +3291,9 @@ describe("src/core/stream/* direct unit tests", () => {
         assert.equal(capturedFrames.length, 1, "Case 3: traversal path must NOT retry");
         assert.equal((r3.json.error as { code?: string })?.code, "cloud_tool_blocked");
 
-        // Case 4: Attempt 2 still invokes load_skill -> bounded retries (Stage 3 hijack + 1 Stage 3c retry under the
+        // Case 4: Attempt 2 still invokes save_to_memory -> bounded retries (Stage 3 hijack + 1 Stage 3c retry under the
         // default CLOUD_SANDBOX_PLAIN_CHAT_RETRIES=2 budget), no loop, returns 403
-        mode = "load_skill_double_block";
+        mode = "save_to_memory_double_block";
         capturedFrames = [];
         const r4 = await postChat({
           model: "quick-balanced",
@@ -3293,7 +3301,7 @@ describe("src/core/stream/* direct unit tests", () => {
           messages: [{ role: "user", content: "Create report.docx" }],
           tools: [{ type: "function", function: { name: "Write", parameters: { type: "object", properties: { path: { type: "string" } } } } }],
         });
-        assert.equal(r4.status, 200, "Case 4: persistent Attempt-2 load_skill must soft-fail with 200, not abort the client's task");
+        assert.equal(r4.status, 200, "Case 4: persistent Attempt-2 save_to_memory must soft-fail with 200, not abort the client's task");
         assert.equal(capturedFrames.length, 3, "Case 4: must cap at the shared retry budget (3 WS turns total)");
         assert.ok(JSON.stringify(r4.json).includes("[gateway]"), "Case 4: soft-fail must carry the gateway notice");
       } finally {

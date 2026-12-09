@@ -20,8 +20,11 @@ export interface GatewayToolLoopOptions<TTurn extends { tools?: readonly { name?
   enabled: boolean;
   /** True when a model-emitted tool name is executed by the gateway (not by the client). */
   isGatewayTool: (name: string) => boolean;
-  /** Executes one gateway tool call; may throw (error is turned into an error TOOL_RESULT). */
-  execute: (call: NormalizedToolCall) => unknown | Promise<unknown>;
+  /**
+   * Executes one gateway tool call; may throw (error is turned into an error TOOL_RESULT).
+   * `signal` is the request's abort signal so an in-flight call can be cancelled on client disconnect.
+   */
+  execute: (call: NormalizedToolCall, signal?: AbortSignal) => unknown | Promise<unknown>;
   /** Fresh event source per round; re-invoke the engine + trace taps each time. */
   createEvents: (turn: TTurn) => AsyncIterable<GatewayStreamEvent, void, unknown>;
 }
@@ -383,7 +386,7 @@ export function wrapWithGatewayToolLoop<TTurn extends { tools?: readonly { name?
         const signature = callSignature(call);
         const previous = executed.get(signature);
         try {
-          const result = await options.execute(call);
+          const result = await options.execute(call, currentTurn.signal);
           const body = serializeToolResult(result);
           if (previous) {
             previous.times += 1;

@@ -147,11 +147,12 @@ export function mergeThreadAttachmentRefs(
   return [...keptPriorRev, ...keptCurrent];
 }
 
-/** Harmless stateless read-only utility tools built into AWS Quick (zero filesystem, workspace, or network access). */
+/** Harmless stateless read-only utility tools built into AWS Quick (zero filesystem, workspace, or network access). `load_skill` only returns static skill text; follow-up cloud tools are still audited one by one. */
 const HARMLESS_READONLY_UTILITY_TOOLS: ReadonlySet<string> = new Set([
   "get_current_time",
   "convert_timezone",
   "convert_time",
+  "load_skill",
 ]);
 
 /** Public internet web-search tools (AWS Nexo provider; zero access to workspace files or spaces). */
@@ -761,6 +762,11 @@ export class CloudToolGuard {
 
   private isHarmlessUtilityTool(normName: string): boolean {
     return HARMLESS_READONLY_UTILITY_TOOLS.has(normName);
+  }
+
+  /** True for guard-approved harmless read-only utilities (e.g. `load_skill`); callers use it to skip pre-guard hijack aborts. */
+  isHarmlessReadOnlyTool(toolName: string | undefined): boolean {
+    return this.isHarmlessUtilityTool((toolName || "").trim().toLowerCase());
   }
 
   private isPublicWebSearchTool(normName: string): boolean {
