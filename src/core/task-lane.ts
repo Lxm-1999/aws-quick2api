@@ -179,10 +179,40 @@ export function isMaxEffortDirectiveEnabled(): boolean {
 /** Appends the max-tier directive to a plain-lane `custom_prompt` (tail position survives `custom_prompt` overflow splitting). */
 export function applyMaxEffortDirective(customPrompt: string | null, effort: string | undefined): string | null {
   if (effort !== "max" || !isMaxEffortDirectiveEnabled()) return customPrompt;
-  const directive = buildTaskLaneEffortDirective("max");
-  if (!directive) return customPrompt;
+  if (!buildTaskLaneEffortDirective("max")) return customPrompt;
+  // A prompt that already forbids cloud tools must not receive the conflicting "cross-check with another
+  // method or exhaustive hand calculation" wording, which upstream satisfies by calling `run_python`.
+  const directive = promptForbidsCloudTools(customPrompt)
+    ? buildMaxEffortDirectiveWithoutTools()
+    : buildTaskLaneEffortDirective("max");
   if (customPrompt && customPrompt.includes(directive)) return customPrompt;
   return customPrompt && customPrompt.trim() ? `${customPrompt}\n\n${directive}` : directive;
+}
+
+/** True when `customPrompt` already carries a "no Python / code execution / workspace tools" note. */
+function promptForbidsCloudTools(customPrompt: string | null): boolean {
+  if (!customPrompt) return false;
+  return /do not call run_python|without running Python|without invoking Python|Python, code execution/i.test(
+    customPrompt,
+  );
+}
+
+/**
+ * The same directive for a turn that already carries the "no cloud tools" note.
+ *
+ * The note says "do not call run_python / code execution"; the plain `max` directive says "cross-check
+ * with another method or by exhaustive hand calculation". Both are appended to `custom_prompt`, and the
+ * later one wins in practice: measured live, an `-max` plain-chat turn answered the cross-check
+ * instruction by calling `run_python`, got blocked, and failed the whole task with
+ * `403 cloud_tool_blocked` after its retry budget. Here the cross-check stays — it is why `max` exists —
+ * but it is explicitly confined to thinking, with no tools.
+ */
+export function buildMaxEffortDirectiveWithoutTools(): string {
+  return (
+    "推理要求：最高强度。请充分深入地思考：先列出所有约束和可能的解法，至少比较两种不同思路；" +
+    "对每个关键步骤独立复核；最终答案给出前，在思考中换一种思路重新推导一次做交叉验证，发现矛盾就重新推导。" +
+    "本次会话没有可用的代码执行或工具环境，交叉验证必须完全在思考中完成，不要调用任何工具。"
+  );
 }
 
 /** Reasoning-length directive for an effort tier. `off` / unknown => no directive (empty string). */

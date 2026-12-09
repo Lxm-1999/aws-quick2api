@@ -70,4 +70,31 @@ describe("plain-lane max effort directive", () => {
     assert.ok(effectiveCustomPrompt!.endsWith(MAX_DIRECTIVE), "directive must stay at the custom_prompt tail");
     assert.ok(!chunks.join("\n").includes(MAX_DIRECTIVE), "directive must not spill into user_message chunks");
   });
+
+  /**
+   * The conflict that made `-max` plain-chat turns fail: the "no cloud tools" note says do not call
+   * `run_python`, while the plain `max` directive asked for a cross-check "with another method or by
+   * exhaustive hand calculation". Both land in `custom_prompt` with the directive last, so upstream
+   * satisfied it by calling `run_python`, got blocked, and the task died with `403 cloud_tool_blocked`.
+   */
+  it("does not ask for a tool-based cross-check when the prompt already forbids cloud tools", () => {
+    delete process.env.MAX_EFFORT_DIRECTIVE;
+    const noTools = "Response preference: Please do not call run_python, shell, code execution, file, or workspace listing tools; answer directly in text.";
+    const out = applyMaxEffortDirective(noTools, "max")!;
+    assert.ok(out.startsWith(noTools), "the caller's own note stays first");
+    assert.equal(out.includes(MAX_DIRECTIVE), false, "the conflicting cross-check wording must be replaced");
+    assert.ok(out.includes("不要调用任何工具"), "the replacement states the restriction explicitly");
+    assert.ok(out.includes("交叉验证"), "the cross-check itself is kept: that is why max exists");
+    // Idempotent, like the plain directive.
+    assert.equal(applyMaxEffortDirective(out, "max"), out);
+  });
+
+  it("still uses the normal max directive when no cloud-tool restriction is present", () => {
+    delete process.env.MAX_EFFORT_DIRECTIVE;
+    for (const prompt of [null, "   ", "custom agent prompt with schemas", "## Tool Schemas (JSON)\n[]"]) {
+      const out = applyMaxEffortDirective(prompt, "max")!;
+      assert.ok(out.endsWith(MAX_DIRECTIVE), `unchanged for ${JSON.stringify(prompt)}`);
+      assert.equal(out.includes("不要调用任何工具"), false);
+    }
+  });
 });
