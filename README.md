@@ -8,9 +8,9 @@
 [![Telegram](https://img.shields.io/badge/Telegram-%E4%BA%A4%E6%B5%81%E7%BE%A4-26A5E4?logo=telegram&logoColor=white&style=flat-square)](https://t.me/+-2B2GA8qESpjYWZl)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg?style=flat-square)](./LICENSE)
 
-面向 **AWS Quick** 的单进程 **OpenAI & Anthropic 双协议 API 网关**。可在 Linux、Docker、macOS、Windows 上独立运行，无需安装官方桌面端，内置轻量化 Web 管理台（`aws-quick-admin`）。
+自托管 **AWS Quick** 的 **OpenAI & Anthropic 双协议 API 网关**。将本人合法自有的 AWS Quick 账号适配为标准 API，开箱对接 **Claude Code、Codex CLI、Cursor、Windsurf、Cline、Cherry Studio** 等主流客户端；支持 Sonnet 5.5 与可选开启的**实验性 Opus 5.5 任务流通道（`quick-opus55`）**，自带轻量化 Web 管理台（`aws-quick-admin`），无需安装官方桌面端即可在 Docker / Linux / macOS / Windows 一键运行。
 
-> **免责声明**：本项目为独立第三方开源项目，定位为 **OpenAI / Anthropic 协议适配与 WebSocket / EventStream 反向代理技术学习研究工具**，与 Amazon Web Services (AWS) 无任何官方关联或背书。仓库不包含任何 AWS 闭源二进制或专有资产；请务必仅使用本人合法自有账号授权并严格遵守上游服务条款，严禁用于商业中转、转售、批量注册或任何违反服务条款的用途，使用者需自行承担全部合规责任。
+> **合规与免责声明**：本项目为独立第三方开源工具，定位为 **OpenAI / Anthropic 协议适配与 WebSocket / EventStream 网关技术研究及个人自托管工具**，与 Amazon Web Services (AWS) 及 Anthropic 无任何官方关联、授权或背书。本仓库不提供任何账号、凭据或官方闭源二进制资产，亦不保证上游可用性或底层模型路由（实际路由模型与配额完全取决于自有账号订阅及上游策略）。请务必仅使用本人合法自有账号并严格遵守上游服务条款，严禁用于商业中转、转售、批量注册或任何违规用途，使用者须自行承担全部合规与法律责任。
 
 > [!TIP]
 > **交流群 & 问题反馈**：欢迎加入 [**Telegram 官方交流群**](https://t.me/+-2B2GA8qESpjYWZl)（版本更新通知、部署答疑、客户端接入交流），或直接提交 [**GitHub Issue**](https://github.com/kuk-888/aws-quick2api/issues)。
@@ -19,28 +19,22 @@
 
 ## 主要特性
 
-- **OpenAI & Anthropic 双协议接口**：同时提供 OpenAI（`/v1/chat/completions`、`/v1/responses`、`/v1/models`）与 Anthropic（`/v1/messages`、`/v1/messages/count_tokens`）端点，支持 SSE 流式输出、标准 `stop` / `stop_sequences` 流式停用词截断（命中立即发上游 `stop_generation` 省配额且不误伤思考块与工具 JSON）、工具调用（Tool/Function Calling）、思考链与多模态识图（Base64 及带 SSRF 防护的 10 MB 内远端图片）。
-- **免客户端多账号接入**：
-  - Web 管理台内置 **2 步 OAuth PKCE 网页授权**（自动发现租户分片、90 天自动续期、自动提取真实邮箱与用户名）。
-  - 支持浏览器 `Copy as cURL` 导入 Cookie、JSON 批量导入导出，以及 macOS 本机 `local-outpost` 会话复用。
-- **长上下文与流式稳定性**：
-  - 单帧安全上限提升至 **`59.6 KB`**（系统+工具桥接内联槽位 `44 KB`，配合 8 档分级 Schema 压缩 + 按系统提示词实时线层字节动态预算 + 300–700 极端超多 MCP 工具二分截断保底，完整支持 Claude Code `2.1.x` `messages[]` `role: "system"`、`ToolSearch` 延迟加载、`100–350+` 个 MCP 工具、196 KB Auto-Mode 分类器与 Codex CLI `namespace`/`apply_patch` 不切断 JSON）；超长上下文在 OAuth 账号下自动走 AWS Quick **原生带外 `.txt` 附件上传**（动态按真实 UTF-8/JSON 字节密度二分内联，上传同时并行推测拨号 WS 省去 ~1s 握手耗时；60s DLP 轮询校验 + 重型 `>44 KB` 系统提示词下仍保底保留用户最新提问 + 第 2 轮热续传；上传遇 401/429 直接刷新或切号而不静默降级）；非 OAuth 账号按 `≤59.6 KB` 安全分片（内置 45s `turn_usage` 兜底与最高 12 块保护上限）；流式请求超 16 KB 或带工具调用时在获取上游槽位后提前发 `HTTP 200` + `: keepalive` 心跳（Anthropic 协议首帧后发标准 `event: ping`），既保留预租约真实 `429` 状态码又避免 Cloudflare `524` 超时；多段深度思考与云端工具轮次自动重置思考计时，避免长思考任务中途误报 `504`。
-  - **11 款主流编码客户端与野生工具链深度兼容**：通过统一声明式档案库原生适配 **Claude Code、Codex CLI、Cursor、Windsurf、Cline、Roo Code、Kilo Code、OpenCode、ZCode（智谱）、DeepSeek Harness（DSH）、Antigravity / Gemini / GitHub Copilot**（及小米 MiMo、Cherry Studio 等三协议客户端）；流式与非流式双路径内置**大小写工具名无歧义自动归一**（如 `Read → read`、`BASH → bash`，根治小写工具客户端报 `unknown tool`）与 **RFC-8259 非法反斜杠自动修复**（自动修复 Bash 正则 `\s`/`\d`/`\w`/`\.` 及常见 Windows 非 JSON 路径转义如 `C:\Users\...`、`src\utils\...`，保证 `JSON.parse` 100% 合法）。
-  - 内置流式 XML 净化器：自动将 AWS Quick 私有的 `<decision>` / `<decisions>` / `<artifact>` 交互标签转为标准 Markdown，同时保护代码块原样输出。
-- **自定义 Agent 自动绑定与零污染工具桥接**：
-  - 默认开启 `AUTO_ENSURE_CODING_AGENT=true`：首次调用未绑定 Agent 的账号时，自动通过 AWS Quick 原生 WebSocket 协议查找已有自定义 Agent 或按模板创建并发布 `Coding Assistant`，持久化写入 `.env`（后续 0ms 额外开销）。
-  - 自定义 Agent 生效后自动切换极简工具桥接（去除长篇防拒答文案，Opus / Sonnet 保持 `user_message` 零注入），稳定支持 Claude Code / Codex CLI / Witan 发起本地文件、`.env`、终端、MCP、Skill、`apply_patch` 等调用。
-  - Web 管理台「路由与策略」支持热更新 `AUTO_ENSURE_CODING_AGENT` 开关与全局默认提示词模板 `CUSTOM_AGENT_PROMPT`；「凭证池」点击任意账号的 **Agent** 按钮即可实时查看该账号下所有自定义 Agent、一键切换/恢复默认、一键自动创建绑定，或**在线编辑并热发布已有 Agent 提示词到 AWS Quick**。
-- **防误拦截净化与云工具劫持透明恢复**：
-  - 自动无害剥离第三方 CLI 高危账单头（`x-anthropic-billing-header`）、柔化冲突身份头并将出站 `<system-reminder>` 转为中性注释（不影响前缀哈希与热续传）；遇到 AWS Quick 云端内置工具误劫持本地工具调用时自动干净冷重试（严格死守用户选择的模型与思考程度，绝不擅自改写用户提问或静默降级）。
-- **多账号分组隔离、调度与独立代理**：
-  - 支持余量感知（`quota-aware`：严格隔离保护 `<15%` 残血号，其余健康号先按当前并发摊平、并发相同时优先 `>=40%` 顶档并按分组独立轮询防单号热点与跨组饿死）、最少并发（`least-busy`）、轮询（`round-robin`）与会话粘性亲和；额度耗尽自动熔断，遇到 401/429/502/503/529/`Service is busy` 自动短退避切换健康账号（仅解绑当前失败会话粘性、零连锁冷启动）。
-  - 支持**账号分组与子 Key 绑定隔离**：在「凭证池」中可随时新建、重命名、删除分组并通过下拉弹窗为单号或勾选账号批量分配分组；在「网关子密钥」中可将指定 `sk-aq-...` 绑定到某一分组并执行**严格组内调度**（仅调度该分组内账号，组内无可用号或额度耗尽直接明确报错，绝不跨组或回退全局池），账号改组/删组立即驱逐旧亲和与热连接并实时生效，实时请求日志同步记录分组与命中账号。
-  - 零依赖单账号独立出口代理（未配置单号代理时自动兜底读取全局 `HTTPS_PROXY`/`HTTP_PROXY`/`ALL_PROXY` 并遵循含 IPv6/通配符的 `NO_PROXY`），原生支持 `http://`、`https://`、`socks5://`、`socks5h://`（远程 DNS 解析）及常见简写（`ip:port`、`user:pass@ip:port`、`ip:port:user:pass`），内置出口代理 `ECONNRESET` 瞬态断连自动重试。
-- **无痕隐私与独占 WS 长连接热续传**：
-  - 默认开启**原生无痕模式（`incognito: true`）+ 单会话独占 WebSocket 长连接保活热续传**：既不写入 AWS 云端历史记录、不刷爆官方侧边栏，又能像官方桌面端一样全协议增量续传（通用 IDE 动态外壳归一化，兼容 Claude Code / Codex CLI / Cursor / Cline / Roo / Kilo / Witan 等动态改写上下文标签仍保持高命中率），多轮首字低至 **1.2~3.2s**；5 重隔离锁杜绝串话，断连自动无感降级 `59.6 KB` 满载分片零失忆；关闭无痕时同步支持云端 `thread_id` 断连重连续传。
-- **内置 Web 管理台（`aws-quick-admin`）**：
-  - 访问 `/dashboard` 即可使用（中英双语、浅色/暗色主题）：总览图表与路由模型统计、6 档凭证状态多选筛选（在线可用 / 短时冷却 / 月度耗尽 / 令牌失效可重登 / 异常停用 / 手动停用）、实时配额刷新与订阅周期状态、异常凭证一键重测或重新授权恢复、下拉式分组管理与批量分配、工具栏折叠下拉与全站统一二次确认、一键批量清理云端会话、`sk-aq-...` 子密钥管控（绑定凭证分组/模型白名单/并发/限额/有效期）、路由配置即改即存与实时请求追踪。
+- **🔌 OpenAI & Anthropic 双协议全兼容**：一套服务同时提供 OpenAI（`/v1/chat/completions`、`/v1/responses`、`/v1/models`）与 Anthropic（`/v1/messages`、`/v1/messages/count_tokens`）标准接口，支持流式输出、工具调用（Function Calling / MCP）、深度思考、联网搜索，以及多图与 PDF 文档解析。
+- **💻 开箱适配主流 AI 编程客户端**：原生兼容 **Claude Code、Codex CLI、Cursor、Windsurf、Cline、Roo Code、Kilo Code、OpenCode、ZCode、Cherry Studio** 等 11+ 款客户端，自动适配工具名规范与 JSON 转义细节，支持百万级上下文、大规模 MCP 工具集与自动创建/绑定 Coding Agent。
+- **🚀 多档位路由与实验性 Opus 5.5 通道**：支持 `quick-fast` / `quick-balanced` / `quick-smart` 档位（日常编码推荐 `quick-balanced`，实测路由详见下方路由表），并内置可选开启的**实验性 Opus 5.5 任务流通道（`quick-opus55`）**；兼容常见 Claude / Codex 模型别名，支持按请求调节思考强度（`off` ~ `max`）。
+- **🌐 免装官方桌面端 · 网页 2 步授权**：一条 Docker 命令即可在 Linux / macOS / Windows 独立部署，管理台内置 **2 步网页 OAuth 授权**（90 天自动续期、自动识别租户与邮箱），也支持浏览器 `Copy as cURL` 导入 Cookie 与 JSON 批量备份恢复。
+- **⚡ 无痕隐私与秒级热续传**：默认开启原生无痕模式（不写入官方云端历史、不污染侧边栏），同时通过长连接增量复用将多轮首字延迟压至 **1.2–3.2 秒**；支持超长上下文自动带外上传、智能保活防 Cloudflare 超时与多账号故障无感切号。
+- **🛡️ 多租户安全隔离与可视化管理台**：内置中英双语/明暗主题 Web 管理台（`/dashboard`），支持多账号池调度、单账号独立 HTTP/SOCKS5 代理、账号分组与 `sk-aq-...` 子密钥严格隔离（限模型/限并发/限额/有效期）、默认禁用上游云端沙盒工具、流式账号隐私脱敏、纯元数据实时日志与**网页一键无损热更新**。
+
+<details>
+<summary>展开查看进阶技术细节（给开发者与高阶运维）</summary>
+
+- **超长上下文与极端工具集工程优化**：单帧安全上限 `59.6 KB`（系统 + 工具桥接内联槽位 `44 KB`），配合 8 档分级 Schema 压缩与动态线层字节预算，稳定承载 Claude Code `2.1.x`、`ToolSearch` 延迟加载、`100–350+` 个 MCP 工具、196 KB Auto-Mode 分类器及 Codex CLI `apply_patch`；OAuth 账号超长上下文自动走原生带外 `.txt` 上传并并行推测拨号 WS；流式大请求自动预发心跳避免 Cloudflare `524` 超时，并支持标准 `stop` / `stop_sequences` 流式停用词截断。
+- **跨客户端兼容与防误拦截策略**：通过声明式档案库原生适配 11 款 IDE/CLI（含 DeepSeek Harness、Antigravity / Gemini / GitHub Copilot、MiMo 等），内置流式/非流式工具名无歧义大小写归一、RFC-8259 非法反斜杠与 Windows 路径转义修复、AWS Quick 私有 `<decision>`/`<artifact>` XML 转 Markdown 净化器、白名单式重型 IDE 提示词瘦身（`SANITIZE_CLIENT_SYSTEM_PROMPT=whitelist`）、自动绑定 `Coding Assistant` 自定义 Agent 及云工具劫持透明冷重试。
+- **多账号高可用调度与代理栈**：支持余量感知（`quota-aware`：保护 `<15%` 残血号、优先均摊并发并按组独立轮询）、最少并发（`least-busy`）与轮询（`round-robin`），遇 401/429/502/503/529 自动短退避无缝切号；零依赖单号独立代理支持 `http://`、`https://`、`socks5://`、`socks5h://` 及常见简写，自动遵循全局代理与 `NO_PROXY`。
+- **企业级安全防线（默认开启）**：默认 `ALLOW_CLOUD_SANDBOX_TOOLS=false` 拦截上游云端沙盒越权访问并按当前线程严格白名单校验附件路径；按 `子密钥 + IP 哈希 + 上下文标签` 隔离热会话与 WS 帧；内置按槽位动态对齐的上游账号 PII 流式脱敏器（覆盖正文、思考链与工具参数）；支持高熵子 Key 免受同 IP 撞库连坐与反代真实 IP 策略（`TRUST_PROXY`）。
+
+</details>
 
 ---
 
