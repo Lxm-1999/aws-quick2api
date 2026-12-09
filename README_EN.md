@@ -109,14 +109,14 @@ Open the Web Console (`http://127.0.0.1:3456/dashboard`) and click **+ Add Crede
 | `quick-fast` | `fast` | `off` | `claude-haiku-5-5` | Fast everyday Q&A and high concurrency |
 | **`quick-balanced`** | `balanced` | `off` | `claude-sonnet-5-5` | **Recommended Default**: best balance for Claude Code / IDE tool workflows |
 | `quick-balanced-think` | `balanced` | `medium` | `claude-sonnet-5-5` | Daily coding with extended thinking |
-| `quick-smart` | `smart` | `off` | `claude-sonnet-5` / `opus-5-5` (dynamic) | Complex reasoning and architecture tasks |
-| `quick-smart-think` | `smart` | `high` | `claude-sonnet-5` / `opus-5-5` (dynamic) | Deep reasoning with high thinking effort |
+| `quick-smart` | `smart` | `off` | `claude-sonnet-5` (trial default) / `opus-5-5` (plan-dependent) | Complex reasoning & architecture (trial accounts currently default to `sonnet-5`; prefer `quick-balanced` daily) |
+| `quick-smart-think` | `smart` | `high` | `claude-sonnet-5` (trial default) / `opus-5-5` (plan-dependent) | Deep reasoning with high thinking effort |
 | `quick-advanced` | `advanced` | `high` | Plan-dependent | Advanced workflows (hide in Console if unavailable on your plan) |
-| **`quick-opus55`** | `smart` (task lane) | `off` (upgradeable) | `claude-opus-5-5` (upstream-dependent) | **Experimental (opt-in)**: hot-enable in Console or set `TASK_LANE_ENABLED=true`, see [task-lane-opus55.md](./docs/task-lane-opus55.md) |
+| **`quick-opus55`** | `smart` (task lane) | `off` (upgradeable) | `claude-opus-5-5` (upstream-dependent) | **Experimental (opt-in)**: recommended route for trying Opus 5.5 on trial accounts; hot-enable in Console or set `TASK_LANE_ENABLED=true`, see [task-lane-opus55.md](./docs/task-lane-opus55.md) |
 
 > **Quick Picking Guide**:
-> - **Start with `quick-balanced`**: highest tool-calling reliability and low latency for Claude Code, Codex CLI, and Cursor.
-> - **Opt-in `quick-opus55`**: hot-toggleable in Console → **Routing & Strategy**; availability and routed models depend on upstream AWS Quick policies.
+> - **Start with `quick-balanced`**: routes to the newer `claude-sonnet-5-5`, delivering the best tool-calling reliability and low latency for Claude Code, Codex CLI, and Cursor.
+> - **Trying Opus 5.5 on Trial Accounts**: trial accounts currently route `smart` to `claude-sonnet-5` by default; to try `claude-opus-5-5`, hot-enable the opt-in `quick-opus55` task lane in Console → **Routing & Strategy** (availability and routed models depend on upstream AWS Quick policies).
 > - **Dynamic Server-Side Routing**: underlying models are assigned by AWS Quick based on mode and your subscription; thinking-enabled turns display the live observed model on line 1 of the thinking block and in console traces.
 
 <br>

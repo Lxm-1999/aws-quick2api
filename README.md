@@ -117,14 +117,14 @@ flowchart LR
 | `quick-fast` | `fast` | `off` | `claude-haiku-5-5` | 轻量极速、日常问答与高并发 |
 | **`quick-balanced`** | `balanced` | `off` | `claude-sonnet-5-5` | **主力推荐**：Claude Code / IDE 日常编码与工具调用最稳默认 |
 | `quick-balanced-think` | `balanced` | `medium` | `claude-sonnet-5-5` | 日常编码 + 深度思考 |
-| `quick-smart` | `smart` | `off` | `claude-sonnet-5` / `opus-5-5`（动态） | 复杂推理与架构设计 |
-| `quick-smart-think` | `smart` | `high` | `claude-sonnet-5` / `opus-5-5`（动态） | 复杂推理 + 高强度深度思考 |
+| `quick-smart` | `smart` | `off` | `claude-sonnet-5`（试用号默认）/ `opus-5-5`（视订阅） | 复杂推理与架构设计（试用号现默认降级至 `sonnet-5`，日常主力仍推荐 `quick-balanced`） |
+| `quick-smart-think` | `smart` | `high` | `claude-sonnet-5`（试用号默认）/ `opus-5-5`（视订阅） | 复杂推理 + 高强度深度思考 |
 | `quick-advanced` | `advanced` | `high` | 视账号订阅权限 | 高级工作流（无权限时可在管理台隐藏） |
-| **`quick-opus55`** | `smart`（任务流） | `off`（可升档） | `claude-opus-5-5`（视上游策略） | **实验特性（默认关闭）**：可在管理台热启或设 `TASK_LANE_ENABLED=true`，详见 [task-lane-opus55.md](./docs/task-lane-opus55.md) |
+| **`quick-opus55`** | `smart`（任务流） | `off`（可升档） | `claude-opus-5-5`（视上游策略） | **实验特性（默认关闭）**：试用号想用 Opus 5.5 可在管理台热启或设 `TASK_LANE_ENABLED=true`，详见 [task-lane-opus55.md](./docs/task-lane-opus55.md) |
 
 > **选型速览**：
-> - **新手首选 `quick-balanced`**：工具调用兼容性最好、响应快，适合作为 Claude Code / Codex / Cursor 默认主力模型。
-> - **按需开启 `quick-opus55`**：在 Web 管理台「路由与策略」中可一键热启，具体可用性与底层模型以 AWS 上游策略为准。
+> - **新手首选 `quick-balanced`**：默认路由更新一代的 `claude-sonnet-5-5`，工具调用兼容性最好、响应快，适合作为 Claude Code / Codex / Cursor 日常主力模型。
+> - **试用账号想用 Opus 5.5**：目前试用账号的 `smart` 档位已默认降级至 `claude-sonnet-5`；如需尝试 `claude-opus-5-5`，可在 Web 管理台「路由与策略」一键热启实验性 `quick-opus55` 通道（具体可用性与底层模型以 AWS 上游策略为准）。
 > - **路由由上游决定**：实际落到的底层模型完全由 AWS Quick 服务端根据档位与自有账号订阅动态分配，开启思考时会在思考块首行与后台日志实时展示观测到的底层模型。
 
 <br>
