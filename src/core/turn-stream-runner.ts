@@ -51,6 +51,7 @@ import {
   resolveEffectiveThinkingEffort,
   type OutboundEditBranch,
 } from "./turn-frame-builder.js";
+import { findMissingRequiredArgs } from "./tool-bridge/required-args.js";
 import { TurnProtocolTracker } from "./turn-protocol-state.js";
 import {
   GatewayError,
@@ -920,6 +921,37 @@ export async function* runTurnStream(
       });
       drainManager.safeCloseWs();
       return;
+    }
+    if (flushedToolFilter?.truncated) {
+      // Auto-closed brackets can yield a syntactically valid but incomplete call (e.g. Write without `content`).
+      let incompleteTool = "";
+      let missingKeys: string[] = [];
+      for (const ev of flushedToolFilter.events) {
+        if (ev.kind !== "tool_call_end") continue;
+        const tool = turn.tools.find((t) => t.name === ev.call.name || t.wireName === ev.call.name);
+        const missing = findMissingRequiredArgs(tool?.inputSchema, ev.call.argsObject);
+        if (missing.length > 0) {
+          incompleteTool = ev.call.name;
+          missingKeys = missing;
+          break;
+        }
+      }
+      if (missingKeys.length > 0) {
+        console.warn(
+          `[AWS Quick] truncated_tool_call_missing_required tool=${incompleteTool} missing=${missingKeys.join(",")}`,
+        );
+        ended = true;
+        push({
+          type: "__error",
+          error: new GatewayError(
+            "AWS Quick truncated tool-call arguments before required fields were sent; aborted to protect client files.",
+            502,
+            "upstream_truncated_tool_call",
+          ),
+        });
+        drainManager.safeCloseWs();
+        return;
+      }
     }
     const finalOrdered = flushedToolFilter ? flushedToolFilter.ordered : [];
     const hasFinalToolEvents = finalOrdered.some((item) => item.kind !== "text");
