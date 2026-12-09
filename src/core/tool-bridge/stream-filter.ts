@@ -1,3 +1,4 @@
+import { logToolCallParseFailure } from "./parse-failure-log.js";
 import crypto from "node:crypto";
 import { defaultToolCallNormalizer, type ToolNameCanonicalizer } from "../tool-call-normalizer.js";
 import type { NormalizedToolCall } from "../types.js";
@@ -1293,7 +1294,10 @@ export class StreamingToolCallFilter {
           const after = fullBuf.slice(closeIdx + TOOL_CALL_CLOSE.length);
           if (tc) {
             this.emitBufferedToolCall(tc, events, ordered);
-          } else if (!this.shouldSuppressDisallowedParsedBlock(parsed)) {
+          } else {
+            logToolCallParseFailure("stream", rawBlock, parsed, isAllowedCall);
+          }
+          if (!tc && !this.shouldSuppressDisallowedParsedBlock(parsed)) {
             const rawText = `${TOOL_CALL_OPEN}${fullBuf.slice(0, closeIdx)}${TOOL_CALL_CLOSE}`;
             pushText(rawText);
           }

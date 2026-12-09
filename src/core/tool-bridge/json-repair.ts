@@ -1,3 +1,4 @@
+import { logToolCallParseFailure } from "./parse-failure-log.js";
 import crypto from "node:crypto";
 import { defaultToolCallNormalizer } from "../tool-call-normalizer.js";
 import type { NormalizedToolCall } from "../types.js";
@@ -864,6 +865,7 @@ export function parseToolCallsFromText(
         toolCalls.push(tc);
       } else {
         // Unrecoverable malformed JSON or undeclared tool name: preserve raw block as text.
+        logToolCallParseFailure("batch", rawBlock, parsed);
         textParts.push(beforeBlock);
         textParts.push(text.slice(idx, blockEnd));
       }
