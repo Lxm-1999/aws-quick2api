@@ -1,4 +1,6 @@
 import assert from "node:assert/strict";
+import os from "node:os";
+import path from "node:path";
 import { describe, it } from "node:test";
 import { encodeEventStream } from "../src/aws-quick/event-stream-cbor.js";
 import { serializeOAuthCredential } from "../src/aws-quick/oauth-client.js";
@@ -16,8 +18,7 @@ import {
   resolveGatewayPythonTimeoutMs,
   runGatewayPython,
 } from "../src/core/gateway-python.js";
-import { collectToolCallsFromEvents, resolveGatewayToolLoop } from "../src/core/gateway-tool-loop.js";
-import type { GatewayStreamEvent } from "../src/core/types.js";
+import { collectToolCallsFromEvents, resolveGatewayToolLoop } from "../src/core/gateway-tool-loop.js";import type { GatewayStreamEvent } from "../src/core/types.js";
 import { UpstreamKeyPool } from "../src/core/key-pool.js";
 import { parseAnthropicMessagesRequest } from "../src/protocols/anthropic.js";
 import { parseChatCompletionsRequest } from "../src/protocols/openai.js";
@@ -130,10 +131,27 @@ describe("gateway-python: real execution on this host", { skip: !localPython }, 
   });
 
   it("keeps the working directory across calls, so a written file can be read back", async () => {
-    const write = await runGatewayPython('open("shared-state.txt", "w", encoding="utf-8").write("persisted")');
+    const scope = "tenant-keep:ip_abcd";
+    const write = await runGatewayPython('open("shared-state.txt", "w", encoding="utf-8").write("persisted")', undefined, scope);
     assert.equal(write.exitCode, 0);
-    const read = await runGatewayPython('print(open("shared-state.txt", encoding="utf-8").read())');
+    const read = await runGatewayPython('print(open("shared-state.txt", encoding="utf-8").read())', undefined, scope);
     assert.equal(read.stdout.trim(), "persisted");
+  });
+
+  it("isolates tenants: one scope cannot read another scope's files", async () => {
+    const a = await runGatewayPython('open("secret.txt", "w", encoding="utf-8").write("tenant-a-only")', undefined, "tenant-a:ip_1");
+    assert.equal(a.exitCode, 0);
+    const b = await runGatewayPython(
+      'import os; print(os.path.exists("secret.txt"))',
+      undefined,
+      "tenant-b:ip_2",
+    );
+    assert.equal(b.stdout.trim(), "False", "a different tenant must not see the file");
+    assert.notEqual(a.cwd, b.cwd, "each tenant gets its own working directory");
+    // A hostile-looking scope cannot escape the parent directory (it is hashed, not interpolated).
+    const evil = await runGatewayPython("print(1)", undefined, "../../etc/passwd");
+    assert.equal(evil.exitCode, 0);
+    assert.equal(path.resolve(evil.cwd).startsWith(path.resolve(os.tmpdir(), "aq2a-python")), true);
   });
 
   it("times out and reports the real limit instead of hanging the turn", async () => {
@@ -344,5 +362,77 @@ describe("gateway-python: engine declares it and lets the call through", () => {
     } finally {
       await h.close();
     }
+  });
+});
+
+/**
+ * The full loop, end to end: the model asks for `run_python`, the GATEWAY runs it on this host, the
+ * real stdout is fed back into the transcript, and the model's second round answers from it.
+ *
+ * This is the behaviour the whole local-executor change exists for, and it is exactly what a
+ * declaration-only test cannot see: whether the result ever reaches the model.
+ */
+describe("gateway-python: the round trip through the gateway tool loop", { skip: !localPython }, () => {
+  it("executes the snippet locally, feeds real stdout back, and returns the model's answer", async () => {
+    const { wrapWithGatewayToolLoop, resolveGatewayToolLoop } = await import("../src/core/gateway-tool-loop.js");
+    const { formatPythonResult } = await import("../src/core/gateway-python.js");
+    type Ev = GatewayStreamEvent;
+
+    const transcripts: string[] = [];
+    const executed: string[] = [];
+    const answer = "print(6*7) is 42.";
+
+    // Round 1: the model emits a <tool_call>; round 2: it answers from the tool output.
+    const createEvents = (turnForRound: { fullTranscriptText: string }) => {
+      transcripts.push(turnForRound.fullTranscriptText);
+      return (async function* (): AsyncGenerator<Ev, void, unknown> {
+        if (transcripts.length === 1) {
+          yield {
+            type: "tool_calls",
+            calls: [
+              {
+                id: "call_py_1",
+                name: GATEWAY_PYTHON_TOOL_NAME,
+                argumentsJson: JSON.stringify({ code: "print(6*7)" }),
+                argsObject: { code: "print(6*7)" },
+              },
+            ],
+          };
+          yield { type: "done", stopReason: "tool_calls" };
+        } else {
+          yield { type: "text", text: answer };
+          yield { type: "done", stopReason: "stop" };
+        }
+      })();
+    };
+
+    const turn = { tools: [{ name: "Read" }], fullTranscriptText: "[USER]:\nwhat is 6*7" };
+    const out: Ev[] = [];
+    for await (const ev of wrapWithGatewayToolLoop(turn, {
+      enabled: resolveGatewayToolLoop().enabled,
+      isGatewayTool: (name) => name === GATEWAY_PYTHON_TOOL_NAME,
+      execute: async (call) => {
+        executed.push(String(call.argsObject?.code ?? ""));
+        // The real executor, so the round trip is proven against actual Python output.
+        return formatPythonResult(await runGatewayPython(String(call.argsObject?.code ?? ""), undefined, "loop-test"));
+      },
+      createEvents,
+    })) {
+      out.push(ev);
+    }
+
+    assert.deepEqual(executed, ["print(6*7)"], "the snippet ran exactly once, on the gateway host");
+    assert.equal(transcripts.length, 2, "the engine was re-entered for a second round");
+    assert.ok(
+      transcripts[1]!.includes("42"),
+      "the real stdout must be in the transcript the model sees next",
+    );
+    assert.match(transcripts[1]!, /\[TOOL_RESULT id=call_py_1 name=run_python/, "result is attributed to the call id");
+    assert.equal(turn.fullTranscriptText, "[USER]:\nwhat is 6*7", "the caller's turn is never mutated");
+
+    // The client only sees the final answer: the gateway-owned call and its result are internal.
+    const texts = out.filter((e): e is Extract<Ev, { type: "text" }> => e.type === "text").map((e) => e.text);
+    assert.deepEqual(texts, [answer], "one answer, no leaked tool_call block");
+    assert.equal(out.some((e) => e.type === "tool_calls"), false, "the gateway-owned call is not forwarded");
   });
 });

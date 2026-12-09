@@ -1,4 +1,5 @@
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
+import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -23,9 +24,20 @@ const MIN_TIMEOUT_MS = 1_000;
 const MAX_OUTPUT_CHARS = 16_000;
 const MAX_CODE_CHARS = 200_000;
 
-/** Stable working directory so a script's output files stay readable by later calls of the same turn. */
-function workDir(): string {
-  const dir = path.join(os.tmpdir(), "aq2a-python");
+/**
+ * Working directory for one tenant, so two clients never see each other's files.
+ *
+ * The whole point of blocking the upstream cloud sandbox was multi-tenant isolation: a shared cloud
+ * workspace lets one tenant's files leak into another's turn. A single shared `%TEMP%/aq2a-python`
+ * would reintroduce exactly that locally. `scope` is the gateway's per-request tenant scope
+ * (`<clientKey>:ip_<tag>`), hashed so a key can never escape the directory with `/`, `..` or a drive
+ * letter, and truncated to keep the path short on Windows.
+ */
+function workDir(scope: string): string {
+  const tenant = scope
+    ? crypto.createHash("sha256").update(scope).digest("hex").slice(0, 16)
+    : "anonymous";
+  const dir = path.join(os.tmpdir(), "aq2a-python", tenant);
   try {
     fs.mkdirSync(dir, { recursive: true });
   } catch {
@@ -103,13 +115,18 @@ export function extractPythonCode(args: Record<string, unknown> | undefined): st
  * the Windows command line caps out around 32K characters, and `-c` would also have to survive argv
  * quoting. The file is removed afterwards; the working directory is kept because a snippet that writes
  * `out.csv` is expected to be followed by one that reads it.
+ *
+ * `scope` is the caller's tenant scope (see `workDir`): files written by one client are invisible to
+ * another. It defaults to empty, which maps to a shared "anonymous" directory — only tests and
+ * single-tenant callers should rely on that.
  */
 export async function runGatewayPython(
   code: string,
   timeoutMs = resolveGatewayPythonTimeoutMs(),
+  scope = "",
 ): Promise<PythonResult> {
   const src = code || "";
-  const cwd = workDir();
+  const cwd = workDir(scope);
   const empty: PythonResult = { stdout: "", stderr: "empty code", exitCode: null, timedOut: false, timeoutMs, cwd };
   if (!src.trim()) return empty;
   if (src.length > MAX_CODE_CHARS) {

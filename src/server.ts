@@ -39,6 +39,7 @@ import {
   formatAnthropicError
 } from "./protocols/anthropic.js";
 import type { ProtocolAdapter } from "./protocols/common.js";
+import { createInvokeAdapter, matchInvokeRoute } from "./protocols/bedrock-invoke.js";
 import { createConverseAdapter, formatConverseError, keepAliveFrame, matchConverseRoute } from "./protocols/converse.js";
 import {
   formatOpenAiError,
@@ -988,11 +989,18 @@ export function createGatewayServer(options: GatewayServerOptions): GatewayServe
       return;
     }
 
-    // Bedrock Runtime `Converse` routes carry the model ID in the path, so they cannot live in the static table.
+    // Bedrock Runtime routes carry the model ID in the path, so they cannot live in the static table.
+    // `converse[-stream]` is the structured API; `invoke[-with-response-stream]` is the one
+    // `AnthropicBedrock` / Claude Code's Bedrock mode actually call (body = Anthropic Messages JSON).
     const converseMatch = matchConverseRoute(route);
+    const invokeMatch = converseMatch ? null : matchInvokeRoute(route);
     const protocolEntry: { adapter: ProtocolAdapter; tag: RequestProtocolTag } | undefined =
       PROTOCOL_ROUTES[route] ??
-      (converseMatch ? { adapter: createConverseAdapter(converseMatch), tag: "bedrock-converse" } : undefined);
+      (converseMatch
+        ? { adapter: createConverseAdapter(converseMatch), tag: "bedrock-converse" }
+        : invokeMatch
+          ? { adapter: createInvokeAdapter(invokeMatch), tag: "bedrock-invoke" }
+          : undefined);
     const protocolAdapter = protocolEntry?.adapter;
     const isModelsRoute = /^(?:\/v1)?\/models(?:\/.+)?$/.test(route);
     const anthropicModels = isModelsRoute && isAnthropicCaller(req);
@@ -1378,7 +1386,8 @@ export function createGatewayServer(options: GatewayServerOptions): GatewayServe
             execute: async (call) => {
               const started = Date.now();
               if (localPythonEnabled && isGatewayPythonTool(call.name)) {
-                const result = await runGatewayPython(extractPythonCode(call.argsObject));
+                // Scoped by the caller's tenant key so one client's files are invisible to another.
+                const result = await runGatewayPython(extractPythonCode(call.argsObject), undefined, turn.scope ?? "");
                 console.info(
                   JSON.stringify({
                     event: "gateway_tool_executed",
@@ -1432,7 +1441,7 @@ export function createGatewayServer(options: GatewayServerOptions): GatewayServe
                 ...(protocolEntry.tag === "anthropic-messages"
                   ? { postStartKeepAliveFrame: 'event: ping\ndata: {"type":"ping"}\n\n' }
                   : {}),
-                ...(protocolEntry.tag === "bedrock-converse"
+                ...(protocolEntry.tag === "bedrock-converse" || protocolEntry.tag === "bedrock-invoke"
                   ? { binary: true, binaryKeepAliveFrame: keepAliveFrame().toString("latin1") }
                   : {}),
               }

@@ -190,3 +190,46 @@ describe("stochastic content-filter recovery", () => {
     assert.ok(r.calls <= 3, `bounded attempts, got ${r.calls}`);
   });
 });
+
+/**
+ * `soft_refusal_retry` covers the other half of "the model refused": a 0-tool local-device / identity
+ * refusal ("running in the cloud with no connected devices"), which arrives as prose rather than a filter
+ * error. The same-slot correction strips the conflicting system prompt; when that also gets refused the
+ * only retry that can still change the outcome is another account.
+ */
+describe("soft-refusal recovery", () => {
+  const softRefusalError = () =>
+    Object.assign(new GatewayError("running in the cloud with no connected devices", 502, "soft_refusal_retry"), {});
+
+  it("retries the same slot first, with the system prompt stripped", async () => {
+    const r = await runFilterScenario({ failures: 1, accounts: "one", recovery: "true", makeError: softRefusalError });
+    assert.equal(r.errCode, undefined);
+    assert.deepEqual(r.texts, ["SPRING"]);
+    assert.equal(r.calls, 2);
+    assert.equal(r.keys[0], r.keys[1], "the cheap same-slot correction comes first");
+    const retryOpts = r.seenOpts[1]!;
+    assert.equal(retryOpts.isSoftRefusalRetry, true, "marked as a soft-refusal correction");
+    assert.equal(retryOpts.forceStripSystemPrompt, true, "the conflicting product prompt is stripped");
+  });
+
+  it("switches accounts when the same-slot correction is refused again", async () => {
+    const r = await runFilterScenario({ failures: 2, accounts: "two", recovery: "true", makeError: softRefusalError });
+    assert.equal(r.errCode, undefined);
+    assert.deepEqual(r.texts, ["SPRING"]);
+    assert.equal(r.calls, 3);
+    assert.equal(r.keys[2] === r.keys[1], false, "the second refusal must move to another account");
+  });
+
+  it("never switches accounts when recovery is off", async () => {
+    const r = await runFilterScenario({ failures: 2, accounts: "two", makeError: softRefusalError });
+    assert.equal(r.errCode, "soft_refusal_retry");
+    assert.equal(r.calls, 2, "same-slot correction only; no failover without CONTENT_FILTER_RECOVERY");
+    assert.equal(new Set(r.keys).size, 1);
+  });
+
+  it("never switches accounts when there is no other account to switch to", async () => {
+    const r = await runFilterScenario({ failures: 2, accounts: "one", recovery: "true", makeError: softRefusalError });
+    assert.equal(r.errCode, "soft_refusal_retry");
+    assert.equal(new Set(r.keys).size, 1, "re-leasing the only account would only burn latency");
+  });
+});

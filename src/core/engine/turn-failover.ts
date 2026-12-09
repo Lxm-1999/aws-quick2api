@@ -609,22 +609,54 @@ export async function* executeTurnWithPoolCore(
         // Stage 4: Auto-recover from 0-tool local-device / identity soft refusals (e.g. Claude Code Desktop hitting
         // "running in the cloud with no connected devices") before any text was flushed to the client.
         // Retries ONCE cleanly on a fresh thread with conflicting IDE shell stripped + direct bridge nudge.
-        if (
+        // When that same-slot correction is refused again, switch accounts (the refusal is
+        // model-side and account-stable, so only a different account can change the outcome).
+        const softRefusalFailoverCountMax = 1;
+        let softRefusalFailovers = 0;
+        /** Set when the switch needs the OUTER lease loop to re-lease; `continue` alone stays in this block. */
+        let switchAccountForSoftRefusal = false;
+        while (
           gwErr.code === "soft_refusal_retry" &&
-          !retriedSoftRefusal &&
-          (!hasEmittedClientText || !turn.stream) &&
-          !turn.signal?.aborted
+          !turn.signal?.aborted &&
+          (!hasEmittedClientText || !turn.stream)
         ) {
-          retriedSoftRefusal = true;
+          const canRetrySameSlot = !retriedSoftRefusal;
+          const canFailoverSoftRefusal =
+            !canRetrySameSlot &&
+            stochasticFilterRecoveryEnabled &&
+            softRefusalFailovers < softRefusalFailoverCountMax &&
+            // Only when another enabled account actually exists; a one-account pool would just
+            // re-lease the same slot and burn latency without changing anything.
+            keyPool
+              .allManagedKeys()
+              .some(
+                (k) =>
+                  k.enabled &&
+                  (!requiredAccountGroup || k.group === requiredAccountGroup) &&
+                  k.rawKey !== lease.apiKey,
+              );
+          if (!canRetrySameSlot && !canFailoverSoftRefusal) break;
+
+          if (canRetrySameSlot) retriedSoftRefusal = true;
+          else softRefusalFailovers += 1;
           recordRecoveryEvent("soft_refusal_retry");
           console.warn(
             JSON.stringify({
               event: "tool_soft_refusal_retry",
               slotId: lease.slotId,
               model: turn.requestedModel,
+              accountSwitch: !canRetrySameSlot,
               reason: gwErr.message.slice(0, 160),
             }),
           );
+          if (!canRetrySameSlot) {
+            // `runLeaseAttempt` reuses THIS lease, so a switch has to leave the lease loop entirely and
+            // let it re-lease with the failed account excluded.
+            excluded.add(attemptInitialApiKey);
+            if (lease.apiKey !== attemptInitialApiKey) excluded.add(lease.apiKey);
+            switchAccountForSoftRefusal = true;
+            break;
+          }
           try {
             if (!turn.stream && (hasEmittedClientText || hasEmittedThinking)) {
               yield resetBufferedNonStreamState();
@@ -650,7 +682,17 @@ export async function* executeTurnWithPoolCore(
             disarmFlushEarly();
             err = softRefusalRetryErr;
             gwErr = mapSdkError(softRefusalRetryErr);
+            // A same-slot retry that itself got refused is exactly the case account switching exists
+            // for: fall through to the loop's second iteration instead of giving up here.
           }
+        }
+        if (switchAccountForSoftRefusal) {
+          // `maxAttempts` is the account count and the same-slot correction above already spent one
+          // slot of it, so give back the attempt this switch re-uses; otherwise a two-account pool
+          // would never reach the second account.
+          attempt -= 1;
+          if (yieldedOutput && !turn.stream) yield resetBufferedNonStreamState();
+          continue;
         }
 
         // Stage 4b: Upstream sometimes stops right after thinking (no text, no tool call). Continue the turn inside

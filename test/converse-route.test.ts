@@ -73,14 +73,24 @@ describe("Converse HTTP route wiring (server.ts)", () => {
       assert.equal(unknown.status, 404);
       assert.equal(unknown.headers.get("x-amzn-errortype"), "ResourceNotFoundException");
 
-      // A non-Converse action under /model/ is NOT claimed by the Converse route.
+      // `/invoke` is a real Bedrock action too (InvokeModel), so it must be claimed — with a
+      // Converse-shaped error when its own body is malformed, never a bare OpenAI 404.
       const invoke = await fetch(`${base}/model/claude-sonnet-5-5-max/invoke`, {
+        method: "POST",
+        headers: auth,
+        body: JSON.stringify({ messages: [] }),
+      });
+      assert.equal(invoke.status, 400, "invoke is served, so a malformed body is a validation error");
+      assert.equal(invoke.headers.get("x-amzn-errortype"), "ValidationException");
+
+      // An action Bedrock does not define under /model/ stays a plain 404 with no Bedrock error type.
+      const notAnAction = await fetch(`${base}/model/claude-sonnet-5-5-max/not-an-action`, {
         method: "POST",
         headers: auth,
         body: JSON.stringify(okBody),
       });
-      assert.equal(invoke.status, 404);
-      assert.equal(invoke.headers.get("x-amzn-errortype"), null);
+      assert.equal(notAnAction.status, 404);
+      assert.equal(notAnAction.headers.get("x-amzn-errortype"), null);
     } finally {
       await gw.close();
       fs.rmSync(tmpDir, { recursive: true, force: true });

@@ -218,4 +218,93 @@ describe("OpenAI / Anthropic / Converse tool-call output equivalence", () => {
     const len = await observeJson([...lengthTurn]);
     assert.deepEqual([len.openai.stop, len.anthropic.stop, len.converse.stop], ["length", "max_tokens", "max_tokens"]);
   });
+
+  /**
+   * PARALLEL tool calls. A client that runs its tools concurrently depends on every call keeping its own
+   * id, name and arguments; a wire that collapses them into one, or interleaves their argument deltas,
+   * would silently corrupt the client's tool loop. All three protocols must therefore carry both calls.
+   */
+  it("carries every parallel tool call, with its own id and arguments, on all three wires", async () => {
+    const callA = { id: "call_a", name: "ls", argumentsJson: '{"path":"a"}', argsObject: { path: "a" } };
+    const callB = { id: "call_b", name: "ls", argumentsJson: '{"path":"b"}', argsObject: { path: "b" } };
+    const parallelTurn: GatewayStreamEvent[] = [
+      { type: "tool_calls", calls: [callA, callB] },
+      USAGE,
+      { type: "done", stopReason: "tool_calls" },
+    ];
+
+    // --- OpenAI: one tool_calls entry per call, keyed by index.
+    const oaChunks = sseData(await collectChunks(openAiChatAdapter.streamSse(gen([...parallelTurn]), makeTurn(true))));
+    const oaByIndex = new Map<number, { id: string; name: string; args: string }>();
+    for (const c of oaChunks) {
+      for (const tc of c.choices?.[0]?.delta?.tool_calls ?? []) {
+        const idx = typeof tc.index === "number" ? tc.index : 0;
+        const entry = oaByIndex.get(idx) ?? { id: "", name: "", args: "" };
+        if (tc.id) entry.id = tc.id;
+        if (tc.function?.name) entry.name = tc.function.name;
+        if (tc.function?.arguments) entry.args += tc.function.arguments;
+        oaByIndex.set(idx, entry);
+      }
+    }
+    assert.deepEqual(
+      [...oaByIndex.values()].map((e) => [e.id, e.name, JSON.parse(e.args)]),
+      [["call_a", "ls", { path: "a" }], ["call_b", "ls", { path: "b" }]],
+    );
+
+    // --- Anthropic: one tool_use block per call, keyed by block index.
+    const anChunks = sseData(await collectChunks(anthropicMessagesAdapter.streamSse(gen([...parallelTurn]), makeTurn(true))));
+    const anByIndex = new Map<number, { id: string; name: string; args: string }>();
+    for (const e of anChunks) {
+      if (e.type === "content_block_start" && e.content_block?.type === "tool_use") {
+        anByIndex.set(e.index, { id: e.content_block.id, name: e.content_block.name, args: "" });
+      }
+      if (e.type === "content_block_delta" && e.delta?.type === "input_json_delta") {
+        const entry = anByIndex.get(e.index);
+        if (entry) entry.args += e.delta.partial_json;
+      }
+    }
+    assert.deepEqual(
+      [...anByIndex.values()].map((e) => [e.id, e.name, JSON.parse(e.args)]),
+      [["call_a", "ls", { path: "a" }], ["call_b", "ls", { path: "b" }]],
+    );
+
+    // --- Converse: one contentBlockStart per call, keyed by contentBlockIndex.
+    const raw: string[] = [];
+    for await (const c of converseAdapter.streamSse(gen([...parallelTurn]), makeTurn(true))) raw.push(c);
+    const frames = decodeFrames(Buffer.from(raw.join(""), "latin1"));
+    const cvByIndex = new Map<number, { id: string; name: string; args: string }>();
+    for (const f of frames) {
+      const idx = f.payload.contentBlockIndex as number;
+      const start = f.payload.start?.toolUse;
+      if (f.type === "contentBlockStart" && start) {
+        cvByIndex.set(idx, { id: start.toolUseId, name: start.name, args: "" });
+      }
+      if (f.type === "contentBlockDelta" && f.payload.delta?.toolUse) {
+        const entry = cvByIndex.get(idx);
+        if (entry) entry.args += f.payload.delta.toolUse.input;
+      }
+    }
+    assert.deepEqual(
+      [...cvByIndex.values()].map((e) => [e.id, e.name, JSON.parse(e.args)]),
+      [["call_a", "ls", { path: "a" }], ["call_b", "ls", { path: "b" }]],
+    );
+
+    // Non-streaming: same two calls in the same order on every wire.
+    const oa = (await openAiChatAdapter.collectJson(gen([...parallelTurn]), makeTurn(false))) as Record<string, any>;
+    const an = (await anthropicMessagesAdapter.collectJson(gen([...parallelTurn]), makeTurn(false))) as Record<string, any>;
+    const cv = (await converseAdapter.collectJson(gen([...parallelTurn]), makeTurn(false))) as Record<string, any>;
+    const shape = (id: string, name: string, input: unknown) => [id, name, input];
+    assert.deepEqual(
+      (oa.choices[0].message.tool_calls as any[]).map((c) => shape(c.id, c.function.name, JSON.parse(c.function.arguments))),
+      [["call_a", "ls", { path: "a" }], ["call_b", "ls", { path: "b" }]],
+    );
+    assert.deepEqual(
+      (an.content as any[]).filter((b) => b.type === "tool_use").map((b) => shape(b.id, b.name, b.input)),
+      [["call_a", "ls", { path: "a" }], ["call_b", "ls", { path: "b" }]],
+    );
+    assert.deepEqual(
+      (cv.output.message.content as any[]).filter((b) => b.toolUse).map((b) => shape(b.toolUse.toolUseId, b.toolUse.name, b.toolUse.input)),
+      [["call_a", "ls", { path: "a" }], ["call_b", "ls", { path: "b" }]],
+    );
+  });
 });
