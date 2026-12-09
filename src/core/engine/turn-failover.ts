@@ -850,6 +850,7 @@ export async function* executeTurnWithPoolCore(
               slotId: lease.slotId,
               attempt: thinkingOnlyRetryCount,
               effort: "preserved",
+              directive: "skipped",
             }),
           );
           try {
