@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import type { SessionAffinityTable } from "../session-affinity.js";
 import { GatewayError } from "../types.js";
 import {
@@ -21,6 +22,44 @@ export interface SlotSelectorContext {
   reviveCycleResetAccounts: () => void;
   leaseSpecificKey: (rawKey: string, viaAffinity?: boolean) => KeyLease;
   bindAndLease: (slot: InternalKeySlot, conversationKey?: string) => KeyLease;
+}
+
+/** Counts the lease against (conversation, slot) until it is released (see `trackConversationLease`). */
+function trackConversationLease(
+  ctx: SlotSelectorContext,
+  lease: KeyLease,
+  conversationKey: string | undefined,
+  rawKey: string,
+): KeyLease {
+  if (!conversationKey) return lease;
+  const untrack = ctx.affinityTable.trackConversationLease(conversationKey, rawKey);
+  const release = lease.release;
+  lease.release = () => {
+    untrack();
+    release();
+  };
+  return lease;
+}
+
+/** Metadata-only: `conv` uses the same 8-hex sha256 as request-trace `fingerprint.conversation`. */
+function logAffinityBorrow(
+  reason: "sticky_full" | "sticky_conn_backoff",
+  conversationKey: string,
+  sticky: InternalKeySlot,
+  borrowed: InternalKeySlot,
+  sameConvInflight: number,
+): void {
+  console.info(
+    JSON.stringify({
+      event: "affinity_borrow",
+      reason,
+      conv: crypto.createHash("sha256").update(conversationKey).digest("hex").slice(0, 8),
+      stickySlotId: sticky.slotId,
+      stickyInflight: sticky.activeInflight,
+      borrowedSlotId: borrowed.slotId,
+      sameConvInflight,
+    }),
+  );
 }
 
 export function isSlotPoolExhausted(slot: InternalKeySlot, targetPool: "auto" | "api"): boolean {
@@ -233,7 +272,7 @@ export function pickFromPool(
 
       if (stickySlot && isSlotEligibleForPool(stickySlot, targetPool, now)) {
         if (stickySlot.activeInflight < ctx.maxInflightPerSlot) {
-          return ctx.leaseSpecificKey(stickySlot.rawKey, true);
+          return trackConversationLease(ctx, ctx.leaseSpecificKey(stickySlot.rawKey, true), conversationKey, stickySlot.rawKey);
         }
         const spareCandidates = scopedSlots.filter(
           (s) =>
@@ -244,9 +283,14 @@ export function pickFromPool(
         );
         if (spareCandidates.length > 0) {
           const borrowed = pickBestCandidate(ctx, spareCandidates, targetPool, requiredGroup);
-          return ctx.bindAndLease(borrowed, conversationKey);
+          // Rebind on borrow: the borrowed request is normally the conversation's newest turn, so its task-lane
+          // thread (on the borrowed account) is the one the next turn's prefix hash matches. A same-conversation
+          // burst (sameConvInflight > 0) is ambiguous; it is logged as evidence rather than special-cased.
+          const sameConvInflight = ctx.affinityTable.conversationInflightOn(conversationKey, stickySlot.rawKey);
+          logAffinityBorrow("sticky_full", conversationKey, stickySlot, borrowed, sameConvInflight);
+          return trackConversationLease(ctx, ctx.bindAndLease(borrowed, conversationKey), conversationKey, borrowed.rawKey);
         }
-        return ctx.leaseSpecificKey(stickySlot.rawKey, true);
+        return trackConversationLease(ctx, ctx.leaseSpecificKey(stickySlot.rawKey, true), conversationKey, stickySlot.rawKey);
       } else if (onlyBriefConnBackoff && stickySlot) {
         const spareCandidates = scopedSlots.filter(
           (s) =>
@@ -257,7 +301,9 @@ export function pickFromPool(
         );
         if (spareCandidates.length > 0) {
           const borrowed = pickBestCandidate(ctx, spareCandidates, targetPool, requiredGroup);
-          return ctx.bindAndLease(borrowed, conversationKey);
+          const sameConvInflight = ctx.affinityTable.conversationInflightOn(conversationKey, stickySlot.rawKey);
+          logAffinityBorrow("sticky_conn_backoff", conversationKey, stickySlot, borrowed, sameConvInflight);
+          return trackConversationLease(ctx, ctx.bindAndLease(borrowed, conversationKey), conversationKey, borrowed.rawKey);
         }
         // Fall through without evicting sticky affinity
       } else {
@@ -317,7 +363,7 @@ export function pickFromPool(
   }
 
   const picked = pickBestCandidate(ctx, candidates, targetPool, requiredGroup);
-  return ctx.bindAndLease(picked, conversationKey);
+  return trackConversationLease(ctx, ctx.bindAndLease(picked, conversationKey), conversationKey, picked.rawKey);
 }
 
 /**

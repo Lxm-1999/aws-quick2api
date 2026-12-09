@@ -2123,9 +2123,32 @@ describe("src/core/key-pool/* direct unit tests", () => {
       const l3 = pickFromPool(h.ctx, "quick-balanced", undefined, "conv-sticky", "alpha");
       assert.equal(l3.slotId, sA2.slotId);
       assert.equal(l3.viaAffinity, false);
+      // Same-conversation burst is counted per (conversation, slot) for the affinity_borrow evidence log.
+      assert.equal(h.ctx.affinityTable.conversationInflightOn("conv-sticky", sA1.rawKey), 2);
+      assert.equal(h.ctx.affinityTable.conversationInflightOn("conv-sticky", sA2.rawKey), 1);
       l1.release();
       l2.release();
       l3.release();
+      l3.release();
+      assert.equal(h.ctx.affinityTable.conversationInflightOn("conv-sticky", sA1.rawKey), 0);
+      assert.equal(h.ctx.affinityTable.conversationInflightOn("conv-sticky", sA2.rawKey), 0);
+
+      // 2b) sA1 saturated by OTHER conversations -> borrow AND rebind so the next turn stays incremental on sA2
+      h.ctx.affinityTable.bind({
+        conversationKey: "conv-foreign-load",
+        rawKey: sA1.rawKey,
+        slotId: sA1.slotId,
+        maskedKey: sA1.maskedKey,
+        ttlMs: 60_000,
+      });
+      const f1 = h.ctx.leaseSpecificKey(sA1.rawKey, false);
+      const f2 = h.ctx.leaseSpecificKey(sA1.rawKey, false);
+      const moved = pickFromPool(h.ctx, "quick-balanced", undefined, "conv-foreign-load", "alpha");
+      assert.equal(moved.slotId, sA2.slotId);
+      assert.equal(h.ctx.affinityTable.lookup("conv-foreign-load", 60_000), sA2.rawKey);
+      moved.release();
+      f1.release();
+      f2.release();
 
       // 3) Brief connLimit backoff on sticky slot borrows spare WITHOUT evicting affinity
       h.ctx.affinityTable.bind({

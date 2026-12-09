@@ -390,6 +390,38 @@ export class SessionAffinityTable {
     return updated;
   }
 
+  /**
+   * Live lease count per (conversation, rawKey). Lets the selector tell a same-conversation burst
+   * (parallel side requests sharing one key) apart from foreign load on the sticky slot, so a burst
+   * never drags the conversation's affinity away from the slot holding its warm thread.
+   * Bounded by in-flight leases (entries are deleted at zero).
+   */
+  private readonly convInflight = new Map<string, number>();
+
+  private convInflightId(conversationKey: string, rawKey: string): string {
+    return `${conversationKey}\u0000${rawKey}`;
+  }
+
+  /** Registers one live lease for `conversationKey` on `rawKey`; returns an idempotent release. */
+  trackConversationLease(conversationKey: string | undefined, rawKey: string): () => void {
+    if (!conversationKey) return () => {};
+    const id = this.convInflightId(conversationKey, rawKey);
+    this.convInflight.set(id, (this.convInflight.get(id) ?? 0) + 1);
+    let done = false;
+    return () => {
+      if (done) return;
+      done = true;
+      const n = (this.convInflight.get(id) ?? 1) - 1;
+      if (n > 0) this.convInflight.set(id, n);
+      else this.convInflight.delete(id);
+    };
+  }
+
+  conversationInflightOn(conversationKey: string | undefined, rawKey: string): number {
+    if (!conversationKey) return 0;
+    return this.convInflight.get(this.convInflightId(conversationKey, rawKey)) ?? 0;
+  }
+
   clearAll(): void {
     this.map.clear();
     this.avoidedSlotsByConv.clear();
