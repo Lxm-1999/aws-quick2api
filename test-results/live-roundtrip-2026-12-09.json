@@ -1,0 +1,240 @@
+{
+ "claude-sonnet-5-5-max": {
+  "converse_stream": {
+   "ctype": "application/vnd.amazon.eventstream",
+   "tool_calls": 2,
+   "turn1": {
+    "stop": "tool_use",
+    "ttfb_s": 7.21,
+    "total_s": 7.21,
+    "out_tok_per_s": 38.2,
+    "usage": {
+     "inputTokens": 4,
+     "outputTokens": 275,
+     "totalTokens": 71369,
+     "cacheReadInputTokens": 32910,
+     "cacheWriteInputTokens": 38180
+    }
+   },
+   "turn2": {
+    "stop": "end_turn",
+    "ttfb_s": 3.18,
+    "total_s": 3.18,
+    "out_tok_per_s": 11.6,
+    "usage": {
+     "inputTokens": 4,
+     "outputTokens": 37,
+     "totalTokens": 71384,
+     "cacheReadInputTokens": 32910,
+     "cacheWriteInputTokens": 38433
+    }
+   },
+   "final_text": "Paris is currently 18\u00b0C and cloudy, and the local time in Tokyo is 21:05 JST.",
+   "ok": true,
+   "repeat_turn1": {
+    "stop": "tool_use",
+    "ttfb_s": 4.98,
+    "total_s": 4.98,
+    "out_tok_per_s": 51.2,
+    "usage": {
+     "inputTokens": 4,
+     "outputTokens": 255,
+     "totalTokens": 71389,
+     "cacheReadInputTokens": 32910,
+     "cacheWriteInputTokens": 38220
+    }
+   }
+  },
+  "anthropic_sdk": {
+   "tool_calls": 2,
+   "turn1": {
+    "stop": "tool_use",
+    "ttfb_s": 5.08,
+    "total_s": 5.09,
+    "out_tok_per_s": 47.9,
+    "usage": {
+     "cache_creation": null,
+     "cache_creation_input_tokens": 38218,
+     "cache_read_input_tokens": 32910,
+     "input_tokens": 6,
+     "output_tokens": 244,
+     "server_tool_use": null,
+     "service_tier": null
+    }
+   },
+   "turn2": {
+    "stop": "end_turn",
+    "ttfb_s": 4.91,
+    "total_s": 4.92,
+    "out_tok_per_s": 57.3,
+    "usage": {
+     "cache_creation": null,
+     "cache_creation_input_tokens": 1547,
+     "cache_read_input_tokens": 69789,
+     "input_tokens": 4,
+     "output_tokens": 282,
+     "server_tool_use": null,
+     "service_tier": null
+    }
+   },
+   "final_text": "Paris is cloudy at 18\u00b0C, and the local time in Tokyo is 21:05 JST.",
+   "ok": true
+  },
+  "openai_sdk": {
+   "tool_calls": 2,
+   "turn1": {
+    "stop": "tool_calls",
+    "ttfb_s": 5.16,
+    "total_s": 5.17,
+    "out_tok_per_s": 56.7,
+    "usage": {
+     "completion_tokens": 293,
+     "prompt_tokens": 71137,
+     "total_tokens": 71430,
+     "completion_tokens_details": null,
+     "prompt_tokens_details": {
+      "audio_tokens": null,
+      "cached_tokens": 69836
+     }
+    }
+   },
+   "turn2": {
+    "stop": "stop",
+    "ttfb_s": 5.1,
+    "total_s": 5.11,
+    "out_tok_per_s": 65.7,
+    "usage": {
+     "completion_tokens": 336,
+     "prompt_tokens": 71348,
+     "total_tokens": 71684,
+     "completion_tokens_details": null,
+     "prompt_tokens_details": {
+      "audio_tokens": null,
+      "cached_tokens": 69789
+     }
+    }
+   },
+   "final_text": "Paris is 18\u00b0C and cloudy, and the local time in Tokyo is 21:05 JST.",
+   "ok": true
+  }
+ },
+ "claude-opus-5-5-high": {
+  "converse_stream": {
+   "ctype": "application/vnd.amazon.eventstream",
+   "tool_calls": 2,
+   "turn1": {
+    "stop": "tool_use",
+    "ttfb_s": 5.38,
+    "total_s": 5.38,
+    "out_tok_per_s": 52.6,
+    "usage": {
+     "inputTokens": 4,
+     "outputTokens": 283,
+     "totalTokens": 71312,
+     "cacheReadInputTokens": 32910,
+     "cacheWriteInputTokens": 38115
+    }
+   },
+   "turn2": {
+    "stop": "end_turn",
+    "ttfb_s": 5.41,
+    "total_s": 5.42,
+    "out_tok_per_s": 65.9,
+    "usage": {
+     "inputTokens": 4,
+     "outputTokens": 357,
+     "totalTokens": 71592,
+     "cacheReadInputTokens": 32910,
+     "cacheWriteInputTokens": 38321
+    }
+   },
+   "final_text": "Paris is 18\u00b0C and cloudy, and your tool reports the time in Tokyo as 21:05 JST.\n\nThat Tokyo time may be wrong, though. Your message was sent at 4:38 PM CST, which would make it about 07:38 JST on Thur",
+   "ok": true,
+   "repeat_turn1": {
+    "stop": "tool_use",
+    "ttfb_s": 5.45,
+    "total_s": 5.45,
+    "out_tok_per_s": 53.2,
+    "usage": {
+     "inputTokens": 4,
+     "outputTokens": 290,
+     "totalTokens": 71319,
+     "cacheReadInputTokens": 69734,
+     "cacheWriteInputTokens": 1291
+    }
+   }
+  },
+  "anthropic_sdk": {
+   "tool_calls": 2,
+   "turn1": {
+    "stop": "tool_use",
+    "ttfb_s": 5.49,
+    "total_s": 5.49,
+    "out_tok_per_s": 51.3,
+    "usage": {
+     "cache_creation": null,
+     "cache_creation_input_tokens": 1290,
+     "cache_read_input_tokens": 69734,
+     "input_tokens": 5,
+     "output_tokens": 282,
+     "server_tool_use": null,
+     "service_tier": null
+    }
+   },
+   "turn2": {
+    "stop": "end_turn",
+    "ttfb_s": 5.12,
+    "total_s": 5.13,
+    "out_tok_per_s": 54.2,
+    "usage": {
+     "cache_creation": null,
+     "cache_creation_input_tokens": 1548,
+     "cache_read_input_tokens": 69687,
+     "input_tokens": 4,
+     "output_tokens": 278,
+     "server_tool_use": null,
+     "service_tier": null
+    }
+   },
+   "final_text": "Paris is 18\u00b0C and cloudy, and it's 21:05 JST in Tokyo.",
+   "ok": true
+  },
+  "openai_sdk": {
+   "tool_calls": 2,
+   "turn1": {
+    "stop": "tool_calls",
+    "ttfb_s": 4.98,
+    "total_s": 4.99,
+    "out_tok_per_s": 47.9,
+    "usage": {
+     "completion_tokens": 239,
+     "prompt_tokens": 71031,
+     "total_tokens": 71270,
+     "completion_tokens_details": null,
+     "prompt_tokens_details": {
+      "audio_tokens": null,
+      "cached_tokens": 69734
+     }
+    }
+   },
+   "turn2": {
+    "stop": "stop",
+    "ttfb_s": 4.66,
+    "total_s": 4.67,
+    "out_tok_per_s": 60.6,
+    "usage": {
+     "completion_tokens": 283,
+     "prompt_tokens": 71238,
+     "total_tokens": 71521,
+     "completion_tokens_details": null,
+     "prompt_tokens_details": {
+      "audio_tokens": null,
+      "cached_tokens": 69687
+     }
+    }
+   },
+   "final_text": "Paris is currently 18\u00b0C and cloudy, and the local time in Tokyo is 21:05 JST.",
+   "ok": true
+  }
+ }
+}
