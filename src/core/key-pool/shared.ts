@@ -118,6 +118,8 @@ export interface InternalKeySlot {
   consecutiveEmptyResponses?: number;
   /** Consecutive transient 502/503/proxy hiccups without an intervening success (mild escalation at strike >=3). */
   consecutiveTransientErrors?: number;
+  /** Content-filter strikes (filtered here, answered by another account) without an intervening success. Reset on `markSuccess`. */
+  consecutiveContentFilters?: number;
   /** True only when OIDC explicitly reported permanent revocation (e.g. `invalid_grant`) or account suspension (`403 sso-oauth:CreateToken`). */
   authPermanentlyRevoked?: boolean;
   authFailureCategory?: AuthFailureCategory;

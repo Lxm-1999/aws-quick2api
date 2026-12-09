@@ -22,7 +22,9 @@
 
 - `/v1/models` 的 `quick-balanced` / `quick-smart` 描述注明裸名默认不思考，README 增加“裸名与档位名的差异”说明。
 - README 已知限制注明：上游任务流的思考量不随 effort 缩放，`budget_tokens` 和指令长度都不影响思考深度。
-- 内容过滤的跨账号换号上限可通过 `CONTENT_FILTER_MAX_FAILOVERS` 配置（默认 2，范围 0 到 10，默认行为不变）。账号很多、且同一请求连续被过滤后仍返回 400 `content_filter` 时，可以调大它；每多一次换号都会增加上游延迟。
+- 内容过滤的跨账号换号上限默认从 2 调到 4，并可通过 `CONTENT_FILTER_MAX_FAILOVERS` 配置（范围 0 到 10）。同一请求被多个账号连续过滤后才返回 400 `content_filter`；每多一次换号都会增加上游延迟，设为 2 即恢复旧行为。
+- **账号过滤健康评分**：某账号过滤了一个请求、而同一请求换到其他账号后成功，才给它记一次过滤（`SLOT_FILTER_STRIKE_THRESHOLD`，默认 3，`0` 关闭）。连续达到阈值且期间没有成功，会短暂冷却 `SLOT_FILTER_COOLDOWN_MS`（默认 60000），不会自动停用账号。所有账号都拦截的内容触发型过滤不记分，一个坏提示词不会把整池账号冷却掉。
+- **软降级前先换一个新账号**：云端沙盒工具被拦、同号重试用完后，网关先换到一个未试过的账号再试（`CLOUD_TOOL_BLOCK_FAILOVERS`，默认 1，范围 0 到 3），仍被拦才软降级。`CLOUD_TOOL_BLOCK_SOFT_FAIL=false` 时不启用这一步。
 
 ### 修复
 

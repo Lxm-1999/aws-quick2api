@@ -189,6 +189,41 @@ export function reportEmptyResponseInPool(
 }
 
 /**
+ * Health strike for a slot that content-filtered a request which ANOTHER account then answered. That pattern points at
+ * the account (or its route), not the prompt, so repeated strikes without an intervening success earn a short,
+ * non-escalating transient cooldown (never an auto-disable). A filter that every account hits (content-triggered) is
+ * never recorded here, so one bad prompt cannot cool down a healthy pool. Reset to 0 on every `markSuccess`.
+ *
+ * Returns `true` when the threshold tripped and the cooldown was applied.
+ */
+export function reportContentFilterStrikeInPool(
+  ctx: SlotHealthContext,
+  rawKey: string,
+  threshold = 3,
+  cooldownMs = 60_000,
+): boolean {
+  const slot = ctx.findSlotByRawKeyOrClientId(rawKey);
+  if (!slot) return false;
+  const effectiveThreshold = Math.max(1, Math.floor(threshold));
+  const nextCount = (slot.consecutiveContentFilters ?? 0) + 1;
+  slot.consecutiveContentFilters = nextCount;
+  if (nextCount < effectiveThreshold) return false;
+  slot.consecutiveContentFilters = 0;
+  const appliedCooldownMs = Math.max(500, cooldownMs);
+  reportTransientErrorInPool(ctx, rawKey, appliedCooldownMs);
+  console.warn(
+    JSON.stringify({
+      event: "slot_filter_streak_cooldown",
+      slotId: slot.slotId,
+      strikes: nextCount,
+      threshold: effectiveThreshold,
+      cooldownMs: appliedCooldownMs,
+    }),
+  );
+  return true;
+}
+
+/**
  * Exponential backoff cooldown with ±15% jitter for transient 429 burst errors
  * (30s -> 60s -> 120s -> max 300s). Honors upstream `Retry-After` when supplied.
  * Deduplicates simultaneous burst 429s on the same slot within a 3s window so 4

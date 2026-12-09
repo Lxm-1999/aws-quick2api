@@ -99,12 +99,24 @@ export async function* executeTurnWithPoolCore(
   let stochasticFilterFailoverCount = 0;
   /**
    * Cap on how many other accounts a `content_filter`ed request may try (bounds worst-case latency).
-   * `CONTENT_FILTER_MAX_FAILOVERS` overrides the default of 2 (clamped to 0..10; 0 = no cross-account failover).
+   * `CONTENT_FILTER_MAX_FAILOVERS` overrides the default of 4 (clamped to 0..10; 0 = no cross-account failover).
    */
   const STOCHASTIC_FILTER_MAX_FAILOVERS = (() => {
     const n = Number.parseInt(process.env.CONTENT_FILTER_MAX_FAILOVERS ?? "", 10);
-    return Number.isFinite(n) ? Math.min(Math.max(n, 0), 10) : 2;
+    return Number.isFinite(n) ? Math.min(Math.max(n, 0), 10) : 4;
   })();
+  const envNonNegInt = (name: string, fallback: number): number => {
+    const n = Number.parseInt(process.env[name] ?? "", 10);
+    return Number.isFinite(n) && n >= 0 ? n : fallback;
+  };
+  /** Slot health: strikes before a slot that keeps getting filtered (while other accounts answer) is cooled; 0 = off. */
+  const SLOT_FILTER_STRIKE_THRESHOLD = envNonNegInt("SLOT_FILTER_STRIKE_THRESHOLD", 3);
+  const SLOT_FILTER_COOLDOWN_MS = Math.max(1_000, envNonNegInt("SLOT_FILTER_COOLDOWN_MS", 60_000));
+  /** Fresh accounts to try once the same-slot retries for a blocked cloud sandbox tool are spent (0..3). */
+  const CLOUD_TOOL_BLOCK_MAX_FAILOVERS = Math.min(3, envNonNegInt("CLOUD_TOOL_BLOCK_FAILOVERS", 1));
+  /** Raw keys of accounts that filtered this request and were failed over from; struck only if another account answers. */
+  const filteredSlotKeys = new Set<string>();
+  let cloudToolBlockFailoverCount = 0;
   let emptyResponseFailoverCount = 0;
   let yieldedOutput = false;
   let hasEmittedClientText = false;
@@ -205,6 +217,17 @@ export async function* executeTurnWithPoolCore(
       // errors never accumulate and evict a healthy sticky session later.
       const markTurnSuccess = (): void => {
         lease.markSuccess();
+        // Another account answered a request that earlier accounts filtered: the filtering looks account-specific, not
+        // content-triggered, so those accounts take a strike. A content-triggered filter (every account blocks) never
+        // reaches here, so one bad prompt can never cool down the pool.
+        if (filteredSlotKeys.size > 0 && SLOT_FILTER_STRIKE_THRESHOLD > 0) {
+          for (const key of filteredSlotKeys) {
+            if (key !== lease.apiKey) {
+              keyPool.reportContentFilterStrike(key, SLOT_FILTER_STRIKE_THRESHOLD, SLOT_FILTER_COOLDOWN_MS);
+            }
+          }
+        }
+        filteredSlotKeys.clear();
         keyPool.affinityTable.refreshOnSuccess(
           turn.conversationKey,
           Math.max(1, poolSettings.sessionAffinityTtlSeconds) * 1_000,
@@ -1075,6 +1098,7 @@ export async function* executeTurnWithPoolCore(
         if (canFailover) {
           if (canFailoverStochasticFilter) {
             stochasticFilterFailoverCount += 1;
+            filteredSlotKeys.add(lease.apiKey);
             recordRecoveryEvent("stochastic_filter_failover");
             console.warn(
               JSON.stringify({
@@ -1126,6 +1150,48 @@ export async function* executeTurnWithPoolCore(
         // never penalizes healthy accounts or conversations.
         if ((finalErr.status === 499 || turn.signal?.aborted) && (yieldedOutput || receivedUpstreamStreamDelta)) {
           markTurnSuccess();
+        }
+
+        // Before giving up on a blocked cloud sandbox tool, try a fresh account: the same-slot retries are spent, but the
+        // habit is per account/session, so another account often answers with the client's own tools. Skipped when
+        // `CLOUD_TOOL_BLOCK_SOFT_FAIL=false` (that mode restores the old hard-403 behavior) or no untried account is left.
+        const cloudBlockSoftFailOff = ["false", "0"].includes((process.env.CLOUD_TOOL_BLOCK_SOFT_FAIL ?? "").trim().toLowerCase());
+        if (
+          finalErr.code === "cloud_tool_blocked" &&
+          (finalErr as CloudToolBlockedError).reasonKind === "sandbox_tool" &&
+          !cloudBlockSoftFailOff &&
+          cloudToolBlockFailoverCount < CLOUD_TOOL_BLOCK_MAX_FAILOVERS &&
+          canRecoverBeforeText &&
+          !turn.signal?.aborted &&
+          attempt + 1 < maxAttempts
+        ) {
+          excluded.add(attemptInitialApiKey);
+          if (!slotReplacedMidAttempt) excluded.add(lease.apiKey);
+          const hasFreshKey = keyPool
+            .allManagedKeys()
+            .some(
+              (k) =>
+                k.enabled &&
+                (!requiredAccountGroup || k.group === requiredAccountGroup) &&
+                !excluded.has(k.rawKey),
+            );
+          if (hasFreshKey) {
+            cloudToolBlockFailoverCount += 1;
+            recordRecoveryEvent("cloud_hijack_retry");
+            recordStickyEscapeIfRepeated(finalErr);
+            console.warn(
+              JSON.stringify({
+                event: "cloud_tool_block_failover",
+                slotId: lease.slotId,
+                tool: (finalErr as CloudToolBlockedError).cloudToolName || "unknown",
+                attempt,
+              }),
+            );
+            if (yieldedOutput && !turn.stream) {
+              yield resetBufferedNonStreamState();
+            }
+            continue;
+          }
         }
 
         // Soft-fail: retries are spent and upstream still insists on a blocked built-in cloud sandbox tool.

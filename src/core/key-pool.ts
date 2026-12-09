@@ -53,6 +53,7 @@ import {
   getRecoveryProbeKeys,
   reportAuthFailureInPool,
   reportConnLimitInPool,
+  reportContentFilterStrikeInPool,
   reportEmptyResponseInPool,
   reportQuotaExhaustedInPool,
   reportRateLimitInPool,
@@ -753,6 +754,7 @@ export class UpstreamKeyPool {
           // Any real successful turn proves the slot is responsive, clearing prior empty/transient streaks.
           slot.consecutiveEmptyResponses = 0;
           slot.consecutiveTransientErrors = 0;
+          slot.consecutiveContentFilters = 0;
           slot.authPermanentlyRevoked = false;
           this.lastAuthFailureBySlot.delete(slot.slotId);
         }
@@ -854,6 +856,14 @@ export class UpstreamKeyPool {
    */
   reportEmptyResponse(rawKey: string, threshold = 3, cooldownMs?: number): boolean {
     return reportEmptyResponseInPool(this.healthCtx, rawKey, threshold, cooldownMs);
+  }
+
+  /**
+   * Records that this slot content-filtered a request another account then answered; returns `true` once the strike
+   * threshold tripped and the slot was placed into a short transient cooldown (never an auto-disable).
+   */
+  reportContentFilterStrike(rawKey: string, threshold = 3, cooldownMs = 60_000): boolean {
+    return reportContentFilterStrikeInPool(this.healthCtx, rawKey, threshold, cooldownMs);
   }
 
   reportRateLimit(rawKey: string, retryAfterMs?: number): void {

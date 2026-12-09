@@ -299,3 +299,81 @@ describe("gateway-directive strip recovery", () => {
     }
   });
 });
+
+describe("blocked cloud sandbox tool: fresh-account failover before the soft-fail", () => {
+  it("moves to another account once the same-slot retries are spent, and answers normally", async () => {
+    const { createCloudToolBlockedError } = await import("../src/core/stream/cloud-tool-guard.js");
+    const r = await runFilterScenario({
+      failures: 3,
+      accounts: "two",
+      makeError: () =>
+        createCloudToolBlockedError({ toolName: "run_python", reason: "blocked", reasonKind: "sandbox_tool", retryablePlainChat: true }),
+    });
+    assert.equal(r.errCode, undefined);
+    assert.deepEqual(r.texts, ["SPRING"]);
+    assert.equal(r.calls, 4, "3 blocked attempts on the first account, then 1 answered attempt on a fresh one");
+    assert.notEqual(r.keys[3], r.keys[0], "the final attempt must land on another account");
+  });
+
+  it("CLOUD_TOOL_BLOCK_FAILOVERS=0 skips the extra account and soft-fails right away", async () => {
+    const { createCloudToolBlockedError } = await import("../src/core/stream/cloud-tool-guard.js");
+    const prev = process.env.CLOUD_TOOL_BLOCK_FAILOVERS;
+    process.env.CLOUD_TOOL_BLOCK_FAILOVERS = "0";
+    try {
+      const r = await runFilterScenario({
+        failures: 99,
+        accounts: "two",
+        makeError: () =>
+          createCloudToolBlockedError({ toolName: "run_python", reason: "blocked", reasonKind: "sandbox_tool", retryablePlainChat: true }),
+      });
+      assert.equal(r.errCode, undefined);
+      assert.equal(r.calls, 3);
+      assert.match(r.texts[0] ?? "", /\[gateway\]/);
+    } finally {
+      if (prev === undefined) delete process.env.CLOUD_TOOL_BLOCK_FAILOVERS;
+      else process.env.CLOUD_TOOL_BLOCK_FAILOVERS = prev;
+    }
+  });
+});
+
+describe("slot content-filter strikes (health score)", () => {
+  async function makePool() {
+    const { UpstreamKeyPool } = await import("../src/core/key-pool.js");
+    return new UpstreamKeyPool({
+      quickTokens: [KEY_A],
+      disabledQuickTokens: [],
+      keyLabels: {},
+      keyProxies: {},
+      keyAddedAt: {},
+      keyAutoDisabled: {},
+      keyCooldownMs: 30_000,
+      lbStrategy: "quota-aware",
+      sessionAffinityEnabled: false,
+      sessionAffinityTtlMs: 3_600_000,
+      autoDisableExhaustedKeys: true,
+      incognitoMode: true,
+      autoEnsureCodingAgent: false,
+    } as unknown as ConstructorParameters<typeof UpstreamKeyPool>[0]);
+  }
+
+  it("cools the slot only once the strike threshold is reached, and never disables it", async () => {
+    const pool = await makePool();
+    assert.equal(pool.reportContentFilterStrike(KEY_A, 3, 60_000), false);
+    assert.equal(pool.reportContentFilterStrike(KEY_A, 3, 60_000), false);
+    assert.equal(pool.statusSnapshot()[0]?.cooldownRemainingMs, 0, "below the threshold the slot stays fully available");
+    assert.equal(pool.reportContentFilterStrike(KEY_A, 3, 60_000), true);
+    const snap = pool.statusSnapshot()[0];
+    assert.ok((snap?.cooldownRemainingMs ?? 0) > 30_000, "threshold reached -> short cooldown");
+    assert.equal(snap?.enabled, true, "a filter streak must never disable the account");
+  });
+
+  it("a successful turn clears the strike streak", async () => {
+    const pool = await makePool();
+    pool.reportContentFilterStrike(KEY_A, 2, 60_000);
+    const lease = pool.leaseSpecificKey(KEY_A, false) as { markSuccess: () => void; release: () => void } | undefined;
+    assert.ok(lease, "lease must be available");
+    lease.markSuccess();
+    lease.release();
+    assert.equal(pool.reportContentFilterStrike(KEY_A, 2, 60_000), false, "streak restarted from zero after the success");
+  });
+});
