@@ -204,6 +204,7 @@ codex
 > - **试用账号想用 Opus 5.5**：目前试用账号的 `smart` 档位已默认降级至 `claude-sonnet-5`；如需尝试 `claude-opus-5-5`，可在 Web 管理台「路由与策略」一键热启实验性 `quick-opus55` 通道（具体可用性与底层模型以 AWS 上游策略为准）。
 > - **路由由上游决定**：实际落到的底层模型完全由 AWS Quick 服务端根据档位与自有账号订阅动态分配，开启思考时会在思考块首行与后台日志实时展示观测到的底层模型。
 > - **裸名与档位名的差异**：裸名（如 `claude-sonnet-5-5`、`quick-balanced`、`quick-smart`）默认 `effort=off`，与原生 API 一致，不带 thinking 参数就不思考，思考量为 0 属于预期行为；要开启推理请用 `-think` 变体（`quick-balanced-think` / `quick-smart-think`）、`-high` / `-max` 后缀，或在请求里传 `reasoning_effort` / `output_config.effort` / `thinking`。`quick-opus55` 例外：默认 `high`，思考不可完全关闭。`/v1/models` 的模型描述里也写了同样的说明。
+> - **`claude-opus-5-5` 裸名 / `-high` / `-max` 的差异**（需开启 `quick-opus55` 任务流通道）：裸名默认 `effort=high`，思考不可完全关闭（显式关闭时下限 `low`）；`-high` 显式固定 `high`，不会被客户端默认的 `thinking: adaptive` 或 `budget_tokens` 降级；`-max` 固定 `max` 并追加深度推理指令。实测（2026-12-09，每格 4 次，另加 1 轮真实请求复核）：上游思考量不随 effort 缩放，三者在 count 题上的思考量都在 6600 到 8100 字之间，logic / bug 题 `-high` 与 `-max` 均 4/4，count 题答案只在 418 与 419 之间摆动（指令开启时 high 0/4、max 1/4，指令关闭时 high 3/4、max 1/4），差距在样本噪声内。结论：`-max` 没有可测的智力提升，日常用裸名或 `-high` 即可；`-max` 的额外指令还可能触发上游内容过滤，网关会在被拒时去掉指令重试一次。
 
 <br>
 

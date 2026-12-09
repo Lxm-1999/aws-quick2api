@@ -90,7 +90,7 @@ export const AWS_QUICK_MODELS: SDKModel[] = [
     name: "AWS Quick Opus 5.5 (Experimental Task Lane)",
     displayName: "Quick Opus 5.5",
     description:
-      "Experimental task-stream lane (disabled by default; currently observed to route to us.anthropic.claude-opus-5-5 via AWS Quick task_stream scope; actual served model is determined by upstream policy; supports effort=low/medium/high/max server-side reasoning).",
+      "Experimental task-stream lane (disabled by default; currently observed to route to us.anthropic.claude-opus-5-5 via AWS Quick task_stream scope; actual served model is determined by upstream policy; supports effort=low/medium/high/max server-side reasoning). Bare name (claude-opus-5-5) = high effort by default and thinking cannot be fully disabled (floored to low); -high pins effort=high; -max pins effort=max and appends a deep-reasoning directive. Measured: upstream thinking size does not scale with effort, so -max is not measurably smarter than -high; if a -max request is rejected the gateway retries once without the directive.",
     agentMode: "smart",
     thinkingEffort: "off",
     lane: "task",
@@ -444,6 +444,7 @@ export function formatOpenAiModelList(models: SDKModel[]): Array<{
   created: number;
   owned_by: string;
   name?: string;
+  description?: string;
   context_length: number;
   max_input_tokens: number;
 }> {
@@ -455,6 +456,7 @@ export function formatOpenAiModelList(models: SDKModel[]): Array<{
       created: DEFAULT_MODEL_CREATED_UNIX,
       owned_by: "aws-quick",
       ...(m.displayName ? { name: m.displayName } : {}),
+      ...(m.description ? { description: m.description } : {}),
       context_length: ctx,
       max_input_tokens: ctx,
     };
