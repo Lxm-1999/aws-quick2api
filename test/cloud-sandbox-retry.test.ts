@@ -3,7 +3,7 @@ import { describe, it } from "node:test";
 
 type Outcome = { texts: string[]; calls: number; errCode?: string; seenOpts: Array<Record<string, unknown> | undefined> };
 
-async function runScenario(blocksBeforeSuccess: number, opts: { retryable?: boolean; env?: string; reasonKind?: string; tools?: boolean; firstHijack?: boolean } = {}): Promise<Outcome> {
+async function runScenario(blocksBeforeSuccess: number, opts: { retryable?: boolean; env?: string; reasonKind?: string; tools?: boolean; firstHijack?: boolean; softFail?: string } = {}): Promise<Outcome> {
   const { executeTurnWithPoolCore } = await import("../src/core/engine/turn-failover.js");
   const { UpstreamKeyPool } = await import("../src/core/key-pool.js");
   const { WarmSessionPool } = await import("../src/core/warm-session-pool.js");
@@ -13,6 +13,9 @@ async function runScenario(blocksBeforeSuccess: number, opts: { retryable?: bool
   const prevEnv = process.env.CLOUD_SANDBOX_PLAIN_CHAT_RETRIES;
   if (opts.env === undefined) delete process.env.CLOUD_SANDBOX_PLAIN_CHAT_RETRIES;
   else process.env.CLOUD_SANDBOX_PLAIN_CHAT_RETRIES = opts.env;
+  const prevSoft = process.env.CLOUD_TOOL_BLOCK_SOFT_FAIL;
+  if (opts.softFail === undefined) delete process.env.CLOUD_TOOL_BLOCK_SOFT_FAIL;
+  else process.env.CLOUD_TOOL_BLOCK_SOFT_FAIL = opts.softFail;
   try {
     const pool = new UpstreamKeyPool({
       quickTokens: ["web:unit-test-web-id|mbtc-fake-cookie-unit|aws-ds-access-token=unit-tok"],
@@ -87,7 +90,17 @@ async function runScenario(blocksBeforeSuccess: number, opts: { retryable?: bool
   } finally {
     if (prevEnv === undefined) delete process.env.CLOUD_SANDBOX_PLAIN_CHAT_RETRIES;
     else process.env.CLOUD_SANDBOX_PLAIN_CHAT_RETRIES = prevEnv;
+    if (prevSoft === undefined) delete process.env.CLOUD_TOOL_BLOCK_SOFT_FAIL;
+    else process.env.CLOUD_TOOL_BLOCK_SOFT_FAIL = prevSoft;
   }
+}
+
+/** Retries spent on a blocked sandbox tool: the turn ends normally with a gateway notice instead of a hard 403. */
+function assertSoftFailed(r: Outcome, calls: number): void {
+  assert.equal(r.errCode, undefined, "exhausted sandbox-tool blocks must end the turn normally, not abort with 403");
+  assert.equal(r.texts.length, 1);
+  assert.match(r.texts[0] ?? "", /\[gateway\][\s\S]*'run_python'/);
+  assert.equal(r.calls, calls);
 }
 
 describe("Stage 3b cloud sandbox plain-chat retry", () => {
@@ -103,22 +116,26 @@ describe("Stage 3b cloud sandbox plain-chat retry", () => {
     }
   });
 
-  it("default: gives up after 2 retries and surfaces cloud_tool_blocked", async () => {
+  it("default: after 2 retries the turn soft-fails with a gateway notice instead of a 403", async () => {
     const r = await runScenario(99);
+    assertSoftFailed(r, 3);
+  });
+
+  it("CLOUD_TOOL_BLOCK_SOFT_FAIL=false restores the hard 403 once retries are spent", async () => {
+    const r = await runScenario(99, { softFail: "false" });
     assert.equal(r.errCode, "cloud_tool_blocked");
+    assert.deepEqual(r.texts, []);
     assert.equal(r.calls, 3);
   });
 
   it("CLOUD_SANDBOX_PLAIN_CHAT_RETRIES=1 restores the previous single-retry behavior", async () => {
     const r = await runScenario(2, { env: "1" });
-    assert.equal(r.errCode, "cloud_tool_blocked");
-    assert.equal(r.calls, 2);
+    assertSoftFailed(r, 2);
   });
 
   it("CLOUD_SANDBOX_PLAIN_CHAT_RETRIES=0 disables the retry", async () => {
     const r = await runScenario(1, { env: "0" });
-    assert.equal(r.errCode, "cloud_tool_blocked");
-    assert.equal(r.calls, 1);
+    assertSoftFailed(r, 1);
   });
 
   it("non-retryable blocks (path violations) never retry", async () => {
@@ -150,28 +167,30 @@ describe("Stage 3c cloud sandbox retry on client-tool turns", () => {
     assert.equal(r.seenOpts[2]?.forceStripSystemPrompt, true);
   });
 
-  it("gives up after the shared budget and surfaces cloud_tool_blocked", async () => {
+  it("after the shared budget the turn soft-fails with a gateway notice instead of a 403", async () => {
     const r = await runScenario(99, { tools: true });
+    assertSoftFailed(r, 3);
+  });
+
+  it("CLOUD_TOOL_BLOCK_SOFT_FAIL=false restores the hard 403 on tool turns", async () => {
+    const r = await runScenario(99, { tools: true, softFail: "false" });
     assert.equal(r.errCode, "cloud_tool_blocked");
     assert.equal(r.calls, 3);
   });
 
   it("CLOUD_SANDBOX_PLAIN_CHAT_RETRIES=0 disables it", async () => {
     const r = await runScenario(1, { tools: true, env: "0" });
-    assert.equal(r.errCode, "cloud_tool_blocked");
-    assert.equal(r.calls, 1);
+    assertSoftFailed(r, 1);
   });
 
   it("Stage 3 hijack retry counts against the budget: persistent blocks stop at 3 attempts", async () => {
     const r = await runScenario(99, { tools: true, firstHijack: true });
-    assert.equal(r.errCode, "cloud_tool_blocked");
-    assert.equal(r.calls, 3);
+    assertSoftFailed(r, 3);
   });
 
   it("CLOUD_SANDBOX_PLAIN_CHAT_RETRIES=1 keeps only the Stage 3 hijack retry on tool turns", async () => {
     const r = await runScenario(99, { tools: true, firstHijack: true, env: "1" });
-    assert.equal(r.errCode, "cloud_tool_blocked");
-    assert.equal(r.calls, 2);
+    assertSoftFailed(r, 2);
   });
 
   it("non-retryable blocks never retry on tool turns", async () => {

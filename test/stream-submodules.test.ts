@@ -3293,9 +3293,9 @@ describe("src/core/stream/* direct unit tests", () => {
           messages: [{ role: "user", content: "Create report.docx" }],
           tools: [{ type: "function", function: { name: "Write", parameters: { type: "object", properties: { path: { type: "string" } } } } }],
         });
-        assert.equal(r4.status, 403, "Case 4: persistent Attempt-2 load_skill must return 403");
+        assert.equal(r4.status, 200, "Case 4: persistent Attempt-2 load_skill must soft-fail with 200, not abort the client's task");
         assert.equal(capturedFrames.length, 3, "Case 4: must cap at the shared retry budget (3 WS turns total)");
-        assert.equal((r4.json.error as { code?: string })?.code, "cloud_tool_blocked");
+        assert.ok(JSON.stringify(r4.json).includes("[gateway]"), "Case 4: soft-fail must carry the gateway notice");
       } finally {
         globalThis.fetch = origFetch;
         await new Promise<void>((r) => gw.server.close(() => r()));

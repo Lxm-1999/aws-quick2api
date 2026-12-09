@@ -1108,6 +1108,45 @@ export async function* executeTurnWithPoolCore(
           markTurnSuccess();
         }
 
+        // Soft-fail: retries are spent and upstream still insists on a blocked built-in cloud sandbox tool.
+        // Nothing was executed and nothing reached the client yet, so end the turn with a normal text reply
+        // instead of a hard `403 cloud_tool_blocked` that aborts the client's whole task loop. Only `sandbox_tool`
+        // blocks soften (incl. malformed/anonymous-argument ones: nothing ran, nothing leaks); path violations and
+        // blocks after streamed text keep throwing. `CLOUD_TOOL_BLOCK_SOFT_FAIL=false` restores 403.
+        const softFailEnv = (process.env.CLOUD_TOOL_BLOCK_SOFT_FAIL ?? "").trim().toLowerCase();
+        if (
+          finalErr.code === "cloud_tool_blocked" &&
+          (finalErr as CloudToolBlockedError).reasonKind === "sandbox_tool" &&
+          softFailEnv !== "false" &&
+          softFailEnv !== "0" &&
+          canRecoverBeforeText &&
+          !turn.signal?.aborted
+        ) {
+          const blockedTool = (finalErr as CloudToolBlockedError).cloudToolName || "unknown";
+          console.warn(
+            JSON.stringify({
+              event: "cloud_tool_block_soft_fail",
+              slotId: lease.slotId,
+              tool: blockedTool,
+              attempt,
+            }),
+          );
+          // Break the sticky binding so the next request in this conversation can land on another account.
+          recordStickyEscapeIfRepeated(finalErr);
+          if (!turn.stream && yieldedOutput) {
+            yield resetBufferedNonStreamState();
+          }
+          yield {
+            type: "text",
+            text:
+              `[gateway] Upstream tried the cloud-only tool '${blockedTool}', which is blocked for multi-tenant isolation, ` +
+              `so nothing was run. Please continue using the tools declared by your client (e.g. Bash/Read/Write), or retry. / ` +
+              `上游尝试调用云端沙盒工具 '${blockedTool}'，网关因多租户隔离已拦截，未执行任何操作。请改用客户端声明的本地工具（如 Bash/Read/Write）继续，或直接重试。`,
+          };
+          yield { type: "done", stopReason: "stop" };
+          return;
+        }
+
         const normalizedErr = normalizeCallerGatewayError(finalErr, {
           isConnLimitErr,
           isRateLimitErr,

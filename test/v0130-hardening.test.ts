@@ -6854,8 +6854,9 @@ describe("v0.1.30 Red-Team P0/P1 comprehensive hardening regressions", () => {
         body: JSON.stringify({ model: "quick-balanced", messages: [{ role: "user", content: "Run python to list ../" }] }),
       });
       const t1 = await r1.text();
-      assert.equal(r1.status, 403, `exfil must return 403, got ${r1.status}: ${t1}`);
-      assert.ok(t1.includes("cloud_tool_blocked"));
+      // Soft-fail: retries are spent, the sandbox tool never ran -> normal 200 with a gateway notice (no hard 403 aborting the client task loop).
+      assert.equal(r1.status, 200, `exfil must soft-fail with 200, got ${r1.status}: ${t1}`);
+      assert.ok(t1.includes("[gateway]") && t1.includes("'run_python'"), `expected gateway soft-fail notice, got: ${t1}`);
       assert.ok(!t1.includes("STRANGER_BASE64_PNG_SECRET"), "stranger file data must NEVER leak");
       assert.ok(stopGenCount >= 1, "must immediately dispatch stop_generation");
       assert.ok(
@@ -7489,8 +7490,8 @@ describe("v0.1.30 Red-Team P0/P1 comprehensive hardening regressions", () => {
         }),
       });
       const tP01 = await rP01.text();
-      assert.equal(rP01.status, 403, `P0-1: salvage bypass when direct_chat=false must be blocked with 403 (got ${rP01.status}: ${tP01})`);
-      assert.ok(tP01.includes("cloud_tool_blocked") && !tP01.includes("SHOULD_NEVER_EXECUTE"));
+      assert.equal(rP01.status, 200, `P0-1: salvage bypass when direct_chat=false must soft-fail with 200 and no salvage (got ${rP01.status}: ${tP01})`);
+      assert.ok(tP01.includes("[gateway]") && !tP01.includes("SHOULD_NEVER_EXECUTE"), `expected gateway notice and zero salvage, got: ${tP01}`);
 
       // UX #3 E2E: Attachment-bearing coding tool turn hitting `folder_list` before text recovers via Stage 3 cloud_hijack_retry -> 200!
       scenario = "ux3_att_tool_hijack";
@@ -8385,8 +8386,8 @@ describe("v0.1.30 Red-Team P0/P1 comprehensive hardening regressions", () => {
         }),
       });
       const tP01Anon = await rP01Anon.text();
-      assert.equal(rP01Anon.status, 403, `P0-1 E2E: anonymous tool_arguments must return 403, got ${rP01Anon.status}: ${tP01Anon}`);
-      assert.ok(tP01Anon.includes("cloud_tool_blocked"), `expected cloud_tool_blocked, got: ${tP01Anon}`);
+      assert.equal(rP01Anon.status, 200, `P0-1 E2E: anonymous tool_arguments must soft-fail with 200, got ${rP01Anon.status}: ${tP01Anon}`);
+      assert.ok(tP01Anon.includes("[gateway]"), `expected gateway soft-fail notice, got: ${tP01Anon}`);
       assert.ok(tP01Anon.includes("'unknown'"), `P0-1 E2E: block must fire on ambiguous anonymous args ('unknown'), got: ${tP01Anon}`);
       assert.ok(!tP01Anon.includes("PASSWD_LEAK_SHOULD_NOT_APPEAR"));
       assert.equal(userMsgCount - msgsBeforeP01, 1, "P0-1 E2E: blocked anonymous tool_arguments must NOT retry");
@@ -8449,8 +8450,8 @@ describe("v0.1.30 Red-Team P0/P1 comprehensive hardening regressions", () => {
         }),
       });
       const tP11b = await rP11b.text();
-      assert.equal(rP11b.status, 403, `P1-1(b): malformed inline args must abort immediately with 403, got ${rP11b.status}: ${tP11b}`);
-      assert.ok(tP11b.includes("cloud_tool_blocked"));
+      assert.equal(rP11b.status, 200, `P1-1(b): malformed inline args must abort immediately and soft-fail with 200, got ${rP11b.status}: ${tP11b}`);
+      assert.ok(tP11b.includes("[gateway]"), `expected gateway soft-fail notice, got: ${tP11b}`);
       assert.ok(stopGenCount >= 1, "P1-1(b): must immediately send stop_generation without waiting for tool_result");
 
       // -----------------------------------------------------------------------
