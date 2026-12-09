@@ -12,6 +12,7 @@
 - **软拒答换号**：软拒答（`soft_refusal_retry`）会真正换到另一个账号重试。
 - **输出上限**：客户端 `max_tokens` 会以 `stop_reason=max_tokens` / `finish_reason=length` 落实。
 - **自愈事件指标**：`runtimeStats().recovery` 按事件标签和账号槽位累计次数，见 `docs/operations.md`。
+- **按账号的首包延迟与思考字符数**：`runtimeStats().recovery.latencyBySlot` 统计每个账号槽位的平均/最大首个真实输出耗时和平均思考字符数，只含数字，不含内容。
 - **金丝雀探针**：`npm run canary`，用于发现渠道被整体拦截。
 - **夜间真实上游探测**：`.github/workflows/nightly-canary.yml`，仅在配置了 `GW_BASE` / `GW_KEY` 两个仓库 secret 时运行，默认回归测试仍只用录制夹具。
 - **运维配置**：`ecosystem.config.cjs`（pm2）和 `docs/operations.md`。

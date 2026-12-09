@@ -1,5 +1,5 @@
 import { resolveOAuthAccessToken } from "../../aws-quick/oauth-client.js";
-import { countRecoveryEvent } from "../../services/recovery-metrics.js";
+import { countRecoveryEvent, recordTurnTiming } from "../../services/recovery-metrics.js";
 import { parseQuickCredential } from "../../aws-quick/outpost-singleton.js";
 import {
   DEFAULT_CODING_AGENT_INSTRUCTIONS,
@@ -269,6 +269,9 @@ export async function* executeTurnWithPoolCore(
         } else {
           isAutoCodingAssistant = false;
         }
+        const attemptStartedAt = Date.now();
+        let firstOutputMs: number | undefined;
+        let thinkingChars = 0;
         for await (const ev of deps.executeTurnWithLease(
           turn,
           lease,
@@ -283,8 +286,19 @@ export async function* executeTurnWithPoolCore(
             receivedUpstreamStreamDelta = true;
           }
           trackYieldedStreamEvent(ev);
+          const isGatewayHeader =
+            ev.type === "thinking" && (ev.text.startsWith("[AWS Quick] ") || ev.text.includes("\n[AWS Quick] mode="));
+          if (
+            firstOutputMs === undefined &&
+            !isGatewayHeader &&
+            (ev.type === "text" || ev.type === "thinking" || ev.type === "tool_calls" || ev.type === "tool_call_start")
+          ) {
+            firstOutputMs = Date.now() - attemptStartedAt;
+          }
+          if (ev.type === "thinking" && !isGatewayHeader) thinkingChars += ev.text.length;
           yield ev;
         }
+        recordTurnTiming(lease.slotId, firstOutputMs, thinkingChars);
       }
 
       try {

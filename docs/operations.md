@@ -28,8 +28,9 @@ pm2 set pm2-logrotate:retain 7
   - `byEvent`：按事件标签累计次数，如 `stochastic_filter_failover`、`soft_refusal_retry`、`directive_strip_retry`。
   - `bySlot`：按账号槽位拆分，用来判断某个账号是不是被反复拦截。
   - `lastEventAt`：每种事件最近一次发生的时间。
+  - `latencyBySlot`：按账号槽位统计已完成尝试的 `turns`（次数）、`avgFirstOutputMs` / `maxFirstOutputMs`（首个真实输出的耗时，不含网关自己的路由头）和 `avgThinkingChars`（平均思考字符数）。只有数字，不含内容。
   - `since`：开始计数的时间。计数在内存里，重启后清零。
-- 怎么读：多个账号同时大量出现过滤类事件，多半是模型或渠道整体被拦；只集中在个别账号上，多半是账号本身的问题。`directive_strip_retry` 增多，说明网关追加的 effort 指令正在触发拦截。
+- 怎么读：多个账号同时大量出现过滤类事件，多半是模型或渠道整体被拦；只集中在个别账号上，多半是账号本身的问题。`directive_strip_retry` 增多，说明网关追加的 effort 指令正在触发拦截。某个账号的 `avgFirstOutputMs` 明显高于其他账号，或 `avgThinkingChars` 接近 0，说明该账号被路由到了慢通道或被降级，可优先排查。
 
 ## 金丝雀探针
 

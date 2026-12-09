@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {
   countRecoveryEvent,
+  recordTurnTiming,
   recoveryMetricsSnapshot,
   resetRecoveryMetrics,
 } from "../src/services/recovery-metrics.js";
@@ -29,6 +30,22 @@ test("recovery metrics count every event by tag and by slot, metadata only", () 
   assert.equal(cleared.total, 0);
   assert.deepEqual(cleared.byEvent, {});
   assert.deepEqual(cleared.bySlot, {});
+});
+
+test("turn timing aggregates first-output latency and thinking size per slot, numbers only", () => {
+  resetRecoveryMetrics();
+  recordTurnTiming("slotA", 1000, 400);
+  recordTurnTiming("slotA", 3000, 0);
+  recordTurnTiming("slotB", undefined, 10);
+  recordTurnTiming(undefined, 5, 5);
+
+  const snap = recoveryMetricsSnapshot();
+  assert.deepEqual(snap.latencyBySlot.slotA, { turns: 2, avgFirstOutputMs: 2000, maxFirstOutputMs: 3000, avgThinkingChars: 200 });
+  assert.deepEqual(snap.latencyBySlot.slotB, { turns: 1, avgFirstOutputMs: null, maxFirstOutputMs: null, avgThinkingChars: 10 });
+  assert.deepEqual(Object.keys(snap.latencyBySlot).sort(), ["slotA", "slotB"], "attempts without a slot must not create a row");
+
+  resetRecoveryMetrics();
+  assert.deepEqual(recoveryMetricsSnapshot().latencyBySlot, {});
 });
 
 test("recovery metrics cap the number of tracked slots", () => {
