@@ -118,12 +118,6 @@ export class ExecutionLaneRegistry {
     return total;
   }
 
-  sweepAll(): void {
-    for (const strategy of this.strategies.values()) {
-      strategy.sweepExpired?.();
-    }
-  }
-
   async disposeAll(): Promise<void> {
     const tasks: Array<Promise<void>> = [];
     for (const strategy of this.strategies.values()) {

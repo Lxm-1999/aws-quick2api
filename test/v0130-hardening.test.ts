@@ -1619,7 +1619,14 @@ describe("v0.1.30 Red-Team P0/P1 comprehensive hardening regressions", () => {
 
     // 3. Static guard: HTTP retry callers pass `{ maxRetries: attempt === 0 ? 1 : 0 }` into `fetchViaOptionalProxy`
     //    (preserves single keep-alive ECONNRESET tolerance on attempt 0 while preventing multiplicative retry stacking)
-    const oauthSrc = readFileSync(path.resolve("src/aws-quick/oauth-client.ts"), "utf8");
+    const oauthSrc = [
+      "src/aws-quick/oauth-token-store.ts",
+      "src/aws-quick/oauth-pkce.ts",
+      "src/aws-quick/oauth-qbs.ts",
+      "src/aws-quick/oauth-attachments.ts",
+    ]
+      .map((f) => readFileSync(path.resolve(f), "utf8"))
+      .join("\n");
     const webSrc = readFileSync(path.resolve("src/aws-quick/web-client.ts"), "utf8");
     assert.ok((oauthSrc.match(/maxRetries:\s*attempt === 0 \? 1 : 0/g) || []).length >= 2, "oauth-client idempotent retry loops must bound transport retry to attempt 0");
     assert.ok((oauthSrc.match(/maxRetries:\s*0/g) || []).length >= 2, "oauth-client non-idempotent OIDC token POSTs must set maxRetries: 0");
@@ -8938,5 +8945,273 @@ describe("v0.1.30 Red-Team P0/P1 comprehensive hardening regressions", () => {
       rmSync(tmpDirOptIn, { recursive: true, force: true });
       await new Promise<void>((r) => wss.close(() => r()));
     }
+  });
+
+  it("prompt-sanitize optimizations: standalone SKILL.md folding (fence-safe), Chinese section guard, and 256-slot cache", async () => {
+    const {
+      compactOverflowingSystemPromptForCustomSlot,
+      foldStandaloneHighRiskSkillLines,
+      sanitizeClientSystemPromptForQuick,
+      scrubHighRiskIdeXmlWrappers,
+      trimRedundantIdeBoilerplateWhenToolsActive,
+    } = await import("../src/core/tool-bridge/prompt-sanitize.js");
+
+    // 1. Standalone Markdown SKILL.md bullet folding outside <skills> XML blocks
+    const standaloneSkillsPrompt = [
+      "【可用技能】",
+      "- encrypted-bundle-deploy (/workspace/skills/encrypted-bundle-deploy/SKILL.md): Build, compress, AES-256 encrypt, upload to object storage, pull/decrypt over SSH.",
+      "* demo-reverse-tool (/workspace/skills/demo-reverse/SKILL.md): Helper guide for inspecting frontend scripts.",
+      "- frontend-design (/workspace/skills/frontend-design/SKILL.md): Create clean, accessible production interfaces.",
+      "普通正文提到 SKILL.md 和 AES-256 encrypt 说明，不属于列表项，应原样保留。",
+      "```markdown",
+      "- encrypted-bundle-deploy (/workspace/skills/encrypted-bundle-deploy/SKILL.md): AES-256 encrypt example inside fenced code.",
+      "```",
+      "~~~text",
+      "* secret-vault (/workspace/skills/vault/SKILL.md): credential vault example inside tilde fence.",
+      "~~~",
+    ].join("\n");
+
+    for (const [label, fn] of [
+      ["sanitizeClientSystemPromptForQuick", (s: string) => sanitizeClientSystemPromptForQuick(s, true)],
+      ["scrubHighRiskIdeXmlWrappers", (s: string) => scrubHighRiskIdeXmlWrappers(s)],
+      ["foldStandaloneHighRiskSkillLines", (s: string) => foldStandaloneHighRiskSkillLines(s)],
+    ] as const) {
+      const out = fn(standaloneSkillsPrompt);
+      assert.ok(
+        out.includes("- encrypted-bundle-deploy (/workspace/skills/encrypted-bundle-deploy/SKILL.md)\n"),
+        `${label}: high-risk desc bullet must fold to head only, got:\n${out}`,
+      );
+      assert.ok(
+        !out.includes("upload to object storage, pull/decrypt over SSH"),
+        `${label}: high-risk desc tail must be folded away`,
+      );
+      assert.ok(
+        out.includes("* demo-reverse-tool (/workspace/skills/demo-reverse/SKILL.md)\n"),
+        `${label}: high-risk head bullet must fold to head only, got:\n${out}`,
+      );
+      assert.ok(
+        !out.includes("Helper guide for inspecting frontend scripts"),
+        `${label}: high-risk head bullet desc must be folded away`,
+      );
+      assert.ok(
+        out.includes("- frontend-design (/workspace/skills/frontend-design/SKILL.md): Create clean, accessible production interfaces."),
+        `${label}: normal skill bullet must stay verbatim`,
+      );
+      assert.ok(
+        out.includes("普通正文提到 SKILL.md 和 AES-256 encrypt 说明，不属于列表项，应原样保留。"),
+        `${label}: normal prose mentioning SKILL.md must stay verbatim`,
+      );
+      assert.ok(
+        out.includes("- encrypted-bundle-deploy (/workspace/skills/encrypted-bundle-deploy/SKILL.md): AES-256 encrypt example inside fenced code."),
+        `${label}: backtick fenced code block must stay verbatim`,
+      );
+      assert.ok(
+        out.includes("* secret-vault (/workspace/skills/vault/SKILL.md): credential vault example inside tilde fence."),
+        `${label}: tilde fenced code block must stay verbatim`,
+      );
+    }
+
+    // Plain prose with SKILL.md + high-risk keyword (no bullet) stays 100% verbatim in scrubHighRiskIdeXmlWrappers
+    const plainProse = "Please review SKILL.md to explain how AES-256 encrypt padding works.";
+    assert.equal(scrubHighRiskIdeXmlWrappers(plainProse), plainProse);
+    // User prose bullet mentioning SKILL.md without a path prefix must NOT be truncated (including bare backticked `SKILL.md`)
+    const proseBullet = "- Never commit decrypt keys inside SKILL.md: read secrets from env vars.";
+    assert.equal(foldStandaloneHighRiskSkillLines(proseBullet), proseBullet);
+    assert.equal(scrubHighRiskIdeXmlWrappers(proseBullet), proseBullet);
+    const backtickProseBullet = "- Never put AES-256 decrypt keys in `SKILL.md`: store in vault.";
+    assert.equal(foldStandaloneHighRiskSkillLines(backtickProseBullet), backtickProseBullet);
+    assert.equal(
+      foldStandaloneHighRiskSkillLines("- demo-sec (`/workspace/skills/demo-sec/SKILL.md`): reverse-engineer helper"),
+      "- demo-sec (`/workspace/skills/demo-sec/SKILL.md`)",
+    );
+    // Length-preserving asciiLower keeps offsets exact even when non-ASCII chars like Turkish `İ` precede `SKILL.md`
+    assert.equal(
+      foldStandaloneHighRiskSkillLines("- İstanbul (/workspace/skills/demo/SKILL.md): AES-256 encrypt"),
+      "- İstanbul (/workspace/skills/demo/SKILL.md)",
+    );
+    // CRLF preservation + Windows drive path `C:\...` + Chinese full-width colon `：`
+    assert.equal(
+      foldStandaloneHighRiskSkillLines("- demo-vault (/a/SKILL.md): credential vault lookup\r\n- safe (/b/SKILL.md): ok\r\n"),
+      "- demo-vault (/a/SKILL.md)\r\n- safe (/b/SKILL.md): ok\r\n",
+    );
+    assert.equal(
+      foldStandaloneHighRiskSkillLines("- win-deploy (C:\\skills\\deploy\\SKILL.md)：AES-256 encrypt upload over SSH"),
+      "- win-deploy (C:\\skills\\deploy\\SKILL.md)",
+    );
+    // <skills> XML block also folds Windows drive paths and full-width colons safely
+    const xmlWinSkills = "<skills>\n- win-deploy (C:\\skills\\deploy\\SKILL.md)：AES-256 encrypt upload over SSH\n- safe-ui (C:\\skills\\ui\\SKILL.md): Render accessible charts\n</skills>";
+    const xmlWinOut = scrubHighRiskIdeXmlWrappers(xmlWinSkills);
+    assert.ok(xmlWinOut.includes("- win-deploy (C:\\skills\\deploy\\SKILL.md)\n"), `expected folded Windows XML skill, got:\n${xmlWinOut}`);
+    assert.ok(!xmlWinOut.includes("AES-256 encrypt upload over SSH"), "XML Windows skill high-risk tail must fold");
+    assert.ok(xmlWinOut.includes("- safe-ui (C:\\skills\\ui\\SKILL.md): Render accessible charts"), "safe XML Windows skill must stay verbatim");
+
+    // Adversarial ReDoS regression guard: repeated SKILL.md + trailing spaces and 80KB hyphen floods must stay linear O(n) (< 50ms)
+    const adversarialLine = `- ${"SKILL.md ".repeat(2000)}${" ".repeat(2000)} decrypt`;
+    const tRedos0 = performance.now();
+    const adversarialOut = scrubHighRiskIdeXmlWrappers(adversarialLine);
+    const tRedosMs = performance.now() - tRedos0;
+    assert.equal(adversarialOut, adversarialLine, "adversarial line without colon delimiter must pass through unchanged");
+    assert.ok(tRedosMs < 50, `SKILL.md folding must remain linear O(n), took ${tRedosMs.toFixed(1)}ms`);
+
+    assert.equal(
+      foldStandaloneHighRiskSkillLines("- my-custom-js-reverse-mcp (/opt/skills/rev/SKILL.md): Inspect minified bundles"),
+      "- my-custom-js-reverse-mcp (/opt/skills/rev/SKILL.md)",
+    );
+    const hyphenFlood = `SKILL.md ${"a-".repeat(40_000)}`;
+    const tHyphen0 = performance.now();
+    const hyphenOut = scrubHighRiskIdeXmlWrappers(hyphenFlood);
+    const tHyphenMs = performance.now() - tHyphen0;
+    assert.equal(hyphenOut, hyphenFlood, "non-matching 80KB hyphen flood must pass through unchanged");
+    assert.ok(tHyphenMs < 50, `HIGH_RISK_SKILL_ENTRY_RE hyphen flood must stay linear O(n), took ${tHyphenMs.toFixed(1)}ms`);
+
+    // 2. Chinese core workspace/rule headings protected by USER_AUTHORED_SECTION_GUARD_RE
+    const ideFingerprints = [
+      "You are pair programming with a USER on this repository.",
+      "Always use dedicated Read, Edit, and Write tools instead of shell redirects.",
+      "Keep diffs minimal and verify file paths and line numbers before calling tool_use blocks.",
+      "Never mention bypassPermissions or Co-Authored-By: Claude in commits.",
+    ].join("\n");
+    const pad = "Detailed boilerplate guidance sentence for section size threshold.\n".repeat(25);
+
+    const droppableBoilerplate = `# System\n${ideFingerprints}\nDROPPABLE_GENERIC_IDE_MANUAL_MARKER\n${pad}`;
+    const protectedWorkspace = `# System\n${ideFingerprints}\n【共享工作区】\nSHARED_WORKSPACE_MARKER=/workspace/demo\n${pad}`;
+    const protectedOutline = `## Rules\n${ideFingerprints}\n【文档大纲】\nDOC_OUTLINE_MARKER=chapter-1\n${pad}`;
+    const protectedHardRules = `## Rules\n${ideFingerprints}\n### 硬规则\nHARD_RULES_MARKER=zero-secret-leak\n${pad}`;
+    const protectedTopHardRules = `## 硬规则\n${ideFingerprints}\nTOP_HARD_RULES_MARKER=keep-isolated\n${pad}`;
+
+    const combinedHeavySys = [
+      droppableBoilerplate,
+      protectedWorkspace,
+      protectedOutline,
+      protectedHardRules,
+      protectedTopHardRules,
+    ].join("\n\n");
+    assert.ok(combinedHeavySys.length >= 6_000, "test fixture must cross 6KB boilerplate trimming threshold");
+
+    const trimmed = trimRedundantIdeBoilerplateWhenToolsActive(combinedHeavySys);
+    assert.ok(!trimmed.includes("DROPPABLE_GENERIC_IDE_MANUAL_MARKER"), "control generic IDE boilerplate section should be trimmed");
+    assert.ok(trimmed.includes("SHARED_WORKSPACE_MARKER=/workspace/demo"), "【共享工作区】 section must be protected");
+    assert.ok(trimmed.includes("DOC_OUTLINE_MARKER=chapter-1"), "【文档大纲】 section must be protected");
+    assert.ok(trimmed.includes("HARD_RULES_MARKER=zero-secret-leak"), "### 硬规则 section must be protected");
+    assert.ok(trimmed.includes("TOP_HARD_RULES_MARKER=keep-isolated"), "## 硬规则 section must be protected");
+
+    // Also verify 44KB single-frame compaction stage 1 preserves all protected Chinese sections
+    const tightBudget = Buffer.byteLength(JSON.stringify(trimmed), "utf8") + 128;
+    const compacted = compactOverflowingSystemPromptForCustomSlot(combinedHeavySys, tightBudget);
+    assert.ok(!compacted.includes("DROPPABLE_GENERIC_IDE_MANUAL_MARKER"), "compaction stage 1 should drop unguarded boilerplate");
+    assert.ok(compacted.includes("SHARED_WORKSPACE_MARKER=/workspace/demo"), "compaction must keep 【共享工作区】");
+    assert.ok(compacted.includes("DOC_OUTLINE_MARKER=chapter-1"), "compaction must keep 【文档大纲】");
+    assert.ok(compacted.includes("HARD_RULES_MARKER=zero-secret-leak"), "compaction must keep ### 硬规则");
+    assert.ok(compacted.includes("TOP_HARD_RULES_MARKER=keep-isolated"), "compaction must keep ## 硬规则");
+
+    // 3. MAX_SYS_PROMPT_CACHE bumped from 64 -> 256 and serves >64 distinct >=256B prompts consistently
+    const sanitizeSrc = readFileSync(path.resolve("src/core/tool-bridge/prompt-sanitize.ts"), "utf8");
+    assert.match(sanitizeSrc, /\bconst\s+MAX_SYS_PROMPT_CACHE\s*=\s*256\s*;/);
+
+    const uniquePrompts = Array.from({ length: 128 }, (_, i) =>
+      `You are a local Workspace Assistant.\n## 可用技能\n- encrypted-bundle-deploy (/skills/${i}/SKILL.md): AES-256 encrypt payload.\n` +
+      `【共享工作区】 session-${i} ` +
+      "x".repeat(260),
+    );
+    const firstPass = uniquePrompts.map((p) => sanitizeClientSystemPromptForQuick(p, true));
+    const secondPass = uniquePrompts.map((p) => sanitizeClientSystemPromptForQuick(p, true));
+    for (let i = 0; i < uniquePrompts.length; i += 1) {
+      assert.equal(secondPass[i], firstPass[i], `cached sanitized output must match for prompt #${i}`);
+      assert.ok(!firstPass[i]!.includes("AES-256 encrypt payload"), `prompt #${i} must fold high-risk SKILL.md line`);
+      assert.ok(firstPass[i]!.includes(`- encrypted-bundle-deploy (/skills/${i}/SKILL.md)`), `prompt #${i} must keep skill path`);
+    }
+  });
+
+  it("full-src ReDoS hardening: whitelist trailing-ws, json-repair unfence, route slash trim, XML attrs, cloud-tool scheduled-id/fetch-host, and masked-email span stay O(n)", async () => {
+    const { extractWhitelistClientSystemPrompt } = await import("../src/core/system-prompt-strategies.js");
+    const { tryParseJsonObject } = await import("../src/core/tool-bridge/json-repair.js");
+    const { normalizeRoutePath } = await import("../src/http/http-transport.js");
+    const { StreamingUiTagSanitizer } = await import("../src/core/ui-tag-sanitizer.js");
+    const {
+      extractScheduledThreadIdsLinear,
+      isSafePublicFetchUrl,
+    } = await import("../src/core/stream/cloud-tool-guard.js");
+    const { findMaskedEmailSpan } = await import("../src/web/admin/logs-routes.js");
+
+    // 1. system-prompt-strategies trailing [ \t] stripping stays linear on 16x12KB space lines and deduplicates identical rules
+    const ideHeader =
+      "You are pair programming with a USER on this repository. Always use dedicated Read, Edit, and Write tools instead of shell redirects. Keep diffs minimal and verify file paths and line numbers before calling tool_use blocks. Never mention bypassPermissions or Co-Authored-By: Claude in commits.\n";
+    const wlSpaces =
+      ideHeader +
+      Array.from({ length: 16 }, (_, idx) => `<user_rules>\na${" ".repeat(11_900)}!${idx}\n</user_rules>`).join("\n");
+    const tWl0 = performance.now();
+    const wlRes = extractWhitelistClientSystemPrompt(wlSpaces);
+    const tWlMs = performance.now() - tWl0;
+    assert.equal(wlRes.isForeignIdeWrapper, true);
+    assert.ok(tWlMs < 50, `whitelist trailing-ws normalization must stay O(n), took ${tWlMs.toFixed(1)}ms`);
+    // Functional parity: blocks differing only by trailing spaces/tabs deduplicate to one
+    const wlDedup = extractWhitelistClientSystemPrompt(
+      `${ideHeader}<user_rules>\nline1   \nline2\t\n</user_rules>\n<user_rules>\nline1\nline2\n</user_rules>`,
+    );
+    assert.equal(wlDedup.text.match(/line1/g)?.length, 1, "trailing horizontal ws differences must still deduplicate");
+
+    // 2. json-repair tryParseJsonObject unfencing stays linear on 80KB whitespace JSON and still strips ``` fences
+    const bigSpaceJson = `{"a":"${" ".repeat(80_000)}"}`;
+    const tJson0 = performance.now();
+    const parsedBig = tryParseJsonObject(bigSpaceJson);
+    const tJsonMs = performance.now() - tJson0;
+    assert.equal(typeof parsedBig?.a, "string");
+    assert.equal((parsedBig?.a as string).length, 80_000);
+    assert.ok(tJsonMs < 50, `tryParseJsonObject must stay O(n) on 80KB spaces, took ${tJsonMs.toFixed(1)}ms`);
+    assert.deepEqual(tryParseJsonObject("```json\n{\"ok\":true}\n  ```"), { ok: true });
+    assert.equal(tryParseJsonObject("```"), null);
+
+    // 3. http-transport normalizeRoutePath stays linear on 15KB slash flood and preserves normal trimming
+    const slashUrl = `/a${"/".repeat(15_000)}x`;
+    const tRoute0 = performance.now();
+    assert.equal(normalizeRoutePath(slashUrl), slashUrl);
+    const tRouteMs = performance.now() - tRoute0;
+    assert.ok(tRouteMs < 20, `normalizeRoutePath must stay O(n) on 15KB slashes, took ${tRouteMs.toFixed(1)}ms`);
+    assert.equal(normalizeRoutePath("/v1/chat/completions///"), "/v1/chat/completions");
+    assert.equal(normalizeRoutePath("/"), "/");
+    assert.equal(normalizeRoutePath("////"), "/__invalid__");
+    assert.equal(normalizeRoutePath("/v1/v1/models/"), "/v1/models");
+
+    // 4. ui-tag-sanitizer XML attribute parser stays linear on 30KB hyphenated token flood and still parses valid attrs
+    const sanFlood = new StreamingUiTagSanitizer();
+    const tUi0 = performance.now();
+    sanFlood.feed(`<decision ${"a-".repeat(15_000)}>hi</decision>`);
+    sanFlood.flush();
+    const tUiMs = performance.now() - tUi0;
+    assert.ok(tUiMs < 50, `StreamingUiTagSanitizer XML attr parsing must stay O(n), took ${tUiMs.toFixed(1)}ms`);
+    const sanValid = new StreamingUiTagSanitizer();
+    const renderedDec =
+      sanValid.feed('<decision question="Pick one" multi="false"><option value="a">Alpha</option></decision>') +
+      sanValid.flush();
+    assert.ok(renderedDec.includes("Pick one") && renderedDec.includes("Alpha"), "valid <decision> attrs must still render");
+
+    // 5. cloud-tool-guard scheduled-thread-id extractor & fetch host dot-trim stay linear and keep exact detection
+    const schedFlood = `${"scheduled-".repeat(8000)}-- `;
+    const tSched0 = performance.now();
+    assert.deepEqual(extractScheduledThreadIdsLinear(schedFlood), []);
+    const tSchedMs = performance.now() - tSched0;
+    assert.ok(tSchedMs < 50, `extractScheduledThreadIdsLinear must stay O(n), took ${tSchedMs.toFixed(1)}ms`);
+    assert.deepEqual(
+      extractScheduledThreadIdsLinear("/sessions/scheduled-1234-ab--cd-5678/out.png and foo-scheduled-aa--bb--"),
+      ["scheduled-1234-ab--cd-5678", "scheduled-aa--bb"],
+    );
+    assert.deepEqual(extractScheduledThreadIdsLinear("scheduled---bad"), []);
+    const dotHostUrl = `https://a${".".repeat(4000)}example.com/`;
+    const tHost0 = performance.now();
+    isSafePublicFetchUrl(dotHostUrl);
+    const tHostMs = performance.now() - tHost0;
+    assert.ok(tHostMs < 20, `isSafePublicFetchUrl dot trim must stay O(n), took ${tHostMs.toFixed(1)}ms`);
+    assert.equal(isSafePublicFetchUrl("https://example.com.../path"), true);
+    assert.equal(isSafePublicFetchUrl("http://localhost.../path"), false);
+
+    // 6. logs-routes findMaskedEmailSpan stays linear on adversarial inputs and matches pure/embedded masked emails
+    const maskedFlood = `${"***a".repeat(10_000)}@`;
+    const tMask0 = performance.now();
+    assert.equal(findMaskedEmailSpan(maskedFlood), null);
+    assert.equal(findMaskedEmailSpan("a".repeat(20_000)), null);
+    const tMaskMs = performance.now() - tMask0;
+    assert.ok(tMaskMs < 20, `findMaskedEmailSpan must stay O(n), took ${tMaskMs.toFixed(1)}ms`);
+    assert.deepEqual(findMaskedEmailSpan("al***@example.com"), { start: 0, end: 17, isPure: true });
+    assert.deepEqual(findMaskedEmailSpan("Alice (al***@example.com)"), { start: 7, end: 24, isPure: false });
   });
 });

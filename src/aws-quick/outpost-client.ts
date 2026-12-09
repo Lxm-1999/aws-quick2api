@@ -53,10 +53,6 @@ export class OutpostHandle {
     };
   }
 
-  getAuthSource(): 'imported' | 'outpost' {
-    return this.importedToken ? 'imported' : 'outpost';
-  }
-
   private constructor(child: ChildProcessWithoutNullStreams, port: number, instanceToken: string) {
     this.child = child;
     this.port = port;

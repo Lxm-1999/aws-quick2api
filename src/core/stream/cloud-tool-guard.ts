@@ -1,4 +1,5 @@
 import net from "node:net";
+import { recordUpstreamAnomaly } from "../../services/upstream-anomalies.js";
 import { isPrivateOrReservedIpv4Literal, isPrivateOrReservedIpv6Literal } from "../../utils/ip-safety.js";
 import type { QuickAttachment } from "../media-utils.js";
 import { GatewayError } from "../types.js";
@@ -269,7 +270,12 @@ export function isSafePublicFetchUrl(rawUrl: string): boolean {
   }
   if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return false;
   if (parsed.username || parsed.password) return false;
-  const host = parsed.hostname.trim().toLowerCase().replace(/^\[|\]$/g, "").replace(/\.+$/, "");
+  const rawHost = parsed.hostname.trim().toLowerCase().replace(/^\[|\]$/g, "");
+  let hostEnd = rawHost.length;
+  while (hostEnd > 0 && rawHost.charCodeAt(hostEnd - 1) === 46) {
+    hostEnd -= 1;
+  }
+  const host = hostEnd === rawHost.length ? rawHost : rawHost.slice(0, hostEnd);
   if (!host) return false;
   if (net.isIPv4(host)) return !isPrivateOrReservedIpv4Literal(host);
   if (net.isIPv6(host)) return !isPrivateOrReservedIpv6Literal(host);
@@ -453,6 +459,55 @@ function extractStringOrArrayValues(val: unknown, out: string[]): boolean {
   return false;
 }
 
+function isAsciiAlnumOrDash(code: number): boolean {
+  return (
+    code === 45 ||
+    (code >= 48 && code <= 57) ||
+    (code >= 65 && code <= 90) ||
+    (code >= 97 && code <= 122)
+  );
+}
+
+/**
+ * Strictly O(n) replacement for `/\bscheduled-[a-z0-9-]+--[a-z0-9-]+\b/gi`.
+ * Avoids quadratic backtracking on repeated `"scheduled-scheduled-..."` payloads while keeping
+ * cross-session thread-id detection intact (including hyphen-prefixed `foo-scheduled-a--b`).
+ */
+export function extractScheduledThreadIdsLinear(val: string): string[] {
+  if (!val || !val.includes("--")) return [];
+  const lower = val.replace(/[A-Z]/g, (c) => String.fromCharCode(c.charCodeAt(0) | 32));
+  if (!lower.includes("scheduled-")) return [];
+  const out: string[] = [];
+  const len = val.length;
+  let i = 0;
+  while (i < len) {
+    while (i < len && !isAsciiAlnumOrDash(val.charCodeAt(i))) i += 1;
+    const tokStart = i;
+    while (i < len && isAsciiAlnumOrDash(val.charCodeAt(i))) i += 1;
+    let tokEnd = i;
+    // Trim trailing hyphens so the match always ends on `[a-z0-9]` (preserving trailing `\b`)
+    while (tokEnd > tokStart && val.charCodeAt(tokEnd - 1) === 45) tokEnd -= 1;
+    if (tokEnd - tokStart < 14) continue; // min length: `scheduled-a--b` (14)
+    const tokLower = lower.slice(tokStart, tokEnd);
+    const ddIdx = tokLower.lastIndexOf("--");
+    if (ddIdx === -1 || ddIdx + 2 >= tokLower.length) continue;
+    let searchPos = 0;
+    let schedStart = -1;
+    while (searchPos < ddIdx) {
+      const idx = tokLower.indexOf("scheduled-", searchPos);
+      if (idx === -1 || idx + 10 >= ddIdx) break;
+      if (idx === 0 || tokLower.charCodeAt(idx - 1) === 45) {
+        schedStart = idx;
+        break;
+      }
+      searchPos = idx + 10;
+    }
+    if (schedStart === -1) continue;
+    out.push(val.slice(tokStart + schedStart, tokEnd));
+  }
+  return out;
+}
+
 function hasSuspiciousCrossSessionReferenceInNonPathArg(
   val: unknown,
   ownThreadIds: ReadonlySet<string>,
@@ -475,8 +530,8 @@ function hasSuspiciousCrossSessionReferenceInNonPathArg(
     if (toolName === "ripgrep" && /(?:^|\s)(?:-L|--follow|--no-ignore|--pre(?:=|\s))/i.test(val)) {
       return true;
     }
-    const schedMatches = val.match(/\bscheduled-[a-z0-9-]+--[a-z0-9-]+\b/gi);
-    if (schedMatches) {
+    const schedMatches = extractScheduledThreadIdsLinear(val);
+    if (schedMatches.length > 0) {
       for (const m of schedMatches) {
         if (!ownThreadIds.has(m)) return true;
       }
@@ -1059,11 +1114,13 @@ export class CloudToolGuard {
       if (!isPathAllowedForThread(candidate, norm, this.attachments, this.dynamicRasterPaths, ownThreadIds)) {
         if (entry) entry.status = "blocked";
         const innocentLocalRepoPath = pathCandidates.every((c) => !hasMaliciousOrCloudPathIndicator(c));
+        const pathShape = classifyBlockedPathShape(candidate);
+        recordUpstreamAnomaly("cloud_tool_path_blocked", `${norm}:${pathShape}`);
         console.warn(
           JSON.stringify({
             event: "cloud_tool_path_blocked",
             tool: norm,
-            pathShape: classifyBlockedPathShape(candidate),
+            pathShape,
             retryable: innocentLocalRepoPath,
           }),
         );

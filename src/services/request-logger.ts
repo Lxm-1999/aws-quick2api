@@ -138,9 +138,11 @@ export class RequestTraceLogger {
   private readonly filePath?: string;
   private readonly recordClientIp: boolean;
   private readonly records = new Map<string, MutableTraceRecord>();
-  private dirty = false;
+  private dirtyVersion = 0;
+  private flushedVersion = 0;
   private flushTimer: NodeJS.Timeout | null = null;
   private writeChain: Promise<void> = Promise.resolve();
+  private asyncWriteInFlight = false;
   private tmpSeq = 0;
   private writeEpoch = 0;
 
@@ -153,7 +155,7 @@ export class RequestTraceLogger {
 
   clear(): void {
     this.records.clear();
-    this.dirty = true;
+    this.dirtyVersion += 1;
     this.flush();
   }
 
@@ -377,12 +379,13 @@ export class RequestTraceLogger {
       clearTimeout(this.flushTimer);
       this.flushTimer = null;
     }
-    if (!this.filePath || !this.dirty) return;
-    this.dirty = false;
-    this.writeEpoch += 1;
+    if (!this.filePath || this.flushedVersion >= this.dirtyVersion) return;
+    const targetPath = this.filePath;
+    const syncEpoch = ++this.writeEpoch;
+    const targetVersion = this.dirtyVersion;
     const payload = this.buildPersistJson();
-    const dir = path.dirname(this.filePath);
-    const tmpPath = `${this.filePath}.${process.pid}.${++this.tmpSeq}.sync.tmp`;
+    const dir = path.dirname(targetPath);
+    const tmpPath = `${targetPath}.${process.pid}.${++this.tmpSeq}.sync.tmp`;
     try {
       mkdirSync(dir, { recursive: true, mode: 0o700 });
       writeFileSync(tmpPath, payload, { encoding: "utf8", mode: 0o600 });
@@ -391,7 +394,37 @@ export class RequestTraceLogger {
       } catch {
         // Non-POSIX
       }
-      renameSync(tmpPath, this.filePath);
+      renameSync(tmpPath, targetPath);
+      this.flushedVersion = Math.max(this.flushedVersion, targetVersion);
+      if (this.asyncWriteInFlight) {
+        // An older async rename may finish slightly after our sync rename; queue an epoch-fenced
+        // reconcile write behind it so disk always converges on the newest snapshot.
+        this.writeChain = this.writeChain
+          .then(async () => {
+            if (syncEpoch !== this.writeEpoch) return;
+            this.asyncWriteInFlight = true;
+            const reconcileTmp = `${targetPath}.${process.pid}.${++this.tmpSeq}.reconcile.tmp`;
+            try {
+              await fsPromises.mkdir(dir, { recursive: true, mode: 0o700 });
+              await fsPromises.writeFile(reconcileTmp, payload, { encoding: "utf8", mode: 0o600 });
+              try {
+                await fsPromises.chmod(reconcileTmp, 0o600);
+              } catch {
+                // Non-POSIX
+              }
+              if (syncEpoch !== this.writeEpoch) {
+                await fsPromises.unlink(reconcileTmp).catch(() => {});
+                return;
+              }
+              await fsPromises.rename(reconcileTmp, targetPath);
+            } catch {
+              await fsPromises.unlink(reconcileTmp).catch(() => {});
+            } finally {
+              this.asyncWriteInFlight = false;
+            }
+          })
+          .catch(() => {});
+      }
     } catch {
       try {
         unlinkSync(tmpPath);
@@ -406,8 +439,7 @@ export class RequestTraceLogger {
       clearTimeout(this.flushTimer);
       this.flushTimer = null;
     }
-    if (this.dirty) {
-      this.dirty = false;
+    if (this.flushedVersion < this.dirtyVersion && this.filePath) {
       this.enqueueAsyncWrite();
     }
     await this.writeChain;
@@ -415,12 +447,11 @@ export class RequestTraceLogger {
 
   private schedulePersist(): void {
     if (!this.filePath) return;
-    this.dirty = true;
+    this.dirtyVersion += 1;
     if (this.flushTimer) return;
     this.flushTimer = setTimeout(() => {
       this.flushTimer = null;
-      if (!this.dirty) return;
-      this.dirty = false;
+      if (this.flushedVersion >= this.dirtyVersion) return;
       this.enqueueAsyncWrite();
     }, TRACE_PERSIST_DEBOUNCE_MS);
     this.flushTimer.unref?.();
@@ -437,39 +468,38 @@ export class RequestTraceLogger {
   }
 
   private enqueueAsyncWrite(): void {
-    if (!this.filePath) return;
+    if (!this.filePath || this.flushedVersion >= this.dirtyVersion) return;
     const targetPath = this.filePath;
     const epoch = ++this.writeEpoch;
+    const targetVersion = this.dirtyVersion;
     const payload = this.buildPersistJson();
     const tmpPath = `${targetPath}.${process.pid}.${++this.tmpSeq}.tmp`;
     const dir = path.dirname(targetPath);
     this.writeChain = this.writeChain
       .then(async () => {
         if (this.writeEpoch !== epoch) return;
-        await fsPromises.mkdir(dir, { recursive: true, mode: 0o700 });
-        await fsPromises.writeFile(tmpPath, payload, { encoding: "utf8", mode: 0o600 });
+        this.asyncWriteInFlight = true;
         try {
-          await fsPromises.chmod(tmpPath, 0o600);
-        } catch {
-          // Non-POSIX
-        }
-        if (this.writeEpoch !== epoch) {
+          await fsPromises.mkdir(dir, { recursive: true, mode: 0o700 });
+          await fsPromises.writeFile(tmpPath, payload, { encoding: "utf8", mode: 0o600 });
           try {
-            await fsPromises.unlink(tmpPath);
+            await fsPromises.chmod(tmpPath, 0o600);
           } catch {
-            // Ignore cleanup errors
+            // Non-POSIX
           }
-          return;
-        }
-        await fsPromises.rename(tmpPath, targetPath);
-      })
-      .catch(async () => {
-        try {
-          await fsPromises.unlink(tmpPath);
+          if (this.writeEpoch !== epoch) {
+            await fsPromises.unlink(tmpPath).catch(() => {});
+            return;
+          }
+          await fsPromises.rename(tmpPath, targetPath);
+          this.flushedVersion = Math.max(this.flushedVersion, targetVersion);
         } catch {
-          // Ignore cleanup errors
+          await fsPromises.unlink(tmpPath).catch(() => {});
+        } finally {
+          this.asyncWriteInFlight = false;
         }
-      });
+      })
+      .catch(() => {});
   }
 
   private loadFromDisk(): void {

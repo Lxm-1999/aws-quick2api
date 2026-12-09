@@ -222,13 +222,27 @@ export function extractWhitelistClientSystemPrompt(systemPrompt: string): {
     });
   }
 
+  const stripTrailingHorizontalWsPerLine = (input: string): string =>
+    input
+      .split("\n")
+      .map((line) => {
+        let end = line.length;
+        while (end > 0) {
+          const ch = line.charCodeAt(end - 1);
+          if (ch !== 32 && ch !== 9) break;
+          end -= 1;
+        }
+        return end === line.length ? line : line.slice(0, end);
+      })
+      .join("\n");
+
   const kept: string[] = [];
   const keptHashes = new Set<string>();
   const pushUnique = (block: string) => {
     if (kept.length >= MAX_KEPT_WHITELIST_BLOCKS) return;
     const clean = block.trim();
     if (!clean) return;
-    const normalized = clean.replace(/\r\n/g, "\n").replace(/[ \t]+$/gm, "");
+    const normalized = stripTrailingHorizontalWsPerLine(clean.replace(/\r\n/g, "\n"));
     const fp = crypto.createHash("sha256").update(normalized).digest("hex");
     if (!keptHashes.has(fp)) {
       keptHashes.add(fp);

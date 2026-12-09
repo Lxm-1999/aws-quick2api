@@ -28,7 +28,7 @@ function decodeBasicXmlEntities(text: string): string {
 
 function parseXmlAttrs(attrText: string): Record<string, string> {
   const attrs: Record<string, string> = Object.create(null);
-  const re = /([a-zA-Z_][\w:-]*)\s*=\s*(?:"([^"]*)"|'([^']*)')/g;
+  const re = /(?<![\w:-])([a-zA-Z_][\w:-]*)\s*=\s*(?:"([^"]*)"|'([^']*)')/g;
   let m: RegExpExecArray | null;
   while ((m = re.exec(attrText)) !== null) {
     const key = m[1]!.toLowerCase();

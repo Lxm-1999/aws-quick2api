@@ -4027,9 +4027,117 @@ describe("src/core/stream/* direct unit tests", () => {
           slotId: "s-plain",
         });
         assert.equal(plainChat.customPrompt, "You are a helpful translator.", "plain chat without XML wrappers stays 100% verbatim");
+
+        // Cut 4: upstream anomaly aggregated counters (zero-PII breakdown + exact 60m last1h / 24h windows)
+        const {
+          recordUpstreamAnomaly,
+          getUpstreamAnomaliesSnapshot,
+          resetUpstreamAnomalies,
+        } = await import("../src/services/upstream-anomalies.js");
+        resetUpstreamAnomalies();
+        const nowAnom = Math.floor(Date.now() / 60_000) * 60_000 + 59_000;
+        recordUpstreamAnomaly("cloud_tool_path_blocked", "ripgrep:local_abs", nowAnom);
+        recordUpstreamAnomaly("cloud_tool_path_blocked", "ripgrep:local_abs", nowAnom - 59 * 60_000);
+        recordUpstreamAnomaly("fast_cloud_hijack_retry", "run_python", nowAnom);
+        recordUpstreamAnomaly("empty_upstream_turn", "no_usage", nowAnom);
+        // 61 minutes ago: MUST be excluded from exact rolling 60-minute last1h, but included in last24h
+        recordUpstreamAnomaly("sticky_affinity_evicted", "content_filter", nowAnom - 61 * 60_000);
+        // Out-of-order older timestamp must NOT regress lastAt backwards
+        recordUpstreamAnomaly("empty_upstream_turn", "no_usage", nowAnom - 120 * 60_000);
+        // >32 distinct breakdown keys must cap map size strictly at <= 32 (including "other")
+        for (let k = 0; k < 40; k += 1) {
+          recordUpstreamAnomaly("fast_cloud_hijack_retry", `reason_${k}`, nowAnom);
+        }
+        const anomSnap = getUpstreamAnomaliesSnapshot(nowAnom);
+        assert.equal(anomSnap.totals.cloud_tool_path_blocked, 2);
+        assert.equal(anomSnap.last1h.cloud_tool_path_blocked, 2, "0m and 59m anomalies stay in rolling 60m window");
+        assert.equal(anomSnap.details.cloud_tool_path_blocked.topBreakdown[0]?.key, "ripgrep:local_abs");
+        assert.equal(anomSnap.totals.fast_cloud_hijack_retry, 41);
+        assert.equal(anomSnap.totals.empty_upstream_turn, 2);
+        assert.equal(
+          anomSnap.details.empty_upstream_turn.lastAt,
+          new Date(nowAnom).toISOString(),
+          "out-of-order older event must not move lastAt backwards",
+        );
+        assert.equal(anomSnap.totals.sticky_affinity_evicted, 1);
+        assert.equal(anomSnap.last1h.sticky_affinity_evicted, 0, "61m-old anomaly must be outside exact 60m last1h window");
+        assert.equal(anomSnap.last24h.sticky_affinity_evicted, 1, "61m-old anomaly must stay inside last24h window");
+        resetUpstreamAnomalies();
+
+        // RequestTraceLogger: microtask flush race & clear() vs in-flight async write race
+        const { RequestTraceLogger } = await import("../src/services/request-logger.js");
+        const tracePath = path.join(tmpDir, "traces-race.json");
+        const rl = new RequestTraceLogger(50, tracePath);
+        const minimalTurn = {
+          requestedModel: "claude-sonnet-4-6",
+          stream: false,
+          tools: [],
+          images: [],
+          attachments: [],
+          trailingToolResults: [],
+          fullTranscriptText: "hello",
+          rawBody: { messages: [{ role: "user", content: "hello" }] },
+        } as unknown as import("../src/core/types.js").ParsedProtocolTurn;
+        const t1 = rl.startTrace("openai-chat", minimalTurn);
+        rl.finishSuccess(t1, "end_turn");
+        // Trigger async write and immediately force sync flush() in same tick (microtask window)
+        const inflight = rl.flushAsync();
+        rl.flush();
+        await inflight;
+        const persistedAfterFlush = JSON.parse(readFileSync(tracePath, "utf8")) as { records?: unknown[] };
+        assert.equal(persistedAfterFlush.records?.length, 1, "immediate sync flush() right after flushAsync() must persist trace");
+
+        // Trigger another async write and immediately clear() before it finishes: clear() must win cleanly
+        const t2 = rl.startTrace("openai-chat", minimalTurn);
+        rl.finishSuccess(t2, "end_turn");
+        const staleAsync = rl.flushAsync();
+        rl.clear();
+        await staleAsync;
+        await rl.flushAsync();
+        const persistedAfterClear = JSON.parse(readFileSync(tracePath, "utf8")) as { records?: unknown[] };
+        assert.equal(persistedAfterClear.records?.length, 0, "stale in-flight async write must never resurrect traces after clear()");
+
+        // Verify fast_cloud_hijack_retry anomaly breakdown never echoes client custom native tool names
+        const turnFailoverSrc = readFileSync(path.resolve("src/core/engine/turn-failover.ts"), "utf8");
+        assert.ok(
+          turnFailoverSrc.includes("isCloudLocalHijackTool") && turnFailoverSrc.includes('"client_native_salvage_miss"'),
+          "fast_cloud_hijack_retry must gate cloud tool names via isCloudLocalHijackTool and bucket native salvage misses",
+        );
       } finally {
         rmSync(tmpDir, { recursive: true, force: true });
       }
+    });
+
+    it("StreamLeadGuard drops pre-cloud-tool conversational preamble under structuredOutputPrompt (vision + json_schema) without delaying direct JSON or losing plain prose", () => {
+      // 1. Vision + json_schema: `"Let me look at the image."` -> approved `file_read_image` -> `{"color":"blue"}`
+      const g1 = new StreamLeadGuard({ guardStructuredOutputToolPreamble: true });
+      assert.deepEqual(g1.feedText("Let me look at the image."), { kind: "buffered" });
+      assert.equal(g1.hasBufferedText(), true);
+      assert.equal(g1.discardStructuredOutputPreambleOnCloudTool(), true);
+      assert.equal(g1.hasBufferedText(), false);
+      // Multi-step PDF raster -> second short filler before second cloud tool is also dropped
+      assert.deepEqual(g1.feedText("Now checking page 1."), { kind: "buffered" });
+      assert.equal(g1.discardStructuredOutputPreambleOnCloudTool(), true);
+      // Actual JSON after cloud tool releases immediately with leading whitespace trimmed
+      const emitted = g1.feedText('  {"color":"blue"}');
+      assert.deepEqual(emitted, { kind: "emit", text: '{"color":"blue"}' });
+      assert.deepEqual(JSON.parse((emitted as { kind: "emit"; text: string }).text), { color: "blue" });
+
+      // 2. Direct JSON without preamble emits immediately on first chunk (0 buffering)
+      const g2 = new StreamLeadGuard({ guardStructuredOutputToolPreamble: true });
+      assert.deepEqual(g2.feedText('{"direct":true}'), { kind: "emit", text: '{"direct":true}' });
+      assert.equal(g2.discardStructuredOutputPreambleOnCloudTool(), false);
+
+      // 3. No cloud tool invoked: buffered prose flushes cleanly at EOF via flushPostGuardBuffers
+      const g3 = new StreamLeadGuard({ guardStructuredOutputToolPreamble: true });
+      assert.deepEqual(g3.feedText("Fallback plain answer"), { kind: "buffered" });
+      assert.equal(g3.isPostGuardActive(), false);
+      assert.deepEqual(g3.flushPostGuardBuffers(), ["Fallback plain answer"]);
+
+      // 4. Non-structured turn never discards preamble
+      const g4 = new StreamLeadGuard({});
+      assert.deepEqual(g4.feedText("Let me look at the image."), { kind: "emit", text: "Let me look at the image." });
+      assert.equal(g4.discardStructuredOutputPreambleOnCloudTool(), false);
     });
   });
 });

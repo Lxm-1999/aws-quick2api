@@ -1,5 +1,10 @@
 import crypto from "node:crypto";
-import { uploadOAuthBinaryAttachment, uploadOAuthTextAttachment, type OAuthCredential } from "../aws-quick/oauth-client.js";
+import {
+  uploadOAuthBinaryAttachment,
+  uploadOAuthTextAttachment,
+  type OAuthCredential,
+  type QuickFileAttachment,
+} from "../aws-quick/oauth-client.js";
 import { uploadWebBinaryAttachment, type WebCookieCredential } from "../aws-quick/web-client.js";
 import {
   buildOutOfBandContextPrompt,
@@ -73,6 +78,73 @@ export function shouldOffloadPromptToOob(params: {
   if (!preferInlineFirst) return true;
   const toolThreshold = Math.max(safeSingleFrameTotal, resolveToolOobMinPromptBytes());
   return promptJsonBytes > toolThreshold;
+}
+
+function makeUploadTimeoutSignal(signal: AbortSignal | undefined, timeoutMs: number): AbortSignal {
+  return signal ? AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]) : AbortSignal.timeout(timeoutMs);
+}
+
+function uploadBinaryViaCred(opts: {
+  isOAuthAccount: boolean;
+  oauthCred?: OAuthCredential;
+  webCred?: WebCookieCredential;
+  threadId: string;
+  filename: string;
+  buf: Buffer;
+  mimeType: string;
+  effectiveProxy?: string;
+  signal: AbortSignal;
+}): Promise<QuickFileAttachment> {
+  return opts.isOAuthAccount && opts.oauthCred
+    ? uploadOAuthBinaryAttachment(
+        opts.oauthCred,
+        opts.threadId,
+        opts.filename,
+        opts.buf,
+        opts.mimeType,
+        opts.effectiveProxy,
+        opts.signal,
+      )
+    : uploadWebBinaryAttachment(
+        opts.webCred!,
+        opts.buf,
+        opts.filename,
+        opts.mimeType,
+        opts.threadId,
+        opts.effectiveProxy,
+        opts.signal,
+      );
+}
+
+function uploadTextViaCred(opts: {
+  isOAuthAccount: boolean;
+  oauthCred?: OAuthCredential;
+  webCred?: WebCookieCredential;
+  threadId: string;
+  filename: string;
+  text: string;
+  bytes: Buffer;
+  effectiveProxy?: string;
+  signal: AbortSignal;
+}): Promise<QuickFileAttachment> {
+  return opts.isOAuthAccount && opts.oauthCred
+    ? uploadOAuthTextAttachment(
+        opts.oauthCred,
+        opts.threadId,
+        opts.filename,
+        opts.text,
+        opts.effectiveProxy,
+        opts.signal,
+      )
+    : uploadWebBinaryAttachment(
+        opts.webCred!,
+        opts.bytes,
+        opts.filename,
+        "text/plain",
+        opts.threadId,
+        opts.effectiveProxy,
+        opts.signal,
+      );
 }
 
 export interface TurnAttachmentBuildInput {
@@ -173,31 +245,21 @@ export async function buildPromptAndAttachmentsForTurn(
       )
       : await resolveNormalizedFiles(sourceFiles, turn.signal);
     if ((isOAuthAccount && oauthCred) || (isWeb && webCred)) {
-      const uploadTimeoutSignal = turn.signal
-        ? AbortSignal.any([turn.signal, AbortSignal.timeout(90_000)])
-        : AbortSignal.timeout(90_000);
+      const uploadTimeoutSignal = makeUploadTimeoutSignal(turn.signal, 90_000);
       try {
         const uploaded = await mapWithConcurrency(resolvedFiles, 5, async (f) => {
           const doUpload = () =>
-            isOAuthAccount && oauthCred
-              ? uploadOAuthBinaryAttachment(
-                oauthCred,
-                threadId,
-                f.filename,
-                f.buf,
-                f.mimeType,
-                effectiveProxy,
-                uploadTimeoutSignal,
-              )
-              : uploadWebBinaryAttachment(
-                webCred!,
-                f.buf,
-                f.filename,
-                f.mimeType,
-                threadId,
-                effectiveProxy,
-                uploadTimeoutSignal,
-              );
+            uploadBinaryViaCred({
+              isOAuthAccount,
+              oauthCred,
+              webCred,
+              threadId,
+              filename: f.filename,
+              buf: f.buf,
+              mimeType: f.mimeType,
+              effectiveProxy,
+              signal: uploadTimeoutSignal,
+            });
           return reqAttCache
             ? reqAttCache.getOrUploadAttachment(slotId, threadId, f.buf, doUpload, f.filename, f.mimeType)
             : doUpload();
@@ -237,9 +299,7 @@ export async function buildPromptAndAttachmentsForTurn(
     if ((isOAuthAccount && oauthCred) || (isWeb && webCred)) {
       const totalRawImgBytes = resolvedImgs.reduce((sum, im) => sum + im.buf.byteLength, 0);
       if (resolvedImgs.length >= 2 || totalRawImgBytes > 20_000) {
-        const uploadTimeoutSignal = turn.signal
-          ? AbortSignal.any([turn.signal, AbortSignal.timeout(90_000)])
-          : AbortSignal.timeout(90_000);
+        const uploadTimeoutSignal = makeUploadTimeoutSignal(turn.signal, 90_000);
         try {
           const imgAtts = await mapWithConcurrency(resolvedImgs, 5, async (im, idx) => {
             const prepared = reqAttCache
@@ -251,25 +311,17 @@ export async function buildPromptAndAttachmentsForTurn(
             const imgTag = incremental ? `_${crypto.randomUUID().slice(0, 4)}` : "";
             const filename = `user_image_${String(idx + 1).padStart(3, "0")}${imgTag}.${ext}`;
             const doUpload = () =>
-              isOAuthAccount && oauthCred
-                ? uploadOAuthBinaryAttachment(
-                  oauthCred,
-                  threadId,
-                  filename,
-                  prepared.buf,
-                  prepared.mimeType,
-                  effectiveProxy,
-                  uploadTimeoutSignal,
-                )
-                : uploadWebBinaryAttachment(
-                  webCred!,
-                  prepared.buf,
-                  filename,
-                  prepared.mimeType,
-                  threadId,
-                  effectiveProxy,
-                  uploadTimeoutSignal,
-                );
+              uploadBinaryViaCred({
+                isOAuthAccount,
+                oauthCred,
+                webCred,
+                threadId,
+                filename,
+                buf: prepared.buf,
+                mimeType: prepared.mimeType,
+                effectiveProxy,
+                signal: uploadTimeoutSignal,
+              });
             return reqAttCache
               ? reqAttCache.getOrUploadAttachment(slotId, threadId, prepared.buf, doUpload)
               : doUpload();
@@ -368,21 +420,19 @@ export async function buildPromptAndAttachmentsForTurn(
         const suffix = incremental ? `_${crypto.randomUUID().slice(0, 4)}` : "";
         const fileName = `conversation_context_${threadId.slice(0, 8)}${suffix}.txt`;
         const promptBytes = Buffer.from(predictedCombined, "utf8");
-        const uploadTimeoutSignal = turn.signal
-          ? AbortSignal.any([turn.signal, AbortSignal.timeout(105_000)])
-          : AbortSignal.timeout(105_000);
+        const uploadTimeoutSignal = makeUploadTimeoutSignal(turn.signal, 105_000);
         const doTextUpload = () =>
-          isOAuthAccount && oauthCred
-            ? uploadOAuthTextAttachment(oauthCred, threadId, fileName, predictedCombined, effectiveProxy, uploadTimeoutSignal)
-            : uploadWebBinaryAttachment(
-              webCred!,
-              promptBytes,
-              fileName,
-              "text/plain",
-              threadId,
-              effectiveProxy,
-              uploadTimeoutSignal,
-            );
+          uploadTextViaCred({
+            isOAuthAccount,
+            oauthCred,
+            webCred,
+            threadId,
+            filename: fileName,
+            text: predictedCombined,
+            bytes: promptBytes,
+            effectiveProxy,
+            signal: uploadTimeoutSignal,
+          });
         // Best-effort speculative warm into `reqAttCache`: `finalizePromptChunksAndOutOfBandText`
         // adopts the exact cached upload in 0ms; errors are deferred to finalize so normal fallback runs.
         preUploadOobPromise = reqAttCache!
@@ -497,25 +547,23 @@ export async function finalizePromptChunksAndOutOfBandText(params: {
         forceOobArchive,
       })
     ) {
-      const uploadTimeoutSignal = turn.signal
-        ? AbortSignal.any([turn.signal, AbortSignal.timeout(105_000)])
-        : AbortSignal.timeout(105_000);
+      const uploadTimeoutSignal = makeUploadTimeoutSignal(turn.signal, 105_000);
       try {
         const suffix = isWarmIncremental ? `_${crypto.randomUUID().slice(0, 4)}` : "";
         const fileName = `conversation_context_${threadId.slice(0, 8)}${suffix}.txt`;
         const promptBytes = Buffer.from(prompt, "utf8");
         const doTextUpload = () =>
-          isOAuthAccount && oauthCred
-            ? uploadOAuthTextAttachment(oauthCred, threadId, fileName, prompt, effectiveProxy, uploadTimeoutSignal)
-            : uploadWebBinaryAttachment(
-              webCred!,
-              promptBytes,
-              fileName,
-              "text/plain",
-              threadId,
-              effectiveProxy,
-              uploadTimeoutSignal,
-            );
+          uploadTextViaCred({
+            isOAuthAccount,
+            oauthCred,
+            webCred,
+            threadId,
+            filename: fileName,
+            text: prompt,
+            bytes: promptBytes,
+            effectiveProxy,
+            signal: uploadTimeoutSignal,
+          });
         const fileAtt = reqAttCache
           ? await reqAttCache.getOrUploadAttachment(slotId, threadId, promptBytes, doTextUpload)
           : await doTextUpload();

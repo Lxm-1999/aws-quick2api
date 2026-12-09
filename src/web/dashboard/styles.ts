@@ -426,6 +426,134 @@ export const DASHBOARD_STYLES = `    :root[data-theme="dark"] {
     .ov-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 18px; align-items: stretch; }
     @media (max-width: 900px) { .ov-grid { grid-template-columns: 1fr; } }
     .ov-grid > .panel-box { display: flex; flex-direction: column; }
+
+    /* Upstream anomaly telemetry card */
+    .anom-grid {
+      display: grid;
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      gap: 1px;
+      background: var(--border);
+    }
+    @media (max-width: 1080px) { .anom-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+    @media (max-width: 560px) { .anom-grid { grid-template-columns: 1fr; } }
+    .anom-cell {
+      background: var(--panel);
+      padding: 13px 16px;
+      min-width: 0;
+      width: 100%;
+      border: 0;
+      font: inherit;
+      color: inherit;
+      text-align: left;
+      cursor: pointer;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      transition: background 0.14s ease;
+    }
+    .anom-cell:hover {
+      background: var(--subtle);
+    }
+    .anom-cell:focus-visible {
+      outline: 2px solid var(--accent);
+      outline-offset: -2px;
+    }
+    .anom-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      font-size: 12px;
+      color: var(--fg-muted);
+    }
+    .anom-title {
+      font-weight: 500;
+      color: var(--fg);
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .anom-1h {
+      font-size: 11px;
+      font-weight: 600;
+      padding: 1px 6px;
+      border-radius: 99px;
+      border: 1px solid var(--border);
+      background: var(--subtle);
+      color: var(--fg-muted);
+      font-variant-numeric: tabular-nums;
+      white-space: nowrap;
+      flex-shrink: 0;
+    }
+    .anom-1h.is-warn {
+      color: var(--warn);
+      border-color: var(--warn);
+    }
+    .anom-1h.is-err {
+      color: var(--err);
+      border-color: var(--err);
+    }
+    .anom-nums {
+      display: flex;
+      align-items: baseline;
+      gap: 10px;
+      flex-wrap: wrap;
+      font-variant-numeric: tabular-nums;
+    }
+    .anom-val {
+      font-size: 20px;
+      font-weight: 600;
+      letter-spacing: -0.02em;
+      line-height: 1.15;
+    }
+    .anom-badge {
+      font-family: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      font-size: 12px;
+      font-variant-numeric: tabular-nums;
+    }
+    .anom-sub {
+      font-size: 11.5px;
+      color: var(--fg-muted);
+      white-space: nowrap;
+      max-width: 100%;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .anom-tags {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 5px;
+      min-height: 22px;
+      align-items: center;
+    }
+    .anom-chip {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      max-width: 100%;
+      padding: 2px 7px;
+      border-radius: 5px;
+      border: 1px solid var(--border);
+      background: var(--subtle);
+      font-size: 11px;
+      color: var(--fg-muted);
+      font-variant-numeric: tabular-nums;
+    }
+    .anom-chip-k {
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      max-width: 150px;
+    }
+    .anom-chip-c {
+      font-weight: 600;
+      color: var(--fg);
+      flex-shrink: 0;
+    }
+    .anom-empty {
+      font-size: 11.5px;
+      color: var(--fg-faint);
+    }
     .ov-chart { position: relative; flex: 1; padding: 16px 18px; min-height: 210px; display: flex; align-items: center; }
     #ovTrend svg { width: 100%; height: auto; display: block; overflow: visible; }
     #ovDonut svg { flex-shrink: 0; display: block; overflow: visible; }

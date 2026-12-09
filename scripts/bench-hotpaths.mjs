@@ -339,7 +339,11 @@ async function main() {
     StreamingToolCallFilter,
     sanitizeClientSystemPromptForQuick,
   } = await importDist("core/tool-bridge.js");
-  const { classifyJsonStringQuoteLookahead } = await importDist("core/tool-bridge/json-repair.js");
+  const { scrubHighRiskIdeXmlWrappers } = await importDist("core/tool-bridge/prompt-sanitize.js");
+  const { classifyJsonStringQuoteLookahead, tryParseJsonObject } = await importDist("core/tool-bridge/json-repair.js");
+  const { StreamingUiTagSanitizer } = await importDist("core/ui-tag-sanitizer.js");
+  const { normalizeRoutePath } = await importDist("http/http-transport.js");
+  const { extractScheduledThreadIdsLinear } = await importDist("core/stream/cloud-tool-guard.js");
   const { jsonStringUtf8Bytes } = await importDist("core/media-utils.js");
   const { normalizeSystemPromptForHash } = await importDist("utils/hash.js");
   const { dedupeSupersededMidSystemNotices } = await importDist("protocols/common.js");
@@ -1028,6 +1032,101 @@ async function main() {
         return { totalSamples: ctx.refusalSamples.length + ctx.preambleSamples.length + 2 };
       },
       summarize: (meta) => `${meta.totalSamples} bilingual refusal/preamble/error verdicts exact`,
+    }),
+  );
+
+  // B11: Adversarial repeated SKILL.md + 80KB hyphen-flood payloads (locks out O(n^3)/O(n^2) ReDoS permanently)
+  benchmarks.push(
+    runBenchmark({
+      id: "standalone_skill_redos_100k",
+      warmup: 5,
+      iterations: 40,
+      softBudgetMs: 10,
+      hardCeilingMs: 40,
+      ceilingMetric: "maxMs",
+      setup: () => {
+        const advLine = `- ${"SKILL.md ".repeat(8000)}${" ".repeat(8000)} decrypt`;
+        const payload = [
+          advLine,
+          "- encrypted-deploy (/workspace/skills/deploy/SKILL.md): AES-256 encrypt upload over SSH",
+          "- Never commit decrypt keys inside SKILL.md: read secrets from env vars.",
+        ].join("\n");
+        // Separate non-matching hyphen flood so HIGH_RISK_SKILL_ENTRY_RE must scan all 80KB without early match
+        const hyphenFlood = `SKILL.md ${"a-".repeat(40000)}`;
+        return {
+          payload,
+          advLine,
+          hyphenFlood,
+          bytes: Buffer.byteLength(payload, "utf8") + Buffer.byteLength(hyphenFlood, "utf8"),
+        };
+      },
+      run: (_i, _isWarmup, ctx) => {
+        const out = scrubHighRiskIdeXmlWrappers(ctx.payload);
+        assert(out.includes(ctx.advLine), "B11 must leave non-colon adversarial line intact");
+        assert(
+          out.includes("- encrypted-deploy (/workspace/skills/deploy/SKILL.md)\n"),
+          "B11 must still fold valid high-risk SKILL.md bullet",
+        );
+        assert(
+          !out.includes("AES-256 encrypt upload over SSH"),
+          "B11 must drop high-risk description tail",
+        );
+        assert(
+          out.includes("- Never commit decrypt keys inside SKILL.md: read secrets from env vars."),
+          "B11 must preserve normal user prose bullet mentioning SKILL.md",
+        );
+        const outHyphen = scrubHighRiskIdeXmlWrappers(ctx.hyphenFlood);
+        assert(outHyphen === ctx.hyphenFlood, "B11 must keep non-matching 80KB hyphen flood intact");
+        return { inBytes: ctx.bytes };
+      },
+      summarize: (meta) => `${formatKb(meta.inBytes)} repeated SKILL.md + hyphen flood O(n) safe`,
+    }),
+  );
+
+  // B12: Full-src ReDoS regression guard (whitelist trailing-ws, json-repair unfence, route slash trim, XML attrs, scheduled-id)
+  benchmarks.push(
+    runBenchmark({
+      id: "full_src_redos_sweep_80k",
+      warmup: 3,
+      iterations: 20,
+      softBudgetMs: 15,
+      hardCeilingMs: 50,
+      ceilingMetric: "maxMs",
+      setup: () => {
+        const ideHeader =
+          "You are pair programming with a USER on this repository. Always use dedicated Read, Edit, and Write tools instead of shell redirects. Keep diffs minimal and verify file paths and line numbers before calling tool_use blocks. Never mention bypassPermissions or Co-Authored-By: Claude in commits.\n";
+        const whitelistSpaces =
+          ideHeader +
+          Array.from({ length: 16 }, (_, idx) => `<user_rules>\na${" ".repeat(11_900)}!${idx}\n</user_rules>`).join("\n");
+        const jsonSpaces80k = `{"a":"${" ".repeat(80_000)}"}`;
+        const routeSlashes15k = `/a${"/".repeat(15_000)}x`;
+        const xmlAttrs30k = `<decision ${"a-".repeat(15_000)} question="Q">hi</decision>`;
+        const schedFlood80k = `${"scheduled-".repeat(8000)}-- `;
+        const bytes =
+          Buffer.byteLength(whitelistSpaces, "utf8") +
+          Buffer.byteLength(jsonSpaces80k, "utf8") +
+          Buffer.byteLength(routeSlashes15k, "utf8") +
+          Buffer.byteLength(xmlAttrs30k, "utf8") +
+          Buffer.byteLength(schedFlood80k, "utf8");
+        return { whitelistSpaces, jsonSpaces80k, routeSlashes15k, xmlAttrs30k, schedFlood80k, bytes };
+      },
+      run: (i, _isWarmup, ctx) => {
+        // Bust whitelist SHA-256 cache per iteration with a tiny suffix
+        const wl = extractWhitelistClientSystemPrompt(`${ctx.whitelistSpaces}\n<!-- b12-${i} -->`);
+        assert(wl.isForeignIdeWrapper, "B12 whitelistSpaces must enter foreign IDE whitelist path");
+        const parsed = tryParseJsonObject(ctx.jsonSpaces80k);
+        assert(parsed && typeof parsed.a === "string" && parsed.a.length === 80_000, "B12 JSON spaces must parse intact");
+        assert(normalizeRoutePath(ctx.routeSlashes15k) === ctx.routeSlashes15k, "B12 routeSlashes15k must normalize cleanly");
+        const uiSan = new StreamingUiTagSanitizer();
+        const uiOut = uiSan.feed(ctx.xmlAttrs30k) + uiSan.flush();
+        assert(uiOut.includes("Q"), "B12 StreamingUiTagSanitizer must parse trailing attr after 30KB flood linearly");
+        assert(
+          extractScheduledThreadIdsLinear(ctx.schedFlood80k).length === 0,
+          "B12 scheduled- flood without trailing id must return empty",
+        );
+        return { inBytes: ctx.bytes };
+      },
+      summarize: (meta) => `${formatKb(meta.inBytes)} 5-vector full-src O(n) ReDoS lock`,
     }),
   );
 

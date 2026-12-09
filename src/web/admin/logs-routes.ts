@@ -2,11 +2,40 @@ import type http from "node:http";
 import type { UpstreamKeyPool } from "../../core/key-pool.js";
 import { GatewayError } from "../../core/types.js";
 import type { LedgerRange } from "../../services/usage-ledger.js";
+import { getUpstreamAnomaliesSnapshot } from "../../services/upstream-anomalies.js";
 import { buildAdminSettingsPayload, type WebAdminContext } from "./route-helpers.js";
 
-const MASKED_EMAIL_DETECT_RE = /\*\*\*[^@\s]*@[^\s@]+/;
-const PURE_MASKED_EMAIL_RE = /^[^\s@]*\*\*\*[^@\s]*@[^\s@]+$/;
-const EMBEDDED_MASKED_EMAIL_RE = /[^\s@()[\]]*\*\*\*[^@\s()[\]]*@[^\s@()[\]]+/;
+export function findMaskedEmailSpan(text: string): { start: number; end: number; isPure: boolean } | null {
+  if (!text.includes("***") || !text.includes("@")) return null;
+  const len = text.length;
+  let i = 0;
+  while (i < len) {
+    while (i < len) {
+      const ch = text.charCodeAt(i);
+      // Skip whitespace (`<= 32`), `(`, `)`, `[`, `]`
+      if (ch > 32 && ch !== 40 && ch !== 41 && ch !== 91 && ch !== 93) break;
+      i += 1;
+    }
+    const start = i;
+    while (i < len) {
+      const ch = text.charCodeAt(i);
+      if (ch <= 32 || ch === 40 || ch === 41 || ch === 91 || ch === 93) break;
+      i += 1;
+    }
+    if (i <= start) continue;
+    const tok = text.slice(start, i);
+    const at = tok.indexOf("@");
+    if (
+      at > 0 &&
+      at < tok.length - 1 &&
+      tok.indexOf("@", at + 1) === -1 &&
+      tok.slice(0, at).includes("***")
+    ) {
+      return { start, end: i, isPure: start === 0 && i === len };
+    }
+  }
+  return null;
+}
 
 function extractLiveSlotLabelInfo(s: { label?: string; identity?: { userEmail?: string } }) {
   const candLabel = s.label?.trim();
@@ -21,11 +50,12 @@ function applyHydratedLogLabel(
   info: { liveLabel: string; liveEmail: string } | undefined,
 ): string | null {
   if (!info || (!info.liveLabel && !info.liveEmail)) return null;
-  if (PURE_MASKED_EMAIL_RE.test(accountLabel)) {
+  const span = findMaskedEmailSpan(accountLabel);
+  if (span?.isPure) {
     return info.liveLabel || info.liveEmail || null;
   }
-  if (info.liveEmail && EMBEDDED_MASKED_EMAIL_RE.test(accountLabel)) {
-    return accountLabel.replace(EMBEDDED_MASKED_EMAIL_RE, info.liveEmail);
+  if (info.liveEmail && span) {
+    return `${accountLabel.slice(0, span.start)}${info.liveEmail}${accountLabel.slice(span.end)}`;
   }
   return info.liveLabel || null;
 }
@@ -34,7 +64,7 @@ function hydrateLegacyMaskedLogLabel<T extends { slotId?: string; accountLabel?:
   keyPool: UpstreamKeyPool,
   item: T,
 ): T {
-  if (!item.slotId || !item.accountLabel || !MASKED_EMAIL_DETECT_RE.test(item.accountLabel)) {
+  if (!item.slotId || !item.accountLabel || !findMaskedEmailSpan(item.accountLabel)) {
     return item;
   }
   const resolvedId = keyPool.resolveSlotId(item.slotId);
@@ -126,6 +156,7 @@ export async function tryHandleAdminLogsRoutes(
       ...overview,
       recent: enrichedRecent,
       runtime: engine.runtimeStats(),
+      upstreamAnomalies: getUpstreamAnomaliesSnapshot(),
       ipRecorded: config.recordClientIp !== false,
       ...(persistenceError ? { storageWarning: persistenceError } : {}),
       groups: keyPool.listGroupSummaries(clientKeys.countByAccountGroup()),
@@ -138,7 +169,7 @@ export async function tryHandleAdminLogsRoutes(
   if (route === "/v1/admin/logs" && req.method === "GET") {
     const rawLogs = traceLogger.listSummaries(100);
     const hasMasked = rawLogs.some(
-      (item) => Boolean(item.slotId && item.accountLabel && MASKED_EMAIL_DETECT_RE.test(item.accountLabel)),
+      (item) => Boolean(item.slotId && item.accountLabel && findMaskedEmailSpan(item.accountLabel)),
     );
     if (!hasMasked) {
       sendJson(res, 200, { logs: rawLogs });
@@ -150,7 +181,7 @@ export async function tryHandleAdminLogsRoutes(
       if (info.liveLabel || info.liveEmail) infoBySlot.set(s.slotId, info);
     }
     const logs = rawLogs.map((item) => {
-      if (item.slotId && item.accountLabel && MASKED_EMAIL_DETECT_RE.test(item.accountLabel)) {
+      if (item.slotId && item.accountLabel && findMaskedEmailSpan(item.accountLabel)) {
         const resolvedId = keyPool.resolveSlotId(item.slotId);
         const hydrated = applyHydratedLogLabel(item.accountLabel, infoBySlot.get(resolvedId));
         if (hydrated && !hydrated.includes("***")) return { ...item, accountLabel: hydrated };

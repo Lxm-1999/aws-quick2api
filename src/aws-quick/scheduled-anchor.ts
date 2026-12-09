@@ -255,22 +255,6 @@ async function updateAnchorAgent(
   return false;
 }
 
-export async function deleteScheduledAgent(
-  cred: OAuthCredential,
-  proxyUrl: string | undefined,
-  agentId: string,
-): Promise<boolean> {
-  const frames = await callRpc(cred, proxyUrl, {
-    type: "delete_agent",
-    payload: { agent_id: agentId },
-  });
-  for (const frame of frames) {
-    if (frame?.type !== "agent_config_updated") continue;
-    if ((asRecord(frame.payload) ?? {}).success === true) return true;
-  }
-  return false;
-}
-
 const anchorCache = new Map<string, Promise<EnsuredScheduledAnchor>>();
 
 let anchorCacheEpoch = 0;

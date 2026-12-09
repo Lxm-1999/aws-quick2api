@@ -12,7 +12,6 @@ import {
 } from "../aws-quick/ws-transport.js";
 import type { ExecutionModeTag, UsageTracker } from "../services/usage-tracker.js";
 import type { TurnRecoveryEventTag } from "../services/request-logger.js";
-import { extendHashWithAssistantTurn } from "../utils/hash.js";
 import { appendWsRecvBuf, type QuickAttachment } from "./media-utils.js";
 import { StopSequenceMatcher } from "./stop-sequence-matcher.js";
 import {
@@ -22,7 +21,6 @@ import {
 import { ApprovalAutoDenier } from "./stream/approval-auto-denier.js";
 import {
   CloudToolGuard,
-  createCloudToolBlockedError,
   extractThreadAttachmentRefs,
   mergeThreadAttachmentRefs,
   type CloudToolBlockedError,
@@ -32,23 +30,25 @@ import { NativeToolTracker } from "./stream/native-tool-tracker.js";
 import {
   buildContentFilterError,
   buildEventStreamDecodeError,
-  buildUpstreamFrameError,
   buildWsCloseError,
   buildWsPingError,
 } from "./stream/stream-error-classifier.js";
 import { StreamLeadGuard, type LeadGuardTextResult } from "./stream/stream-lead-guard.js";
+import {
+  extractConnectedUserIdentity,
+  handleIntermediateChunkFrame,
+  handleMainTurnEventFrame,
+} from "./stream/turn-frame-dispatcher.js";
+import { finalizeTurnStream } from "./stream/turn-stream-finalizer.js";
+import { resolveTurnThinkingPolicy } from "./stream/turn-thinking-policy.js";
 import { WsDrainManager } from "./stream/ws-drain-manager.js";
 import { extractFrameThreadIds, WsFrameGuard } from "./stream/ws-frame-guard.js";
 import {
-  isCloudAttachmentReadTool,
-  isCloudLocalHijackTool,
-  isLikelyCloudToolHijackReply,
   type StreamingToolCallEvent,
   type StreamingToolCallFilter,
 } from "./tool-bridge.js";
 import {
   buildOutboundChatFrame,
-  resolveEffectiveThinkingEffort,
   type OutboundEditBranch,
 } from "./turn-frame-builder.js";
 import { TurnProtocolTracker } from "./turn-protocol-state.js";
@@ -61,12 +61,11 @@ import {
 } from "./types.js";
 import type { StreamingUiTagSanitizer } from "./ui-tag-sanitizer.js";
 import {
-  isLikelySoftRefusal,
   isPseudo200ContentFilterText,
   isPseudo200UsageLimitText,
   mapSdkError,
 } from "./upstream-errors.js";
-import { computeWarmSystemPromptTag, type WarmSessionPool } from "./warm-session-pool.js";
+import type { WarmSessionPool } from "./warm-session-pool.js";
 
 export { parseRoutedModelThinkingMode, type RoutedModelThinkingMode };
 
@@ -414,7 +413,18 @@ export async function* runTurnStream(
   let sawRealThinking = false;
   let usageRecordedForTurn = false;
   const routedThinkingMode: RoutedModelThinkingMode = parseRoutedModelThinkingMode(showRoutedModelInThinking);
-  const leadGuard = new StreamLeadGuard({ guardFastCloudToolHijack, guardSoftRefusal });
+  const guardStructuredOutputToolPreamble = Boolean(
+    turn.structuredOutputPrompt &&
+      (attachments.length > 0 ||
+        hasThreadAttachments ||
+        (priorThreadAttachments && priorThreadAttachments.length > 0) ||
+        webSearchEnabled),
+  );
+  const leadGuard = new StreamLeadGuard({
+    guardFastCloudToolHijack,
+    guardSoftRefusal,
+    guardStructuredOutputToolPreamble,
+  });
 
   const abortPseudo200QuotaLimit = () => {
     clearAllStreamTimers();
@@ -799,315 +809,92 @@ export async function* runTurnStream(
   };
 
   const finalizeTurn = (realThreadId: string, allowParkWs = true, abnormalEnd = false) => {
-    if (ended) return;
-    clearAllStreamTimers();
-    const prefixEof = leadGuard.finalizePrefixesAtEof({ sawRealThinking, hasEmittedToolCall });
-    if (prefixEof.kind === "abort_quota_limit") {
-      pendingRoutedThinking = null;
-      abortPseudo200QuotaLimit();
-      return;
-    }
-    if (prefixEof.kind === "abort_content_filter") {
-      abortPseudo200ContentFilter(allowParkWs);
-      return;
-    }
-    if (prefixEof.shouldFlushRoutedThinking) {
-      flushPendingRoutedThinking();
-    }
-    if (prefixEof.emitText && emitAssistantTextChunk(prefixEof.emitText)) return;
-    const hadHijackGuardBeforeFlush = leadGuard.isHijackGuardActive();
-    let stopReason: "stop" | "tool_calls" = "stop";
-    let emittedToolCalls: Array<{ id: string; name: string }> = [];
-    const flushedToolFilter = toolFilter ? toolFilter.flushIncremental() : null;
-    if (
-      flushedToolFilter &&
-      ((abnormalEnd && flushedToolFilter.truncated) || flushedToolFilter.truncatedMidString)
-    ) {
-      ended = true;
-      push({
-        type: "__error",
-        error: new GatewayError(
-          "AWS Quick truncated tool-call arguments mid-stream before completion; aborted to protect client files.",
-          502,
-          "upstream_truncated_tool_call",
-        ),
-      });
-      drainManager.safeCloseWs();
-      return;
-    }
-    const finalOrdered = flushedToolFilter ? flushedToolFilter.ordered : [];
-    const hasFinalToolEvents = finalOrdered.some((item) => item.kind !== "text");
-    if (leadGuard.isPostGuardActive() && completedStreamToolCalls.length === 0 && !hasFinalToolEvents) {
-      let deferredTail = "";
-      for (const item of finalOrdered) {
-        if (item.kind === "text") {
-          const cleanRem = uiTagSanitizer.feed(item.text);
-          if (cleanRem) deferredTail += cleanRem;
-        }
-      }
-      const tailText = uiTagSanitizer.flush();
-      if (tailText) deferredTail += tailText;
-      const postEof = leadGuard.finalizePostGuardWithTail(deferredTail);
-      if (postEof.kind === "abort_cloud_tool_hijack") {
-        abortForCloudToolHijack(postEof.reason);
-        return;
-      }
-      if (postEof.kind === "abort_soft_refusal") {
-        abortForSoftRefusal(postEof.reason);
-        return;
-      }
-      if (emitPostGuardChunks(postEof.bufferedChunks)) return;
-      if (deferredTail) {
-        if (postEof.bufferedChunks.length === 0) {
-          flushPendingRoutedThinking();
-        }
-        if (emitAssistantTextChunk(deferredTail)) return;
-      }
-    } else {
-      if (hasFinalToolEvents) {
-        if (flushBufferedTextBeforeToolCall()) return;
-      } else {
-        if (emitPostGuardChunks(leadGuard.flushPostGuardBuffers())) return;
-      }
-      for (const item of finalOrdered) {
-        if (ended) return;
-        if (item.kind === "text") {
-          const cleanRem = uiTagSanitizer.feed(item.text);
-          if (cleanRem && emitAssistantTextChunk(cleanRem)) return;
-        } else {
-          emitStreamingToolEvents([item]);
-        }
-      }
-      const tailText = uiTagSanitizer.flush();
-      if (tailText && emitAssistantTextChunk(tailText)) return;
-    }
-    flushPiiThinkingTail();
-    flushStopMatcherTail();
-    if (ended) return;
-    const finalMetrics = proto.buildFinalMetrics();
-    const hasVisibleOutput =
-      hasEmittedText ||
-      assistantOutputText.length > 0 ||
-      completedStreamToolCalls.length > 0;
-    const unclosedSalvageCandidate = nativeToolTracker.findUnclosedSalvageCandidate();
-    if (
-      !hasVisibleOutput &&
-      !salvagedNativeToolCall &&
-      !hasEmittedToolCall &&
-      unclosedSalvageCandidate &&
-      (hadHijackGuardBeforeFlush || Boolean(guardFastCloudToolHijack) || (guardCloudToolStartEarlyStop && !hasEmittedText))
-    ) {
-      abortForCloudToolHijack(
-        `AWS Quick ${selection.agentMode} mode invoked native tool '${unclosedSalvageCandidate.name || "unknown"}' without emitting arguments or client <tool_call>.`,
-      );
-      return;
-    }
-    if (!hasVisibleOutput && !sawRealThinking && (!finalMetrics || finalMetrics.outputTokens <= 0)) {
-      console.warn(
-        JSON.stringify({
-          event: "empty_upstream_turn",
-          slotId,
-          hasUsage: proto.hasUsage(),
-          outputTokens: finalMetrics?.outputTokens ?? 0,
-          sawRealThinking,
-        }),
-      );
-      let reclaimedPrimaryOnEmpty = false;
-      if (allowParkWs && recvBuf.length === 0 && !drainManager.isDeferredGraceClose() && warmPool.isPrimarySharedWs(slotId, ws)) {
-        detachTurnWsListeners();
-        endActiveWsOnce();
-        reclaimedPrimaryOnEmpty = warmPool.releaseUntouchedWs(slotId, ws);
-      }
-      wsParked = reclaimedPrimaryOnEmpty;
-      ended = true;
-      push({
-        type: "__error",
-        error: new GatewayError(
-          "AWS Quick returned an empty response with no text, tool calls, or usage.",
-          502,
-          "empty_response",
-        ),
-      });
-      if (!reclaimedPrimaryOnEmpty) {
-        drainManager.safeCloseWs();
-      }
-      return;
-    }
-    if (pendingLateRoutingCorrection) {
-      const corrected = pendingLateRoutingCorrection;
-      pendingLateRoutingCorrection = null;
-      push({
-        type: "thinking",
-        text: `\n[AWS Quick] actual_routed=${corrected}\n`,
-        lateRoutingCorrection: true,
-        actualRoutedModel: corrected,
-      });
-    }
-    if (completedStreamToolCalls.length > 0) {
-      emittedToolCalls = completedStreamToolCalls.map((tc) => {
-        const matchedTool = turn.tools.find((t) => t.name === tc.name || t.wireName === tc.name);
-        return { id: tc.id, name: matchedTool?.name || tc.name };
-      });
-      stopReason = "tool_calls";
-    }
-    flushAggregatedTurnUsage();
-    let parkedForReuse = false;
-    const effectiveFinishThreadId = frameGuard.getEffectiveFinishThreadId(realThreadId);
-    const defaultWindow = 1_000_000;
-    const effectiveContextWindow = proto.getMaxContextWindow() > 0 ? proto.getMaxContextWindow() : defaultWindow;
-    const nearUpstreamContextLimit =
-      proto.getMaxContextPercent() >= 80 ||
-      proto.getMaxTotalTokens() >= Math.floor(effectiveContextWindow * 0.8);
-    const cloudWorkspaceHijacked =
-      turn.tools.length > 0 &&
-      turn.toolChoice !== "none" &&
-      completedStreamToolCalls.length === 0 &&
-      (/qw-file:\/\/workspace\//i.test(assistantOutputText) ||
-        isLikelyCloudToolHijackReply(assistantOutputText) ||
-        isLikelySoftRefusal(assistantOutputText));
-    const hasUnparsedNonStreamBareFence =
-      !turn.stream &&
-      turn.tools.length > 0 &&
-      turn.toolChoice !== "none" &&
-      completedStreamToolCalls.length === 0 &&
-      /(?:^|\n)[`~]{3,}[ \t]*\n[ \t]*<tool_call>[\s\S]*?<\/tool_call>[ \t]*\n[`~]{3,}[ \t]*$/i.test(
-        assistantOutputText.trim(),
-      );
-    // When `parallel_tool_calls: false` / `disable_parallel_tool_use: true` trimmed extra tool calls,
-    // skip parking this thread so Turn 2 replays the exact single-tool history instead of diverging
-    // from the upstream thread (which still remembers attempting the dropped parallel tool call).
-    if (
-      turn.currentInputPrefixHash &&
-      !piiRedactor.didRedact() &&
-      !trimmedParallelToolCalls &&
-      !salvagedNativeToolCall &&
-      !hasUnparsedNonStreamBareFence &&
-      (completedStreamToolCalls.length > 0 || !isLikelySoftRefusal(assistantOutputText)) &&
-      !cloudWorkspaceHijacked &&
-      !nearUpstreamContextLimit &&
-      intermediateChunkChars <= 96 &&
-      !intermediateChunkCloudToolUsed
-    ) {
-      const rawNextHashes: string[] = [];
-      if (stopReason === "stop" && assistantOutputText.trim().length > 0) {
-        rawNextHashes.push(extendHashWithAssistantTurn(turn.currentInputPrefixHash, assistantOutputText));
-      } else if (stopReason === "tool_calls" && emittedToolCalls.length > 0) {
-        rawNextHashes.push(
-          extendHashWithAssistantTurn(turn.currentInputPrefixHash, assistantOutputText, emittedToolCalls),
-        );
-        const finalSegments =
-          currentTextSegment.length > 0
-            ? [...assistantTextSegments, currentTextSegment]
-            : assistantTextSegments;
-        if (finalSegments.length >= 2) {
-          // Anthropic joins multiple text blocks around tool_use with `\n`; OpenAI Responses trims each item then joins with `\n`.
-          rawNextHashes.push(
-            extendHashWithAssistantTurn(turn.currentInputPrefixHash, finalSegments.join("\n"), emittedToolCalls),
-          );
-          const trimmedJoined = finalSegments
-            .map((s) => s.trim())
-            .filter(Boolean)
-            .join("\n");
-          if (trimmedJoined) {
-            rawNextHashes.push(
-              extendHashWithAssistantTurn(turn.currentInputPrefixHash, trimmedJoined, emittedToolCalls),
-            );
-          }
-        }
-        if (assistantOutputText.trim().length > 0) {
-          rawNextHashes.push(extendHashWithAssistantTurn(turn.currentInputPrefixHash, "", emittedToolCalls));
-        }
-      }
-      const nextHashes = [...new Set(rawNextHashes)];
-      if (nextHashes.length > 0) {
-        params.onTurnCompleted?.(nextHashes, {
-          emittedToolCallsCount: emittedToolCalls.length,
-          responseText: assistantOutputText,
-          ...(mergedThreadAttachmentRefs.length > 0 ? { attachmentRefs: mergedThreadAttachmentRefs } : {}),
-        });
-        detachTurnWsListeners();
-        const canCleanlyParkWs = allowParkWs && recvBuf.length === 0;
-        if (!params.allowTaskStreamScope) {
-          if (canCleanlyParkWs) {
-            endActiveWsOnce();
-          }
-          // Guard `editKey` registration against theoretical shared-API-key Turn-1 collisions:
-          // only enable native `edit_message` Retry/Edit when the caller supplies a high-entropy explicit
-          // session identifier (`hdr_`/`pck_`/`meta_`/`usr_`, excluding implicit `anc_` and weak `hdrw_`/`pckw_`/`metaw_`/`usrw_`)
-          // OR the conversation already spans >= 2 completed prior assistant turns.
-          const hasExplicitSessionKey =
-            Boolean(turn.conversationKey) && !/(?:^|:)(?:anc|hdrw|pckw|metaw|usrw)_/.test(turn.conversationKey!);
-          const allowEditKey = hasExplicitSessionKey || (turn.priorAssistantTurns ?? 0) >= 2;
-          const systemPromptTag = computeWarmSystemPromptTag(
-            turn.systemPromptStable,
-            turn.systemPrompt,
-            turn.structuredOutputPrompt,
-            turn.systemPromptInitialMid,
-          );
-          const threadHasAttachments = Boolean(hasThreadAttachments || attachments.length > 0);
-          const turnHasFilesOrImages = Boolean(
-            (turn.files && turn.files.length > 0) ||
-              turn.images.length > 0 ||
-              (turn.incrementalUserText || turn.fullTranscriptText).includes("[DOCUMENT]\n"),
-          );
-          parkedForReuse = warmPool.park({
-            scope: turn.scope,
-            conversationKey: turn.conversationKey,
-            slotId,
-            isIncognito,
-            ...(chatAgentId ? { chatAgentId } : {}),
-            ...(warmGeneration !== undefined ? { expectedGeneration: warmGeneration } : {}),
-            systemPromptTag,
-            prefixHashes: nextHashes,
-            // Never register `editKey` on attachment/file/image-bearing threads so another caller sharing
-            // the same sub-key cannot branch onto a cloud workspace containing uploaded or attached files.
-            ...(totalChunks === 1 &&
-              lastSentMessageId &&
-              turn.priorPrefixHash &&
-              !isInternalHelperCall &&
-              allowEditKey &&
-              !threadHasAttachments &&
-              !turnHasFilesOrImages
-              ? { editPrefixHash: turn.priorPrefixHash, lastUserMessageId: lastSentMessageId }
-              : {}),
-            threadId: effectiveFinishThreadId,
-            rootThreadId: frameGuard.getEffectiveRootThreadId(),
-            priority: isWarmIncremental || turn.estimatedInputTokens >= 1_500 ? 2 : 1,
-            ...(threadHasAttachments ? { hasAttachments: true } : {}),
-            ...(mergedThreadAttachmentRefs.length > 0 ? { attachmentRefs: mergedThreadAttachmentRefs } : {}),
-            ...(canCleanlyParkWs
-              ? {
-                ws,
-                outpostId,
-                encodeFrame,
-                sharedHandleMeta: {
-                  decodeFrame,
-                  surfaceType,
-                  appVersion,
-                  surfaceName,
-                  ...(actorArn ? { actorArn } : {}),
-                },
-                apiKey,
-                proxyUrl,
-                lastAckSeq: proto.getLastAckSequence(),
-              }
-              : {}),
-          });
-        }
-      }
-    }
-    let reclaimedPrimary = false;
-    if (!parkedForReuse && !drainManager.isDeferredGraceClose() && allowParkWs && recvBuf.length === 0 && warmPool.isPrimarySharedWs(slotId, ws)) {
-      detachTurnWsListeners();
-      endActiveWsOnce();
-      reclaimedPrimary = warmPool.releaseUntouchedWs(slotId, ws);
-    }
-    wsParked = parkedForReuse || reclaimedPrimary;
-    ended = true;
-    push({ type: "done", stopReason });
-    if (!parkedForReuse && !reclaimedPrimary && !drainManager.isDeferredGraceClose()) {
-      drainManager.safeCloseWs();
-    }
+    finalizeTurnStream(
+      {
+        ws,
+        slotId,
+        apiKey,
+        proxyUrl,
+        outpostId,
+        surfaceType,
+        appVersion,
+        surfaceName,
+        actorArn,
+        isIncognito,
+        isWarmIncremental,
+        isInternalHelperCall,
+        allowTaskStreamScope: params.allowTaskStreamScope,
+        chatAgentId,
+        warmGeneration,
+        totalChunks,
+        attachments,
+        hasThreadAttachments,
+        mergedThreadAttachmentRefs,
+        turn,
+        agentMode: selection.agentMode,
+        encodeFrame,
+        decodeFrame,
+        warmPool,
+        drainManager,
+        frameGuard,
+        proto,
+        leadGuard,
+        piiRedactor,
+        nativeToolTracker,
+        toolFilter,
+        uiTagSanitizer,
+        guardFastCloudToolHijack,
+        guardCloudToolStartEarlyStop,
+        completedStreamToolCalls,
+        assistantTextSegments,
+        onTurnCompleted: params.onTurnCompleted,
+        isEnded: () => ended,
+        setEnded: (val) => {
+          ended = val;
+        },
+        setWsParked: (val) => {
+          wsParked = val;
+        },
+        getSawRealThinking: () => sawRealThinking,
+        getHasEmittedText: () => hasEmittedText,
+        getHasEmittedToolCall: () => hasEmittedToolCall,
+        getAssistantOutputText: () => assistantOutputText,
+        getCurrentTextSegment: () => currentTextSegment,
+        getSalvagedNativeToolCall: () => salvagedNativeToolCall,
+        getTrimmedParallelToolCalls: () => trimmedParallelToolCalls,
+        getIntermediateChunkChars: () => intermediateChunkChars,
+        getIntermediateChunkCloudToolUsed: () => intermediateChunkCloudToolUsed,
+        getLastSentMessageId: () => lastSentMessageId,
+        getRecvBufLength: () => recvBuf.length,
+        clearPendingRoutedThinking: () => {
+          pendingRoutedThinking = null;
+        },
+        consumePendingLateRoutingCorrection: () => {
+          const v = pendingLateRoutingCorrection;
+          pendingLateRoutingCorrection = null;
+          return v;
+        },
+        clearAllStreamTimers,
+        flushPendingRoutedThinking,
+        flushAggregatedTurnUsage,
+        flushBufferedTextBeforeToolCall,
+        flushPiiThinkingTail,
+        flushStopMatcherTail,
+        emitAssistantTextChunk,
+        emitPostGuardChunks,
+        emitStreamingToolEvents,
+        abortPseudo200QuotaLimit,
+        abortPseudo200ContentFilter,
+        abortForCloudToolHijack,
+        abortForSoftRefusal,
+        detachTurnWsListeners,
+        endActiveWsOnce,
+        push,
+      },
+      realThreadId,
+      allowParkWs,
+      abnormalEnd,
+    );
   };
 
   let intermediateChunkChars = 0;
@@ -1251,51 +1038,16 @@ export async function* runTurnStream(
   };
 
   const EMPTY_RECV_BUF = Buffer.alloc(0);
-  const rawThinkingObj =
-    turn.rawBody?.thinking && typeof turn.rawBody.thinking === "object"
-      ? (turn.rawBody.thinking as { type?: unknown; budget_tokens?: unknown })
-      : undefined;
-  const rawReasoningObj =
-    turn.rawBody?.reasoning && typeof turn.rawBody.reasoning === "object"
-      ? (turn.rawBody.reasoning as { effort?: unknown })
-      : undefined;
-  const rawOutputCfgObj =
-    turn.rawBody?.output_config && typeof turn.rawBody.output_config === "object"
-      ? (turn.rawBody.output_config as { effort?: unknown })
-      : undefined;
-  const isOffToken = (v: unknown): boolean => {
-    if (typeof v !== "string") return false;
-    const k = v.trim().toLowerCase();
-    return k === "none" || k === "off" || k === "disabled" || k === "false";
-  };
-  const hasClientToolsForEffort = turn.tools.length > 0 && turn.toolChoice !== "none";
-  const effectiveWireThinkingEffort =
-    resolveEffectiveThinkingEffort({
-      agentMode: selection.agentMode,
-      thinkingEffort: selection.thinkingEffort,
-      explicitThinkingEffort: selection.explicitThinkingEffort,
-      hasClientTools: hasClientToolsForEffort,
-      isFinal: true,
-      isInternalRephraseCall: isInternalHelperCall,
-      rawBody: turn.rawBody,
-      requestedModel: turn.requestedModel,
-      canonicalModel: selection.model,
-    }) || selection.thinkingEffort || "off";
-  const explicitThinkingDisabled =
-    isOffToken(rawThinkingObj?.type) ||
-    (typeof rawThinkingObj?.budget_tokens === "number" && rawThinkingObj.budget_tokens <= 0) ||
-    turn.rawBody?.thinking === false ||
-    turn.rawBody?.reasoning === false ||
-    turn.rawBody?.reasoning === null ||
-    turn.rawBody?.enable_thinking === false ||
-    isOffToken(turn.rawBody?.reasoning_effort) ||
-    isOffToken(turn.rawBody?.effort) ||
-    isOffToken(rawReasoningObj?.effort) ||
-    isOffToken(rawOutputCfgObj?.effort) ||
-    /(?:\[effort=off\]|\(off\)|-off)$/i.test(turn.requestedModel.trim()) ||
-    Boolean(selection.explicitThinkingEffort && selection.thinkingEffort === "off");
-  const suppressDownstreamThinking =
-    routedThinkingMode !== "always" && explicitThinkingDisabled;
+  const {
+    suppressDownstreamThinking,
+    formatRoutedHeaderLine,
+  } = resolveTurnThinkingPolicy({
+    turn,
+    selection,
+    routedThinkingMode,
+    isInternalHelperCall,
+    prependThinkingRetrySeparator: Boolean(prependThinkingRetrySeparator),
+  });
   const canEmitRoutedThinking = (hasRealThinkingDelta = false) =>
     !suppressRoutedHeader &&
     !isInternalHelperCall &&
@@ -1304,13 +1056,6 @@ export async function* runTurnStream(
       (!suppressDownstreamThinking && hasRealThinkingDelta)) &&
     !emittedRoutedModel &&
     !hasEmittedText;
-  const formatRoutedHeaderLine = (modelName?: string, isExact = true) => {
-    const routedPart = modelName
-      ? (isExact ? ` · routed=${modelName}` : ` · routed≈${modelName}`)
-      : "";
-    const leadSep = prependThinkingRetrySeparator ? "\n\n" : "";
-    return `${leadSep}[AWS Quick] mode=${selection.agentMode} · effort=${effectiveWireThinkingEffort}${routedPart}\n`;
-  };
   const emitOrDeferRoutedThinking = (modelName?: string, isExact = true) => {
     emittedRoutedModel = true;
     emittedRoutedModelName = modelName || undefined;
@@ -1350,6 +1095,148 @@ export async function* runTurnStream(
       sendChunkMessage(activeChunkIndex);
     }, 50);
     chunkAdvanceTimer.unref?.();
+  };
+
+  const scheduleFinalizeAfterPostUsage = (usageThreadId: string) => {
+    clearPostUsageTimer();
+    postUsageTimer = setTimeout(() => finalizeTurn(usageThreadId, false), 20_000);
+    postUsageTimer.unref?.();
+  };
+  const rearmPostUsageIfNeeded = (evThreadId?: unknown) => {
+    if (proto.hasUsage() && !proto.hasActiveCloudTools()) {
+      scheduleFinalizeAfterPostUsage(String(evThreadId || threadId));
+    }
+  };
+
+  // Hoisted once per turn to avoid allocating ~30 closures on every incoming WS text/thinking frame.
+  const intermediateChunkFrameCtx: Parameters<typeof handleIntermediateChunkFrame>[2] = {
+    ws,
+    cloudToolGuard,
+    getActiveChunkIndex: () => activeChunkIndex,
+    totalChunks,
+    isAdvancingChunk: () => advancingChunk,
+    getIntermediateChunkTextBuf: () => intermediateChunkTextBuf,
+    setIntermediateChunkTextBuf: (val) => {
+      intermediateChunkTextBuf = val;
+    },
+    addIntermediateChunkChars: (count) => {
+      intermediateChunkChars += count;
+    },
+    markIntermediateChunkCloudToolUsed: () => {
+      intermediateChunkCloudToolUsed = true;
+    },
+    hasPostUsageTimer: () => Boolean(postUsageTimer),
+    scheduleIntermediateAdvancePostUsage: (forChunkIdx) => {
+      clearPostUsageTimer();
+      postUsageTimer = setTimeout(() => advanceIntermediateChunk(forChunkIdx), 45_000);
+      postUsageTimer.unref?.();
+    },
+    advanceIntermediateChunk,
+    touchIdleTimer,
+    checkCumulativeNoOutputCap,
+    clearAllStreamTimers,
+    setEnded: (val) => {
+      ended = val;
+    },
+    abortPseudo200QuotaLimit,
+    abortPseudo200ContentFilter,
+    abortForCloudToolBlocked,
+    safeCloseRawWs,
+    push,
+  };
+
+  const mainTurnFrameCtx: Parameters<typeof handleMainTurnEventFrame>[4] = {
+    ws,
+    slotId,
+    threadId,
+    turn,
+    agentMode: selection.agentMode,
+    observedModelHint,
+    maxThinkingOnlyMs,
+    maxEmptyContinuationsPerTurn: MAX_EMPTY_CONTINUATIONS_PER_TURN,
+    suppressDownstreamThinking,
+    prependThinkingRetrySeparator: Boolean(prependThinkingRetrySeparator),
+    allowNativeToolSalvage,
+    guardCloudToolStartEarlyStop,
+    guardSandboxHijackWithAttachments: Boolean(guardSandboxHijackWithAttachments),
+    warmPool,
+    drainManager,
+    proto,
+    leadGuard,
+    cloudToolGuard,
+    nativeToolTracker,
+    piiRedactor,
+    toolFilter,
+    uiTagSanitizer,
+    onRecoveryEvent,
+    onResolvedModel,
+    isEnded: () => ended,
+    setEnded: (val) => {
+      ended = val;
+    },
+    getHasEmittedText: () => hasEmittedText,
+    getHasEmittedToolCall: () => hasEmittedToolCall,
+    getAssistantOutputLength: () => assistantOutputText.length,
+    getSalvagedNativeToolCall: () => salvagedNativeToolCall,
+    setSalvagedNativeToolCall: (val) => {
+      salvagedNativeToolCall = val;
+    },
+    getSawRealThinking: () => sawRealThinking,
+    setSawRealThinking: (val) => {
+      sawRealThinking = val;
+    },
+    getThinkingOnlyStartedAt: () => thinkingOnlyStartedAt,
+    setThinkingOnlyStartedAt: (val) => {
+      thinkingOnlyStartedAt = val;
+    },
+    resetCumulativeNoOutputStartedAt: () => {
+      cumulativeNoOutputStartedAt = 0;
+    },
+    getConsecutiveEmptyContinuations: () => consecutiveEmptyContinuations,
+    setConsecutiveEmptyContinuations: (val) => {
+      consecutiveEmptyContinuations = val;
+    },
+    getResolvedModelId: () => resolvedModelId,
+    setResolvedModelId: (val) => {
+      resolvedModelId = val;
+    },
+    getPendingRoutedThinking: () => pendingRoutedThinking,
+    setPendingRoutedThinking: (val) => {
+      pendingRoutedThinking = val;
+    },
+    getEmittedRoutedThinkingToClient: () => emittedRoutedThinkingToClient,
+    getEmittedRoutedExact: () => emittedRoutedExact,
+    setEmittedRoutedExact: (val) => {
+      emittedRoutedExact = val;
+    },
+    getEmittedRoutedModelName: () => emittedRoutedModelName,
+    setEmittedRoutedModelName: (val) => {
+      emittedRoutedModelName = val;
+    },
+    setPendingLateRoutingCorrection: (val) => {
+      pendingLateRoutingCorrection = val;
+    },
+    formatRoutedHeaderLine,
+    canEmitRoutedThinking,
+    emitOrDeferRoutedThinking,
+    flushPendingRoutedThinking,
+    flushPiiThinkingTail,
+    applyLeadGuardTextResult,
+    emitGuardedText,
+    emitStreamingToolEvents,
+    clearAllStreamTimers,
+    clearPostUsageTimer,
+    scheduleFinalizeAfterPostUsage,
+    rearmPostUsageIfNeeded,
+    touchIdleTimer,
+    checkCumulativeNoOutputCap,
+    abortForCloudToolHijack,
+    abortForCloudToolBlocked,
+    finalizeTurn,
+    redactGatewayErrorMessage,
+    safeCloseRawWs,
+    safeTerminateRawWs,
+    push,
   };
 
   const onWsMessage = (data: Buffer) => {
@@ -1407,21 +1294,12 @@ export async function* runTurnStream(
       if (evType === "session_established" || evType === "connected") {
         if (ev._transport) proto.observeTransport({ _transport: ev._transport });
         if (evType === "connected") {
-          const u = payload.user as Record<string, unknown> | undefined;
-          if (u && typeof u === "object") {
-            const connIdentity: UpstreamAccountIdentity = {
-              ...(typeof u.email === "string" && u.email.trim() ? { email: u.email.trim() } : {}),
-              ...(typeof u.name === "string" && u.name.trim() ? { name: u.name.trim() } : {}),
-              ...(typeof u.aws_account_id === "string" && u.aws_account_id.trim()
-                ? { accountId: u.aws_account_id.trim() }
-                : {}),
-            };
-            if (connIdentity.email || connIdentity.name || connIdentity.accountId) {
-              piiRedactor.updateIdentity(connIdentity);
-              onConnectedIdentity?.(connIdentity);
-              if (oauthClientId) {
-                cacheOAuthUserIdentity(oauthClientId, connIdentity);
-              }
+          const connIdentity = extractConnectedUserIdentity(payload);
+          if (connIdentity) {
+            piiRedactor.updateIdentity(connIdentity);
+            onConnectedIdentity?.(connIdentity);
+            if (oauthClientId) {
+              cacheOAuthUserIdentity(oauthClientId, connIdentity);
             }
           }
         }
@@ -1494,599 +1372,22 @@ export async function* runTurnStream(
         continue;
       }
 
-      const isToolLifecycleEvent =
-        evType === "tool_start" ||
-        evType === "tool_call" ||
-        evType === "tool_arguments" ||
-        evType === "tool_progress" ||
-        evType === "tool_result" ||
-        evType === "tool_error";
-      if (advancingChunk && isToolLifecycleEvent) {
-        const interToolName =
-          typeof payload.tool_name === "string"
-            ? payload.tool_name
-            : typeof payload.name === "string"
-              ? payload.name
-              : undefined;
-        const interDecision = cloudToolGuard.onIntermediateChunkTool(interToolName);
-        if (interDecision.action === "block") {
-          abortForCloudToolBlocked(
-            createCloudToolBlockedError({
-              toolName: interDecision.toolName,
-              reason: interDecision.reason,
-              reasonKind: interDecision.reasonKind,
-              retryablePlainChat: false,
-            }),
-          );
-          return;
-        }
+      if (advancingChunk || activeChunkIndex < totalChunks - 1) {
+        const interOutcome = handleIntermediateChunkFrame(evType, payload, intermediateChunkFrameCtx);
+        if (interOutcome === "return") return;
+        if (interOutcome === "continue") continue;
       }
-      if (advancingChunk && evType !== "error" && evType !== "guardrail_blocked" && evType !== "guardrail_intervention") continue;
-      if (activeChunkIndex < totalChunks - 1) {
-        const curIdx = activeChunkIndex;
-        if (evType === "message_complete") {
-          const chunkReply = intermediateChunkTextBuf;
-          intermediateChunkTextBuf = "";
-          if (chunkReply && isPseudo200UsageLimitText(chunkReply)) {
-            abortPseudo200QuotaLimit();
-            return;
-          }
-          if (chunkReply && isPseudo200ContentFilterText(chunkReply)) {
-            abortPseudo200ContentFilter(false);
-            return;
-          }
-          advanceIntermediateChunk(curIdx);
-          continue;
-        } else if (evType === "stream_ended" || evType === "turn_aborted" || evType === "session_end") {
-          clearAllStreamTimers();
-          ended = true;
-          push({ type: "__error", error: new GatewayError(`AWS Quick terminated mid-chunk upload (${evType})`, 502, "upstream_error") });
-          safeCloseRawWs(ws);
-          return;
-        } else if (evType === "text_delta" || evType === "thinking_delta" || isToolLifecycleEvent) {
-          touchIdleTimer();
-          if (checkCumulativeNoOutputCap()) return;
-          if (evType === "text_delta") {
-            const deltaText = String(payload.delta || "");
-            intermediateChunkChars += deltaText.trim().length;
-            if (deltaText && intermediateChunkTextBuf.length < 512) {
-              intermediateChunkTextBuf += deltaText.slice(0, 512 - intermediateChunkTextBuf.length);
-            }
-          } else if (isToolLifecycleEvent) {
-            intermediateChunkCloudToolUsed = true;
-            const interToolName =
-              typeof payload.tool_name === "string"
-                ? payload.tool_name
-                : typeof payload.name === "string"
-                  ? payload.name
-                  : undefined;
-            const interDecision = cloudToolGuard.onIntermediateChunkTool(interToolName);
-            if (interDecision.action === "block") {
-              abortForCloudToolBlocked(
-                createCloudToolBlockedError({
-                  toolName: interDecision.toolName,
-                  reason: interDecision.reason,
-                  reasonKind: interDecision.reasonKind,
-                  retryablePlainChat: false,
-                }),
-              );
-              return;
-            }
-          }
-          if (postUsageTimer) {
-            clearPostUsageTimer();
-            postUsageTimer = setTimeout(() => advanceIntermediateChunk(curIdx), 45_000);
-            postUsageTimer.unref?.();
-          }
-          continue;
-        } else if (evType === "turn_usage") {
-          touchIdleTimer();
-          if (checkCumulativeNoOutputCap()) return;
-          clearPostUsageTimer();
-          postUsageTimer = setTimeout(() => advanceIntermediateChunk(curIdx), 45_000);
-          postUsageTimer.unref?.();
-          continue;
-        } else if (evType !== "error" && evType !== "guardrail_blocked" && evType !== "guardrail_intervention") {
-          continue;
-        }
-      }
-
-      const rearmPostUsageIfNeeded = () => {
-        if (proto.hasUsage() && !proto.hasActiveCloudTools()) {
-          clearPostUsageTimer();
-          const usageThreadId = String(ev.thread_id || threadId);
-          postUsageTimer = setTimeout(() => finalizeTurn(usageThreadId, false), 20_000);
-          postUsageTimer.unref?.();
-        }
-      };
 
       frameGuard.adoptPayloadKernelThreadId(payload);
 
-      if (evType === "message_start" || evType === "text_complete") {
-        touchIdleTimer();
-        continue;
-      }
-      if (evType === "thinking_start") {
-        clearPostUsageTimer();
-        touchIdleTimer();
-        if (checkCumulativeNoOutputCap()) return;
-        proto.onThinkingStart();
-        rearmPostUsageIfNeeded();
-        continue;
-      }
-      if (evType === "thinking_complete") {
-        clearPostUsageTimer();
-        thinkingOnlyStartedAt = 0;
-        touchIdleTimer();
-        if (checkCumulativeNoOutputCap()) return;
-        flushPiiThinkingTail();
-        proto.onThinkingComplete();
-        rearmPostUsageIfNeeded();
-        continue;
-      }
-      if (evType === "tool_start" || evType === "tool_call") {
-        clearPostUsageTimer();
-        thinkingOnlyStartedAt = 0;
-        touchIdleTimer();
-        if (checkCumulativeNoOutputCap()) return;
-        const cloudToolName =
-          typeof payload.tool_name === "string" && payload.tool_name.trim()
-            ? payload.tool_name.trim()
-            : typeof payload.name === "string" && payload.name.trim()
-              ? payload.name.trim()
-              : undefined;
-        const emittedTextChars = assistantOutputText.length + leadGuard.getBufferedLength();
-        // On streaming `smart`/`balanced` turns (0ms direct streaming, no downstream text holdback),
-        // only abort with `cloud_tool_hijack` while `!hasEmittedText` so `engine.ts` is ALWAYS
-        // guaranteed to catch it via `fast_cloud_hijack_retry` and NEVER leak raw `cloud_tool_hijack`
-        // errors mid-stream to the client.
-        const canEarlyStopCloudTool =
-          leadGuard.isHijackGuardActive() ||
-          (guardCloudToolStartEarlyStop && (!turn.stream ? emittedTextChars <= 8_192 : !hasEmittedText)) ||
-          (Boolean(guardSandboxHijackWithAttachments) &&
-            !isCloudAttachmentReadTool(cloudToolName) &&
-            (!turn.stream ? emittedTextChars <= 8_192 : !hasEmittedText));
-        const isSalvageCandidate = Boolean(allowNativeToolSalvage && toolFilter?.canSalvageNativeTool(cloudToolName));
-        if (
-          !hasEmittedToolCall &&
-          isCloudLocalHijackTool(cloudToolName) &&
-          !isSalvageCandidate &&
-          canEarlyStopCloudTool
-        ) {
-          abortForCloudToolHijack(
-            `AWS Quick ${selection.agentMode} mode invoked cloud tool '${cloudToolName}' instead of client <tool_call>.`,
-          );
-          return;
-        }
-        const startedToolId =
-          typeof payload.tool_id === "string" && payload.tool_id.trim()
-            ? payload.tool_id.trim()
-            : undefined;
-        const inlineArgs =
-          payload.arguments !== undefined
-            ? payload.arguments
-            : payload.input !== undefined
-              ? payload.input
-              : payload.parameters;
-        const startDecision = cloudToolGuard.onToolStart(startedToolId, cloudToolName, {
-          canSalvageNativeTool: isSalvageCandidate,
-          inlineArgs,
-        });
-        if (startDecision.action === "block") {
-          const canRetryBlockedToolAsHijack =
-            Boolean(startDecision.retryableClientToolHijack) &&
-            !hasEmittedToolCall &&
-            !isSalvageCandidate &&
-            (canEarlyStopCloudTool ||
-              (Boolean(guardSandboxHijackWithAttachments) &&
-                (!turn.stream ? emittedTextChars <= 8_192 : !hasEmittedText)));
-          if (canRetryBlockedToolAsHijack) {
-            abortForCloudToolHijack(
-              `AWS Quick ${selection.agentMode} mode invoked cloud tool '${startDecision.toolName}' instead of client <tool_call>.`,
-            );
-            return;
-          }
-          abortForCloudToolBlocked(
-            createCloudToolBlockedError({
-              toolName: startDecision.toolName,
-              reason: startDecision.reason,
-              reasonKind: startDecision.reasonKind,
-              retryablePlainChat: startDecision.retryablePlainChat && (!hasEmittedText || !turn.stream),
-            }),
-          );
-          return;
-        }
-        proto.onCloudToolStart(startedToolId, cloudToolName);
-        nativeToolTracker.registerStart(
-          startedToolId,
-          cloudToolName,
-          isSalvageCandidate,
-        );
-        const hasNonEmptyInlineArgs =
-          inlineArgs !== undefined &&
-          inlineArgs !== null &&
-          !(
-            typeof inlineArgs === "object" &&
-            !Array.isArray(inlineArgs) &&
-            Object.keys(inlineArgs as Record<string, unknown>).length === 0
-          ) &&
-          !(typeof inlineArgs === "string" && !inlineArgs.trim());
-        // If `tool_start` (with non-empty inline args) or `tool_call` carried inline arguments
-        // for a salvageable client tool, salvage immediately (and if salvage fails, fail closed
-        // via CloudToolGuard instead of silently continuing).
-        if (
-          isSalvageCandidate &&
-          toolFilter &&
-          (hasNonEmptyInlineArgs || (evType === "tool_call" && inlineArgs !== undefined)) &&
-          !ended
-        ) {
-          const cand = nativeToolTracker.resolveArgumentsCandidate(payload);
-          if (cand.name && toolFilter.canSalvageNativeTool(cand.name)) {
-            const salvagedEvents = toolFilter.salvageNativeToolCall(cand.name, cand.rawArgs, cand.id);
-            if (salvagedEvents && salvagedEvents.length > 0) {
-              const pendingLeadText = toolFilter.flushPendingText();
-              if (pendingLeadText) {
-                const cleanLead = uiTagSanitizer.feed(pendingLeadText);
-                if (cleanLead && emitGuardedText(cleanLead)) return;
-                if (ended) return;
-              }
-              salvagedNativeToolCall = true;
-              onRecoveryEvent?.("native_tool_salvage");
-              nativeToolTracker.markSalvaged(cand.entryKey);
-              cloudToolGuard.markSalvaged(startedToolId || cand.id);
-              consecutiveEmptyContinuations = 0;
-              const emitRoutedForSalvage = () => {
-                if (canEmitRoutedThinking()) {
-                  if (resolvedModelId) emitOrDeferRoutedThinking(resolvedModelId, true);
-                  else if (observedModelHint) emitOrDeferRoutedThinking(observedModelHint, false);
-                  else emitOrDeferRoutedThinking(undefined, false);
-                }
-              };
-              emitStreamingToolEvents(salvagedEvents, emitRoutedForSalvage);
-              if (ended) return;
-              if (ws.readyState === WebSocket.OPEN) {
-                drainManager.stopGenerationAndCleanup(150, warmPool.isPrimarySharedWs(slotId, ws));
-              }
-              finalizeTurn(String(ev.thread_id || threadId), false);
-              return;
-            }
-          }
-          const inlineDecision = cloudToolGuard.onToolArguments(startedToolId, cloudToolName, inlineArgs, {
-            salvageAttemptedFailed: true,
-          });
-          if (inlineDecision.action === "block") {
-            abortForCloudToolBlocked(
-              createCloudToolBlockedError({
-                toolName: inlineDecision.toolName,
-                reason: inlineDecision.reason,
-                reasonKind: inlineDecision.reasonKind,
-                retryablePlainChat: false,
-              }),
-            );
-            return;
-          }
-        }
-        continue;
-      }
-      if (evType === "tool_progress" || evType === "tool_arguments") {
-        clearPostUsageTimer();
-        thinkingOnlyStartedAt = 0;
-        touchIdleTimer();
-        if (checkCumulativeNoOutputCap()) return;
-        if (evType === "tool_arguments" && !ended) {
-          const rawPayloadToolId =
-            typeof payload.tool_id === "string" && payload.tool_id.trim()
-              ? payload.tool_id.trim()
-              : undefined;
-          const rawPayloadToolName =
-            typeof payload.tool_name === "string" && payload.tool_name.trim()
-              ? payload.tool_name.trim()
-              : typeof payload.name === "string" && payload.name.trim()
-                ? payload.name.trim()
-                : undefined;
-          const rawPayloadArgs =
-            payload.arguments !== undefined
-              ? payload.arguments
-              : payload.input !== undefined
-                ? payload.input
-                : payload.parameters;
-          const cand = nativeToolTracker.resolveArgumentsCandidate(payload);
-          let salvageAttemptedFailed = false;
-          if (allowNativeToolSalvage && toolFilter && cand.name && toolFilter.canSalvageNativeTool(cand.name)) {
-            const salvagedEvents = toolFilter.salvageNativeToolCall(cand.name, cand.rawArgs, cand.id);
-            if (salvagedEvents && salvagedEvents.length > 0) {
-              // Flush any plain pending text fragment BEFORE emitting the salvaged tool call so
-              // `stop_sequence` matching occurs cleanly before tool emission and never double-stops later.
-              const pendingLeadText = toolFilter.flushPendingText();
-              if (pendingLeadText) {
-                const cleanLead = uiTagSanitizer.feed(pendingLeadText);
-                if (cleanLead && emitGuardedText(cleanLead)) return;
-                if (ended) return;
-              }
-              salvagedNativeToolCall = true;
-              onRecoveryEvent?.("native_tool_salvage");
-              nativeToolTracker.markSalvaged(cand.entryKey);
-              cloudToolGuard.markSalvaged(rawPayloadToolId || cand.id);
-              consecutiveEmptyContinuations = 0;
-              const emitRoutedForSalvage = () => {
-                if (canEmitRoutedThinking()) {
-                  if (resolvedModelId) emitOrDeferRoutedThinking(resolvedModelId, true);
-                  else if (observedModelHint) emitOrDeferRoutedThinking(observedModelHint, false);
-                  else emitOrDeferRoutedThinking(undefined, false);
-                }
-              };
-              emitStreamingToolEvents(salvagedEvents, emitRoutedForSalvage);
-              if (ended) return;
-              if (ws.readyState === WebSocket.OPEN) {
-                drainManager.stopGenerationAndCleanup(150, warmPool.isPrimarySharedWs(slotId, ws));
-              }
-              // Pass `allowParkWs = false`: `stopGenerationAndCleanup` exclusively owns
-              // draining `turn_aborted` and reclaiming the Primary Shared WS (or closing a dedicated WS).
-              finalizeTurn(String(ev.thread_id || threadId), false);
-              return;
-            }
-            salvageAttemptedFailed = true;
-          }
-          const argsDecision = cloudToolGuard.onToolArguments(rawPayloadToolId, rawPayloadToolName, rawPayloadArgs, {
-            salvageAttemptedFailed,
-          });
-          if (argsDecision.action === "block") {
-            const emittedTextChars = assistantOutputText.length + leadGuard.getBufferedLength();
-            if (
-              argsDecision.retryableClientToolHijack === true &&
-              Boolean(guardSandboxHijackWithAttachments) &&
-              !hasEmittedToolCall &&
-              (!turn.stream ? emittedTextChars <= 8_192 : !hasEmittedText)
-            ) {
-              abortForCloudToolHijack(
-                `AWS Quick ${selection.agentMode} mode invoked cloud tool '${argsDecision.toolName}' on local path instead of client <tool_call>.`,
-              );
-              return;
-            }
-            abortForCloudToolBlocked(
-              createCloudToolBlockedError({
-                toolName: argsDecision.toolName,
-                reason: argsDecision.reason,
-                reasonKind: argsDecision.reasonKind,
-                retryablePlainChat: false,
-              }),
-            );
-            return;
-          }
-        }
-        continue;
-      }
-      if (evType === "tool_result" || evType === "tool_error") {
-        clearPostUsageTimer();
-        thinkingOnlyStartedAt = 0;
-        touchIdleTimer();
-        if (checkCumulativeNoOutputCap()) return;
-        const rawPayloadToolId =
-          typeof payload.tool_id === "string" && payload.tool_id.trim()
-            ? payload.tool_id.trim()
-            : undefined;
-        const rawPayloadToolName =
-          typeof payload.tool_name === "string" && payload.tool_name.trim()
-            ? payload.tool_name.trim()
-            : typeof payload.name === "string" && payload.name.trim()
-              ? payload.name.trim()
-              : undefined;
-        const { payloadToolId, finishedToolName, wasSalvageCandidate } = nativeToolTracker.finishTool(payload);
-        if (
-          !salvagedNativeToolCall &&
-          !hasEmittedToolCall &&
-          (isCloudLocalHijackTool(finishedToolName) || wasSalvageCandidate) &&
-          (leadGuard.isHijackGuardActive() || (guardCloudToolStartEarlyStop && !hasEmittedText))
-        ) {
-          abortForCloudToolHijack(
-            `AWS Quick ${selection.agentMode} mode invoked cloud tool '${finishedToolName}' instead of client <tool_call>.`,
-          );
-          return;
-        }
-        const resDecision = cloudToolGuard.onToolResult(rawPayloadToolId, rawPayloadToolName, payload);
-        if (resDecision.action === "block") {
-          abortForCloudToolBlocked(
-            createCloudToolBlockedError({
-              toolName: resDecision.toolName,
-              reason: resDecision.reason,
-              reasonKind: resDecision.reasonKind,
-              retryablePlainChat: false,
-            }),
-          );
-          return;
-        }
-        proto.onCloudToolResult(payloadToolId, finishedToolName);
-        rearmPostUsageIfNeeded();
-        continue;
-      }
-
-      if (evType === "routing_decision") {
-        touchIdleTimer();
-        const routed = String(payload.resolved_model_id || payload.model_id || payload.model || "");
-        if (routed) {
-          resolvedModelId = routed;
-          proto.setResolvedModel(routed);
-          onResolvedModel?.(routed);
-          if (canEmitRoutedThinking()) emitOrDeferRoutedThinking(routed, true);
-        }
-      } else if (evType === "text_delta") {
-        clearPostUsageTimer();
-        const delta = String(payload.delta || "");
-        if (delta) {
-          thinkingOnlyStartedAt = 0;
-          consecutiveEmptyContinuations = 0;
-          cumulativeNoOutputStartedAt = 0;
-          touchIdleTimer();
-          if (sawRealThinking) {
-            flushPiiThinkingTail();
-          }
-          const emitRoutedIfNeeded = () => {
-            if (canEmitRoutedThinking()) {
-              if (resolvedModelId) emitOrDeferRoutedThinking(resolvedModelId, true);
-              else if (observedModelHint) emitOrDeferRoutedThinking(observedModelHint, false);
-              else emitOrDeferRoutedThinking(undefined, false);
-            }
-          };
-          if (toolFilter) {
-            const inc = toolFilter.feedIncremental(delta);
-            // Emit text and streaming tool events in EXACT chronological order so trailing text/newlines
-            // after `</tool_call>` never prematurely close an active `tool_use` block before its final delta.
-            for (const item of inc.ordered) {
-              if (ended) return;
-              if (item.kind === "text") {
-                const emitText = uiTagSanitizer.feed(item.text);
-                if (emitText) {
-                  emitRoutedIfNeeded();
-                  if (emitGuardedText(emitText)) return;
-                }
-              } else {
-                emitStreamingToolEvents([item], emitRoutedIfNeeded);
-              }
-            }
-          } else {
-            const emitText = uiTagSanitizer.feed(delta);
-            if (emitText) {
-              emitRoutedIfNeeded();
-              if (emitGuardedText(emitText)) return;
-            }
-          }
-        }
-        if (ended) return;
-        rearmPostUsageIfNeeded();
-      } else if (evType === "thinking_delta") {
-        clearPostUsageTimer();
-        const delta = String(payload.delta || "");
-        if (delta) {
-          touchIdleTimer();
-          if (checkCumulativeNoOutputCap()) return;
-          if (!thinkingOnlyStartedAt) thinkingOnlyStartedAt = Date.now();
-          if (Date.now() - thinkingOnlyStartedAt > maxThinkingOnlyMs) {
-            clearAllStreamTimers();
-            ended = true;
-            push({ type: "__error", error: new GatewayError("AWS Quick thinking stream stalled without producing output.", 504, "timeout_error") });
-            safeTerminateRawWs(ws);
-            return;
-          }
-          leadGuard.markUsageLimitChecked();
-          if (canEmitRoutedThinking(true)) {
-            if (resolvedModelId) emitOrDeferRoutedThinking(resolvedModelId, true);
-            else if (observedModelHint) emitOrDeferRoutedThinking(observedModelHint, false);
-            else emitOrDeferRoutedThinking(undefined, false);
-          }
-          const isFirstRealThinking = !sawRealThinking;
-          sawRealThinking = true;
-          if (!suppressDownstreamThinking) {
-            flushPendingRoutedThinking();
-          }
-          if (applyLeadGuardTextResult(leadGuard.drainPrefixesOnThinking())) return;
-          if (!suppressDownstreamThinking) {
-            let prefixedDelta =
-              isFirstRealThinking && emittedRoutedThinkingToClient && !delta.startsWith("\n")
-                ? `\n${delta}`
-                : delta;
-            if (
-              isFirstRealThinking &&
-              prependThinkingRetrySeparator &&
-              !emittedRoutedThinkingToClient &&
-              !prefixedDelta.startsWith("\n")
-            ) {
-              prefixedDelta = `\n\n${prefixedDelta}`;
-            }
-            const safeThinking = piiRedactor.feedThinking(prefixedDelta);
-            if (safeThinking) {
-              push({ type: "thinking", text: safeThinking });
-            }
-          }
-        }
-        rearmPostUsageIfNeeded();
-      } else if (evType === "turn_usage") {
-        touchIdleTimer();
-        const inputTokens = Number(payload.input_tokens || 0);
-        const outputTokens = Number(payload.output_tokens || 0);
-        const cacheReadTokens = Number(payload.cache_read_tokens || 0);
-        const cacheWriteTokens = Number(payload.cache_write_tokens || 0);
-        const rawTotalTokens = Number(payload.total_tokens || 0);
-        const contextWindow = Number(payload.context_window || 0);
-        const rawContextPercent = Number(payload.context_percent || 0);
-        const served = String(payload.resolved_model_id || payload.served_model_id || "");
-        if (served) {
-          resolvedModelId = served;
-          onResolvedModel?.(served);
-          if (canEmitRoutedThinking()) {
-            emitOrDeferRoutedThinking(served, true);
-          } else if (pendingRoutedThinking && !emittedRoutedThinkingToClient && !emittedRoutedExact) {
-            pendingRoutedThinking = formatRoutedHeaderLine(served, true);
-            emittedRoutedModelName = served;
-            emittedRoutedExact = true;
-          } else if (emittedRoutedThinkingToClient && !emittedRoutedExact && emittedRoutedModelName !== served) {
-            emittedRoutedModelName = served;
-            emittedRoutedExact = true;
-            // Defer trailing correction until finalizeTurn() after toolFilter/uiTagSanitizer flush
-            // so buffered tail text (e.g. closing ``` fence) or multi-step cloud tool text is never split.
-            pendingLateRoutingCorrection = served;
-          }
-        }
-        proto.recordTurnUsage({
-          inputTokens,
-          outputTokens,
-          cacheReadTokens,
-          cacheWriteTokens,
-          totalTokens: rawTotalTokens,
-          contextWindow,
-          contextPercent: rawContextPercent,
-          ...(resolvedModelId ? { resolvedModel: resolvedModelId } : {}),
-        });
-        if (!proto.hasActiveCloudTools() && (hasEmittedText || leadGuard.hasBufferedText() || outputTokens > 0)) {
-          clearPostUsageTimer();
-          const usageThreadId = String(ev.thread_id || threadId);
-          postUsageTimer = setTimeout(() => finalizeTurn(usageThreadId, false), 20_000);
-          postUsageTimer.unref?.();
-        }
-      } else if (evType === "message_complete" || evType === "stream_ended") {
-        if (evType === "message_complete" && payload.continuation_expected === true) {
-          consecutiveEmptyContinuations += 1;
-          if (consecutiveEmptyContinuations <= MAX_EMPTY_CONTINUATIONS_PER_TURN) {
-            touchIdleTimer();
-            clearPostUsageTimer();
-            const contThreadId = String(ev.thread_id || threadId);
-            postUsageTimer = setTimeout(() => finalizeTurn(contThreadId, false), 20_000);
-            postUsageTimer.unref?.();
-            continue;
-          }
-          finalizeTurn(String(ev.thread_id || threadId), false);
-          return;
-        }
-        finalizeTurn(String(ev.thread_id || threadId), evType === "message_complete");
-        return;
-      } else if (evType === "turn_aborted" || evType === "session_end") {
-        if (hasEmittedText || hasEmittedToolCall || leadGuard.hasBufferedText()) {
-          finalizeTurn(String(ev.thread_id || threadId), false, true);
-        } else {
-          clearAllStreamTimers();
-          ended = true;
-          push({ type: "__error", error: new GatewayError(`AWS Quick ended turn unexpectedly (${evTypeRaw || evType})`, 502, "upstream_error") });
-          safeCloseRawWs(ws);
-        }
-        return;
-      } else if (evType === "error" || evType === "guardrail_blocked" || evType === "guardrail_intervention") {
-        clearAllStreamTimers();
-        ended = true;
-        const gatewayErr = redactGatewayErrorMessage(
-          buildUpstreamFrameError({
-            evTypeRaw,
-            evType,
-            payload,
-            agentMode: selection.agentMode,
-          }),
-        );
-        if (gatewayErr.code === "content_filter") {
-          leadGuard.clearContentFilterBuffer();
-          pendingRoutedThinking = null;
-        }
-        push({ type: "__error", error: gatewayErr });
-        safeCloseRawWs(ws);
-        return;
-      }
+      const mainOutcome = handleMainTurnEventFrame(
+        evTypeRaw,
+        evType,
+        ev as Record<string, unknown>,
+        payload,
+        mainTurnFrameCtx,
+      );
+      if (mainOutcome === "return") return;
     }
   };
 
