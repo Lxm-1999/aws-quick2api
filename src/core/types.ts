@@ -262,7 +262,9 @@ export interface GatewayConfig {
    * Security boundary (V11): when false (default), blocks AWS Quick's built-in cloud workspace sandbox tools
    * (`run_python`, `folder_list`, `fdfind`, `file_rag_search`, cross-session `file_read`, etc.) across all lanes
    * while strictly allowlisting public `web_search` and current-thread attachment readers (`file_read_image`, etc.).
-   * Set `ALLOW_CLOUD_SANDBOX_TOOLS=true` ONLY on trusted single-user private instances.
+   * Set `ALLOW_CLOUD_SANDBOX_TOOLS=true` ONLY on trusted single-user private instances. That switch disables
+   * `CloudToolGuard` *and* the `cloud_tool_hijack` early-stop/retry guards in `engine.ts`, so upstream may run its
+   * own sandbox tools freely; their results stay inside the cloud turn and the client only receives assistant text.
    */
   allowCloudSandboxTools?: boolean;
   /**

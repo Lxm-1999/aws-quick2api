@@ -2696,6 +2696,136 @@ describe("v0.1.27 hardening, Issue #19 compaction, and PR #20 fast-mode hijack r
     }
   });
 
+  it("ALLOW_CLOUD_SANDBOX_TOOLS=true also disables the pre-text cloud_tool_hijack early stop (cloud tools run upstream, client sees text only)", async () => {
+    const http = await import("node:http");
+    const { WebSocketServer } = await import("ws");
+    const WsClient = (await import("ws")).default;
+    const { encodeEventStream } = await import("../src/aws-quick/event-stream-cbor.js");
+    const { serializeOAuthCredential } = await import("../src/aws-quick/oauth-client.js");
+    const { loadConfigFromEnv } = await import("../src/core/config.js");
+    const { parseChatCompletionsRequest } = await import("../src/protocols/openai.js");
+    const { QuickExecutionEngine } = await import("../src/core/engine.js");
+    const { UpstreamKeyPool } = await import("../src/core/key-pool.js");
+    const { UsageTracker } = await import("../src/services/usage-tracker.js");
+
+    const sendCloudOut = (sock: import("ws").WebSocket, ev: Record<string, unknown>) => {
+      const b64 = Buffer.from(JSON.stringify(ev), "utf8").toString("base64");
+      sock.send(
+        encodeEventStream(
+          { ":event-type": "rawOutputEvent", ":content-type": "application/json", ":message-type": "event" },
+          Buffer.from(JSON.stringify({ payload: b64 }), "utf8"),
+        ),
+      );
+    };
+
+    const wss = new WebSocketServer({ noServer: true });
+    const server = http.createServer((_req, res) => {
+      res.writeHead(404);
+      res.end();
+    });
+    server.on("upgrade", (req, socket, head) => {
+      wss.handleUpgrade(req, socket, head, (ws) => {
+        ws.on("message", (raw) => {
+          let inner: { type?: string; payload?: Record<string, unknown> };
+          try {
+            const outer = JSON.parse(raw.toString("utf8")) as { payload?: { payload?: string } };
+            inner = JSON.parse(Buffer.from(outer.payload?.payload || "", "base64").toString("utf8")) as {
+              type?: string;
+              payload?: Record<string, unknown>;
+            };
+          } catch {
+            return;
+          }
+          if (inner.type === "session_connect") {
+            sendCloudOut(ws, { type: "session_established", payload: {} });
+            return;
+          }
+          if (inner.type !== "user_message") return;
+          const tid = String(inner.payload?.thread_id || "th-1");
+          sendCloudOut(ws, { type: "message_start", thread_id: tid, payload: { role: "assistant" } });
+          // `run_python` is upstream's own cloud sandbox tool. Here it fires BEFORE any text, which is exactly
+          // the window the hijack early stop targets (`!hasEmittedText`). With cloud sandbox tools allowed the
+          // upstream runs it itself, so the turn must complete normally and only assistant text reaches the client.
+          sendCloudOut(ws, { type: "tool_start", thread_id: tid, payload: { tool_id: "t1", tool_name: "run_python" } });
+          sendCloudOut(ws, {
+            type: "tool_result",
+            thread_id: tid,
+            payload: { tool_id: "t1", tool_name: "run_python", result: "18446744073833008405" },
+          });
+          sendCloudOut(ws, { type: "text_delta", thread_id: tid, payload: { delta: "The exact sum is 18446744073833008405." } });
+          sendCloudOut(ws, { type: "message_complete", thread_id: tid, payload: {} });
+        });
+      });
+    });
+
+    await new Promise<void>((res) => server.listen(0, "127.0.0.1", () => res()));
+    const port = (server.address() as import("node:net").AddressInfo).port;
+    const oauthKey = serializeOAuthCredential({
+      region: "us-east-1",
+      issuerUrl: "https://identitycenter.amazonaws.com/ssoins-no-early-hijack",
+      wsHost: "qbs-noearly.dp.appintegrations.us-east-1.prod.plato.ai.aws.dev",
+      clientId: "cid_no_early_hijack",
+      clientSecret: "csec_noearly",
+      refreshToken: "aor_noearly",
+      accessToken: "aoa_noearly",
+      expiresAt: Date.now() + 3_600_000,
+    });
+    const cfg = loadConfigFromEnv({
+      QUICK_TOKENS: oauthKey,
+      GATEWAY_TOKEN: "test-token",
+      AUTO_ENSURE_CODING_AGENT: "false",
+    });
+    const makeEngine = (allow: boolean) =>
+      new QuickExecutionEngine({
+        config: { ...cfg, autoEnsureCodingAgent: false, allowCloudSandboxTools: allow },
+        usageTracker: new UsageTracker(),
+        webSocketFactory: (wsUrl: string, opts?: Record<string, unknown>) => {
+          const u = new URL(wsUrl);
+          return new WsClient(`ws://127.0.0.1:${port}${u.pathname}${u.search}`, {
+            headers: (opts?.headers as Record<string, string>) || {},
+          }) as unknown as import("ws").default;
+        },
+      });
+    const pool = new UpstreamKeyPool(cfg);
+    const engineDefault = makeEngine(false);
+    const engineOptIn = makeEngine(true);
+    const turn = parseChatCompletionsRequest({
+      model: "quick-smart",
+      stream: true,
+      tools: [{ type: "function", function: { name: "list_files", parameters: { type: "object", properties: {} } } }],
+      messages: [{ role: "user", content: "Compute 2**64 + 123456789 exactly" }],
+    });
+    try {
+      // Default posture: the same frame is a hijack — never leaked raw, the client gets no `tool_use` for a
+      // cloud tool it cannot run, and the turn ends without that tool's result text.
+      let defaultOut = "";
+      let defaultErr: unknown;
+      try {
+        for await (const ev of engineDefault.executeTurnWithPool(turn, pool)) {
+          if (ev.type === "text") defaultOut += ev.text;
+        }
+      } catch (err) {
+        defaultErr = err;
+      }
+      assert.equal(defaultErr, undefined, "default posture must not leak a raw cloud_tool_hijack to the client");
+      assert.ok(!defaultOut.includes("18446744073833008405"), `default posture must not forward cloud tool output, got: ${defaultOut}`);
+
+      // Opt-in single-user mode: no early stop, the cloud tool runs upstream and the answer comes through.
+      let optInOut = "";
+      for await (const ev of engineOptIn.executeTurnWithPool(turn, pool)) {
+        if (ev.type === "text") optInOut += ev.text;
+      }
+      assert.ok(
+        optInOut.includes("18446744073833008405"),
+        `ALLOW_CLOUD_SANDBOX_TOOLS=true must let the upstream cloud tool run through, got: ${optInOut}`,
+      );
+    } finally {
+      await engineDefault.disposeAll();
+      await engineOptIn.disposeAll();
+      await new Promise<void>((res) => wss.close(() => server.close(() => res())));
+    }
+  });
+
   it("SystemPromptStrategyRegistry: isolates false/true/whitelist/strip into pluggable strategy classes, supports runtime override & preserves .cursor/rules", async () => {
     const {
       createDefaultSystemPromptStrategyRegistry,

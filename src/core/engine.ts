@@ -758,14 +758,21 @@ export class QuickExecutionEngine {
         !turnOpts?.isSoftRefusalRetry &&
         !turnOpts?.disableStreamRetryGuards;
       const hasAnyTurnAttachment = attachments.length > 0 || hasThreadAttachments;
+      // `ALLOW_CLOUD_SANDBOX_TOOLS=true` (trusted single-user private instance) disables CloudToolGuard,
+      // but the hijack early-stop / hijack-retry guards are a second, independent gate: left on, they
+      // still abort the stream mid-turn with `cloud_tool_hijack` even though nothing is being blocked.
+      // With cloud tools allowed the upstream runs them inside its own sandbox, the client never sees a
+      // `tool_use` for them, and only the final assistant text is forwarded — so both gates must honour
+      // the same switch.
+      const cloudSandboxAllowed = Boolean(this.config.allowCloudSandboxTools);
       const allowCloudToolGuards =
-        hasActiveClientTools && !hasAnyTurnAttachment && allowRetryGuards;
+        hasActiveClientTools && !hasAnyTurnAttachment && allowRetryGuards && !cloudSandboxAllowed;
       // On client-tool turns carrying attachments (screenshot or >140KB OOB `.txt`), keep attachment
       // readers (`file_read_image`, `file_read`, `file_read_pdf`, etc.) flowing through CloudToolGuard,
       // while still allowing pre-text 1-shot `cloud_hijack_retry` if upstream erroneously invokes
       // non-attachment sandbox tools (`folder_list`, `run_python`, `fdfind`, etc.).
       const guardSandboxHijackWithAttachments =
-        hasActiveClientTools && hasAnyTurnAttachment && allowRetryGuards;
+        hasActiveClientTools && hasAnyTurnAttachment && allowRetryGuards && !cloudSandboxAllowed;
 
       const activeSlotId = isSameGeneration() ? resolveEffectiveSlotId() : dialSlotId;
       const activeApiKey = isSameGeneration() ? resolveEffectiveApiKey() : dialApiKey;
