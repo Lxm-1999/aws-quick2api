@@ -1,4 +1,16 @@
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { denyGroupOnFile, resolveSecretAclDenyGroup } from "../core/secret-acl.js";
+
+/**
+ * `chmodSync`/`mode: 0o600` are no-ops on Windows, so the atomic renames below leave the usage
+ * ledger with the directory's inherited DACL. Re-apply the configured deny ACE (see
+ * `secret-acl.ts`) so an untrusted local group cannot read per-account usage. Fire-and-forget.
+ */
+function reapplySecretAcl(filePath: string): void {
+  const group = resolveSecretAclDenyGroup();
+  if (!group) return;
+  void denyGroupOnFile(filePath, group);
+}
 import { mkdir, rename, unlink, writeFile } from "node:fs/promises";
 import path from "node:path";
 
@@ -231,6 +243,7 @@ export class UsageLedger {
       const tmp = `${filePath}.${process.pid}.${++this.tmpSeq}.tmp`;
       writeFileSync(tmp, payload, { mode: 0o600 });
       renameSync(tmp, filePath);
+      reapplySecretAcl(filePath);
       this.flushedVersion = Math.max(this.flushedVersion, targetVersion);
       if (this.asyncFlushInFlight) {
         this.writeChain = this.writeChain
@@ -245,6 +258,7 @@ export class UsageLedger {
                 return;
               }
               await rename(reconcileTmp, filePath);
+              reapplySecretAcl(filePath);
             } catch {
               await unlink(reconcileTmp).catch(() => { });
             } finally {
@@ -288,6 +302,7 @@ export class UsageLedger {
             return;
           }
           await rename(tmp, filePath);
+          reapplySecretAcl(filePath);
           this.flushedVersion = Math.max(this.flushedVersion, targetVersion);
         } catch {
           await unlink(tmp).catch(() => { });
