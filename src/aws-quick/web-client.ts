@@ -1,6 +1,7 @@
 import crypto from "node:crypto";
 import { fetchViaOptionalProxy } from "../utils/proxy-agent.js";
 import { formatQbsErrorField, normalizeOAuthUploadContentType, type QuickFileAttachment } from "./oauth-client.js";
+import { resolveAttachmentUploadTimeoutMs } from "./oauth-attachments.js";
 import type { CloudSessionMeta, QuickQuotaUsage } from "./types.js";
 
 export interface WebCookieCredential {
@@ -353,7 +354,7 @@ export async function uploadWebBinaryAttachment(
         ...(signal ? { signal } : {}),
       },
       proxyUrl,
-      { maxRetries: attempt === 0 ? 1 : 0, timeoutMs: 60_000 },
+      { maxRetries: attempt === 0 ? 1 : 0, timeoutMs: resolveAttachmentUploadTimeoutMs() },
     );
     if (
       attempt === 0 &&

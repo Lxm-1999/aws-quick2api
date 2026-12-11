@@ -68,6 +68,21 @@ const MAX_DLP_POLL_ATTEMPTS = 70;
 const DLP_POLL_DEADLINE_MS = 60_000;
 const DLP_POLL_BACKOFF_SCHEDULE_MS = [150, 200, 250, 350, 500, 750, 1_000] as const;
 
+/**
+ * Wall-clock budget for the raw byte upload, from `ATTACHMENT_UPLOAD_TIMEOUT_MS` (default 180s).
+ *
+ * The old hard-coded 60s is not enough for the out-of-band archive of a long conversation: with the
+ * session ledger restoring history, one turn can offload several hundred KB, and the upload then fails
+ * as `Proxy HTTP request timed out after 60s` — a 504 the client cannot retry past, because the next
+ * attempt offloads the same payload. Measured here: five such 504s in six minutes once the ledger
+ * started restoring history.
+ */
+export function resolveAttachmentUploadTimeoutMs(env: NodeJS.ProcessEnv = process.env): number {
+  const raw = Number.parseInt(env.ATTACHMENT_UPLOAD_TIMEOUT_MS?.trim() || "", 10);
+  if (!Number.isFinite(raw) || raw <= 0) return 180_000;
+  return Math.min(600_000, Math.max(10_000, raw));
+}
+
 function dlpPollDelayForAttempt(pollIndex: number): number {
   return DLP_POLL_BACKOFF_SCHEDULE_MS[Math.min(pollIndex, DLP_POLL_BACKOFF_SCHEDULE_MS.length - 1)]!;
 }
@@ -268,7 +283,7 @@ export async function uploadOAuthBinaryAttachment(
         ...(signal ? { signal } : {}),
       },
       proxyUrl,
-      { maxRetries: attempt === 0 ? 1 : 0, timeoutMs: 60_000 },
+      { maxRetries: attempt === 0 ? 1 : 0, timeoutMs: resolveAttachmentUploadTimeoutMs() },
     );
     if (upRes.status === 401 && !refreshedOnUpload401) {
       await upRes.text().catch(() => "");

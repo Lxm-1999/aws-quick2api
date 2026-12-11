@@ -91,3 +91,23 @@ describe("secret-acl: hardening is Windows-only and best-effort", () => {
     assert.deepEqual(await hardenSecretFiles(process.cwd(), undefined), []);
   });
 });
+
+/**
+ * The OOB attachment upload used a hard-coded 60s. With the session ledger restoring history a single
+ * turn can offload several hundred KB, and the upload then failed as a 504 the client cannot retry past
+ * (the next attempt offloads the same payload). Measured: five such 504s in six minutes.
+ */
+describe("attachment upload timeout", () => {
+  it("defaults to 180s and honours ATTACHMENT_UPLOAD_TIMEOUT_MS", async () => {
+    const { resolveAttachmentUploadTimeoutMs } = await import("../src/aws-quick/oauth-attachments.js");
+    assert.equal(resolveAttachmentUploadTimeoutMs({}), 180_000);
+    assert.equal(resolveAttachmentUploadTimeoutMs({ ATTACHMENT_UPLOAD_TIMEOUT_MS: "240000" }), 240_000);
+  });
+
+  it("clamps to a sane range instead of trusting the environment", async () => {
+    const { resolveAttachmentUploadTimeoutMs } = await import("../src/aws-quick/oauth-attachments.js");
+    assert.equal(resolveAttachmentUploadTimeoutMs({ ATTACHMENT_UPLOAD_TIMEOUT_MS: "1" }), 10_000);
+    assert.equal(resolveAttachmentUploadTimeoutMs({ ATTACHMENT_UPLOAD_TIMEOUT_MS: "99999999" }), 600_000);
+    assert.equal(resolveAttachmentUploadTimeoutMs({ ATTACHMENT_UPLOAD_TIMEOUT_MS: "abc" }), 180_000);
+  });
+});
