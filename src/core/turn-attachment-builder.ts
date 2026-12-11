@@ -85,6 +85,24 @@ function makeUploadTimeoutSignal(signal: AbortSignal | undefined, timeoutMs: num
   return signal ? AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]) : AbortSignal.timeout(timeoutMs);
 }
 
+/**
+ * Whole-upload budget, from `ATTACHMENT_UPLOAD_TIMEOUT_MS`.
+ *
+ * The per-request timeout inside `oauth-attachments` is only the last of three limits: this outer
+ * signal aborts the entire upload — every file, all retries, and the DLP poll — so a value below it
+ * wins regardless. It used to be a hard 90s (binary) / 105s (OOB text) while the inner request got
+ * 60s; raising the inner one alone left the outer one as the real ceiling. Derive both from one knob.
+ *
+ * OOB text gets a slightly larger share because it is the larger payload (the archive of a long
+ * conversation) and it still has to finish the DLP poll afterwards.
+ */
+export function resolveUploadSignalTimeoutMs(kind: "binary" | "oobText", env: NodeJS.ProcessEnv = process.env): number {
+  const raw = Number.parseInt(env.ATTACHMENT_UPLOAD_TIMEOUT_MS?.trim() || "", 10);
+  const base = Number.isFinite(raw) && raw > 0 ? Math.min(600_000, Math.max(10_000, raw)) : 180_000;
+  // Keep the outer signal ahead of the inner per-request timeout so it can still report a real error.
+  return kind === "binary" ? base + 30_000 : base + 45_000;
+}
+
 function uploadBinaryViaCred(opts: {
   isOAuthAccount: boolean;
   oauthCred?: OAuthCredential;
@@ -266,7 +284,7 @@ export async function buildPromptAndAttachmentsForTurn(
       )
       : await resolveNormalizedFiles(sourceFiles, turn.signal);
     if ((isOAuthAccount && oauthCred) || (isWeb && webCred)) {
-      const uploadTimeoutSignal = makeUploadTimeoutSignal(turn.signal, 90_000);
+      const uploadTimeoutSignal = makeUploadTimeoutSignal(turn.signal, resolveUploadSignalTimeoutMs("binary"));
       try {
         const uploaded = await mapWithConcurrency(resolvedFiles, 5, async (f) => {
           const doUpload = () =>
@@ -320,7 +338,7 @@ export async function buildPromptAndAttachmentsForTurn(
     if ((isOAuthAccount && oauthCred) || (isWeb && webCred)) {
       const totalRawImgBytes = resolvedImgs.reduce((sum, im) => sum + im.buf.byteLength, 0);
       if (resolvedImgs.length >= 2 || totalRawImgBytes > 20_000) {
-        const uploadTimeoutSignal = makeUploadTimeoutSignal(turn.signal, 90_000);
+        const uploadTimeoutSignal = makeUploadTimeoutSignal(turn.signal, resolveUploadSignalTimeoutMs("binary"));
         try {
           const imgAtts = await mapWithConcurrency(resolvedImgs, 5, async (im, idx) => {
             const prepared = reqAttCache
@@ -441,7 +459,7 @@ export async function buildPromptAndAttachmentsForTurn(
         const suffix = incremental ? `_${crypto.randomUUID().slice(0, 4)}` : "";
         const fileName = `conversation_context_${threadId.slice(0, 8)}${suffix}.txt`;
         const promptBytes = Buffer.from(predictedCombined, "utf8");
-        const uploadTimeoutSignal = makeUploadTimeoutSignal(turn.signal, 105_000);
+        const uploadTimeoutSignal = makeUploadTimeoutSignal(turn.signal, resolveUploadSignalTimeoutMs("oobText"));
         const doTextUpload = () =>
           uploadTextViaCred({
             isOAuthAccount,
@@ -568,7 +586,7 @@ export async function finalizePromptChunksAndOutOfBandText(params: {
         forceOobArchive,
       })
     ) {
-      const uploadTimeoutSignal = makeUploadTimeoutSignal(turn.signal, 105_000);
+      const uploadTimeoutSignal = makeUploadTimeoutSignal(turn.signal, resolveUploadSignalTimeoutMs("oobText"));
       try {
         const suffix = isWarmIncremental ? `_${crypto.randomUUID().slice(0, 4)}` : "";
         const fileName = `conversation_context_${threadId.slice(0, 8)}${suffix}.txt`;

@@ -111,3 +111,21 @@ describe("attachment upload timeout", () => {
     assert.equal(resolveAttachmentUploadTimeoutMs({ ATTACHMENT_UPLOAD_TIMEOUT_MS: "abc" }), 180_000);
   });
 });
+
+describe("upload signal budget", () => {
+  it("derives the outer abort signal from the same knob as the inner request", async () => {
+    const { resolveUploadSignalTimeoutMs } = await import("../src/core/turn-attachment-builder.js");
+    // Default 180s inner: the outer signal must sit ahead of it, or it wins and the inner value is moot.
+    assert.equal(resolveUploadSignalTimeoutMs("binary", {}), 210_000);
+    assert.equal(resolveUploadSignalTimeoutMs("oobText", {}), 225_000);
+    assert.ok(resolveUploadSignalTimeoutMs("binary", {}) > 180_000);
+    assert.ok(resolveUploadSignalTimeoutMs("oobText", {}) > resolveUploadSignalTimeoutMs("binary", {}));
+  });
+
+  it("tracks an override and clamps like the inner timeout", async () => {
+    const { resolveUploadSignalTimeoutMs } = await import("../src/core/turn-attachment-builder.js");
+    assert.equal(resolveUploadSignalTimeoutMs("binary", { ATTACHMENT_UPLOAD_TIMEOUT_MS: "240000" }), 270_000);
+    assert.equal(resolveUploadSignalTimeoutMs("binary", { ATTACHMENT_UPLOAD_TIMEOUT_MS: "1" }), 40_000);
+    assert.equal(resolveUploadSignalTimeoutMs("oobText", { ATTACHMENT_UPLOAD_TIMEOUT_MS: "99999999" }), 645_000);
+  });
+});
