@@ -63,6 +63,9 @@ export async function tryHandleAdminSettingsRoutes(
     if (typeof body.autoEnsureCodingAgent === "boolean") {
       patch.autoEnsureCodingAgent = body.autoEnsureCodingAgent;
     }
+    if (typeof body.zcodeAutoTrimOnFilter === "boolean") {
+      patch.zcodeAutoTrimOnFilter = body.zcodeAutoTrimOnFilter;
+    }
     const prevSettingsForPatch = keyPool.getSettings();
     if (typeof body.customAgentPrompt === "string") {
       const clean = body.customAgentPrompt.trim().slice(0, 4000);
@@ -357,7 +360,6 @@ export async function tryHandleAdminSettingsRoutes(
         descEn: s.taskLaneToolSpecEvery > 0
           ? `Compact tool-name index sent on intermediate warm turns (full schema refreshes every ${s.taskLaneToolSpecEvery} turns or on drift).`
           : "Compact tool-name index sent on intermediate warm turns (periodic refresh off; refreshes full schema on drift or refusal).",
-        envKey: "TASK_LANE_TOOL_SPEC_EVERY",
         text: warmWsReminderPreview,
       }),
       mkItem({
@@ -401,9 +403,8 @@ export async function tryHandleAdminSettingsRoutes(
         category: "protocol",
         titleZh: "系统提示词防风控清洗规则摘要",
         titleEn: "System Prompt Anti-Block Sanitizer Summary",
-        descZh: "防 AWS BUILT_IN 审核与 CLI 身份冲突的清洗流水线摘要。",
-        descEn: "Summary of the anti-block and IDE-persona neutralization pipeline.",
-        envKey: "SANITIZE_CLIENT_SYSTEM_PROMPT",
+        descZh: "防 AWS BUILT_IN 审核与 CLI 身份冲突的清洗流水线摘要。仅供管理员只读展示，不会发送给上游模型。",
+        descEn: "Summary of the anti-block and IDE-persona neutralization pipeline. Read-only display for admins; never sent to the upstream model.",
         text: sanitizerSummary,
       }),
     ];
