@@ -1,5 +1,17 @@
 import crypto from "node:crypto";
 import { chmodSync, copyFileSync, existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
+import { denyGroupOnFile, resolveSecretAclDenyGroup } from "./secret-acl.js";
+
+/**
+ * `chmodSync(0o600)` is a no-op on Windows, so the atomic renames below leave `pool-state.json` with
+ * the directory's inherited DACL. Re-apply the configured deny ACE (see `secret-acl.ts`) so an
+ * untrusted local group cannot read the account credentials it holds. Fire-and-forget.
+ */
+function reapplySecretAcl(filePath: string): void {
+  const group = resolveSecretAclDenyGroup();
+  if (!group) return;
+  void denyGroupOnFile(filePath, group);
+}
 import fsPromises from "node:fs/promises";
 import path from "node:path";
 import { mirrorPoolConfigToEnvFileAsync, mirrorPoolConfigToEnvFileSyncBestEffort } from "./config.js";
@@ -345,6 +357,7 @@ export class PoolStateWriter {
             return;
           }
           await fsPromises.rename(tmpPath, this.filePath);
+          reapplySecretAcl(this.filePath);
           this.writeCount += 1;
           this.lastError = null;
         } finally {
@@ -450,6 +463,7 @@ export class PoolStateWriter {
           // Non-POSIX
         }
         renameSync(tmpPath, this.filePath);
+        reapplySecretAcl(this.filePath);
         this.writeCount += 1;
         this.lastError = null;
         // If a libuv async write was already mid-rename when flushSync ran, enqueue a trailing
@@ -474,6 +488,7 @@ export class PoolStateWriter {
                 return;
               }
               await fsPromises.rename(reconcileTmp, this.filePath);
+              reapplySecretAcl(this.filePath);
             } catch {
               try {
                 await fsPromises.unlink(reconcileTmp);

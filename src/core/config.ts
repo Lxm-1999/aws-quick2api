@@ -12,6 +12,7 @@ import {
 } from "node:fs";
 import fsPromises from "node:fs/promises";
 import path from "node:path";
+import { denyGroupOnFile, resolveSecretAclDenyGroup } from "./secret-acl.js";
 import {
   parseRoutedModelThinkingMode,
   parseSanitizeClientSystemPromptMode,
@@ -310,6 +311,17 @@ function stripEnvNewlines(val: string): string {
 
 let envFileSyncWriteEpoch = 0;
 
+/**
+ * `chmodSync(0o600)` is a no-op on Windows, so every atomic write below re-applies the Windows deny
+ * ACE too (see `secret-acl.ts`). Fire-and-forget: hardening must never fail or slow a config write,
+ * and the next write retries it.
+ */
+function reapplySecretAcl(filePath: string): void {
+  const group = resolveSecretAclDenyGroup();
+  if (!group) return;
+  void denyGroupOnFile(filePath, group);
+}
+
 function writeEnvFileAtomic(envFilePath: string, content: string): void {
   envFileSyncWriteEpoch += 1;
   const dir = path.dirname(envFilePath);
@@ -337,10 +349,12 @@ function writeEnvFileAtomic(envFilePath: string, content: string): void {
       } catch {
         // Ignore
       }
+      reapplySecretAcl(envFilePath);
       return;
     }
     throw err;
   }
+  reapplySecretAcl(envFilePath);
 }
 
 export function buildUpdatedPoolEnvContent(

@@ -3,6 +3,7 @@ import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSy
 import { chmod, mkdir, rename, unlink, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { normalizeAccountGroup } from "../core/key-pool.js";
+import { denyGroupOnFile, resolveSecretAclDenyGroup } from "../core/secret-acl.js";
 import { GatewayError, type GatewayConfig } from "../core/types.js";
 import { normalizeBaseModelId } from "./model-access.js";
 import {
@@ -307,6 +308,17 @@ export class ClientGatewayKeyManager {
     return JSON.stringify(payload, null, 2) + "\n";
   }
 
+  /**
+   * `chmodSync(0o600)` is a no-op on Windows, so the atomic rename above leaves the key file with
+   * the directory's inherited DACL. Re-apply the configured deny ACE (see `secret-acl.ts`) so an
+   * untrusted local group cannot read the gateway's client keys. Fire-and-forget.
+   */
+  private reapplySecretAcl(filePath: string): void {
+    const group = resolveSecretAclDenyGroup();
+    if (!group) return;
+    void denyGroupOnFile(filePath, group);
+  }
+
   private persist(): void {
     if (!this.stateFilePath) return;
     if (this.persistTimer) {
@@ -326,6 +338,7 @@ export class ClientGatewayKeyManager {
       // Ignore
     }
     renameSync(tmpPath, targetPath);
+    this.reapplySecretAcl(targetPath);
     // If an older libuv async rename was already in flight, queue a trailing reconciliation write
     // so a stale async rename completing later can never resurrect deleted keys or clobber new ones.
     if (this.asyncPersistInFlight) {
@@ -342,6 +355,7 @@ export class ClientGatewayKeyManager {
               return;
             }
             await rename(reconcileTmp, targetPath);
+            this.reapplySecretAcl(targetPath);
           } catch {
             await unlink(reconcileTmp).catch(() => { });
           } finally {
@@ -371,6 +385,7 @@ export class ClientGatewayKeyManager {
             return;
           }
           await rename(tmpPath, targetPath);
+          this.reapplySecretAcl(targetPath);
         } catch {
           await unlink(tmpPath).catch(() => { });
         } finally {

@@ -1,5 +1,17 @@
 import crypto from "node:crypto";
 import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
+import { denyGroupOnFile, resolveSecretAclDenyGroup } from "../core/secret-acl.js";
+
+/**
+ * `chmodSync(0o600)` is a no-op on Windows, so the atomic renames below leave the trace file with
+ * the directory's inherited DACL. Re-apply the configured deny ACE (see `secret-acl.ts`) so an
+ * untrusted local group cannot read prompt text and tool names. Fire-and-forget.
+ */
+function reapplySecretAcl(filePath: string): void {
+  const group = resolveSecretAclDenyGroup();
+  if (!group) return;
+  void denyGroupOnFile(filePath, group);
+}
 import fsPromises from "node:fs/promises";
 import path from "node:path";
 import type { ParsedProtocolTurn, TurnTokenMetrics } from "../core/types.js";
@@ -403,6 +415,7 @@ export class RequestTraceLogger {
         // Non-POSIX
       }
       renameSync(tmpPath, targetPath);
+      reapplySecretAcl(targetPath);
       this.flushedVersion = Math.max(this.flushedVersion, targetVersion);
       if (this.asyncWriteInFlight) {
         // An older async rename may finish slightly after our sync rename; queue an epoch-fenced
@@ -425,6 +438,7 @@ export class RequestTraceLogger {
                 return;
               }
               await fsPromises.rename(reconcileTmp, targetPath);
+              reapplySecretAcl(targetPath);
             } catch {
               await fsPromises.unlink(reconcileTmp).catch(() => {});
             } finally {
@@ -500,6 +514,7 @@ export class RequestTraceLogger {
             return;
           }
           await fsPromises.rename(tmpPath, targetPath);
+          reapplySecretAcl(targetPath);
           this.flushedVersion = Math.max(this.flushedVersion, targetVersion);
         } catch {
           await fsPromises.unlink(tmpPath).catch(() => {});

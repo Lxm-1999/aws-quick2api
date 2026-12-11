@@ -48,6 +48,7 @@ import {
   resolveRelativeToolPaths,
 } from "./core/outpost-local-tools.js";
 import { isGatewayPowerShellEnabled as isGatewayPowerShellEnabledForLoop } from "./core/gateway-powershell.js";
+import { hardenSecretFiles } from "./core/secret-acl.js";
 import { UpstreamKeyPool } from "./core/key-pool.js";
 import { GatewayError, type GatewayConfig, type GatewayStreamEvent } from "./core/types.js";
 import {
@@ -1261,6 +1262,21 @@ if (isMain) {
       instance.engine.startStandbyMaintenance(instance.keyPool);
     }, 1_500);
     standbyStartTimer.unref?.();
+
+    // Re-apply the Windows deny ACE to every secret-bearing file. `chmodSync(0o600)` is a no-op
+    // there, so a file the gateway rewrote mid-run can have lost its explicit deny ACE and fallen
+    // back to the directory's inherited allow for an untrusted local group. Best-effort and async.
+    void (async () => {
+      const aclDir = config.dataDir || process.cwd();
+      try {
+        const hardened = await hardenSecretFiles(aclDir);
+        if (hardened.length > 0) {
+          console.log(JSON.stringify({ event: "secret_acl_hardened", dir: aclDir, files: hardened.length }));
+        }
+      } catch {
+        // ACL hardening is best-effort; never block startup.
+      }
+    })();
   });
 
   let shutdownPromise: Promise<void> | null = null;
