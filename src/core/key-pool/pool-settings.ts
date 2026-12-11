@@ -1,6 +1,7 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import { denyGroupOnFileSync, resolveSecretAclDenyGroup } from "../secret-acl.js";
 import {
   isAccountSuspendedError,
   isPermanentOAuthRevocationError,
@@ -226,6 +227,10 @@ export function persistSavedIdentitiesToFile(
       // Non-POSIX filesystems
     }
     fs.renameSync(tmp, identityFilePath);
+    // `chmodSync(0o600)` is a no-op on Windows, so the rename above leaves the identity file with the
+    // directory's inherited DACL. Re-apply the deny ACE before returning (see `secret-acl.ts`).
+    const aclGroup = resolveSecretAclDenyGroup();
+    if (aclGroup) denyGroupOnFileSync(identityFilePath, aclGroup);
   } catch (err) {
     try {
       fs.unlinkSync(tmp);
