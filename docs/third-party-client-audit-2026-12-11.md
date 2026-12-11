@@ -79,16 +79,16 @@ FileNotFoundError: [Errno 2] No such file or directory:
 
 ### 4. 死配置标注
 
-以下 14 个键在 v0.1.39 源码中**没有任何读取点**（`grep -rl "KEY" src/ --include=*.ts` 为 0），改它们不会有任何效果。已在 `.env` 里逐个加注 `# [v0.1.39] 本键在源码中已无读取点，保留仅作历史记录，改它不会生效`：
+以下 13 个键在 v0.1.39 源码中**没有任何读取点**（`GATEWAY_SECRET_ACL_DENY_GROUP` 已随本轮修复重新接线，不在其中）（`grep -rl "KEY" src/ --include=*.ts` 为 0），改它们不会有任何效果。已在 `.env` 里逐个加注 `# [v0.1.39] 本键在源码中已无读取点，保留仅作历史记录，改它不会生效`：
 
 ```
 AUTO_REPHRASE_ON_CONTENT_FILTER      BALANCED_DEFAULT_EFFORT
 CONTENT_FILTER_REPHRASE_MODEL        CONTENT_FILTER_REPHRASE_PROMPT
-EFFORT_SKIP_MAX_TOKENS_BELOW         GATEWAY_SECRET_ACL_DENY_GROUP
+EFFORT_SKIP_MAX_TOKENS_BELOW         OUTPOST_LOCAL_TOOL_MAX_ROUNDS
 LEDGER_CONTENT_MATCH_TTL_MS          LEDGER_PREFIX_MATCH_TTL_MS
-OUTPOST_LOCAL_TOOL_MAX_ROUNDS        REQUEST_SHAPE_DEBUG
-SMART_TOOLS_DEFAULT_EFFORT           TOOL_BRIDGE_INJECTION_ENABLED
-WORKSPACE_SYNC_ENABLED               WORKSPACE_SYNC_ROOTS_JSON
+REQUEST_SHAPE_DEBUG                  SMART_TOOLS_DEFAULT_EFFORT
+TOOL_BRIDGE_INJECTION_ENABLED        WORKSPACE_SYNC_ENABLED
+WORKSPACE_SYNC_ROOTS_JSON
 ```
 
 其中 `AUTO_REPHRASE_ON_CONTENT_FILTER` 系列最需要注意：它们看起来像在保护内容过滤，实际完全没接线。内容过滤的真实恢复链是 `CONTENT_FILTER_RECOVERY=true`（有效），实现见 `src/core/engine/turn-failover.ts`。
@@ -107,6 +107,25 @@ WORKSPACE_SYNC_ENABLED               WORKSPACE_SYNC_ROOTS_JSON
 | `CONTEXT_COMPACT_TRIGGER_CHARS` | `1200000` | 压缩阈值，实测 92 万字符请求正常（19.8s） |
 | `WEB_SEARCH_WITH_CLIENT_TOOLS` | `false` | 带客户端工具时关闭云端联网搜索，避免与客户端工具冲突；客户端自己要搜索时走自己的 `WebSearch` |
 | `OUTPOST_LOCAL_TOOLS_INCLUDE` | 未设置 | 不设置 = 注入全部 41 个本地工具；schema 超 12KB 会自动压缩（`COMPACT_SCHEMA_TRIGGER_BYTES`），不会撑爆预算 |
+
+---
+
+### 5. 密钥文件对沙箱组可读（安全缺口）
+
+**症状**：`.env`（88 个 OAuth 凭证）、`gateway-keys.json`、`pool-state.json`、`admin-password.json`、`admin-session.key`、`usage-ledger.json`、`session-ledger.json`、`request-traces.json` 全部对 `CodexSandboxUsers` 组可读，其中 `admin-password.json` 与 `admin-session.key` 还给了 `FullControl`。
+
+**根因**：`GATEWAY_SECRET_ACL_DENY_GROUP` 在 v0.1.39 源码里**没有读取点**（原先调用它的 chmod 辅助函数已不在 `src/`）。唯一残留的保护是 `chmodSync(path, 0o600)`，而**这在 Windows 上是 no-op**——Node 把 POSIX 权限位映射到只读属性，完全不碰 NTFS DACL。项目目录本身又对 `CodexSandboxUsers` 授予 `ReadAndExecute`，所有文件都继承了它。
+
+`CodexSandboxUsers` 组包含 `CodexSandboxOnline` / `CodexSandboxOffline` 两个账户，即 Codex CLI 运行不受信代码时使用的身份。等于沙箱里跑的构建脚本能读走整个凭证池。
+
+**修复**（新增 `src/core/secret-acl.ts`，并接线到所有写入路径）：
+- `denyGroupOnFile()` 用 `icacls /deny <group>:(F)` 加显式拒绝项。Windows 里 Deny 优先于继承的 Allow，所以该组失去访问权，而 `node_modules`/`dist`/`src` 对同组仍可读——目录级 Deny 会反过来破坏沙箱，所以只做文件级。
+- `hardenSecretFiles()` 启动时跑一次，日志 `secret_acl_hardened`。
+- 每次原子 rename 落盘后重新应用：`writeEnvFileAtomic`（`.env`）、`ClientKeyManager.persist` 及两条 async 路径（`gateway-keys.json`）、`PoolStateStore` 三条路径（`pool-state.json`）、`RequestTraceLogger` 三条路径（`request-traces.json`）。fire-and-forget，不影响请求。
+
+**验证**：重启后 7 个文件在真实流量（会重写它们）下持续保持 `deny=True`，`/v1/messages` 与 `/v1/chat/completions` 仍 200。576/576 测试通过（含 8 条新增）。提交 `ffe3bfb`。
+
+> 需要 `GATEWAY_SECRET_ACL_DENY_GROUP=DESKTOP-ET19G5J\CodexSandboxUsers` 在 `.env` 里设置才会生效。该键现在**有读取点了**（之前被标为死配置，此提交后不再是）。
 
 ---
 
