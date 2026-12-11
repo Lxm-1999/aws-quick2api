@@ -40,7 +40,7 @@
 
 ### 1. 本地工具链完全失效（最严重）
 
-**症状**：线上日志单次会话出现 **78 次** `outpost_local_tools_discovery_failed`，消息统一为 `quickwork-agent exited early with code 1`；模型拿不到任何 `local_*` 工具。
+**症状**：该会话日志共出现 **103 次** `outpost_local_tools_discovery_failed`，消息统一为 `quickwork-agent exited early with code 1`；模型拿不到任何 `local_*` 工具。
 
 **根因**：`C:\Users\lxm\AppData\Local\quickwork\agent` 这份安装残缺——`_internal/tzdata` 目录缺失。agent 启动时导入 `zoneinfo` 抛：
 
@@ -55,7 +55,7 @@ FileNotFoundError: [Errno 2] No such file or directory:
 - 新增 `isAgentBundleTruncated()`：`_internal/tzdata` 缺失、或其 `zoneinfo` 子目录为空 → 判定残缺。没有 `_internal` 同级目录时不做判断（可能是别的打包布局）。
 - `resolveAgentPath()` 跳过残缺候选；若所有存在的候选都残缺，抛出明确的「安装不完整，请重装或设 `QUICKWORK_AGENT_PATH`」，而不是误报「找不到」。
 
-**验证**：`resolveAgentPath()` 现返回 shared 那份；`quickwork-agent.exe` 在跑、`18780` 监听；`local_folder_list`(48ms) / `local_ripgrep`(66~98ms) / `local_run_python_outpost_local`(3327ms) 全部 `ok:true`；修复后所有重启的日志 `outpost_local_tools_discovery_failed` 均为 0。
+**验证**：`resolveAgentPath()` 现返回 shared 那份；`quickwork-agent.exe` 在跑、`18780` 监听；`local_folder_list`(48ms) / `local_ripgrep`(66~98ms) / `local_run_python_outpost_local`(3327ms) 全部 `ok:true`；修复后所有重启的日志 `outpost_local_tools_discovery_failed` 均为 0；`local_*` 工具真实执行 59 次、全部 `ok:true`。
 
 提交 `dd72c24`，已推 fork。
 
@@ -129,6 +129,24 @@ WORKSPACE_SYNC_ROOTS_JSON
 
 ---
 
+### 6. 流式节流比默认慢 3.3 倍（本轮调整）
+
+`STREAM_SMOOTH_DELAY_MS=40` / `STREAM_SMOOTH_MAX_EVENT_MS=8000`，源码默认是 `12` / `3000`。上游把大块 thinking/text 切成 16 码点一片、每片间隔 40ms（≈400 字/秒，默认 ≈1330 字/秒），且每个超大事件最多被人为延迟 8s（默认 3s）。对 Claude Code / Codex / Cline 这类智能体，正文和其后的 `tool_call` 都要等节流放完才出现，多轮工具调用时累积明显。已改回默认。
+
+### 7. 空闲超时 25 分钟太长（本轮调整）
+
+`RUN_IDLE_TIMEOUT_MS=1500000`。这个值同时是「连续只思考无输出」的上限（`maxCumulativeNoOutputMs`）。源码注释写明 `25 min in prod; a 504 never fails over`——上游卡死时客户端要等 25 分钟才收到 504，而 504 不会换号重试。实测最长思考 293s、最大首字 73s，`600000`（10 分钟）有 2 倍余量；单轮硬上限仍由 `RUN_MAX_TIMEOUT_MS=1800000` 兜底。已改为 600000。
+
+### 8. 热会话 TTL 与亲和 TTL 不一致（本轮调整）
+
+`WARM_SESSION_TTL_MS=86400000`（24 小时）而 `SESSION_AFFINITY_TTL_MS=3600000`（1 小时）。亲和 1 小时就过期，之后请求会换账号，旧账号上的热会话命中不了、只占池子（上限 256，满了按 size 驱逐，可能挤掉活跃会话）。parked WS 本来就被 `min(warm, 60m)` 截到 60 分钟，24 小时对 WS 不起作用。已改回 3600000。
+
+`TASK_LANE_IDLE_TTL_MS` 从 14400000（4 小时）改为 7200000（2 小时）：比亲和略长留缓冲，但不至于让过期线程长期占位。没有压到默认 30 分钟，因为 task-lane 线程重建代价高（实测冷重放累计 66 次，说明复用本就常失效）。
+
+`RATE_LIMIT_COOLDOWN_MAX_MS` 从 900000 改回默认 300000：87 个账号下单个账号长冷却没有必要，5 分钟就能重新参与调度。
+
+---
+
 ## 三·五、修复前的失败样本（取证记录）
 
 `request-traces.json` 只保留最近约 91 条，重启后会轮转。下面是修复前读取到的 10 条失败（原始记录 id 已随轮转消失，内容在此留档）：
@@ -144,6 +162,20 @@ WORKSPACE_SYNC_ROOTS_JSON
 | 05:53:33 | claude-sonnet-5-5-max | 504 | `Failed to upload oversized context attachment: Proxy HTTP request timed out after 60s`（61 万字符 / 109 条消息） |
 
 其中 403 已通过隐藏 `quick-advanced` 消除；499 是客户端行为，不是网关缺陷；400 是上游概率性审核，`CONTENT_FILTER_RECOVERY=true` 已在做同号重试 + 换号；504 是遗留问题，见下节。
+
+---
+
+## 三·六、续传能力的实测边界（重要）
+
+`INCOGNITO=true`（零云端历史）下实测三种形态：
+
+| 形态 | 结果 | 说明 |
+| :--- | :--- | :--- |
+| 客户端带完整历史重连 | ✅ 续传正常 | 植入 `ZEBRA-4471`，下一轮带历史提问答对；热增量会话 74 次 vs 纯 incognito 9 次 |
+| 客户端只发最后一句、不带历史 | ❌ 上下文全丢 | 植入 `D:\projlpha`，下一轮只发提问 → 回答「I don't have a project path for you」 |
+| 换 `x-session-id` 后再问 | ❌ 上下文全丢 | 与上一条一致 |
+
+结论：`INCOGNITO` 不必改成 `false`——主流客户端（Claude Code / Codex / Cline）每轮都会重发完整历史，续传已经工作。**唯一缺口是「客户端只发增量」**，这需要本地账本（`session-ledger`）把历史补回去，正在移植中。
 
 ---
 
