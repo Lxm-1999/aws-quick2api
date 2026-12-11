@@ -79,13 +79,12 @@ FileNotFoundError: [Errno 2] No such file or directory:
 
 ### 4. 死配置标注
 
-以下 13 个键在 v0.1.39 源码中**没有任何读取点**（`GATEWAY_SECRET_ACL_DENY_GROUP` 已随本轮修复重新接线，不在其中）（`grep -rl "KEY" src/ --include=*.ts` 为 0），改它们不会有任何效果。已在 `.env` 里逐个加注 `# [v0.1.39] 本键在源码中已无读取点，保留仅作历史记录，改它不会生效`：
+以下 11 个键在 v0.1.39 源码中**没有任何读取点**。`GATEWAY_SECRET_ACL_DENY_GROUP` 已随 ACL 修复重新接线，`LEDGER_CONTENT_MATCH_TTL_MS` / `LEDGER_PREFIX_MATCH_TTL_MS` 已随账本移植重新接线，三者都已从本表移除。剩余键经 `grep -rl "KEY" src/ --include=*.ts` 确认为 0 读取点，改它们不会有任何效果。已在 `.env` 里逐个加注 `# [v0.1.39] 本键在源码中已无读取点，保留仅作历史记录，改它不会生效`：
 
 ```
 AUTO_REPHRASE_ON_CONTENT_FILTER      BALANCED_DEFAULT_EFFORT
 CONTENT_FILTER_REPHRASE_MODEL        CONTENT_FILTER_REPHRASE_PROMPT
 EFFORT_SKIP_MAX_TOKENS_BELOW         OUTPOST_LOCAL_TOOL_MAX_ROUNDS
-LEDGER_CONTENT_MATCH_TTL_MS          LEDGER_PREFIX_MATCH_TTL_MS
 REQUEST_SHAPE_DEBUG                  SMART_TOOLS_DEFAULT_EFFORT
 TOOL_BRIDGE_INJECTION_ENABLED        WORKSPACE_SYNC_ENABLED
 WORKSPACE_SYNC_ROOTS_JSON
