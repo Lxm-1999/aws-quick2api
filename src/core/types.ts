@@ -161,6 +161,12 @@ export interface ParsedProtocolTurn {
   taskLaneEnabled?: boolean;
   /** Outpost local tools (`local_*`) planned by the server; declared like `run_python` and executed by the gateway tool loop. */
   outpostLocalTools?: NormalizedTool[];
+  /** ZCode client session id from the `x-session-id` header (e.g. `sess_e103f821-...`). Used only by opt-in session hygiene. */
+  zcodeSessionId?: string;
+  /** Client transcript snapshotted before any session-ledger merge or compaction; the ledger records from this copy. */
+  originalTranscriptText?: string;
+  /** Helper/side call (title, summary) sharing a session id; kept out of the session ledger. */
+  sideCall?: boolean;
 }
 
 export interface TurnTokenMetrics {
@@ -284,6 +290,10 @@ export interface GatewayConfig {
   usageLedgerFile?: string;
   /** Record the client IP in the overview ledger (default `true`). */
   recordClientIp?: boolean;
+  /** How far back the session ledger may match a conversation by text overlap (`LEDGER_CONTENT_MATCH_TTL_MS`). */
+  ledgerContentMatchTtlMs?: number;
+  /** Same, for the project-scope / client-prefix fallback (`LEDGER_PREFIX_MATCH_TTL_MS`). */
+  ledgerPrefixMatchTtlMs?: number;
   runIdleTimeoutMs: number;
   runMaxTimeoutMs: number;
   warmSessionTtlMs: number;

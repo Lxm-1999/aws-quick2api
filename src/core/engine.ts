@@ -86,6 +86,8 @@ import {
   SOFT_REFUSAL_PATTERNS,
 } from "./upstream-errors.js";
 import { MAX_PARKED_WS_PER_SLOT, WarmSessionPool } from "./warm-session-pool.js";
+import { SessionLedger } from "./session-ledger.js";
+import { ledgerKeyFor, recordLedgerTurn } from "./engine/ledger-replay.js";
 
 // Re-export extracted helpers & constants so all external imports remain 100% backward-compatible.
 export {
@@ -138,6 +140,7 @@ export class QuickExecutionEngine {
   private readonly inflightCloudThreads = new Map<string, number>();
   private readonly standbyPrewarmer: StandbyWsPrewarmer;
   private readonly agentSync: CodingAgentSyncManager;
+  private readonly ledger?: SessionLedger;
 
   constructor(options: {
     config: GatewayConfig;
@@ -148,8 +151,18 @@ export class QuickExecutionEngine {
     standbyTtlMs?: number;
     standbyMaintainIntervalMs?: number;
     standbyReplenishDelayMs?: number;
+    /** Injectable for tests; defaults to SessionLedger under config.dataDir. */
+    ledger?: SessionLedger;
   }) {
     this.config = options.config;
+    // Only attach a ledger when a real `dataDir` is configured: falling back to `process.cwd()` made
+    // unit tests share one `session-ledger.json` with the developer's own runs.
+    const ledgerDir = options.config.dataDir?.trim() || process.env.DATA_DIR?.trim();
+    this.ledger = options.ledger ?? (ledgerDir ? new SessionLedger({ dataDir: ledgerDir }) : undefined);
+    this.ledger?.configureMatchWindows({
+      contentTtlMs: options.config.ledgerContentMatchTtlMs,
+      prefixTtlMs: options.config.ledgerPrefixMatchTtlMs,
+    });
     this.usageTracker = options.usageTracker;
     this.modelListFetcher = options.modelListFetcher;
     this.webSocketFactory = options.webSocketFactory;
@@ -282,6 +295,13 @@ export class QuickExecutionEngine {
   }
 
   async disposeAll(): Promise<void> {
+    // Flush the ledger first: `appendTurn` only schedules a debounced write, so an exit right after a
+    // turn would otherwise lose it.
+    try {
+      await this.ledger?.closeAsync();
+    } catch (err) {
+      console.error(JSON.stringify({ event: "session_ledger_close_failed", message: err instanceof Error ? err.message : String(err) }));
+    }
     this.standbyPrewarmer.dispose();
     try {
       await this.laneRegistry.disposeAll();
@@ -485,6 +505,7 @@ export class QuickExecutionEngine {
         scheduleStandbyWarmup: (pool, slotId, delayMs, opts) =>
           this.scheduleStandbyWarmup(pool, slotId, delayMs, opts),
         executeTurnWithLease: (...args) => this.executeTurnWithLease(...args),
+        ledger: this.ledger,
       },
       turn,
       keyPool,
@@ -837,7 +858,21 @@ export class QuickExecutionEngine {
         usageTracker: this.usageTracker,
         warmPool: this.warmPool,
       };
-      yield* smoothStream(runTurnStream(streamParams), resolveStreamSmoothOptions(turn.stream, turn.signal));
+      const ledger = this.ledger;
+      // `ledgerKeyFor` drops the per-process `ip_` segment so a conversation written before a restart
+      // stays reachable after it (see its doc comment in ledger-replay.ts).
+      const ledgerKey = ledgerKeyFor(turn);
+      if (!ledger || !ledgerKey || turn.sideCall) {
+        yield* smoothStream(runTurnStream(streamParams), resolveStreamSmoothOptions(turn.stream, turn.signal));
+      } else {
+        // Record only after the stream ended normally; a thrown attempt (failover) never reaches the ledger.
+        let assistantText = "";
+        for await (const ev of smoothStream(runTurnStream(streamParams), resolveStreamSmoothOptions(turn.stream, turn.signal))) {
+          if (ev.type === "text") assistantText += ev.text;
+          yield ev;
+        }
+        recordLedgerTurn(ledger, ledgerKey, turn, assistantText);
+      }
     } catch (laneTurnErr) {
       laneHandle?.onTurnError?.(laneTurnErr);
       if (this.config.redactUpstreamAccountPii !== false && laneTurnErr instanceof Error && laneTurnErr.message) {

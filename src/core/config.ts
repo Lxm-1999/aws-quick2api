@@ -266,6 +266,8 @@ export function loadConfigFromEnv(
     dataDir: resolvedDataDir,
     usageLedgerFile: env.USAGE_LEDGER_FILE?.trim() || (resolvedDataDir ? path.join(resolvedDataDir, "usage-ledger.json") : undefined),
     recordClientIp: parseBoolEnv(env.RECORD_CLIENT_IP, true),
+    ledgerContentMatchTtlMs: parseIntEnv(env.LEDGER_CONTENT_MATCH_TTL_MS, 7 * 24 * 60 * 60 * 1000) || 7 * 24 * 60 * 60 * 1000,
+    ledgerPrefixMatchTtlMs: parseIntEnv(env.LEDGER_PREFIX_MATCH_TTL_MS, 7 * 24 * 60 * 60 * 1000) || 7 * 24 * 60 * 60 * 1000,
     runIdleTimeoutMs: parseIntEnv(env.RUN_IDLE_TIMEOUT_MS, 10 * 60 * 1000) || 600_000,
     runMaxTimeoutMs: parseIntEnv(env.RUN_MAX_TIMEOUT_MS, 15 * 60 * 1000) || 900_000,
     warmSessionTtlMs: parseIntEnv(env.WARM_SESSION_TTL_MS, 60 * 60 * 1000) || 3_600_000,
