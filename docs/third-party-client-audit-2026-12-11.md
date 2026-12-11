@@ -110,6 +110,24 @@ WORKSPACE_SYNC_ENABLED               WORKSPACE_SYNC_ROOTS_JSON
 
 ---
 
+## 三·五、修复前的失败样本（取证记录）
+
+`request-traces.json` 只保留最近约 91 条，重启后会轮转。下面是修复前读取到的 10 条失败（原始记录 id 已随轮转消失，内容在此留档）：
+
+| 时间 (UTC) | 模型 | HTTP | 说明 |
+| :--- | :--- | :--- | :--- |
+| 05:13:13 | claude-sonnet-5-5-max | 499 | 客户端主动断开 |
+| 05:39:49 | claude-opus-5-5-high | 400 | `content_filtered`（BUILT_IN 审核）；已做过 `stochastic_filter_retry` + `stochastic_filter_failover`，5 次换号后仍被拦 |
+| 05:49:51 / 05:50:14 / 05:51:36 | gpt-max | 499 | 客户端主动断开（探测请求） |
+| 05:49:59 / 05:50:39 | quick-advanced | 499 | 客户端主动断开 |
+| 05:51:24 | claude-opus-5-5-high | 499 | 客户端主动断开 |
+| 05:51:25 | quick-advanced | 403 | `AWS Quick Advanced mode is not enabled on this account` |
+| 05:53:33 | claude-sonnet-5-5-max | 504 | `Failed to upload oversized context attachment: Proxy HTTP request timed out after 60s`（61 万字符 / 109 条消息） |
+
+其中 403 已通过隐藏 `quick-advanced` 消除；499 是客户端行为，不是网关缺陷；400 是上游概率性审核，`CONTENT_FILTER_RECOVERY=true` 已在做同号重试 + 换号；504 是遗留问题，见下节。
+
+---
+
 ## 四、已知未解决问题
 
 1. **超大上下文 OOB 上传 60s 超时**（`Failed to upload oversized context attachment to AWS Quick: Proxy HTTP request timed out after 60s`，504）。`oauth-attachments.ts` 与 `web-client.ts` 的 `timeoutMs: 60_000` 是硬编码常量，无环境变量可调。发生在 61 万字符 + 109 条消息的会话。当前 92 万字符的请求也能成功，属偶发。
