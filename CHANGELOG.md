@@ -17,6 +17,8 @@
 - **夜间真实上游探测**：`.github/workflows/nightly-canary.yml`，仅在配置了 `GW_BASE` / `GW_KEY` 两个仓库 secret 时运行，默认回归测试仍只用录制夹具。
 - **运维配置**：`ecosystem.config.cjs`（pm2）和 `docs/operations.md`。
 - **实时回环检查**：`scripts/live-roundtrip.py`，对真实上游跑两轮并行工具调用。
+- **拦截提示附撤回办法**：内容审核拦截说明末尾按请求的 `User-Agent` 附一段可选的「撤回被拦截消息」提示：识别出 Claude Code、Codex 时给各自的写法（取自其文档，未用真实客户端流量验证，Codex 一条发布前需重新核对），其它客户端给不含具体命令的通用提示。撤回只让之后的请求不再带上这条消息，不会让被拦截的文本通过检查。
+- **文件级会话清理仅限 ZCode**：拦截后的自动清理只作用于 `User-Agent` 以 `ZCode/` 开头、声明了工具且请求体尾部没有工具调用或工具结果的请求；识别只看 `User-Agent`（自报，不是身份认证），不会对 Claude Code、Codex 或其它客户端的会话文件做任何写入或删除。被门禁拦下时日志有 `zcode_auto_trim_skipped`，详见 `docs/operations.md`。
 
 ### 变更
 
