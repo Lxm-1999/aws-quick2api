@@ -37,6 +37,11 @@ async function runFilterScenario(opts: {
   directive?: boolean;
   /** The first attempt reports `warm_incremental`; any retry that forces a cold replay (or moves account) reports `cloud`. */
   warm?: boolean;
+  /**
+   * `CONTENT_FILTER_SOFT_FAIL`: undefined = product default (on) — a pool-exhausted rejection becomes a
+   * normal assistant message that says the reply was blocked; "false" = the old hard 400 surfaces.
+   */
+  softFail?: "true" | "false" | undefined;
 }): Promise<Outcome> {
   const { executeTurnWithPoolCore } = await import("../src/core/engine/turn-failover.js");
   const { UpstreamKeyPool } = await import("../src/core/key-pool.js");
@@ -44,8 +49,11 @@ async function runFilterScenario(opts: {
   const { GatewayError } = await import("../src/core/types.js");
 
   const prevEnv = process.env.CONTENT_FILTER_RECOVERY;
+  const prevSoftFail = process.env.CONTENT_FILTER_SOFT_FAIL;
   if (opts.recovery === undefined) delete process.env.CONTENT_FILTER_RECOVERY;
   else process.env.CONTENT_FILTER_RECOVERY = opts.recovery;
+  if (opts.softFail === undefined) delete process.env.CONTENT_FILTER_SOFT_FAIL;
+  else process.env.CONTENT_FILTER_SOFT_FAIL = opts.softFail;
   try {
     const pool = new UpstreamKeyPool({
       quickTokens: opts.accounts === "two" ? [KEY_A, KEY_B] : [KEY_A],
@@ -127,6 +135,8 @@ async function runFilterScenario(opts: {
   } finally {
     if (prevEnv === undefined) delete process.env.CONTENT_FILTER_RECOVERY;
     else process.env.CONTENT_FILTER_RECOVERY = prevEnv;
+    if (prevSoftFail === undefined) delete process.env.CONTENT_FILTER_SOFT_FAIL;
+    else process.env.CONTENT_FILTER_SOFT_FAIL = prevSoftFail;
   }
 }
 
@@ -195,10 +205,38 @@ describe("stochastic content-filter recovery", () => {
     assert.equal(r.calls, 1, "DLP is deterministic, so retrying only costs latency");
   });
 
-  it("bounds failover: never more than 2 extra accounts, then the error surfaces", async () => {
+  // Default (`CONTENT_FILTER_SOFT_FAIL` unset): after the pool is exhausted the turn must NOT surface a
+  // hard 400 — the client renders that as `retryable=false` and kills the whole conversation. It becomes a
+  // normal assistant message that states the reply was blocked upstream and that the chat can continue.
+  it("bounds failover, then soft-fails with a truthful notice instead of a 400", async () => {
     const r = await runFilterScenario({ failures: 99, accounts: "two", recovery: "true" });
+    assert.equal(r.errCode, undefined, "pool-exhausted rejection must not abort the conversation");
+    assert.ok(r.texts.length === 1, `expected exactly one notice, got ${JSON.stringify(r.texts)}`);
+    assert.match(r.texts[0]!, /\[gateway\] Upstream content safety check blocked this reply/);
+    assert.match(r.texts[0]!, /内容安全审核/);
+    assert.ok(!r.texts[0]!.includes("SPRING"), "the notice must never carry generated content");
+    assert.ok(r.calls <= 3, `bounded attempts, got ${r.calls}`);
+  });
+
+  it("CONTENT_FILTER_SOFT_FAIL=false restores the hard 400", async () => {
+    const r = await runFilterScenario({ failures: 99, accounts: "two", recovery: "true", softFail: "false" });
     assert.equal(r.errCode, "content_filter");
     assert.ok(r.calls <= 3, `bounded attempts, got ${r.calls}`);
+  });
+
+  it("a hard guardrail never becomes a soft-fail notice", async () => {
+    const r = await runFilterScenario({
+      failures: 5,
+      accounts: "one",
+      recovery: "true",
+      makeError: () => {
+        const err = new GatewayError("blocked by BUILT_IN guardrail", 400, "content_filter") as
+          GatewayError & { isHardGuardrail?: boolean };
+        err.isHardGuardrail = true;
+        return err;
+      },
+    });
+    assert.equal(r.errCode, "content_filter", "deterministic guardrails still surface as errors");
   });
 });
 

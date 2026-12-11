@@ -99,11 +99,17 @@ export async function* executeTurnWithPoolCore(
   let stochasticFilterFailoverCount = 0;
   /**
    * Cap on how many other accounts a `content_filter`ed request may try (bounds worst-case latency).
-   * `CONTENT_FILTER_MAX_FAILOVERS` overrides the default of 4 (clamped to 0..10; 0 = no cross-account failover).
+   * `CONTENT_FILTER_MAX_FAILOVERS` overrides the default (clamped to 0..10; 0 = no cross-account failover).
+   *
+   * Default 8, not 4: the built-in check is stochastic per (account, turn), so a long context that trips
+   * it on one account usually trips it everywhere the same way. Measured on this gateway 2026-12-10/11:
+   * every `content_filter_no_failover` event that actually reached the client had `failoverCount: 4` —
+   * i.e. the pool had healthy accounts left but the budget was spent. With ~89 enabled accounts, 4 tries
+   * is not a real attempt at finding a non-tripping one; each retry costs ~5s, so 8 stays bounded.
    */
   const STOCHASTIC_FILTER_MAX_FAILOVERS = (() => {
     const n = Number.parseInt(process.env.CONTENT_FILTER_MAX_FAILOVERS ?? "", 10);
-    return Number.isFinite(n) ? Math.min(Math.max(n, 0), 10) : 4;
+    return Number.isFinite(n) ? Math.min(Math.max(n, 0), 10) : 8;
   })();
   const envNonNegInt = (name: string, fallback: number): number => {
     const n = Number.parseInt(process.env[name] ?? "", 10);
@@ -1282,6 +1288,57 @@ export async function* executeTurnWithPoolCore(
             }
             continue;
           }
+        }
+
+        // Soft-fail: every account in the pool was tried and upstream's stochastic built-in check still
+        // rejected this reply. Nothing was delivered, so end the turn with a normal assistant message
+        // explaining exactly that, instead of a hard `400 content_filter` the client surfaces as
+        // `retryable=false` and an aborted conversation.
+        //
+        // This is a truthful report of a refusal, NOT a wrapper that disguises it as success: the text
+        // says the reply was blocked upstream and that the conversation can continue. The caller's prompt
+        // and thinking effort are never altered (no rephrase, no effort step-down) — those would be
+        // bypassing the check, which is out of bounds. `CONTENT_FILTER_SOFT_FAIL=false` restores the 400.
+        //
+        // Gated on `CONTENT_FILTER_RECOVERY` as well: with recovery switched off the operator asked for the
+        // raw upstream error, so nothing here may rewrite it.
+        const cfSoftFailEnv = (process.env.CONTENT_FILTER_SOFT_FAIL ?? "").trim().toLowerCase();
+        if (
+          stochasticFilterRecoveryEnabled &&
+          (finalErr.code === "content_filter" || finalErr.code === "content_filtered") &&
+          isStochasticContentFilterError(finalErr) &&
+          cfSoftFailEnv !== "false" &&
+          cfSoftFailEnv !== "0" &&
+          (!hasEmittedClientText || !turn.stream) &&
+          !turn.signal?.aborted
+        ) {
+          console.warn(
+            JSON.stringify({
+              event: "content_filter_soft_fail",
+              slotId: lease.slotId,
+              failoverCount: stochasticFilterFailoverCount,
+              attempt,
+              maxAttempts,
+              model: turn.requestedModel,
+            }),
+          );
+          recordUpstreamAnomaly("content_filter_soft_fail", "pool_exhausted");
+          // Break the sticky binding so the next request in this conversation can land on another account.
+          recordStickyEscapeIfRepeated(finalErr);
+          if (!turn.stream && yieldedOutput) {
+            yield resetBufferedNonStreamState();
+          }
+          yield {
+            type: "text",
+            text:
+              `[gateway] Upstream content safety check blocked this reply on every available account ` +
+              `(${stochasticFilterFailoverCount} account(s) tried). Nothing was generated for this turn, and the conversation is still usable: ` +
+              `send your next message to continue (asking again, or narrowing the request, usually gets through). / ` +
+              `上游内容安全审核在本次可用的每个账号上都拦截了这条回复（已尝试 ${stochasticFilterFailoverCount} 个账号）。本轮没有生成任何内容，` +
+              `会话仍然可以继续：直接发下一条消息即可（重问一次或缩小范围通常就能通过）。`,
+          };
+          yield { type: "done", stopReason: "stop" };
+          return;
         }
 
         // Soft-fail: retries are spent and upstream still insists on a blocked built-in cloud sandbox tool.

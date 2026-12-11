@@ -8,6 +8,7 @@ export type UpstreamAnomalyKind =
   | "cloud_tool_path_blocked"
   | "fast_cloud_hijack_retry"
   | "empty_upstream_turn"
+  | "content_filter_soft_fail"
   | "sticky_affinity_evicted";
 
 export interface UpstreamAnomalyBreakdownItem {

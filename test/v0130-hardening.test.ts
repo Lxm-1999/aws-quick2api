@@ -4398,19 +4398,19 @@ describe("v0.1.30 Red-Team P0/P1 comprehensive hardening regressions", () => {
           {},
         );
         let blockedErr: unknown = null;
+        // Default posture: pool exhausted → a truthful notice instead of a hard 400 that makes the client
+        // abort the conversation (`retryable=false`).
+        let blockedText = "";
         try {
           for await (const _ev of engine3.executeTurnWithPool(tAlwaysBlocked, pool3, () => {})) {
-            void _ev;
+            if (_ev.type === "text") blockedText += _ev.text;
           }
         } catch (e) {
           blockedErr = e;
         }
-        assert.ok(blockedErr, "a request blocked on every account must fail instead of silently downgrading thinking");
-        assert.match(
-          String((blockedErr as { code?: unknown }).code ?? ""),
-          /^content_filter/,
-          `must fail with the content-filter error, got: ${String((blockedErr as Error)?.message ?? blockedErr)}`,
-        );
+        assert.equal(blockedErr, null, "pool-exhausted rejection must soft-fail instead of aborting the conversation");
+        assert.match(blockedText, /\[gateway\] Upstream content safety check blocked this reply/, "must state the block truthfully");
+        assert.ok(!blockedText.includes("Recovered-On-Slot"), "the notice must never carry generated content");
         assert.equal(attempts, 4, "Slot1 initial + Slot1 replay + Slot2 + Slot3 = 4 attempts, no thinking-off replay");
         // `quick-balanced-think` defaults to `medium`; every attempt must carry exactly that effort (a missing field
         // would be recorded as "" and a downgrade as "low"/"off", all of which fail this check).
@@ -4419,6 +4419,25 @@ describe("v0.1.30 Red-Team P0/P1 comprehensive hardening regressions", () => {
           ["medium", "medium", "medium", "medium"],
           "recovery must keep the caller's thinking effort unchanged on every attempt",
         );
+        // Opt-out keeps the raw upstream error for callers that want it.
+        process.env.CONTENT_FILTER_SOFT_FAIL = "false";
+        try {
+          attempts = 0;
+          observedEfforts.length = 0;
+          let hardErr: unknown = null;
+          try {
+            for await (const _ev of engine3.executeTurnWithPool(tAlwaysBlocked, pool3, () => {})) {
+              void _ev;
+            }
+          } catch (e) {
+            hardErr = e;
+          }
+          assert.ok(hardErr, "CONTENT_FILTER_SOFT_FAIL=false must restore the hard error");
+          assert.match(String((hardErr as { code?: unknown }).code ?? ""), /^content_filter/);
+          assert.deepEqual(observedEfforts, ["medium", "medium", "medium", "medium"], "still no thinking downgrade");
+        } finally {
+          delete process.env.CONTENT_FILTER_SOFT_FAIL;
+        }
       } finally {
         if (prevCfEnv === undefined) delete process.env.CONTENT_FILTER_RECOVERY;
         else process.env.CONTENT_FILTER_RECOVERY = prevCfEnv;
