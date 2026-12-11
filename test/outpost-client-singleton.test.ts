@@ -5,6 +5,7 @@ import path from "node:path";
 import { describe, it } from "node:test";
 import {
   buildInvokeLocalToolBody,
+  isAgentBundleTruncated,
   normalizeOutpostToolDefinitions,
   resolveAgentPath,
 } from "../src/aws-quick/outpost-client.js";
@@ -101,6 +102,63 @@ describe("outpost-client: resolveAgentPath", () => {
       process.env.LOCALAPPDATA = root;
       process.env.PROGRAMFILES = root;
       assert.throws(() => resolveAgentPath(), /quickwork-agent not found[\s\S]*QUICKWORK_AGENT_PATH/);
+    } finally {
+      if (prevLocal === undefined) delete process.env.LOCALAPPDATA;
+      else process.env.LOCALAPPDATA = prevLocal;
+      if (prevPf === undefined) delete process.env.PROGRAMFILES;
+      else process.env.PROGRAMFILES = prevPf;
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("windows: skips a truncated install whose _internal/tzdata is missing or empty", win, () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "aq-agent-"));
+    const prevLocal = process.env.LOCALAPPDATA;
+    const prevPf = process.env.PROGRAMFILES;
+    try {
+      process.env.LOCALAPPDATA = root;
+      process.env.PROGRAMFILES = path.join(root, "pf-none");
+      const quickwork = path.join(root, "quickwork", "agent", "quickwork-agent.exe");
+      const shared = path.join(root, "shared", "agent", "quickwork-agent.exe");
+      fs.mkdirSync(path.dirname(quickwork), { recursive: true });
+      fs.writeFileSync(quickwork, "");
+      // An interrupted Amazon Quick update can leave `_internal` without `tzdata` at all.
+      fs.mkdirSync(path.join(path.dirname(quickwork), "_internal"), { recursive: true });
+      fs.mkdirSync(path.dirname(shared), { recursive: true });
+      fs.writeFileSync(shared, "");
+      fs.mkdirSync(path.join(path.dirname(shared), "_internal", "tzdata", "zoneinfo"), { recursive: true });
+      fs.writeFileSync(path.join(path.dirname(shared), "_internal", "tzdata", "zoneinfo", "UTC"), "");
+
+      assert.equal(isAgentBundleTruncated(quickwork), true);
+      assert.equal(isAgentBundleTruncated(shared), false);
+      assert.equal(resolveAgentPath(), shared, "an intact install wins over a truncated one");
+
+      // The other observed shape: tzdata present but its zoneinfo directory empty.
+      const emptyZoneinfo = path.join(path.dirname(quickwork), "_internal", "tzdata", "zoneinfo");
+      fs.mkdirSync(emptyZoneinfo, { recursive: true });
+      assert.equal(isAgentBundleTruncated(quickwork), true);
+      assert.equal(resolveAgentPath(), shared);
+    } finally {
+      if (prevLocal === undefined) delete process.env.LOCALAPPDATA;
+      else process.env.LOCALAPPDATA = prevLocal;
+      if (prevPf === undefined) delete process.env.PROGRAMFILES;
+      else process.env.PROGRAMFILES = prevPf;
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("windows: reports an incomplete install instead of a bare not-found", win, () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "aq-agent-"));
+    const prevLocal = process.env.LOCALAPPDATA;
+    const prevPf = process.env.PROGRAMFILES;
+    try {
+      process.env.LOCALAPPDATA = root;
+      process.env.PROGRAMFILES = path.join(root, "pf-none");
+      const quickwork = path.join(root, "quickwork", "agent", "quickwork-agent.exe");
+      fs.mkdirSync(path.dirname(quickwork), { recursive: true });
+      fs.writeFileSync(quickwork, "");
+      fs.mkdirSync(path.join(path.dirname(quickwork), "_internal"), { recursive: true });
+      assert.throws(() => resolveAgentPath(), /install is incomplete[\s\S]*QUICKWORK_AGENT_PATH/);
     } finally {
       if (prevLocal === undefined) delete process.env.LOCALAPPDATA;
       else process.env.LOCALAPPDATA = prevLocal;

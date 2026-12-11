@@ -28,9 +28,49 @@ const DEFAULT_RESOURCES_PATH = '/Applications/Amazon Quick.app/Contents/Resource
 const SESSION_SKEW_MS = 30_000;
 
 /**
+ * Detects a half-written PyInstaller bundle. The agent imports `zoneinfo` at startup, so a bundle
+ * whose `_internal/tzdata` is missing (or holds no zone files) dies with
+ * `FileNotFoundError: ..._internal\\tzdata\\zoneinfo\\UTC` before it ever prints `OUTPOST_PORT:`.
+ * Amazon Quick's updater can leave exactly that state behind (it rewrites `_internal` in place),
+ * and the previous probe order picked it first, so every local-tool discovery failed.
+ *
+ * Only a bundle that is provably a PyInstaller layout is judged: without an `_internal` sibling
+ * directory the packaging may simply be different, so the candidate stays acceptable.
+ */
+export function isAgentBundleTruncated(agentPath: string): boolean {
+  const internalDir = path.join(path.dirname(agentPath), '_internal');
+  try {
+    if (!fs.statSync(internalDir).isDirectory()) return false;
+  } catch {
+    return false;
+  }
+  const tzRoot = path.join(internalDir, 'tzdata');
+  try {
+    if (!fs.statSync(tzRoot).isDirectory()) return false;
+  } catch {
+    return true;
+  }
+  let entries: string[];
+  try {
+    entries = fs.readdirSync(tzRoot);
+  } catch {
+    return false;
+  }
+  if (entries.length === 0) return true;
+  const zoneinfo = path.join(tzRoot, 'zoneinfo');
+  try {
+    return fs.readdirSync(zoneinfo).length === 0;
+  } catch {
+    // tzdata holds files directly instead of a zoneinfo subdir; treat as intact.
+    return false;
+  }
+}
+
+/**
  * Resolves the agent executable path. An explicit path (QUICKWORK_AGENT_PATH) always wins;
  * on Windows the installed Amazon Quick / Quickwork locations are probed in order, because the
  * macOS default never exists there and the outpost (41 local tools) would silently never start.
+ * Truncated bundles are skipped while an intact install exists, and reported clearly when none is.
  */
 export function resolveAgentPath(explicit?: string): string {
   if (explicit?.trim()) return explicit.trim();
@@ -44,8 +84,15 @@ export function resolveAgentPath(explicit?: string): string {
       programFiles && path.join(programFiles, 'Amazon Quick', 'resources', 'agent', 'quickwork-agent.exe'),
       DEFAULT_AGENT_PATH,
     ].filter((p): p is string => Boolean(p));
-    for (const candidate of candidates) {
-      if (fs.existsSync(candidate)) return candidate;
+    const present = candidates.filter((candidate) => fs.existsSync(candidate));
+    for (const candidate of present) {
+      if (!isAgentBundleTruncated(candidate)) return candidate;
+    }
+    if (present.length > 0) {
+      throw new Error(
+        'quickwork-agent install is incomplete (missing _internal/tzdata zone files) at: ' +
+          present.join(', ') + '. Reinstall Amazon Quick, or set QUICKWORK_AGENT_PATH to an intact agent executable.',
+      );
     }
     throw new Error(
       'quickwork-agent not found. Tried: ' + candidates.join(', ') + '. ' +
