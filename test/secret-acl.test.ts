@@ -129,3 +129,22 @@ describe("upload signal budget", () => {
     assert.equal(resolveUploadSignalTimeoutMs("oobText", { ATTACHMENT_UPLOAD_TIMEOUT_MS: "99999999" }), 645_000);
   });
 });
+
+/**
+ * The request-trace ring held a fixed 100 records — roughly sixteen minutes of a busy session — so a
+ * failure seen later had already rotated out and could not be attributed.
+ */
+describe("request trace ring size", () => {
+  it("defaults to 500 and honours REQUEST_TRACE_RING_SIZE", async () => {
+    const { resolveTraceRingSize } = await import("../src/services/request-logger.js");
+    assert.equal(resolveTraceRingSize({}), 500);
+    assert.equal(resolveTraceRingSize({ REQUEST_TRACE_RING_SIZE: "1200" }), 1200);
+  });
+
+  it("clamps to a sane range instead of trusting the environment", async () => {
+    const { resolveTraceRingSize } = await import("../src/services/request-logger.js");
+    assert.equal(resolveTraceRingSize({ REQUEST_TRACE_RING_SIZE: "1" }), 20);
+    assert.equal(resolveTraceRingSize({ REQUEST_TRACE_RING_SIZE: "999999" }), 5_000);
+    assert.equal(resolveTraceRingSize({ REQUEST_TRACE_RING_SIZE: "abc" }), 500);
+  });
+});

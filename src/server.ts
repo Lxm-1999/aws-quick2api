@@ -97,7 +97,7 @@ import {
   type ResolvedModelSelection,
 } from "./services/model-catalog.js";
 import { fetchAllAccountQuotas } from "./services/quota-service.js";
-import { RequestTraceLogger, type RequestProtocolTag } from "./services/request-logger.js";
+import { RequestTraceLogger, type RequestProtocolTag, resolveTraceRingSize } from "./services/request-logger.js";
 import { EXIT_CODE_SELF_UPDATE_RESTART } from "./services/self-updater.js";
 import { readPackageVersion } from "./services/update-checker.js";
 import { UsageLedger } from "./services/usage-ledger.js";
@@ -200,7 +200,14 @@ export function createGatewayServer(options: GatewayServerOptions): GatewayServe
   const usageTracker = new UsageTracker();
   const usageLedger = new UsageLedger(config.usageLedgerFile, config.recordClientIp !== false);
   const traceFilePath = config.dataDir ? path.join(config.dataDir, "request-traces.json") : undefined;
-  const traceLogger = new RequestTraceLogger(100, traceFilePath, config.recordClientIp !== false);
+  // Ring size comes from `REQUEST_TRACE_RING_SIZE` (default 500). The fixed 100 this used to pass
+  // covered ~16 minutes of a busy session, so a failure seen half an hour later had already rotated
+  // out and could not be attributed.
+  const traceLogger = new RequestTraceLogger(
+    resolveTraceRingSize(),
+    traceFilePath,
+    config.recordClientIp !== false,
+  );
   const engine = new QuickExecutionEngine({
     config,
     usageTracker,
@@ -680,6 +687,13 @@ export function createGatewayServer(options: GatewayServerOptions): GatewayServe
         const reqClientIp = clientIpOf(req, config.trustProxy) || "unknown";
         turn.scope = `${clientKeyId ?? "master"}:ip_${clientIpScopeTagOf(reqClientIp)}`;
         if (turn.conversationKey) turn.conversationKey = `${turn.scope}:${turn.conversationKey}`;
+        // ZCode session id (x-session-id) is kept verbatim so opt-in session hygiene can locate the
+        // client's own sqlite session. Other clients simply have no such header; nothing else uses it.
+        {
+          const h = req.headers["x-session-id"];
+          const raw = Array.isArray(h) ? h[0] : h;
+          if (typeof raw === "string" && raw.trim()) turn.zcodeSessionId = raw.trim();
+        }
         const concurrencyLimit = clientKeyId ? clientKeys.concurrencyLimitFor(clientKeyId, config.clientKeyMaxConcurrent) : 0;
         const perIpConcurrencyLimit = clientKeyId ? clientKeys.perIpConcurrencyLimitFor(clientKeyId) : 0;
         const perIpBucketKey =

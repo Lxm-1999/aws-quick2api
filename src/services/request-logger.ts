@@ -36,6 +36,19 @@ export type RequestProtocolTag =
   | "playground";
 
 /** Strictly allowlisted metadata-only tags describing automatic recovery/self-healing events during a turn. */
+/**
+ * How many request traces to keep in memory and on disk, from `REQUEST_TRACE_RING_SIZE` (default 500).
+ *
+ * The old fixed 100 records covered roughly sixteen minutes of a busy session on this deployment,
+ * which is not enough to attribute a failure seen half an hour later: failovers, requests over ten
+ * minutes, and 1.2M-character transcripts all rotated out before anyone could look at them.
+ */
+export function resolveTraceRingSize(env: NodeJS.ProcessEnv = process.env): number {
+  const raw = Number.parseInt(env.REQUEST_TRACE_RING_SIZE?.trim() || "", 10);
+  if (!Number.isFinite(raw) || raw <= 0) return 500;
+  return Math.min(5_000, Math.max(20, raw));
+}
+
 export type TurnRecoveryEventTag =
   | "oob_archive_retry"
   | "stochastic_filter_retry"
@@ -168,7 +181,7 @@ export class RequestTraceLogger {
   private tmpSeq = 0;
   private writeEpoch = 0;
 
-  constructor(maxEntries = 100, storageFilePath?: string, recordClientIp = true) {
+  constructor(maxEntries = resolveTraceRingSize(), storageFilePath?: string, recordClientIp = true) {
     this.maxEntries = maxEntries;
     this.filePath = storageFilePath;
     this.recordClientIp = recordClientIp !== false;
