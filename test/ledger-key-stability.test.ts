@@ -42,3 +42,114 @@ describe("session ledger: key survives a gateway restart", () => {
     assert.equal(ledgerKeyFor({ conversationKey: "gk_abc:ipfix_1:hdr_2" }), "gk_abc:ipfix_1:hdr_2");
   });
 });
+
+/**
+ * The gateway tool loop re-enters the engine once per round and rebuilds `fullTranscriptText` with that
+ * round's tool feedback, while `originalTranscriptText` stays frozen at round 0. Recording from the
+ * frozen copy made every round append the same delta — measured live: 277 back-to-back `assistant`
+ * turns and 22 back-to-back `user` turns in one conversation.
+ */
+describe("session ledger: records each tool-loop round once", () => {
+  const mkLedger = async () => {
+    const { SessionLedger } = await import("../src/core/session-ledger.js");
+    const { mkdtempSync } = await import("node:fs");
+    const { tmpdir } = await import("node:os");
+    const { join } = await import("node:path");
+    const dir = mkdtempSync(join(tmpdir(), "aq-ledger-loop-"));
+    return { ledger: new SessionLedger({ dataDir: dir, flushDelayMs: 0 }), dir };
+  };
+
+  it("appends only the new round's text when the transcript grows per round", async () => {
+    const { recordLedgerTurn } = await import("../src/core/engine/ledger-replay.js");
+    const { ledger } = await mkLedger();
+    const key = "gk_x:hdr_loop";
+
+    // Round 0: the client's question.
+    const turn0 = {
+      conversationKey: key,
+      fullTranscriptText: "[USER]:\nrun echo one",
+      originalTranscriptText: "[USER]:\nrun echo one",
+    } as never;
+    recordLedgerTurn(ledger, key, turn0, "calling Bash");
+
+    // Round 1: same turn object family, transcript now carries round 0's feedback.
+    const turn1 = {
+      conversationKey: key,
+      fullTranscriptText: "[USER]:\nrun echo one\n\n[ASSISTANT]:\ncalling Bash\n\n[USER]:\noutput-1",
+      originalTranscriptText: "[USER]:\nrun echo one",
+    } as never;
+    recordLedgerTurn(ledger, key, turn1, "both commands ran");
+
+    const stored = ledger.turns(key).map((t) => `${t.role}:${t.text}`);
+    assert.deepEqual(stored, [
+      "user:run echo one",
+      "assistant:calling Bash",
+      "user:output-1",
+      "assistant:both commands ran",
+    ]);
+    // A round that adds no user text must not append its reply again.
+    const turn2 = {
+      conversationKey: key,
+      fullTranscriptText:
+        "[USER]:\nrun echo one\n\n[ASSISTANT]:\ncalling Bash\n\n[USER]:\noutput-1\n\n[ASSISTANT]:\nboth commands ran",
+      originalTranscriptText: "[USER]:\nrun echo one",
+    } as never;
+    recordLedgerTurn(ledger, key, turn2, "both commands ran");
+    const afterTail = ledger.turns(key).map((t) => `${t.role}:${t.text}`);
+    assert.deepEqual(afterTail, stored, "a tail round must not duplicate the reply");
+  });
+
+  it("never re-stores the history the replay injected", async () => {
+    const { recordLedgerTurn } = await import("../src/core/engine/ledger-replay.js");
+    const { ledger } = await mkLedger();
+    const key = "gk_x:hdr_inject";
+    ledger.appendTurn(key, { role: "user", text: "planted fact MANGO" });
+    ledger.appendTurn(key, { role: "assistant", text: "noted" });
+
+    const injected = "[USER]:\nplanted fact MANGO\n\n[ASSISTANT]:\nnoted\n\n";
+    const turn = {
+      conversationKey: key,
+      fullTranscriptText: `${injected}[USER]:\nwhat was the fact?`,
+      originalTranscriptText: "[USER]:\nwhat was the fact?",
+      ledgerReplayInjected: injected,
+    } as never;
+    recordLedgerTurn(ledger, key, turn, "MANGO");
+
+    const stored = ledger.turns(key).map((t) => `${t.role}:${t.text}`);
+    assert.deepEqual(stored, [
+      "user:planted fact MANGO",
+      "assistant:noted",
+      "user:what was the fact?",
+      "assistant:MANGO",
+    ]);
+  });
+});
+
+/**
+ * A client can have several requests in flight on one session (fan-out helper calls, two tabs). Each
+ * computes its delta from the same stored state, so without a guard they all append it — measured live:
+ * byte-identical back-to-back `user` turns carrying the same `[call_id=...]`.
+ */
+describe("session ledger: concurrent writes on one session", () => {
+  it("does not append the same delta twice", async () => {
+    const { SessionLedger } = await import("../src/core/session-ledger.js");
+    const { recordLedgerTurn } = await import("../src/core/engine/ledger-replay.js");
+    const { mkdtempSync } = await import("node:fs");
+    const { tmpdir } = await import("node:os");
+    const { join } = await import("node:path");
+    const ledger = new SessionLedger({ dataDir: mkdtempSync(join(tmpdir(), "aq-ledger-cc-")), flushDelayMs: 0 });
+    const key = "gk_x:hdr_concurrent";
+    const turn = {
+      conversationKey: key,
+      fullTranscriptText: "[USER]:\n[call_id=abc] <tool_call>",
+      originalTranscriptText: "[USER]:\n[call_id=abc] <tool_call>",
+    } as never;
+
+    recordLedgerTurn(ledger, key, turn, "first");
+    // The second in-flight request sees the same transcript and computes the same delta.
+    recordLedgerTurn(ledger, key, turn, "first");
+
+    const stored = ledger.turns(key).map((t) => `${t.role}:${t.text}`);
+    assert.deepEqual(stored, ["user:[call_id=abc] <tool_call>", "assistant:first"]);
+  });
+});

@@ -163,8 +163,13 @@ export interface ParsedProtocolTurn {
   outpostLocalTools?: NormalizedTool[];
   /** ZCode client session id from the `x-session-id` header (e.g. `sess_e103f821-...`). Used only by opt-in session hygiene. */
   zcodeSessionId?: string;
-  /** Client transcript snapshotted before any session-ledger merge or compaction; the ledger records from this copy. */
+  /** Client transcript snapshotted before any session-ledger merge or compaction. */
   originalTranscriptText?: string;
+  /**
+   * Exactly the prefix `applyLedgerReplayBeforeLease` prepended to `fullTranscriptText`. `recordLedgerTurn`
+   * subtracts it so replayed history is never stored again.
+   */
+  ledgerReplayInjected?: string;
   /** Helper/side call (title, summary) sharing a session id; kept out of the session ledger. */
   sideCall?: boolean;
 }

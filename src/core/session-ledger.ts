@@ -332,6 +332,7 @@ export class SessionLedger {
         await fsPromises.writeFile(tmp, body, { encoding: "utf8", mode: 0o600 });
         await chmodBestEffort(tmp, 0o600);
         await renameWithRetry(tmp, this.filePath);
+        reapplySecretAcl(this.filePath);
       } catch (err) {
         this.flushFailureCount += 1;
         // Keep the latest state eligible for another write instead of pretending the failed flush

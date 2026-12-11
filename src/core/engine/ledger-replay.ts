@@ -68,6 +68,10 @@ export function applyLedgerReplayBeforeLease(ledger: SessionLedger | undefined, 
     }),
   );
   turn.fullTranscriptText = merged;
+  // Remember exactly what the merge injected. `recordLedgerTurn` subtracts it, so the ledger never
+  // re-stores history it just replayed — and, because the merge runs once before the lease while the
+  // gateway tool loop re-enters the engine per round, the subtraction also keeps later rounds honest.
+  turn.ledgerReplayInjected = merged.slice(0, merged.length - mergeInput.length);
 }
 
 /**
@@ -82,11 +86,37 @@ export function recordLedgerTurn(
   assistantText: string,
 ): void {
   try {
-    const source = turn.originalTranscriptText ?? turn.fullTranscriptText ?? "";
+    // Start from the CURRENT transcript, not `originalTranscriptText`: the gateway tool loop re-enters
+    // the engine once per round and rebuilds `fullTranscriptText` with that round's tool feedback, while
+    // `originalTranscriptText` stays frozen at round 0. Using the frozen copy made every round compute
+    // the same delta and append it again — measured on a live ledger: 277 back-to-back `assistant`
+    // turns and 22 back-to-back `user` turns. `deltaFor` walks back to the newest stored turn, so the
+    // current transcript yields only what this round actually added.
+    //
+    // Any prefix the replay injected is removed first, so replayed history is never re-stored.
+    const current = turn.fullTranscriptText ?? "";
+    const injected = turn.ledgerReplayInjected ?? "";
+    // Prefer the current transcript. Only fall back to the round-0 snapshot when the current one is
+    // empty, which cannot happen for a real turn but keeps this total.
+    const source = injected && current.startsWith(injected) ? current.slice(injected.length) : (current || turn.originalTranscriptText || "");
     const userDelta = ledger.deltaFor(key, source).trim();
     const reply = assistantText.trim();
-    if (userDelta) ledger.appendTurn(key, { role: "user", text: userDelta });
-    if (reply) ledger.appendTurn(key, { role: "assistant", text: reply });
+    // Concurrent requests on one session (a client fans out helper calls, or two tabs share a session
+    // id) each compute the same delta from the same stored state, and all of them append it. Skip a
+    // delta the ledger already holds as its newest user turn: appending it again is what produced
+    // back-to-back `user` turns with byte-identical text in a live ledger.
+    const newestUserTurn = [...ledger.turns(key)].reverse().find((t) => t.role === "user");
+    const deltaAlreadyStored = Boolean(userDelta) && newestUserTurn?.text.trim() === userDelta;
+    // Record the reply only alongside a new user turn. A round that adds no user text is the tail of a
+    // reply already stored (the tool loop re-enters the engine with the same transcript), and appending
+    // it again is exactly how `assistant` turns ended up back-to-back — measured live: 277 such pairs.
+    if (userDelta && !deltaAlreadyStored) {
+      ledger.appendTurn(key, { role: "user", text: userDelta });
+      if (reply) ledger.appendTurn(key, { role: "assistant", text: reply });
+    } else if (!userDelta && reply && ledger.turns(key).length === 0) {
+      // First-ever turn with no user text to store (e.g. an assistant prefill): keep the reply.
+      ledger.appendTurn(key, { role: "assistant", text: reply });
+    }
   } catch (err) {
     console.warn(
       JSON.stringify({
