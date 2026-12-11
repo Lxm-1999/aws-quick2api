@@ -172,7 +172,7 @@ WORKSPACE_SYNC_ROOTS_JSON
 | 形态 | 结果 | 说明 |
 | :--- | :--- | :--- |
 | 客户端带完整历史重连 | ✅ 续传正常 | 植入 `ZEBRA-4471`，下一轮带历史提问答对；热增量会话 74 次 vs 纯 incognito 9 次 |
-| 客户端只发最后一句、不带历史 | ❌ 上下文全丢 | 植入 `D:\projlpha`，下一轮只发提问 → 回答「I don't have a project path for you」 |
+| 客户端只发最后一句、不带历史 | ❌ 上下文全丢 | 植入 `D:/proj/alpha`，下一轮只发提问 → 回答「I don't have a project path for you」 |
 | 换 `x-session-id` 后再问 | ❌ 上下文全丢 | 与上一条一致 |
 
 结论：`INCOGNITO` 不必改成 `false`——主流客户端（Claude Code / Codex / Cline）每轮都会重发完整历史，续传已经工作。**唯一缺口是「客户端只发增量」**，这需要本地账本（`session-ledger`）把历史补回去，正在移植中。
