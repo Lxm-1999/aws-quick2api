@@ -13,10 +13,15 @@ import { jsonStringUtf8Bytes } from "../media-utils.js";
 import { RequestAttachmentCache } from "../request-attachment-cache.js";
 import type { CloudToolBlockedError } from "../stream/cloud-tool-guard.js";
 import { isCloudLocalHijackTool } from "../tool-bridge.js";
+import { appendRewindHint, buildRewindHint } from "../client-rewind-hint.js";
+import { autoTrimFilteredSession } from "../zcode-session-hygiene.js";
+import { evaluateTrimGate } from "../zcode-trim-gate.js";
 import { GatewayError, type GatewayStreamEvent, type ParsedProtocolTurn } from "../types.js";
 import { classifyUpstreamError, mapSdkError } from "../upstream-errors.js";
 import { isHardGuardrailText } from "./engine-helpers.js";
 import type { WarmSessionPool } from "../warm-session-pool.js";
+import type { SessionLedger } from "../session-ledger.js";
+import { applyLedgerReplayBeforeLease } from "./ledger-replay.js";
 import {
   AUTO_ENSURE_BACKOFF_MS,
   normalizeCallerGatewayError,
@@ -37,6 +42,8 @@ import {
 
 export interface TurnFailoverDeps {
   warmPool: WarmSessionPool;
+  /** Local session ledger; restores history a client trimmed or never sent (incognito replay). */
+  ledger?: SessionLedger;
   autoEnsureCodingAgent: boolean;
   getAutoEnsureFailure(slotId: string): AutoEnsureFailureRecord | undefined;
   ensureCodingAgentForKey(
@@ -72,6 +79,7 @@ export async function* executeTurnWithPoolCore(
   poolOpts?: { accountGroup?: string | null },
 ): AsyncGenerator<GatewayStreamEvent, void, unknown> {
   await validateTurnBeforeLease(turn);
+  applyLedgerReplayBeforeLease(deps.ledger, turn);
 
   const excluded = new Set<string>();
   const retriedAuthRefreshKeys = new Set<string>();
@@ -1312,6 +1320,9 @@ export async function* executeTurnWithPoolCore(
           (!hasEmittedClientText || !turn.stream) &&
           !turn.signal?.aborted
         ) {
+          // Which client is this? It decides the file-level cleanup gate and the take-back hint. Metadata only.
+          const callerKind = turn.clientKind ?? "unknown";
+          const gate = evaluateTrimGate(turn);
           console.warn(
             JSON.stringify({
               event: "content_filter_soft_fail",
@@ -1320,11 +1331,61 @@ export async function* executeTurnWithPoolCore(
               attempt,
               maxAttempts,
               model: turn.requestedModel,
+              clientKind: callerKind,
+              toolCount: turn.tools?.length ?? 0,
+              tail: gate.tail,
+              tailKinds: gate.tailKinds,
             }),
           );
           recordUpstreamAnomaly("content_filter_soft_fail", "pool_exhausted");
           // Break the sticky binding so the next request in this conversation can land on another account.
           recordStickyEscapeIfRepeated(finalErr);
+          // Default-on, ZCode only (evaluateTrimGate: client kind, declared tools, request-body tail): clean the
+          // caller's own ZCode session so its next message starts without the
+          // triggering context. Never rewrites text and never bypasses the check — the same words
+          // sent again are filtered again. Gated by the routing-panel switch (ZCODE_AUTO_TRIM_ON_FILTER seeds its default).
+          let autoTrimNote = "";
+          try {
+            const trimmed = gate.allowed
+              ? await autoTrimFilteredSession(turn.zcodeSessionId, {
+                  enabled: keyPool.getSettings().zcodeAutoTrimOnFilter,
+                  clientKind: callerKind,
+                })
+              : undefined;
+            if (trimmed?.attempted) {
+              recordRecoveryEvent("zcode_auto_trim");
+              console.warn(
+                JSON.stringify({
+                  event: "zcode_auto_trim",
+                  slotId: lease.slotId,
+                  ok: trimmed.ok,
+                  deleted: trimmed.deleted ?? [],
+                  error: trimmed.error,
+                }),
+              );
+              autoTrimNote = trimmed.ok
+                ? " 已自动清理本会话中触发拦截的消息，下一条消息将以干净上下文开始。"
+                : trimmed.error === "tool_loop_protected"
+                  ? " 触发拦截的这一轮已经跑过工具调用，为避免丢失这些过程，没有做自动清理，会话保持原样。"
+                  : " 自动清理未成功，可手动删除触发消息后重试。";
+            }
+          } catch (trimErr) {
+            console.warn(JSON.stringify({ event: "zcode_auto_trim_error", message: String(trimErr).slice(0, 200) }));
+          }
+          // Enumerated values only: never the session id, never any prompt text. A caller that sent x-session-id
+          // but was not recognised as ZCode (e.g. its User-Agent changed) shows up here as clientKind "unknown".
+          if (!gate.allowed && turn.zcodeSessionId) {
+            console.warn(
+              JSON.stringify({
+                event: "zcode_auto_trim_skipped",
+                slotId: lease.slotId,
+                clientKind: callerKind,
+                reason: gate.reason,
+                tail: gate.tail,
+                tailKinds: gate.tailKinds,
+              }),
+            );
+          }
           if (!turn.stream && yieldedOutput) {
             yield resetBufferedNonStreamState();
           }
@@ -1335,7 +1396,7 @@ export async function* executeTurnWithPoolCore(
               `(${stochasticFilterFailoverCount} account(s) tried). Nothing was generated for this turn, and the conversation is still usable: ` +
               `send your next message to continue (asking again, or narrowing the request, usually gets through). / ` +
               `上游内容安全审核在本次可用的每个账号上都拦截了这条回复（已尝试 ${stochasticFilterFailoverCount} 个账号）。本轮没有生成任何内容，` +
-              `会话仍然可以继续：直接发下一条消息即可（重问一次或缩小范围通常就能通过）。`,
+              `会话仍然可以继续：直接发下一条消息即可（重问一次或缩小范围通常就能通过）。${autoTrimNote}${autoTrimNote ? "" : buildRewindHint(callerKind)}`,
           };
           yield { type: "done", stopReason: "stop" };
           return;
@@ -1380,11 +1441,17 @@ export async function* executeTurnWithPoolCore(
           return;
         }
 
-        const normalizedErr = normalizeCallerGatewayError(finalErr, {
+        const baseErr = normalizeCallerGatewayError(finalErr, {
           isConnLimitErr,
           isRateLimitErr,
           isQuotaErr,
         });
+        // A hard 400 content_filter (soft-fail disabled, or text already streamed) carries the same optional
+        // take-back hint. withMessage clones and keeps the typed fields; appendRewindHint de-dups on its marker.
+        const normalizedErr =
+          baseErr.code === "content_filter"
+            ? baseErr.withMessage(appendRewindHint(baseErr.message, turn.clientKind ?? "unknown"))
+            : baseErr;
         // Catch direct upstream 400s and non-tripped (1st/2nd) 502 `empty_response` errors before throwing
         // so the same conversation breaks its sticky binding after 2 consecutive failures on one slot.
         recordStickyEscapeIfRepeated(normalizedErr);

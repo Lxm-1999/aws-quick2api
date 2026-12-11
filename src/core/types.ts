@@ -1,3 +1,5 @@
+import type { ClientKind } from "./client-detect.js";
+
 export class GatewayError extends Error {
   readonly status: number;
   readonly code: string;
@@ -161,8 +163,16 @@ export interface ParsedProtocolTurn {
   taskLaneEnabled?: boolean;
   /** Outpost local tools (`local_*`) planned by the server; declared like `run_python` and executed by the gateway tool loop. */
   outpostLocalTools?: NormalizedTool[];
-  /** ZCode client session id from the `x-session-id` header (e.g. `sess_e103f821-...`). Used only by opt-in session hygiene. */
+  /** ZCode client session id from the `x-session-id` header (e.g. `sess_e103f821-...`). Any client may send this header. */
   zcodeSessionId?: string;
+  /**
+   * Client kind detected from the User-Agent only (self-reported, never authentication). Session hygiene is on by
+   * default, but the file-level cleanup is attempted only when this is `zcode`, the request declared tools
+   * (`tool_choice` is not `none`) and the tail of the request body (`messages` / `input`) holds no tool call or tool
+   * result (see `zcode-trim-gate.ts`). A main request is not guaranteed to be told apart from a helper call.
+   * Must not enter conversationKey, ledger fingerprints, upstream request bodies or cache keys.
+   */
+  clientKind?: ClientKind;
   /** Client transcript snapshotted before any session-ledger merge or compaction. */
   originalTranscriptText?: string;
   /**
@@ -249,6 +259,8 @@ export interface GatewayConfig {
   taskLaneToolSpecEvery?: number;
   /** Proactive workspace project/file lookup nudge on workspace auto tool turns (`PROACTIVE_WORKSPACE_TOOLS`, default true). */
   proactiveWorkspaceTools?: boolean;
+  /** Clean the caller ZCode session after an every-account content-filter soft-fail (`ZCODE_AUTO_TRIM_ON_FILTER`, default true; hot-switchable in the routing panel). */
+  zcodeAutoTrimOnFilter?: boolean;
   /** Optional short extra preference note appended safely to `buildToolBridgePrompt` (`TOOL_BRIDGE_EXTRA_NOTE`, max 600 chars). */
   toolBridgeExtraNote?: string;
   /** Optional client `systemPrompt` handling (`SANITIZE_CLIENT_SYSTEM_PROMPT`, default `"whitelist"`): `"whitelist"` = extract ONLY workspace env (`cwd`/platform) + user project rules (`CLAUDE.md`/`AGENTS.md`/`.cursor/rules`) + `ToolSearch` index from heavy coding IDE/CLI wrappers while keeping plain chat & custom business API prompts intact, `"false"` = verbatim passthrough on plain chat + minimal conflicting CLI/IDE identity removal on tool turns, `"true"` = soften IDE anti-bypass wrappers & fold high-risk skill descriptions while preserving rules, `"strip"` = drop client system prompt keeping only tool schemas & JSON constraints. */

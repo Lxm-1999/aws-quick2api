@@ -77,6 +77,7 @@ export function initPoolRoutingState(config: UpstreamKeyPoolConfig): PoolRouting
         ? Math.max(0, Math.min(50, Math.trunc(config.taskLaneToolSpecEvery)))
         : 6,
     proactiveWorkspaceTools: config.proactiveWorkspaceTools !== false,
+    zcodeAutoTrimOnFilter: config.zcodeAutoTrimOnFilter !== false,
     ...(config.toolBridgeExtraNote?.trim().slice(0, 600)
       ? { toolBridgeExtraNote: config.toolBridgeExtraNote.trim().slice(0, 600) }
       : {}),
@@ -104,6 +105,7 @@ export function getPoolRoutingSettings(routing: PoolRoutingState): PoolRoutingSe
       : {}),
     taskLaneToolSpecEvery: routing.taskLaneToolSpecEvery,
     proactiveWorkspaceTools: routing.proactiveWorkspaceTools,
+    zcodeAutoTrimOnFilter: routing.zcodeAutoTrimOnFilter,
     ...(routing.toolBridgeExtraNote ? { toolBridgeExtraNote: routing.toolBridgeExtraNote } : {}),
     sanitizeClientSystemPrompt: routing.sanitizeClientSystemPrompt,
     showRoutedModelInThinking: routing.showRoutedModelInThinking,
@@ -166,6 +168,9 @@ export function applyPoolRoutingSettingsPatch(
   }
   if (typeof patch.proactiveWorkspaceTools === "boolean") {
     routing.proactiveWorkspaceTools = patch.proactiveWorkspaceTools;
+  }
+  if (typeof patch.zcodeAutoTrimOnFilter === "boolean") {
+    routing.zcodeAutoTrimOnFilter = patch.zcodeAutoTrimOnFilter;
   }
   if (typeof patch.toolBridgeExtraNote === "string") {
     routing.toolBridgeExtraNote = patch.toolBridgeExtraNote.trim().slice(0, 600) || undefined;
@@ -313,6 +318,7 @@ export function buildPersistedPoolState(ctx: {
       : {}),
     taskLaneToolSpecEvery: routing.taskLaneToolSpecEvery,
     proactiveWorkspaceTools: routing.proactiveWorkspaceTools,
+    zcodeAutoTrimOnFilter: routing.zcodeAutoTrimOnFilter,
     toolBridgeExtraNote: routing.toolBridgeExtraNote ?? "",
     sanitizeClientSystemPrompt: routing.sanitizeClientSystemPrompt,
     showRoutedModelInThinking: routing.showRoutedModelInThinking,
@@ -384,6 +390,9 @@ export function hydratePoolOnBoot(ctx: HydratePoolOnBootContext): void {
     }
     if (typeof persistedState.proactiveWorkspaceTools === "boolean") {
       routing.proactiveWorkspaceTools = persistedState.proactiveWorkspaceTools;
+    }
+    if (typeof persistedState.zcodeAutoTrimOnFilter === "boolean") {
+      routing.zcodeAutoTrimOnFilter = persistedState.zcodeAutoTrimOnFilter;
     }
     if (typeof persistedState.toolBridgeExtraNote === "string") {
       routing.toolBridgeExtraNote = persistedState.toolBridgeExtraNote.trim().slice(0, 600) || undefined;

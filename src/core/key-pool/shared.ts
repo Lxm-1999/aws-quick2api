@@ -203,6 +203,7 @@ export interface PoolRoutingSettings {
   taskLaneAnchorPromptBaseHash?: string;
   taskLaneToolSpecEvery: number;
   proactiveWorkspaceTools: boolean;
+  zcodeAutoTrimOnFilter: boolean;
   toolBridgeExtraNote?: string;
   sanitizeClientSystemPrompt: SanitizeClientSystemPromptMode;
   showRoutedModelInThinking: RoutedModelThinkingMode;
@@ -224,6 +225,7 @@ export interface PoolRoutingState {
   taskLaneAnchorPromptBaseHash?: string;
   taskLaneToolSpecEvery: number;
   proactiveWorkspaceTools: boolean;
+  zcodeAutoTrimOnFilter: boolean;
   toolBridgeExtraNote?: string;
   sanitizeClientSystemPrompt: SanitizeClientSystemPromptMode;
   showRoutedModelInThinking: RoutedModelThinkingMode;
@@ -259,6 +261,7 @@ export type UpstreamKeyPoolConfig = Pick<
       | "taskLaneAnchorPrompt"
       | "taskLaneToolSpecEvery"
       | "proactiveWorkspaceTools"
+      | "zcodeAutoTrimOnFilter"
       | "toolBridgeExtraNote"
       | "sanitizeClientSystemPrompt"
       | "showRoutedModelInThinking"

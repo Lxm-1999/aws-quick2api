@@ -103,6 +103,7 @@ import { readPackageVersion } from "./services/update-checker.js";
 import { UsageLedger } from "./services/usage-ledger.js";
 import { UsageTracker } from "./services/usage-tracker.js";
 import { redactSecrets } from "./utils/hash.js";
+import { detectClientKind } from "./core/client-detect.js";
 import { sanitizeUserAgent } from "./utils/user-agent.js";
 import { AdminAuthManager, AuthFailureThrottle, clientIpOf, isDirectLoopbackRequest } from "./web/admin-auth.js";
 import { localizeAdminError, resolveAdminLang } from "./web/admin-i18n.js";
@@ -687,12 +688,15 @@ export function createGatewayServer(options: GatewayServerOptions): GatewayServe
         const reqClientIp = clientIpOf(req, config.trustProxy) || "unknown";
         turn.scope = `${clientKeyId ?? "master"}:ip_${clientIpScopeTagOf(reqClientIp)}`;
         if (turn.conversationKey) turn.conversationKey = `${turn.scope}:${turn.conversationKey}`;
-        // ZCode session id (x-session-id) is kept verbatim so opt-in session hygiene can locate the
-        // client's own sqlite session. Other clients simply have no such header; nothing else uses it.
+        // ZCode session id (x-session-id) is kept verbatim so session hygiene (on by default) can locate the
+        // client's own sqlite session. Any client may send x-session-id, so the file-level cleanup runs only for
+        // requests whose User-Agent is detected as ZCode (self-reported, not authentication); the request-body tail
+        // is checked separately in zcode-trim-gate.ts. Only session hygiene and the block notices read these fields.
         {
           const h = req.headers["x-session-id"];
           const raw = Array.isArray(h) ? h[0] : h;
           if (typeof raw === "string" && raw.trim()) turn.zcodeSessionId = raw.trim();
+          turn.clientKind = detectClientKind(req.headers["user-agent"]);
         }
         const concurrencyLimit = clientKeyId ? clientKeys.concurrencyLimitFor(clientKeyId, config.clientKeyMaxConcurrent) : 0;
         const perIpConcurrencyLimit = clientKeyId ? clientKeys.perIpConcurrencyLimitFor(clientKeyId) : 0;

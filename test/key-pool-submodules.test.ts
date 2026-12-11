@@ -184,6 +184,7 @@ function makeRoutingState(overrides: Partial<PoolRoutingState> = {}): PoolRoutin
     proactiveWorkspaceTools: true,
     sanitizeClientSystemPrompt: "whitelist",
     showRoutedModelInThinking: "true",
+    zcodeAutoTrimOnFilter: false,
     ...overrides,
   };
 }

@@ -67,6 +67,7 @@ export interface PersistedPoolState {
   taskLaneAnchorPromptBaseHash?: string;
   taskLaneToolSpecEvery?: number;
   proactiveWorkspaceTools?: boolean;
+  zcodeAutoTrimOnFilter?: boolean;
   toolBridgeExtraNote?: string;
   sanitizeClientSystemPrompt?: SanitizeClientSystemPromptMode;
   showRoutedModelInThinking?: RoutedModelThinkingMode;
@@ -217,6 +218,7 @@ export function loadPoolStateDetailed(stateFilePath: string): PoolStateLoadResul
           ? { taskLaneToolSpecEvery: Math.max(0, Math.min(50, Math.trunc(parsed.taskLaneToolSpecEvery))) }
           : {}),
         ...(typeof parsed.proactiveWorkspaceTools === "boolean" ? { proactiveWorkspaceTools: parsed.proactiveWorkspaceTools } : {}),
+        ...(typeof parsed.zcodeAutoTrimOnFilter === "boolean" ? { zcodeAutoTrimOnFilter: parsed.zcodeAutoTrimOnFilter } : {}),
         ...(typeof parsed.toolBridgeExtraNote === "string" ? { toolBridgeExtraNote: parsed.toolBridgeExtraNote } : {}),
         ...(parsed.sanitizeClientSystemPrompt !== undefined
           ? { sanitizeClientSystemPrompt: parseSanitizeClientSystemPromptMode(parsed.sanitizeClientSystemPrompt) }

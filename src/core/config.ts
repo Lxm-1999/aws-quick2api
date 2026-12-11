@@ -241,6 +241,7 @@ export function loadConfigFromEnv(
       return n <= 0 ? 0 : Math.max(1, Math.min(50, n));
     })(),
     proactiveWorkspaceTools: parseBoolEnv(env.PROACTIVE_WORKSPACE_TOOLS, true),
+    zcodeAutoTrimOnFilter: parseBoolEnv(env.ZCODE_AUTO_TRIM_ON_FILTER, true),
     toolBridgeExtraNote: env.TOOL_BRIDGE_EXTRA_NOTE
       ? env.TOOL_BRIDGE_EXTRA_NOTE.replace(/\\n/g, "\n").trim().slice(0, 600) || undefined
       : undefined,
@@ -382,6 +383,7 @@ export function buildUpdatedPoolEnvContent(
     taskLaneAnchorPrompt?: string;
     taskLaneToolSpecEvery?: number;
     proactiveWorkspaceTools?: boolean;
+    zcodeAutoTrimOnFilter?: boolean;
     toolBridgeExtraNote?: string;
     sanitizeClientSystemPrompt?: SanitizeClientSystemPromptMode;
     showRoutedModelInThinking?: RoutedModelThinkingMode;
@@ -423,6 +425,9 @@ export function buildUpdatedPoolEnvContent(
       : {}),
     ...(typeof state.proactiveWorkspaceTools === "boolean"
       ? { PROACTIVE_WORKSPACE_TOOLS: String(state.proactiveWorkspaceTools) }
+      : {}),
+    ...(typeof state.zcodeAutoTrimOnFilter === "boolean"
+      ? { ZCODE_AUTO_TRIM_ON_FILTER: String(state.zcodeAutoTrimOnFilter) }
       : {}),
     ...(typeof state.toolBridgeExtraNote === "string"
       ? { TOOL_BRIDGE_EXTRA_NOTE: stripEnvNewlines(state.toolBridgeExtraNote.replace(/\r?\n/g, "\\n")) }
