@@ -149,11 +149,13 @@ WORKSPACE_SYNC_ROOTS_JSON
 
 ## 四、已知未解决问题
 
-1. **超大上下文 OOB 上传 60s 超时**（`Failed to upload oversized context attachment to AWS Quick: Proxy HTTP request timed out after 60s`，504）。`oauth-attachments.ts` 与 `web-client.ts` 的 `timeoutMs: 60_000` 是硬编码常量，无环境变量可调。发生在 61 万字符 + 109 条消息的会话。当前 92 万字符的请求也能成功，属偶发。
+1. **上游截断工具参数时直接 502，没有重试**（`upstream_truncated_tool_call`）。`turn-stream-finalizer.ts:160-172` 检测到上游把工具调用参数截断在半途就中止整轮，返回 502。这是**有意的保护**（避免客户端执行残缺的 `Write`/`delete` 命令），但一次都没有重试：实测一条 162 秒的请求因此直接失败。同类失败可由 `CLOUD_SANDBOX_PLAIN_CHAT_RETRIES` 那类重试预算覆盖，但这条路径没有接。第三方客户端会表现为「跑了很久然后报错」。
 
-2. **`system_prompt_overflow_compacted`** 在同一 slot 反复触发（如 30078 → 22803 bytes，上限 23124）。压缩后确实低于上限，行为正确，但说明客户端系统提示词长期贴着单帧预算边界。可用 `SANITIZE_CLIENT_SYSTEM_PROMPT=strip` 进一步瘦身（会丢掉客户端规则文件）。
+2. **超大上下文 OOB 上传 60s 超时**（`Failed to upload oversized context attachment to AWS Quick: Proxy HTTP request timed out after 60s`，504）。`oauth-attachments.ts` 与 `web-client.ts` 的 `timeoutMs: 60_000` 是硬编码常量，无环境变量可调。发生在 61 万字符 + 109 条消息的会话。当前 92 万字符的请求也能成功，属偶发。
 
-3. ~~**`.env` 有一段无 `#` 前缀的裸文本**~~ **已修**：`CUSTOM_AGENT_PROMPT=` 空值之后那 22 行模板示例原先没有 `#` 前缀。当前不造成问题（解析器跳过无 `=` 的行），但任何人往里加一行 `FOO=bar` 就会被静默注入。已整段加 `#` 注释；`readDotEnvRaw()` 复检仍是 65 键、`QUICK_TOKENS` 231509 字符未损。
+3. **`system_prompt_overflow_compacted`** 在同一 slot 反复触发（如 30078 → 22803 bytes，上限 23124）。压缩后确实低于上限，行为正确，但说明客户端系统提示词长期贴着单帧预算边界。可用 `SANITIZE_CLIENT_SYSTEM_PROMPT=strip` 进一步瘦身（会丢掉客户端规则文件）。
+
+4. ~~**`.env` 有一段无 `#` 前缀的裸文本**~~ **已修**：`CUSTOM_AGENT_PROMPT=` 空值之后那 22 行模板示例原先没有 `#` 前缀。当前不造成问题（解析器跳过无 `=` 的行），但任何人往里加一行 `FOO=bar` 就会被静默注入。已整段加 `#` 注释；`readDotEnvRaw()` 复检仍是 65 键、`QUICK_TOKENS` 231509 字符未损。
 
 ---
 
