@@ -45,3 +45,7 @@ tmp-*.txt
 .tmp-schema-probe/
 .tmp-vfy*/
 .tmp-review*/
+
+# Python bytecode (vendor/ai-dialog-manager)
+__pycache__/
+*.pyc
