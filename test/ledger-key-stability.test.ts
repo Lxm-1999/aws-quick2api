@@ -151,5 +151,19 @@ describe("session ledger: concurrent writes on one session", () => {
 
     const stored = ledger.turns(key).map((t) => `${t.role}:${t.text}`);
     assert.deepEqual(stored, ["user:[call_id=abc] <tool_call>", "assistant:first"]);
+
+    // A genuine re-ask of the same user text supersedes the answer instead of stacking another turn.
+    recordLedgerTurn(ledger, key, turn, "second");
+    assert.deepEqual(
+      ledger.turns(key).map((t) => `${t.role}:${t.text}`),
+      ["user:[call_id=abc] <tool_call>", "assistant:second"],
+    );
+
+    // A tail round repeating the stored answer changes nothing.
+    recordLedgerTurn(ledger, key, turn, "second");
+    assert.deepEqual(
+      ledger.turns(key).map((t) => `${t.role}:${t.text}`),
+      ["user:[call_id=abc] <tool_call>", "assistant:second"],
+    );
   });
 });

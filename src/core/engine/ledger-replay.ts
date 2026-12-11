@@ -105,15 +105,29 @@ export function recordLedgerTurn(
     // id) each compute the same delta from the same stored state, and all of them append it. Skip a
     // delta the ledger already holds as its newest user turn: appending it again is what produced
     // back-to-back `user` turns with byte-identical text in a live ledger.
-    const newestUserTurn = [...ledger.turns(key)].reverse().find((t) => t.role === "user");
+    const turns = ledger.turns(key);
+    const last = turns[turns.length - 1];
+    const newestUserTurn = [...turns].reverse().find((t) => t.role === "user");
+    // A repeat is either the same delta again, or no delta at all because the client resent the exact
+    // transcript it already had (that is what `deltaFor` returns for an unchanged transcript).
     const deltaAlreadyStored = Boolean(userDelta) && newestUserTurn?.text.trim() === userDelta;
+    const noNewUserText = !userDelta;
     // Record the reply only alongside a new user turn. A round that adds no user text is the tail of a
     // reply already stored (the tool loop re-enters the engine with the same transcript), and appending
     // it again is exactly how `assistant` turns ended up back-to-back — measured live: 277 such pairs.
     if (userDelta && !deltaAlreadyStored) {
       ledger.appendTurn(key, { role: "user", text: userDelta });
       if (reply) ledger.appendTurn(key, { role: "assistant", text: reply });
-    } else if (!userDelta && reply && ledger.turns(key).length === 0) {
+    } else if ((deltaAlreadyStored || noNewUserText) && turns.length > 0) {
+      // The same user text arrived again. Two very different things look like this: a duplicate of the
+      // turn already stored (nothing to do), and a genuine re-ask after the client retried — where the
+      // new answer supersedes the old one. Keep the newest answer for that user turn, replacing rather
+      // than appending, so the transcript still holds one user turn and one reply.
+      if (reply && last?.role === "assistant" && last.text.trim() !== reply) {
+        ledger.truncateFrom(key, turns.length - 1);
+        ledger.appendTurn(key, { role: "assistant", text: reply });
+      }
+    } else if (!userDelta && reply && turns.length === 0) {
       // First-ever turn with no user text to store (e.g. an assistant prefill): keep the reply.
       ledger.appendTurn(key, { role: "assistant", text: reply });
     }
