@@ -12,7 +12,7 @@ import {
 } from "node:fs";
 import fsPromises from "node:fs/promises";
 import path from "node:path";
-import { denyGroupOnFile, resolveSecretAclDenyGroup } from "./secret-acl.js";
+import { denyGroupOnFileSync, resolveSecretAclDenyGroup } from "./secret-acl.js";
 import {
   parseRoutedModelThinkingMode,
   parseSanitizeClientSystemPromptMode,
@@ -321,7 +321,7 @@ let envFileSyncWriteEpoch = 0;
 function reapplySecretAcl(filePath: string): void {
   const group = resolveSecretAclDenyGroup();
   if (!group) return;
-  void denyGroupOnFile(filePath, group);
+  denyGroupOnFileSync(filePath, group);
 }
 
 function writeEnvFileAtomic(envFilePath: string, content: string): void {

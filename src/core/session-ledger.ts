@@ -36,7 +36,7 @@ import fsPromises from "node:fs/promises";
 import path from "node:path";
 import { chmodBestEffort, chmodBestEffortSync } from "./fs-chmod.js";
 import { renameSyncWithRetry, renameWithRetry } from "./fs-rename.js";
-import { denyGroupOnFile, resolveSecretAclDenyGroup } from "./secret-acl.js";
+import { denyGroupOnFileSync, resolveSecretAclDenyGroup } from "./secret-acl.js";
 
 /**
  * `chmodBestEffortSync(0o600)` is a no-op on Windows, so the atomic rename below leaves the ledger with
@@ -46,7 +46,7 @@ import { denyGroupOnFile, resolveSecretAclDenyGroup } from "./secret-acl.js";
 function reapplySecretAcl(filePath: string): void {
   const group = resolveSecretAclDenyGroup();
   if (!group) return;
-  void denyGroupOnFile(filePath, group);
+  denyGroupOnFileSync(filePath, group);
 }
 
 export interface LedgerTurn {

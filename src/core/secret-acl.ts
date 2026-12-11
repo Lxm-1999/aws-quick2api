@@ -1,4 +1,4 @@
-import { execFile } from "node:child_process";
+import { execFile, execFileSync } from "node:child_process";
 
 /**
  * Windows ACL hardening for the gateway's secret-bearing files.
@@ -59,6 +59,24 @@ export function denyGroupOnFile(file: string, group: string): Promise<boolean> {
       resolve(!err);
     });
   });
+}
+
+/**
+ * Blocking form of `denyGroupOnFile`, for callers that must leave the file hardened before they return.
+ *
+ * The async form is fine at startup, but not on a write path: a secret file rewritten several times in
+ * quick succession (the pool mirror and the client-key store both flush per request) can have its ACE
+ * re-applied out of order, and the last `icacls` to finish is not necessarily the one for the current
+ * file. Measured: `.env` lost its deny ACE between two writes. A synchronous call cannot interleave.
+ */
+export function denyGroupOnFileSync(file: string, group: string): boolean {
+  if (process.platform !== "win32" || !group) return false;
+  try {
+    execFileSync("icacls", buildAclDenyArgs(file, group), { windowsHide: true, stdio: "ignore" });
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 /**

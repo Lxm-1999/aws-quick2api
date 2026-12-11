@@ -1,6 +1,6 @@
 import crypto from "node:crypto";
 import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
-import { denyGroupOnFile, resolveSecretAclDenyGroup } from "../core/secret-acl.js";
+import { denyGroupOnFileSync, resolveSecretAclDenyGroup } from "../core/secret-acl.js";
 
 /**
  * `chmodSync(0o600)` is a no-op on Windows, so the atomic renames below leave the trace file with
@@ -10,7 +10,7 @@ import { denyGroupOnFile, resolveSecretAclDenyGroup } from "../core/secret-acl.j
 function reapplySecretAcl(filePath: string): void {
   const group = resolveSecretAclDenyGroup();
   if (!group) return;
-  void denyGroupOnFile(filePath, group);
+  denyGroupOnFileSync(filePath, group);
 }
 import fsPromises from "node:fs/promises";
 import path from "node:path";
@@ -48,7 +48,8 @@ export type TurnRecoveryEventTag =
   | "single_slot_transient_retry"
   | "thinking_only_retry"
   | "stochastic_filter_failover"
-  | "directive_strip_retry";
+  | "directive_strip_retry"
+  | "zcode_auto_trim";
 
 export const VALID_RECOVERY_EVENT_TAGS: ReadonlySet<TurnRecoveryEventTag> = new Set([
   "oob_archive_retry",
@@ -63,6 +64,7 @@ export const VALID_RECOVERY_EVENT_TAGS: ReadonlySet<TurnRecoveryEventTag> = new 
   "thinking_only_retry",
   "stochastic_filter_failover",
   "directive_strip_retry",
+  "zcode_auto_trim",
 ]);
 
 export function sanitizeRecoveryEvents(raw: unknown): TurnRecoveryEventTag[] | undefined {

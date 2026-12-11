@@ -1,5 +1,5 @@
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
-import { denyGroupOnFile, resolveSecretAclDenyGroup } from "../core/secret-acl.js";
+import { denyGroupOnFileSync, resolveSecretAclDenyGroup } from "../core/secret-acl.js";
 
 /**
  * `chmodSync`/`mode: 0o600` are no-ops on Windows, so the atomic renames below leave the usage
@@ -9,7 +9,7 @@ import { denyGroupOnFile, resolveSecretAclDenyGroup } from "../core/secret-acl.j
 function reapplySecretAcl(filePath: string): void {
   const group = resolveSecretAclDenyGroup();
   if (!group) return;
-  void denyGroupOnFile(filePath, group);
+  denyGroupOnFileSync(filePath, group);
 }
 import { mkdir, rename, unlink, writeFile } from "node:fs/promises";
 import path from "node:path";

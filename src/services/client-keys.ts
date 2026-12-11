@@ -3,7 +3,7 @@ import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSy
 import { chmod, mkdir, rename, unlink, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { normalizeAccountGroup } from "../core/key-pool.js";
-import { denyGroupOnFile, resolveSecretAclDenyGroup } from "../core/secret-acl.js";
+import { denyGroupOnFileSync, resolveSecretAclDenyGroup } from "../core/secret-acl.js";
 import { GatewayError, type GatewayConfig } from "../core/types.js";
 import { normalizeBaseModelId } from "./model-access.js";
 import {
@@ -316,7 +316,7 @@ export class ClientGatewayKeyManager {
   private reapplySecretAcl(filePath: string): void {
     const group = resolveSecretAclDenyGroup();
     if (!group) return;
-    void denyGroupOnFile(filePath, group);
+    denyGroupOnFileSync(filePath, group);
   }
 
   private persist(): void {

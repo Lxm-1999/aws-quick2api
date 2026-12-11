@@ -3,6 +3,7 @@ import { describe, it } from "node:test";
 import {
   buildAclDenyArgs,
   denyGroupOnFile,
+  denyGroupOnFileSync,
   hardenSecretFiles,
   resolveSecretAclDenyGroup,
   SECRET_FILE_NAMES,
@@ -72,6 +73,18 @@ describe("secret-acl: hardening is Windows-only and best-effort", () => {
       return;
     }
     assert.equal(await denyGroupOnFile("/tmp/x.env", "G"), false);
+  });
+
+  it("denyGroupOnFileSync resolves false off Windows instead of throwing", () => {
+    if (process.platform === "win32") {
+      assert.equal(denyGroupOnFileSync("C:/definitely-missing/x.env", "NoSuchGroupXyz"), false);
+      return;
+    }
+    assert.equal(denyGroupOnFileSync("/tmp/x.env", "G"), false);
+  });
+
+  it("denyGroupOnFileSync is a no-op without a group", () => {
+    assert.equal(denyGroupOnFileSync("C:/x.env", ""), false);
   });
 
   it("hardenSecretFiles is a no-op without a group", async () => {

@@ -1,6 +1,6 @@
 import crypto from "node:crypto";
 import { chmodSync, copyFileSync, existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
-import { denyGroupOnFile, resolveSecretAclDenyGroup } from "./secret-acl.js";
+import { denyGroupOnFileSync, resolveSecretAclDenyGroup } from "./secret-acl.js";
 
 /**
  * `chmodSync(0o600)` is a no-op on Windows, so the atomic renames below leave `pool-state.json` with
@@ -10,7 +10,7 @@ import { denyGroupOnFile, resolveSecretAclDenyGroup } from "./secret-acl.js";
 function reapplySecretAcl(filePath: string): void {
   const group = resolveSecretAclDenyGroup();
   if (!group) return;
-  void denyGroupOnFile(filePath, group);
+  denyGroupOnFileSync(filePath, group);
 }
 import fsPromises from "node:fs/promises";
 import path from "node:path";
