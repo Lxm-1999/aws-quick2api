@@ -38,6 +38,7 @@ export const DASHBOARD_CLIENT_SETTINGS_SCRIPT = `    function setRoutingAutoSave
         taskLaneAnchorPrompt: isAnchorDefault ? "" : anchorVal,
         taskLaneToolSpecEvery: specEvery,
         proactiveWorkspaceTools: $("cfgProactiveWorkspaceTools") ? $("cfgProactiveWorkspaceTools").checked : true,
+        zcodeAutoTrimOnFilter: $("cfgAutoTrim") ? $("cfgAutoTrim").checked : true,
         toolBridgeExtraNote: extraNoteVal,
         showRoutedModelInThinking: $("cfgShowRoutedModel") ? $("cfgShowRoutedModel").value : "true",
         sanitizeClientSystemPrompt: $("cfgSanitizeClientSystemPrompt") ? $("cfgSanitizeClientSystemPrompt").value : "whitelist"
@@ -97,6 +98,13 @@ export const DASHBOARD_CLIENT_SETTINGS_SCRIPT = `    function setRoutingAutoSave
     }
     if ($("cfgAutoDisable")) {
       $("cfgAutoDisable").onchange = () => void saveRoutingSettingsNow(tr("故障自动跳过策略已自动保存。", "Auto-disable setting saved."));
+    }
+    if ($("cfgAutoTrim")) {
+      $("cfgAutoTrim").onchange = () => void saveRoutingSettingsNow(
+        $("cfgAutoTrim").checked
+          ? tr("已开启拦截后自动清理 ZCode 会话。", "Auto-clean ZCode session after a block enabled.")
+          : tr("已关闭拦截后自动清理 ZCode 会话。", "Auto-clean ZCode session after a block disabled.")
+      );
     }
     if ($("cfgIncognitoMode")) {
       $("cfgIncognitoMode").onchange = () => {
@@ -186,7 +194,9 @@ export const DASHBOARD_CLIENT_SETTINGS_SCRIPT = `    function setRoutingAutoSave
         const affTxt = affOn ? tr("粘性 " + ttl + "s", "Sticky " + ttl + "s") : tr("粘性关", "Sticky Off");
         const autoDis = $("cfgAutoDisable") ? $("cfgAutoDisable").checked : true;
         const disTxt = autoDis ? tr("自动熔断", "Auto-Failover") : tr("熔断关", "Failover Off");
-        el.textContent = [lbTxt, affTxt, disTxt].join(" · ");
+        const trimOn = $("cfgAutoTrim") ? $("cfgAutoTrim").checked : true;
+        const trimTxt = trimOn ? tr("拦截后自动清理", "Auto-Trim") : tr("自动清理关", "Auto-Trim Off");
+        el.textContent = [lbTxt, affTxt, disTxt, trimTxt].join(" · ");
       }
       if (typeof window.__syncPromptStrategySummary === "function") window.__syncPromptStrategySummary();
       if (typeof window.__syncResetRoutingBtn === "function") window.__syncResetRoutingBtn();
@@ -201,6 +211,7 @@ export const DASHBOARD_CLIENT_SETTINGS_SCRIPT = `    function setRoutingAutoSave
         cur.sessionAffinityEnabled !== true ||
         Number(cur.sessionAffinityTtlSeconds) !== 3600 ||
         cur.autoDisableExhaustedKeys !== true ||
+        cur.zcodeAutoTrimOnFilter !== true ||
         cur.incognitoMode !== true ||
         cur.autoEnsureCodingAgent !== true ||
         Boolean(cur.customAgentPrompt && cur.customAgentPrompt.trim()) ||
@@ -228,6 +239,7 @@ export const DASHBOARD_CLIENT_SETTINGS_SCRIPT = `    function setRoutingAutoSave
         if ($("cfgAffinityEnabled")) $("cfgAffinityEnabled").checked = true;
         if ($("cfgAffinityTtl")) $("cfgAffinityTtl").value = "3600";
         if ($("cfgAutoDisable")) $("cfgAutoDisable").checked = true;
+        if ($("cfgAutoTrim")) $("cfgAutoTrim").checked = true;
         if ($("cfgIncognitoMode")) $("cfgIncognitoMode").checked = true;
         if ($("cfgTaskLaneEnabled")) $("cfgTaskLaneEnabled").checked = false;
         if ($("cfgTaskLaneStateful")) {

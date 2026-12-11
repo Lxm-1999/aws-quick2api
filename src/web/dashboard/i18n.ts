@@ -124,6 +124,8 @@ export function renderDashboardI18nScript(serializedDashPath: string): string {
       "网关子密钥管理": "Client Sub-Keys",
       "模型权限管理": "Model Access",
       "路由与亲和策略": "Routing & Affinity",
+      "拦截后自动清理 ZCode 会话": "Auto-clean ZCode session after a block",
+      "所有账号都被上游内容审核拦截时，自动删除本机 ZCode 会话里触发拦截的那条消息和紧随的回复，下一条消息从干净上下文开始。带工具调用的回复不会删；本机没有 ZCode 时自动跳过。": "When every account is blocked by the upstream content check, delete the triggering message and its reply from your local ZCode session so the next message starts clean. Replies that ran tools are never deleted; skipped automatically when no local ZCode is present.",
       "在线测试与接入": "Playground & Setup",
       "改密": "Password",
       "退出": "Sign Out",

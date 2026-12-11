@@ -430,11 +430,14 @@ export const DASHBOARD_STYLES = `    :root[data-theme="dark"] {
     /* Upstream anomaly telemetry card */
     .anom-grid {
       display: grid;
-      grid-template-columns: repeat(4, minmax(0, 1fr));
+      grid-template-columns: repeat(5, minmax(0, 1fr));
       gap: 1px;
       background: var(--border);
     }
-    @media (max-width: 1080px) { .anom-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+    @media (max-width: 1080px) {
+      .anom-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+      .anom-grid > .anom-cell:last-child:nth-child(odd) { grid-column: 1 / -1; }
+    }
     @media (max-width: 560px) { .anom-grid { grid-template-columns: 1fr; } }
     .anom-cell {
       background: var(--panel);

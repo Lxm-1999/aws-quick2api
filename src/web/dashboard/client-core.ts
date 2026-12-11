@@ -1000,6 +1000,12 @@ export const DASHBOARD_CLIENT_CORE_SCRIPT = `    function applyTheme(t) {
           sev: "warn",
           logFilter: "error",
         },
+        {
+          key: "content_filter_soft_fail",
+          title: tr("内容审核软拦截", "Content Filter Soft Fails"),
+          sev: "warn",
+          logFilter: "error",
+        },
       ];
       let sum1h = 0;
       let sum24h = 0;
@@ -1392,6 +1398,7 @@ export const DASHBOARD_CLIENT_CORE_SCRIPT = `    function applyTheme(t) {
       $("cfgAffinityEnabled").checked = settings.sessionAffinityEnabled !== false;
       $("cfgAffinityTtl").value = settings.sessionAffinityTtlSeconds || 3600;
       $("cfgAutoDisable").checked = settings.autoDisableExhaustedKeys !== false;
+      if ($("cfgAutoTrim")) $("cfgAutoTrim").checked = settings.zcodeAutoTrimOnFilter !== false;
       if ($("cfgIncognitoMode")) $("cfgIncognitoMode").checked = settings.incognitoMode !== false;
       const taskLaneOn = settings.taskLaneEnabled === true;
       if ($("cfgTaskLaneEnabled")) $("cfgTaskLaneEnabled").checked = taskLaneOn;

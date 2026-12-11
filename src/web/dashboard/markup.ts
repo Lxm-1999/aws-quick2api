@@ -696,6 +696,14 @@ export const DASHBOARD_MARKUP = `
 
               <div class="setting-row">
                 <div class="setting-info">
+                  <h3>拦截后自动清理 ZCode 会话</h3>
+                  <p>所有账号都被上游内容审核拦截时，自动删除本机 ZCode 会话里触发拦截的那条消息和紧随的回复，下一条消息从干净上下文开始。带工具调用的回复不会删；本机没有 ZCode 时自动跳过。</p>
+                </div>
+                <label class="switch"><input type="checkbox" id="cfgAutoTrim" checked aria-label="拦截后自动清理 ZCode 会话" /><span class="slider"></span></label>
+              </div>
+
+              <div class="setting-row">
+                <div class="setting-info">
                   <h3>账号失效或没额度时自动跳过</h3>
                   <p>遇到耗尽或登录过期的账号时无感切换并自动暂停，待额度重置后自动恢复。</p>
                 </div>
