@@ -24,7 +24,8 @@
     "qa:blindspot": "node scripts/qa-blindspot-matrix.mjs",
     "qa:ui": "npm run build && node scripts/qa-ui-console.mjs",
     "bench": "node scripts/bench-hotpaths.mjs",
-    "canary": "node scripts/canary-probe.mjs"
+    "canary": "node scripts/canary-probe.mjs",
+    "acceptance:clients": "node scripts/acceptance-third-party.mjs"
   },
   "dependencies": {
     "sharp": "^0.35.5",
