@@ -80,13 +80,20 @@ export function parseInvokeRequest(
 }
 
 /**
- * One `chunk` event of `InvokeModelWithResponseStream`: `chunk.bytes` is base64 of an Anthropic SSE event.
+ * One `chunk` event of `InvokeModelWithResponseStream`: `chunk.bytes` is base64 of a bare Anthropic JSON
+ * event — the `data:` payload only, with no `event:` line and no `data: ` prefix.
  *
- * The AWS SDKs concatenate the decoded `bytes` of consecutive chunks and split the result on SSE block
- * boundaries, so one Anthropic event per chunk is the shape they reconstruct losslessly.
+ * Decoding path (verified against the installed `anthropic` 0.76.0 Bedrock client, not guessed):
+ * `lib/bedrock/_stream_decoder.py` parses each event-stream frame with `EventStreamJSONParser`, calls
+ * `chunk.get("bytes").decode()`, and wraps the result as `ServerSentEvent(data=..., event="completion")`.
+ * `_streaming.py` then calls `sse.json()` on it — a plain `json.loads` of that string. Handing it
+ * `event: message_start\ndata: {...}` therefore dies with `json.JSONDecodeError: Expecting value:
+ * line 1 column 1`, which is exactly what this function used to send (measured: 6 chunks, every
+ * decoded payload began `event: `).
  */
 export function invokeChunkFrame(anthropicSseEvent: string): Buffer {
-  const encoded = Buffer.from(anthropicSseEvent, "utf8").toString("base64");
+  const payload = anthropicEventJson(anthropicSseEvent);
+  const encoded = Buffer.from(payload, "utf8").toString("base64");
   return encodeEventStreamFrame(
     [
       [":event-type", "chunk"],
@@ -95,6 +102,22 @@ export function invokeChunkFrame(anthropicSseEvent: string): Buffer {
     ],
     Buffer.from(JSON.stringify({ bytes: encoded }), "utf8"),
   );
+}
+
+/**
+ * Extracts the JSON object from one Anthropic SSE event block: the first `data:` line's value.
+ * A bare JSON string (no `event:`/`data:` framing) is returned unchanged, so the adapter also accepts
+ * an already-unwrapped event. Falls back to the input when no `data:` line exists, which keeps a
+ * malformed block visible to the client instead of silently sending an empty event.
+ */
+export function anthropicEventJson(anthropicSseEvent: string): string {
+  const dataLines = anthropicSseEvent
+    .split(/\r?\n/)
+    .filter((line) => line.startsWith("data:"))
+    .map((line) => line.slice("data:".length).trim());
+  if (dataLines.length === 0) return anthropicSseEvent.trim();
+  // A multi-line `data:` payload is joined with newlines per the SSE spec.
+  return dataLines.join("\n");
 }
 
 /**

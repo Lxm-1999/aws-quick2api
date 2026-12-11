@@ -82,12 +82,32 @@ describe("InvokeModel route + body", () => {
     assert.equal(body.max_tokens, 1_000_000);
   });
 
-  it("wraps one Anthropic SSE event per chunk event, base64-encoded", () => {
+  it("wraps one Anthropic event's JSON — not the SSE framing — per chunk event", () => {
     const sse = 'event: content_block_delta\ndata: {"type":"content_block_delta"}\n\n';
     const [frame] = decodeFrames(invokeChunkFrame(sse));
     assert.equal(frame!.type, "chunk");
     assert.equal(frame!.messageType, "event");
-    assert.equal(Buffer.from(frame!.payload.bytes, "base64").toString("utf8"), sse);
+    // The Bedrock SDK JSON-parses `chunk.bytes` directly (anthropic/lib/bedrock/_stream_decoder.py ->
+    // EventStreamJSONParser -> chunk.get("bytes").decode() -> _streaming.py sse.json()). Sending the
+    // `event:`/`data:` framing fails that parse with "Expecting value: line 1 column 1".
+    const decoded = Buffer.from(frame!.payload.bytes, "base64").toString("utf8");
+    assert.equal(decoded, '{"type":"content_block_delta"}');
+    assert.doesNotThrow(() => JSON.parse(decoded), "every chunk must be valid JSON on its own");
+    assert.equal(decoded.includes("data:"), false, "no SSE framing inside chunk.bytes");
+    assert.equal(decoded.includes("event:"), false, "no SSE framing inside chunk.bytes");
+  });
+
+  it("accepts an already-unwrapped JSON event unchanged", () => {
+    const bare = '{"type":"message_stop"}';
+    const [frame] = decodeFrames(invokeChunkFrame(bare));
+    assert.equal(Buffer.from(frame!.payload.bytes, "base64").toString("utf8"), bare);
+  });
+
+  it("joins a multi-line data payload per the SSE spec", () => {
+    const multi = 'event: x\ndata: {"a":\ndata: 1}\n\n';
+    const [frame] = decodeFrames(invokeChunkFrame(multi));
+    const decoded = Buffer.from(frame!.payload.bytes, "base64").toString("utf8");
+    assert.doesNotThrow(() => JSON.parse(decoded));
   });
 });
 
@@ -172,10 +192,17 @@ describe("InvokeModel over HTTP (server.ts, stubbed upstream)", () => {
       assert.ok(frames.length > 0, "at least one chunk event");
       assert.equal(frames.every((f) => f.type === "chunk"), true, "only chunk events on the wire");
       const sse = frames.map((f) => Buffer.from(f.payload.bytes, "base64").toString("utf8")).join("");
-      assert.match(sse, /event: message_start/, "client sees a complete Anthropic stream");
-      assert.match(sse, /event: content_block_delta/);
+      // Each chunk is a bare JSON event. A Bedrock client parses them one by one, so the assertions
+      // check the sequence of `type` values rather than SSE framing.
+      const types = frames.map((f) => {
+        const decoded = Buffer.from(f.payload.bytes, "base64").toString("utf8");
+        assert.doesNotThrow(() => JSON.parse(decoded), `chunk is not JSON: ${decoded.slice(0, 40)}`);
+        return (JSON.parse(decoded) as { type?: string }).type;
+      });
+      assert.equal(types[0], "message_start", "client sees a complete Anthropic stream");
+      assert.ok(types.includes("content_block_delta"));
       assert.match(sse, /"type":"tool_use"/, "the tool call survives the chunk transport");
-      assert.match(sse, /event: message_stop/);
+      assert.equal(types[types.length - 1], "message_stop");
 
       // A text-only turn still ends cleanly with end_turn.
       withTool = false;
